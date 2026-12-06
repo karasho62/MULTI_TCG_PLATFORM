@@ -3,9 +3,12 @@ import assert from "node:assert/strict";
 import {
   advanceContinuation,
   buildInterleavedTeamStack,
+  checkEngineCompat,
   chooseTriggerOrder,
+  compareSemver,
   completeRunningTrigger,
   createContinuationFrame,
+  createRuntimeSdk,
   createTriggerQueue,
   enqueueTriggerBatch,
   fx,
@@ -15,6 +18,7 @@ import {
   recordPriorityPass,
   resumeContinuation,
   rollDiceDeterministic,
+  SDK_API_VERSION,
   settleTriggerQueue,
   shuffleDeterministic,
   suggestResourcePayment,
@@ -223,4 +227,31 @@ test("StackKit priority window tracks multi-seat Action pass cycle and Continuou
   ];
   assert.equal(sumStatModifiers(mods, { entityId: "u1", generation: 1 }, "ap"), 3);
   assert.equal(pruneModifiersByTurn(mods, 1).length, 0);
+});
+
+test("checkEngineCompat validates protocol and SDK version bounds", () => {
+  assert.equal(compareSemver("1.0.0", "1.0.0"), 0);
+  assert.equal(compareSemver("1.2.0", "1.1.9"), 1);
+  assert.equal(compareSemver("0.9.5", "1.0.0"), -1);
+
+  const okRes = checkEngineCompat({
+    protocolVersion: "tcg-platform-v1",
+    minSdkVersion: "1.0.0",
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.errors.length, 0);
+
+  const warnRes = checkEngineCompat(undefined);
+  assert.equal(warnRes.ok, true);
+  assert.equal(warnRes.warnings.length, 1);
+
+  const badRes = checkEngineCompat({
+    protocolVersion: "tcg-platform-v2",
+    minSdkVersion: "2.0.0",
+  });
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.errors.length, 2);
+
+  const sdk = createRuntimeSdk();
+  assert.equal(sdk.sdkApiVersion, SDK_API_VERSION);
 });

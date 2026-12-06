@@ -18,11 +18,18 @@ import type {
 } from "./topology.js";
 
 export const PLATFORM_PROTOCOL_VERSION = "tcg-platform-v1";
+export const PACK_MANIFEST_SCHEMA = "tcg-pack-manifest-1";
+
+export type EngineCompatSpec = {
+  protocolVersion?: string;
+  minSdkVersion?: string;
+};
 
 export type PackManifest = {
   schema: "tcg-pack-manifest-1";
   packId: string;
   packVersion: string;
+  engineCompat?: EngineCompatSpec;
   name: LocalizedText;
   description?: LocalizedText;
   locales: LocaleCode[];
