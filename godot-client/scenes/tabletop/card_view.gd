@@ -1,0 +1,372 @@
+class_name CardView
+extends PanelContainer
+
+## High-craft reusable visual TCG card component.
+## Supports external artwork (TextureRect) + color-coded programmatic card frame fallback,
+## 90° smooth rest rotation, Square-Cards compact mode (Card Battle Lab inspired),
+## stacked attachment/Pilot sub-strip with glowing LINK aura, damage badges,
+## hover inspection, click actions, and native drag-and-drop.
+
+signal card_hovered(entity: Dictionary, meta: Dictionary)
+signal card_clicked(entity: Dictionary, meta: Dictionary)
+signal card_dropped_on_entity(drag_payload: Dictionary, target_entity: Dictionary)
+
+const SIZE_STANDARD := Vector2(116, 162)
+const SIZE_HAND := Vector2(124, 174)
+const SIZE_SQUARE := Vector2(102, 102)
+const SIZE_RESOURCE := Vector2(68, 92)
+
+var entity: Dictionary = {}
+var card_meta: Dictionary = {}
+var pack_id: String = ""
+var is_actionable: bool = false
+var is_selected: bool = false
+var is_square_mode: bool = false
+var is_compact_resource: bool = false
+var drag_actions: Array = []
+
+var _i18n: TcgI18n
+var _assets: PackAssetLoader
+var _cosmetics: CosmeticsManager
+
+var _art_rect: TextureRect
+var _header_bar: PanelContainer
+var _cost_label: Label
+var _title_label: Label
+var _body_label: Label
+var _stats_label: Label
+var _damage_badge: Label
+var _attach_strip: PanelContainer
+var _attach_label: Label
+var _seat_chip: Label
+var _badges_box: HBoxContainer
+var _sleeve_overlay: PanelContainer
+var _sleeve_crest: Label
+var _rest_applied: bool = false
+
+func _init() -> void:
+	mouse_filter = Control.MOUSE_FILTER_STOP
+	clip_contents = false
+	_build_visual_tree()
+
+func _build_visual_tree() -> void:
+	var root := VBoxContainer.new()
+	root.add_theme_constant_override("separation", 3)
+	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(root)
+
+	# Header bar (Faction color + Cost/Lv + Seat ownership chip)
+	_header_bar = PanelContainer.new()
+	_header_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var hbox := HBoxContainer.new()
+	hbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_cost_label = Label.new()
+	_cost_label.add_theme_font_size_override("font_size", 11)
+	_cost_label.add_theme_color_override("font_color", Color.WHITE)
+	hbox.add_child(_cost_label)
+
+	var spacer := Control.new()
+	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hbox.add_child(spacer)
+
+	_seat_chip = Label.new()
+	_seat_chip.add_theme_font_size_override("font_size", 10)
+	_seat_chip.add_theme_color_override("font_color", Color("#fef08a"))
+	hbox.add_child(_seat_chip)
+	_header_bar.add_child(hbox)
+	root.add_child(_header_bar)
+
+	# Artwork frame
+	var art_wrap := PanelContainer.new()
+	art_wrap.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	art_wrap.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	art_wrap.add_theme_stylebox_override(
+		"panel",
+		TcgThemeFactory.make_panel_style(Color("#0c1422"), Color("#1e2f4a"), 4, 1, 2),
+	)
+	_art_rect = TextureRect.new()
+	_art_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_art_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	_art_rect.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_art_rect.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_art_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	art_wrap.add_child(_art_rect)
+
+	_body_label = Label.new()
+	_body_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_body_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_body_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_body_label.add_theme_font_size_override("font_size", 10)
+	_body_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
+	_body_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	art_wrap.add_child(_body_label)
+	root.add_child(art_wrap)
+
+	# Card Title
+	_title_label = Label.new()
+	_title_label.clip_text = true
+	_title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_title_label.add_theme_font_size_override("font_size", 11)
+	_title_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
+	_title_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(_title_label)
+
+	# Badges strip (LINK, Blocker, First Strike, Breach, Repair...)
+	_badges_box = HBoxContainer.new()
+	_badges_box.alignment = BoxContainer.ALIGNMENT_CENTER
+	_badges_box.add_theme_constant_override("separation", 3)
+	_badges_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(_badges_box)
+
+	# Footer stats (AP / HP + Damage)
+	var foot := HBoxContainer.new()
+	foot.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_stats_label = Label.new()
+	_stats_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_stats_label.add_theme_font_size_override("font_size", 12)
+	_stats_label.add_theme_color_override("font_color", Color("#e2e8f0"))
+	foot.add_child(_stats_label)
+
+	_damage_badge = Label.new()
+	_damage_badge.add_theme_font_size_override("font_size", 11)
+	_damage_badge.add_theme_color_override("font_color", Color("#fca5a5"))
+	foot.add_child(_damage_badge)
+	root.add_child(foot)
+
+	# Attachment / Pilot sub-strip
+	_attach_strip = PanelContainer.new()
+	_attach_strip.visible = false
+	_attach_strip.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_attach_label = Label.new()
+	_attach_label.clip_text = true
+	_attach_label.add_theme_font_size_override("font_size", 10)
+	_attach_label.add_theme_color_override("font_color", Color("#fde68a"))
+	_attach_strip.add_child(_attach_label)
+	root.add_child(_attach_strip)
+
+	# Face-down sleeve overlay
+	_sleeve_overlay = PanelContainer.new()
+	_sleeve_overlay.visible = false
+	_sleeve_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_sleeve_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_sleeve_crest = Label.new()
+	_sleeve_crest.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_sleeve_crest.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_sleeve_crest.add_theme_font_size_override("font_size", 28)
+	_sleeve_overlay.add_child(_sleeve_crest)
+	add_child(_sleeve_overlay)
+
+	mouse_entered.connect(_on_hover_enter)
+	mouse_exited.connect(_on_hover_exit)
+
+func setup(
+	p_pack_id: String,
+	p_entity: Dictionary,
+	p_i18n: TcgI18n,
+	p_assets: PackAssetLoader,
+	p_cosmetics: CosmeticsManager,
+	p_actionable: bool = false,
+	p_selected: bool = false,
+	p_drag_actions: Array = [],
+	p_hand_size: bool = false,
+	p_resource_size: bool = false,
+	p_show_seat_chip: bool = false
+) -> void:
+	pack_id = p_pack_id
+	entity = p_entity
+	_i18n = p_i18n
+	_assets = p_assets
+	_cosmetics = p_cosmetics
+	is_actionable = p_actionable
+	is_selected = p_selected
+	drag_actions = p_drag_actions
+	is_compact_resource = p_resource_size
+	is_square_mode = p_cosmetics.square_cards_mode and not p_hand_size and not p_resource_size
+
+	if p_resource_size:
+		custom_minimum_size = SIZE_RESOURCE
+	elif is_square_mode:
+		custom_minimum_size = SIZE_SQUARE
+	elif p_hand_size:
+		custom_minimum_size = SIZE_HAND
+	else:
+		custom_minimum_size = SIZE_STANDARD
+
+	var is_hidden: bool = bool(entity.get("hidden", false)) or str(entity.get("orientation", "")) == "face_down"
+	_sleeve_overlay.visible = is_hidden
+	if is_hidden:
+		var slv := _cosmetics.get_sleeve()
+		_sleeve_overlay.add_theme_stylebox_override(
+			"panel",
+			TcgThemeFactory.make_panel_style(slv["bg"], slv["border"], 8, 2, 4),
+		)
+		_sleeve_crest.text = str(slv["crest"])
+		_sleeve_crest.add_theme_color_override("font_color", slv["border"])
+		add_theme_stylebox_override(
+			"panel",
+			TcgThemeFactory.make_panel_style(slv["bg"], slv["border"], 8, 1, 2),
+		)
+		return
+
+	var card_id := str(entity.get("cardId", ""))
+	card_meta = _assets.get_card_meta(pack_id, card_id)
+	var colors: Array = card_meta.get("colors", ["colorless"])
+	var primary_color: Color = TcgThemeFactory.faction_color(str(colors[0]) if colors.size() > 0 else "colorless")
+
+	var has_link := false
+	for b in entity.get("badges", []):
+		if b is Dictionary and str(b.get("id", "")) == "link":
+			has_link = true
+
+	var border_col := TcgThemeFactory.BORDER_SUBTLE
+	var border_w := 1
+	if is_selected:
+		border_col = TcgThemeFactory.BORDER_ACCENT
+		border_w = 3
+	elif is_actionable:
+		border_col = TcgThemeFactory.GLOW_LEGAL
+		border_w = 2
+	elif has_link:
+		border_col = TcgThemeFactory.GLOW_LINK
+		border_w = 2
+
+	add_theme_stylebox_override(
+		"panel",
+		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL_ELEVATED, border_col, 8, border_w, 4),
+	)
+	_header_bar.add_theme_stylebox_override(
+		"panel",
+		TcgThemeFactory.make_panel_style(primary_color.darkened(0.25), primary_color, 4, 1, 3),
+	)
+
+	var lv: Variant = card_meta.get("level")
+	var cost: Variant = card_meta.get("cost")
+	if p_resource_size:
+		_cost_label.text = "EX" if card_id.begins_with("EX") else "RES"
+	elif lv != null and int(lv) > 0:
+		_cost_label.text = "L%d · C%d" % [int(lv), int(cost if cost != null else 0)]
+	elif cost != null:
+		_cost_label.text = "C%d" % int(cost)
+	else:
+		_cost_label.text = card_id
+
+	_seat_chip.text = "P%d" % (int(entity.get("controllerSeat", 0)) + 1) if p_show_seat_chip else ""
+	_title_label.text = _i18n.resolve_text(card_meta.get("name", card_id))
+
+	var tex := _assets.get_card_texture(pack_id, card_id)
+	if tex != null:
+		_art_rect.texture = tex
+		_art_rect.visible = true
+		_body_label.visible = false
+	else:
+		_art_rect.texture = null
+		_art_rect.visible = false
+		_body_label.visible = not is_square_mode
+		var card_type := str(card_meta.get("cardType", entity.get("entityKind", ""))).to_upper()
+		_body_label.text = card_type if p_resource_size else "%s\n%s" % [card_type, card_id]
+
+	# Badges
+	for c in _badges_box.get_children():
+		c.queue_free()
+	var badges: Array = entity.get("badges", [])
+	var max_badges := 2 if is_square_mode else 3
+	for i in range(min(badges.size(), max_badges)):
+		var b: Dictionary = badges[i]
+		var pill := Label.new()
+		pill.text = _i18n.resolve_text(b.get("label", ""))
+		pill.add_theme_font_size_override("font_size", 9)
+		var tone := str(b.get("tone", "neutral"))
+		var col := TcgThemeFactory.GLOW_LINK if tone == "link" else (
+			TcgThemeFactory.GLOW_SHIELD if tone == "shield" else (
+				TcgThemeFactory.GLOW_LEGAL if tone == "accent" else Color("#fbbf24")
+			)
+		)
+		pill.add_theme_color_override("font_color", col)
+		_badges_box.add_child(pill)
+
+	# Stats + Damage
+	var stats: Dictionary = entity.get("stats", {})
+	var counters: Dictionary = entity.get("counters", {})
+	var dmg := int(counters.get("damage", 0))
+	if stats.has("ap") and stats.has("hp"):
+		var rem_hp: int = maxi(0, int(stats["hp"]) - dmg)
+		_stats_label.text = "⚔%d  ♥%d/%d" % [int(stats["ap"]), rem_hp, int(stats["hp"])]
+	elif stats.has("hp"):
+		var rem_b: int = maxi(0, int(stats["hp"]) - dmg)
+		_stats_label.text = "🛡 %d/%d" % [rem_b, int(stats["hp"])]
+	elif stats.has("apBonus") or stats.has("hpBonus"):
+		_stats_label.text = "+%d / +%d" % [int(stats.get("apBonus", 0)), int(stats.get("hpBonus", 0))]
+	else:
+		_stats_label.text = ""
+	_damage_badge.text = "-%d" % dmg if dmg > 0 else ""
+
+	# Attachment / Pilot strip
+	var attachments: Array = entity.get("attachments", [])
+	if attachments.size() > 0:
+		var first_att: Dictionary = attachments[0]
+		var att_meta := _assets.get_card_meta(pack_id, str(first_att.get("cardId", "")))
+		_attach_strip.visible = true
+		_attach_strip.add_theme_stylebox_override(
+			"panel",
+			TcgThemeFactory.make_panel_style(
+				Color("#2b2110") if has_link else Color("#18253a"),
+				TcgThemeFactory.GLOW_LINK if has_link else TcgThemeFactory.BORDER_SUBTLE,
+				4,
+				1,
+				2,
+			),
+		)
+		_attach_label.text = ("⚡ " if has_link else "＋ ") + _i18n.resolve_text(att_meta.get("name", first_att.get("cardId", "")))
+	else:
+		_attach_strip.visible = false
+
+	# Rest orientation visual feedback (tilted cleanly without breaking container layout)
+	var rested := str(entity.get("orientation", "active")) == "rested"
+	modulate = Color(0.72, 0.78, 0.88, 0.92) if rested else Color.WHITE
+	pivot_offset = custom_minimum_size * 0.5
+	rotation_degrees = 14.0 if rested else 0.0
+	_rest_applied = rested
+
+func _on_hover_enter() -> void:
+	if not bool(entity.get("hidden", false)):
+		card_hovered.emit(entity, card_meta)
+	if is_inside_tree():
+		var tw := create_tween()
+		tw.tween_property(self, "scale", Vector2(1.06, 1.06), 0.10)
+
+func _on_hover_exit() -> void:
+	if is_inside_tree():
+		var tw := create_tween()
+		tw.tween_property(self, "scale", Vector2.ONE, 0.10)
+
+func _gui_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
+		card_clicked.emit(entity, card_meta)
+
+func _get_drag_data(_at_position: Vector2) -> Variant:
+	if drag_actions.is_empty():
+		return null
+	var preview := Label.new()
+	preview.text = "🎴 " + _title_label.text
+	preview.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
+	set_drag_preview(preview)
+	return {"entity": entity, "actions": drag_actions}
+
+func _can_drop_data(_at_position: Vector2, data: Variant) -> bool:
+	if not (data is Dictionary) or not data.has("actions"):
+		return false
+	var my_ref: Variant = entity.get("ref")
+	if not (my_ref is Dictionary):
+		return false
+	var my_id := str(my_ref.get("entityId", ""))
+	for act in data["actions"]:
+		if act is Dictionary:
+			for ref in act.get("validTargetRefs", []):
+				if ref is Dictionary and str(ref.get("entityId", "")) == my_id:
+					return true
+	return false
+
+func _drop_data(_at_position: Vector2, data: Variant) -> void:
+	if data is Dictionary:
+		card_dropped_on_entity.emit(data, entity)

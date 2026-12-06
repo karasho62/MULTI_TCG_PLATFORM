@@ -1,0 +1,37 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Dependencies & Build Outputs
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+
+# Local Mounted External Packs & Art Assets (never committed to core repo)
+.local-packs/
+local-packs/
+assets-local/
+
+# Python / Scripts
+__pycache__/
+*.py[cod]
+.venv/
+
+# Godot
+godot-client/.godot/
+godot-client/export_presets.cfg
+*.pck
+*.exe
+*.zip
+*.dmg
+*.app/
+
+# Logs & Scratch
+*.log
+.tmp/
+coverage/

@@ -1,0 +1,136 @@
+import { sha256 } from "./facilities.js";
+import type {
+  LegalAction,
+  LegalActionSet,
+  PromptSpec,
+  RecipientProjection,
+} from "./topology.js";
+
+export type BotDecision = {
+  intent: Record<string, unknown>;
+  reason: string;
+};
+
+export interface PracticeBotPolicy {
+  choose(
+    projection: RecipientProjection,
+    legal: LegalActionSet,
+    seed: string,
+  ): BotDecision | null;
+}
+
+function deterministicPick<T>(items: readonly T[], seed: string): T {
+  const hash = parseInt(sha256(seed).slice(0, 8), 16);
+  return items[hash % items.length]!;
+}
+
+/**
+ * Hidden-info-respecting generic heuristic practice bot: inspects ONLY
+ * `projection` (viewer's own view) and `legal` (server-emitted LegalActionSet).
+ * Works out of the box for any game pack!
+ */
+export function chooseDefaultBotAction(
+  projection: RecipientProjection,
+  legal: LegalActionSet,
+  seed: string,
+): BotDecision | null {
+  if (projection.gameOver) return null;
+
+  if (legal.prompt) {
+    return answerPrompt(legal.prompt, `${seed}:r${legal.revision}`);
+  }
+
+  if (legal.actions.length === 0) return null;
+
+  // Prefer proactive plays/attacks over passive pass/end actions.
+  const scored = legal.actions.map((action, idx) => ({
+    action,
+    score: scoreAction(action),
+    idx,
+  }));
+  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  const topScore = scored[0]!.score;
+  const tied = scored.filter((s) => s.score === topScore).map((s) => s.action);
+  const chosen = deterministicPick(tied, `${seed}:a:${legal.revision}`);
+
+  return {
+    intent: buildIntentFromAction(chosen),
+    reason: `heuristic:${chosen.kind}:${chosen.intentKind}`,
+  };
+}
+
+function scoreAction(action: LegalAction): number {
+  if (action.kind === "pass_or_advance") return 1;
+  const k = action.intentKind.toLowerCase();
+  if (k.indexOf("attack") >= 0) return 90;
+  if (k.indexOf("pair") >= 0 || k.indexOf("attach") >= 0) return 80;
+  if (k.indexOf("deploy") >= 0 || k.indexOf("play") >= 0) return 70;
+  if (k.indexOf("activate") >= 0) return 60;
+  return 50;
+}
+
+function buildIntentFromAction(action: LegalAction): Record<string, unknown> {
+  const intent: Record<string, unknown> = {
+    kind: action.intentKind,
+    actionId: action.actionId,
+    ...(action.payload ?? {}),
+  };
+  if (action.kind === "play_or_act") {
+    if (action.sourceRef) intent.sourceRef = action.sourceRef;
+    if (action.targetZoneId) intent.targetZoneId = action.targetZoneId;
+    if (action.validTargetRefs && action.validTargetRefs.length > 0) {
+      intent.targetRef = action.validTargetRefs[0];
+    } else if (action.validTargetTeams && action.validTargetTeams.length > 0) {
+      intent.targetTeamId = action.validTargetTeams[0];
+    } else if (action.validTargetSeats && action.validTargetSeats.length > 0) {
+      intent.targetSeat = action.validTargetSeats[0];
+    }
+    if (action.requiresCost) {
+      intent.paymentRefs = action.requiresCost.suggestedRefs.slice();
+    }
+  }
+  return intent;
+}
+
+function answerPrompt(prompt: PromptSpec, seed: string): BotDecision {
+  if (prompt.kind === "choose_option") {
+    const opt = deterministicPick(prompt.options, seed);
+    return {
+      intent: {
+        kind: "prompt_response",
+        promptId: prompt.promptId,
+        optionId: opt.id,
+        ...(opt.payload ?? {}),
+      },
+      reason: `prompt:choose_option:${opt.id}`,
+    };
+  }
+  if (prompt.kind === "pay_cost") {
+    return {
+      intent: {
+        kind: "prompt_response",
+        promptId: prompt.promptId,
+        paymentRefs: prompt.suggestedRefs.slice(),
+      },
+      reason: `prompt:pay_cost:${prompt.suggestedRefs.length}`,
+    };
+  }
+  // select_entities: pick min (or 1 if min=0 and max>0 and candidates exist)
+  const count = Math.min(
+    prompt.candidateRefs.length,
+    prompt.min > 0 ? prompt.min : Math.min(1, prompt.max),
+  );
+  const selected = prompt.candidateRefs.slice(0, count);
+  return {
+    intent: {
+      kind: "prompt_response",
+      promptId: prompt.promptId,
+      selectedRefs: selected,
+    },
+    reason: `prompt:select_entities:${selected.length}`,
+  };
+}
+
+export const defaultPracticeBot: PracticeBotPolicy = {
+  choose: chooseDefaultBotAction,
+};

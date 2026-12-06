@@ -1,0 +1,46 @@
+name: multi-tcg-platform
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: nakama
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-localdb}
+    volumes:
+      - nakama_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "nakama"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  nakama:
+    image: heroiclabs/nakama:3.34.0
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - >-
+        /nakama/nakama migrate up --database.address postgres:${POSTGRES_PASSWORD:-localdb}@postgres:5432/nakama &&
+        exec /nakama/nakama --name tcg-node-1
+        --database.address postgres:${POSTGRES_PASSWORD:-localdb}@postgres:5432/nakama
+        --config /nakama/data/config.yml
+        --logger.level ${NAKAMA_LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./nakama-server/dist:/nakama/data/modules/build:ro
+      - ./.local-packs:/nakama/data/modules/packs:ro
+      - ./nakama-server/config.yml:/nakama/data/config.yml:ro
+    ports:
+      - "${NAKAMA_HTTP_PORT:-7350}:7350"
+      - "${NAKAMA_CONSOLE_PORT:-7351}:7351"
+      - "${NAKAMA_GRPC_PORT:-7349}:7349"
+    healthcheck:
+      test: ["CMD", "/nakama/nakama", "healthcheck"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  nakama_data:

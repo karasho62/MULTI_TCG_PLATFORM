@@ -1,0 +1,17 @@
+{
+  "name": "@tcg/sdk",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./pack-builder": "./src/pack-builder.ts"
+  },
+  "dependencies": {
+    "@tcg/platform-kernel": "*"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts"
+  }
+}

@@ -1,0 +1,65 @@
+{
+  "layoutMode": "1v1",
+  "cardZones": [
+    {
+      "zoneId": "hand",
+      "label": { "en": "Hand", "ja": "手札", "zh": "手牌" },
+      "owner": "seat",
+      "visibility": "team",
+      "kind": "fan",
+      "anchor": "hand"
+    },
+    {
+      "zoneId": "battlefield",
+      "label": { "en": "Battlefield", "ja": "戦場", "zh": "战场" },
+      "owner": "team",
+      "visibility": "public",
+      "kind": "row",
+      "anchor": "front_row",
+      "maxSlots": 6
+    },
+    {
+      "zoneId": "bastion",
+      "label": { "en": "Bastion", "ja": "拠点", "zh": "要塞" },
+      "owner": "team",
+      "visibility": "public",
+      "kind": "slot",
+      "anchor": "base",
+      "maxSlots": 1
+    },
+    {
+      "zoneId": "shields",
+      "label": { "en": "Shields", "ja": "シールド", "zh": "护盾" },
+      "owner": "team",
+      "visibility": "hidden",
+      "kind": "stack",
+      "anchor": "shields",
+      "ordered": true
+    },
+    {
+      "zoneId": "mana",
+      "label": { "en": "Mana Crystals", "ja": "マナ結晶", "zh": "魔力晶石" },
+      "owner": "seat",
+      "visibility": "public",
+      "kind": "row",
+      "anchor": "resource_row"
+    },
+    {
+      "zoneId": "deck",
+      "label": { "en": "Deck", "ja": "デッキ", "zh": "牌库" },
+      "owner": "seat",
+      "visibility": "hidden",
+      "kind": "pile",
+      "anchor": "deck",
+      "ordered": true
+    },
+    {
+      "zoneId": "grave",
+      "label": { "en": "Discard", "ja": "トラッシュ", "zh": "弃牌区" },
+      "owner": "seat",
+      "visibility": "public",
+      "kind": "pile",
+      "anchor": "trash"
+    }
+  ]
+}

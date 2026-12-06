@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - name: Install workspace dependencies
+        run: npm ci
+      - name: Typecheck, unit tests, and bundle build
+        run: npm run ci:fast
+      - name: Assert core Nakama bundle stays under 1.5 MB
+        run: |
+          SIZE=$(wc -c < nakama-server/dist/index.js)
+          echo "nakama-server/dist/index.js = ${SIZE} bytes"
+          test "$SIZE" -lt 1572864
+      - name: Live Nakama Docker smoke test (demo-elements)
+        run: |
+          docker compose up -d --wait
+          npm run test:nakama-smoke
+      - name: Tear down Docker stack
+        if: always()
+        run: docker compose down -v
+      - name: Install Godot 4.3 headless & run client tests
+        run: |
+          curl -fL -o /tmp/godot.zip https://github.com/godotengine/godot-builds/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip
+          unzip -qo /tmp/godot.zip -d /tmp/godot
+          GODOT_BIN=/tmp/godot/Godot_v4.3-stable_linux.x86_64 npm run test:godot

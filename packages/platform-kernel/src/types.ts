@@ -1,0 +1,235 @@
+import { clone } from "./facilities.js";
+
+export type DiagnosticError = {
+  code: string;
+  message: string;
+  path?: string;
+};
+
+export type Outcome<T> =
+  | { ok: true; value: T }
+  | { ok: false; errors: DiagnosticError[] };
+
+export function ok<T>(value: T): Outcome<T> {
+  return { ok: true, value };
+}
+
+export function fail(
+  code: string,
+  message: string,
+  path?: string,
+): Outcome<never> {
+  return {
+    ok: false,
+    errors: path !== undefined ? [{ code, message, path }] : [{ code, message }],
+  };
+}
+
+/** Localization priority: English primary, Japanese secondary, Chinese tertiary. */
+export type LocaleCode = "en" | "ja" | "zh";
+export const LOCALE_PRIORITY: readonly LocaleCode[] = ["en", "ja", "zh"];
+
+export type LocalizedText = {
+  en: string;
+  ja?: string;
+  zh?: string;
+};
+
+export function resolveLocalizedText(
+  text: LocalizedText | string,
+  locale: LocaleCode = "en",
+): string {
+  if (typeof text === "string") return text;
+  if (locale === "ja" && text.ja) return text.ja;
+  if (locale === "zh" && text.zh) return text.zh;
+  return text.en;
+}
+
+/** Zone-change incarnation identity: generation increments on every zone departure. */
+export type EntityRef = {
+  entityId: string;
+  generation: number;
+};
+
+export function sameEntityRef(a: EntityRef, b: EntityRef): boolean {
+  return a.entityId === b.entityId && a.generation === b.generation;
+}
+
+export function nextGeneration(ref: EntityRef): EntityRef {
+  return { entityId: ref.entityId, generation: ref.generation + 1 };
+}
+
+export type CardMetadata = {
+  cardId: string;
+  setId: string;
+  name: LocalizedText;
+  cardType: string;
+  colors: string[];
+  cost?: number;
+  level?: number;
+  stats: Record<string, number | string>;
+  traits: string[];
+  keywords: string[];
+  text?: LocalizedText;
+  artKey?: string;
+  altArts?: string[];
+  extra?: Record<string, unknown>;
+};
+
+/** Batch rebalancing / custom format override (natively supports custom/hybrid formats). */
+export type CardStatOverride = {
+  cost?: number;
+  level?: number;
+  colors?: string[];
+  stats?: Record<string, number | string>;
+  traits?: string[];
+  keywords?: string[];
+  text?: LocalizedText;
+  extra?: Record<string, unknown>;
+};
+
+export type CardCatalog = {
+  packId: string;
+  packVersion: string;
+  cards: Record<string, CardMetadata>;
+};
+
+export function applyFormatOverrides(
+  catalog: CardCatalog,
+  overrides?: Record<string, CardStatOverride>,
+): CardCatalog {
+  if (!overrides || Object.keys(overrides).length === 0) return catalog;
+  const next = clone(catalog);
+  for (const cardId of Object.keys(overrides)) {
+    const base = next.cards[cardId];
+    const patch = overrides[cardId];
+    if (!base || !patch) continue;
+    if (patch.cost !== undefined) base.cost = patch.cost;
+    if (patch.level !== undefined) base.level = patch.level;
+    if (patch.colors !== undefined) base.colors = clone(patch.colors);
+    if (patch.traits !== undefined) base.traits = clone(patch.traits);
+    if (patch.keywords !== undefined) base.keywords = clone(patch.keywords);
+    if (patch.text !== undefined) base.text = clone(patch.text);
+    if (patch.stats !== undefined) {
+      base.stats = { ...base.stats, ...clone(patch.stats) };
+    }
+    if (patch.extra !== undefined) {
+      base.extra = { ...(base.extra ?? {}), ...clone(patch.extra) };
+    }
+  }
+  return next;
+}
+
+export type DeckSectionSpec = {
+  sectionId: string;
+  label: LocalizedText;
+  minCards: number;
+  maxCards: number;
+  maxCopiesPerCard: number;
+  allowedCardTypes: string[];
+};
+
+export type DeckRulesSpec = {
+  sections: DeckSectionSpec[];
+  maxColors?: number;
+  minColors?: number;
+  customRuleHint?: LocalizedText;
+};
+
+export type DeckSubmission = {
+  deckId?: string;
+  name?: string;
+  sections: Record<string, string[]>;
+  cosmetics?: {
+    sleeveId?: string;
+    playmatId?: string;
+    resourceSkinId?: string;
+    altArts?: Record<string, string>;
+  };
+};
+
+export type PresetDeckSpec = {
+  id: string;
+  name: LocalizedText;
+  description?: LocalizedText;
+  colors: string[];
+  formatIds: string[];
+  deck: DeckSubmission;
+};
+
+export type TeamConfig = {
+  teamId: string;
+  seats: number[];
+  /** Rightmost / captain seat holding tie-break & phase advance confirmation. */
+  leaderSeat: number;
+};
+
+export type TurnScheduleMode =
+  | "alternating_seat" // 1v1, 3-4P FFA, directional multiplayer
+  | "simultaneous_team" // 2v2 / 3v3 simultaneous team phases
+  | "n_pattern_team"; // Cross-team alternating turns (A1 -> B1 -> A2 -> B2)
+
+export type RoomKind = "single_table" | "team_series";
+
+export type FormatPolicy = {
+  formatId: string;
+  name: LocalizedText;
+  description?: LocalizedText;
+  seatCount: number;
+  minSeats?: number;
+  teams?: TeamConfig[];
+  turnSchedule: TurnScheduleMode;
+  roomKind: RoomKind;
+  /** Number of parallel 1v1 boards when roomKind === "team_series" (2 for 2on2, 3 for 3on3). */
+  parallelBoards?: number;
+  deckRules: DeckRulesSpec;
+  params?: Record<string, number | string | boolean>;
+  /** cardId -> max allowed copies (0 = banned). */
+  banlist: Record<string, number>;
+  overrides?: Record<string, CardStatOverride>;
+};
+
+export type SeatStatus = {
+  seatIndex: number;
+  playerId: string;
+  displayName?: string;
+  teamId?: string;
+  eliminated: boolean;
+};
+
+export type TurnDirection = "clockwise" | "counterclockwise";
+
+export type TurnOwnership = {
+  activeSeats: number[];
+  activeTeamId?: string;
+  turnDirection: TurnDirection;
+  prioritySeats: number[];
+};
+
+export type SeatSeed = {
+  seatIndex: number;
+  playerId: string;
+  displayName?: string;
+  teamId?: string;
+  deck: DeckSubmission;
+};
+
+export type MatchSeed = {
+  matchId: string;
+  packId: string;
+  packVersion: string;
+  formatId: string;
+  randomSeed: string;
+  seats: SeatSeed[];
+};
+
+export type SeatViewer =
+  | { kind: "seat"; seatIndex: number }
+  | { kind: "spectator" };
+
+export type GameOverSummary = {
+  reason: string;
+  winningSeats: number[];
+  winningTeamId?: string;
+  losingSeats: number[];
+};

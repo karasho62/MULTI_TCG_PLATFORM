@@ -1,0 +1,18 @@
+{
+  "name": "@tcg/nakama-server",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@tcg/platform-kernel": "*",
+    "@tcg/sdk": "*"
+  },
+  "devDependencies": {
+    "nakama-runtime": "https://codeload.github.com/heroiclabs/nakama-common/tar.gz/92cea75d05e5593decaeba37d5c3fca6802705b7"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "build": "node scripts/build.mjs"
+  }
+}

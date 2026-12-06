@@ -1,0 +1,7 @@
+runtime:
+  js_entrypoint: "build/index.js"
+socket:
+  max_message_size_bytes: 262144
+  outgoing_queue_size: 128
+match:
+  input_queue_size: 128

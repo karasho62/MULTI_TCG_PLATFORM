@@ -1,0 +1,32 @@
+{
+  "name": "multi-tcg-platform",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "packs/*",
+    "nakama-server"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "build:packs": "npm run build --workspace=@tcg/pack-demo-elements",
+    "build:server": "npm run build --workspace=@tcg/nakama-server",
+    "stage:packs": "node scripts/stage-packs.mjs",
+    "build": "npm run build:packs && npm run build:server && npm run stage:packs",
+    "test:nakama-smoke": "node scripts/nakama-smoke.mjs",
+    "test:godot": "node scripts/godot-test.mjs",
+    "format": "prettier --write \"packages/*/src/**/*.ts\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\"",
+    "format:check": "prettier --check \"packages/*/src/**/*.ts\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\"",
+    "ci:fast": "npm run typecheck && npm test && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "acorn": "^8.15.0",
+    "esbuild": "^0.25.0",
+    "prettier": "^3.5.0",
+    "tsx": "^4.19.3",
+    "typescript": "5.7.3"
+  }
+}

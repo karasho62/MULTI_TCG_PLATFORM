@@ -1,0 +1,35 @@
+# Multi-TCG Platform Engine
+
+A clean, **IP-free, modular tabletop & trading card game engine** built on **TypeScript**, **Nakama 3.34**, and **Godot 4.3**.
+
+## Architecture
+
+This repository contains **only the generic game-agnostic engine** plus one original demonstration pack (`packs/demo-elements`). Specific trading card games or tabletop games are developed and mounted externally as **trusted Game Packs**—keeping game rules, card catalogs, localized text, and artwork cleanly separated from the core engine.
+
+- **`packages/platform-kernel`**: Game-agnostic `GameModule` contract, `SeatRing` (1v1, 2v2 simultaneous & N-pattern teams, 3–4P FFA clockwise/counterclockwise & adjacency), declarative `BoardTopologySpec` (card zones + reserved optional hex/track/dice surface slots), generic `LegalAction` / `Prompt` envelope, authoritative `AuthorityOwner` (idempotency ledgers, cursors, hidden-info projection), `LifecycleClock`, `ReplayStream`, `FormatPolicy` (banlists + stat overrides), `en`/`ja`/`zh` localization, and heuristic `PracticeBot`.
+- **`packages/tcg-sdk`**: Composable TypeScript Effect Primitives DSL (`ContinuationStack`, `ContinuousLayer`, `TriggerScheduler`, deterministic SHA-256 RNG, `EntityRef`), opt-in horizontal mechanics kits (`ResourceShieldKit`, `StackKit`), and external pack build/validation tooling.
+- **`packs/demo-elements`**: 16 original IP-free cards (`en`/`ja`/`zh`) verifying 1v1, 2v2, FFA, Deck Lab, Nakama dynamic pack loading, and Godot UI end-to-end.
+- **`nakama-server`**: Unified slim ES5 Nakama 3.34 host (`< 1 MB`) dynamically loading external packs via `nk.fileRead`, featuring OCC queue matchmaking, Private 6-char Room Codes, Multi-Table `2on2`/`3on3` Team Series rooms, Spectator streams, Hotseat multi-seat self-test rooms, 120s reconnect/turn clocks, Deck Storage, and Event-Stream Replay persistence.
+- **`godot-client`**: Thin server-driven Godot 4.3 desktop tabletop client (zero duplicated game rules), supporting external local Asset Packs (`user://asset-packs/`) with programmatic `CardView` fallback, drag-to-play & curved targeting arrows, smart auto-pay, responsive 1v1 / 2v2 / 3–4P FFA layouts, Square-Cards mode, cosmetics, Inspector (`en`/`ja`/`zh`), Deck Lab, and Visual Replay Player with step rewind.
+
+## Quick Start
+
+```bash
+# 1. Install workspace dependencies
+npm install
+
+# 2. Typecheck, test, build server & stage packs
+npm run ci:fast
+
+# (Optional) Stage additional local external packs alongside demo-elements:
+TCG_PACKS=../external-packs/<pack-dir>/dist npm run stage:packs
+
+# 3. Start Postgres + Nakama 3.34
+docker compose up -d --wait
+
+# 4. Run live Nakama smoke test
+npm run test:nakama-smoke
+
+# 5. Open godot-client/ in Godot 4.3 (or run headless suite)
+GODOT_BIN=~/.local/bin/godot43 npm run test:godot
+```

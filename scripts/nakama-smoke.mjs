@@ -1,0 +1,318 @@
+#!/usr/bin/env node
+/**
+ * Real end-to-end smoke test against live Nakama 3.34.0 Docker stack.
+ * Exercises HTTP auth, pack registry RPCs, deck storage/validation, private rooms
+ * (hotseat + practice bot + multiplayer), real WebSocket gameplay & spectator
+ * projection masking, replay persistence, and 2on2/3on3 Team Series rooms.
+ */
+import assert from "node:assert/strict";
+
+const BASE = process.env.NAKAMA_HTTP_URL || "http://127.0.0.1:7350";
+const WS_BASE = BASE.replace(/^http/, "ws");
+const SERVER_KEY = process.env.NAKAMA_SERVER_KEY || "defaultkey";
+
+async function authDevice(deviceId) {
+  const res = await fetch(`${BASE}/v2/account/authenticate/device?create=true`, {
+    method: "POST",
+    headers: {
+      Authorization: "Basic " + Buffer.from(`${SERVER_KEY}:`).toString("base64"),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ id: deviceId }),
+  });
+  const rawText = await res.text();
+  assert.equal(res.status, 200, `Auth failed: ${rawText}`);
+  const data = JSON.parse(rawText);
+  return data.token;
+}
+
+async function rpc(token, id, body = {}) {
+  const res = await fetch(`${BASE}/v2/rpc/${id}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(JSON.stringify(body)),
+  });
+  const rawText = await res.text();
+  assert.equal(res.status, 200, `RPC ${id} HTTP ${res.status}: ${rawText}`);
+  const outer = JSON.parse(rawText);
+  const parsed = JSON.parse(outer.payload);
+  return parsed;
+}
+
+function connectSocket(token) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`${WS_BASE}/ws?lang=en&status=false&token=${encodeURIComponent(token)}`);
+    const inbox = [];
+    const waiters = [];
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (waiters.length > 0) {
+        for (let i = 0; i < waiters.length; i++) {
+          if (waiters[i].pred(msg)) {
+            const w = waiters.splice(i, 1)[0];
+            clearTimeout(w.timer);
+            w.resolve(msg);
+            return;
+          }
+        }
+      }
+      inbox.push(msg);
+    };
+    ws.onopen = () => {
+      resolve({
+        ws,
+        send(obj) {
+          ws.send(JSON.stringify(obj));
+        },
+        waitFor(pred, timeoutMs = 8000) {
+          const idx = inbox.findIndex(pred);
+          if (idx >= 0) return Promise.resolve(inbox.splice(idx, 1)[0]);
+          return new Promise((res, rej) => {
+            const timer = setTimeout(() => rej(new Error("WebSocket wait timeout")), timeoutMs);
+            waiters.push({ pred, resolve: res, timer });
+          });
+        },
+        close() {
+          ws.close();
+        },
+      });
+    };
+    ws.onerror = (err) => reject(err);
+  });
+}
+
+function decodeMatchData(msg) {
+  return JSON.parse(Buffer.from(msg.match_data.data, "base64").toString("utf8"));
+}
+
+async function main() {
+  const tokA = await authDevice(`smoke-user-a-${Date.now()}`);
+  const tokB = await authDevice(`smoke-user-b-${Date.now()}`);
+
+  // 1. Health & dynamic pack list
+  const health = await rpc(tokA, "tcg_health");
+  assert.equal(health.ok, true, JSON.stringify(health));
+  assert.ok(health.value.packCount >= 1);
+  console.log("✔ tcg_health:", health.value.packs.join(", "));
+
+  const list = await rpc(tokA, "tcg_list_packs");
+  assert.equal(list.ok, true);
+  const demoPack = list.value.packs.find((p) => p.packId === "demo-elements");
+  assert.ok(demoPack, "demo-elements pack must be mounted");
+
+  const clientPack = await rpc(tokA, "tcg_get_pack", { packId: "demo-elements" });
+  assert.equal(clientPack.ok, true);
+  assert.equal(Object.keys(clientPack.value.catalog.cards).length, 16);
+  console.log("✔ tcg_get_pack loaded 16 cards + client presentation schema");
+
+  // 2. Deck Lab storage (draft + legal validation)
+  const draft = await rpc(tokA, "tcg_deck_save", {
+    packId: "demo-elements",
+    formatId: "demo-1v1",
+    name: "Incomplete Draft",
+    deck: { sections: { main: ["EL-001", "EL-002"] } },
+  });
+  assert.equal(draft.ok, true);
+  assert.equal(draft.value.legal, false);
+
+  const legalDeck = await rpc(tokA, "tcg_deck_save", {
+    packId: "demo-elements",
+    formatId: "demo-1v1",
+    name: "My Ember Deck",
+    deck: clientPack.value.manifest.presets[0].deck,
+  });
+  assert.equal(legalDeck.ok, true);
+  assert.equal(legalDeck.value.legal, true);
+  console.log("✔ Deck Lab draft + authoritative server validation passed");
+
+  // 3. Practice Bot live WebSocket match + Spectator masking + Replay persistence
+  const botRoom = await rpc(tokA, "tcg_room_create", {
+    packId: "demo-elements",
+    formatId: "demo-1v1",
+    roomMode: "bot",
+    deckId: legalDeck.value.deckId,
+  });
+  assert.equal(botRoom.ok, true);
+  const matchId = botRoom.value.matchId;
+  assert.ok(matchId);
+
+  const sockA = await connectSocket(tokA);
+  const sockSpec = await connectSocket(tokB);
+
+  sockA.send({ cid: "1", match_join: { match_id: matchId } });
+  const projMsg = await sockA.waitFor((m) => m.match_data && Number(m.match_data.op_code) === 3);
+  const proj0 = decodeMatchData(projMsg);
+  assert.equal(proj0.packId, "demo-elements");
+  assert.equal(proj0.viewer.kind, "seat");
+  assert.equal(proj0.viewer.seatIndex, 0);
+
+  // Spectator joins the exact same match and MUST see all hands hidden
+  sockSpec.send({ cid: "2", match_join: { match_id: matchId, metadata: { spectator: "true" } } });
+  const specProjMsg = await sockSpec.waitFor((m) => m.match_data && Number(m.match_data.op_code) === 3);
+  const specProj = decodeMatchData(specProjMsg);
+  assert.equal(specProj.viewer.kind, "spectator");
+  for (const z of specProj.zones) {
+    if (z.zoneId === "hand") {
+      assert.ok(z.entities.every((e) => e.hidden === true), "Spectator must not see hidden hands");
+    }
+  }
+  console.log("✔ Live WebSocket match + spectator hidden-info masking verified");
+
+  // Player A ends turn -> Bot automatically takes turn -> Player A concedes -> Replay saved!
+  const endIntent = {
+    protocolVersion: "tcg-platform-v1",
+    matchId,
+    requestId: "smoke-end-1",
+    expectedRevision: proj0.revision,
+    intent: { kind: "end_turn" },
+  };
+  sockA.send({
+    match_data_send: {
+      match_id: matchId,
+      op_code: 1,
+      data: Buffer.from(JSON.stringify(endIntent)).toString("base64"),
+    },
+  });
+  const receipt1 = decodeMatchData(
+    await sockA.waitFor((m) => m.match_data && Number(m.match_data.op_code) === 2),
+  );
+  assert.equal(receipt1.result, "accepted");
+
+  // Wait for bot to act & pass turn back to seat 0 (turnNumber >= 3)
+  const afterBot = decodeMatchData(
+    await sockA.waitFor(
+      (m) =>
+        m.match_data &&
+        Number(m.match_data.op_code) === 3 &&
+        decodeMatchData(m).turnNumber >= 3,
+      10000,
+    ),
+  );
+  assert.ok(afterBot.turnNumber >= 3);
+  console.log(`✔ Practice Bot automatically played turn (advanced to turn ${afterBot.turnNumber})`);
+
+  // Concede to verify replay persistence
+  const concedeEnv = {
+    protocolVersion: "tcg-platform-v1",
+    matchId,
+    requestId: "smoke-concede",
+    expectedRevision: afterBot.revision,
+    concede: true,
+  };
+  sockA.send({
+    match_data_send: {
+      match_id: matchId,
+      op_code: 1,
+      data: Buffer.from(JSON.stringify(concedeEnv)).toString("base64"),
+    },
+  });
+  const repNotif = decodeMatchData(
+    await sockA.waitFor((m) => m.match_data && Number(m.match_data.op_code) === 6),
+  );
+  assert.ok(repNotif.replayId);
+
+  const fetchedReplay = await rpc(tokA, "tcg_replay_get", { replayId: repNotif.replayId });
+  assert.equal(fetchedReplay.ok, true);
+  assert.ok(fetchedReplay.value.actions.length >= 2);
+
+  const replayFramesSpec = await rpc(tokA, "tcg_replay_frames", {
+    replayId: repNotif.replayId,
+    viewerSeat: -1,
+  });
+  assert.equal(replayFramesSpec.ok, true, JSON.stringify(replayFramesSpec));
+  assert.equal(
+    replayFramesSpec.value.frames.length,
+    fetchedReplay.value.actions.length + 1,
+  );
+  const replayFramesSeat0 = await rpc(tokA, "tcg_replay_frames", {
+    replayId: repNotif.replayId,
+    viewerSeat: 0,
+  });
+  assert.equal(replayFramesSeat0.ok, true);
+  assert.equal(replayFramesSeat0.value.frames[0].projection.viewer.kind, "seat");
+  console.log(
+    `✔ Replay saved, retrieved & reconstructed (${replayFramesSpec.value.frames.length} visual frames)`,
+  );
+
+  // Verify Deck Lab delete RPC cleanly removes draft deck
+  const delRes = await rpc(tokA, "tcg_deck_delete", {
+    packId: "demo-elements",
+    deckId: draft.value.deckId,
+  });
+  assert.equal(delRes.ok, true);
+
+  // 4. Verify 2on2 Parallel Team Series room creation
+  const series = await rpc(tokA, "tcg_series_create", {
+    packId: "demo-elements",
+    formatId: "demo-3on3",
+    boardCount: 2,
+    presetId: "demo-ember-aegis",
+  });
+  assert.equal(series.ok, true);
+  assert.equal(series.value.boards.length, 2);
+  console.log(`✔ Multi-table Team Series created (${series.value.seriesCode})`);
+
+  // 5. Dynamically test any mounted external pack (e.g. via TCG_PACKS=... npm run stage:packs)
+  const externalPacks = list.value.packs.filter((p) => p.packId !== "demo-elements");
+  for (const ext of externalPacks) {
+    const extClient = await rpc(tokA, "tcg_get_pack", { packId: ext.packId });
+    assert.equal(extClient.ok, true);
+    const cardCount = Object.keys(extClient.value.catalog.cards).length;
+    assert.ok(cardCount > 0, `External pack ${ext.packId} must expose catalog cards`);
+
+    const teamFmt = ext.formats.find((f) => f.turnSchedule === "simultaneous_team");
+    if (teamFmt) {
+      const extRoom = await rpc(tokA, "tcg_room_create", {
+        packId: ext.packId,
+        formatId: teamFmt.formatId,
+        roomMode: "hotseat",
+      });
+      assert.equal(extRoom.ok, true, JSON.stringify(extRoom));
+      const extSock = await connectSocket(tokA);
+      extSock.send({ cid: "ext-1", match_join: { match_id: extRoom.value.matchId } });
+      const extProj = decodeMatchData(
+        await extSock.waitFor((m) => m.match_data && Number(m.match_data.op_code) === 3),
+      );
+      assert.equal(extProj.packId, ext.packId);
+      assert.equal(extProj.seats.length, 4);
+      assert.equal(extProj.teams.length, 2);
+      extSock.close();
+      console.log(
+        `✔ External pack ${ext.packId}@${ext.packVersion} (${cardCount} cards) verified live in 2v2 hotseat`,
+      );
+    }
+
+    const soloFmt = ext.formats.find((f) => f.seatCount === 2 && f.roomKind === "single_table");
+    if (soloFmt) {
+      const extBot = await rpc(tokA, "tcg_room_create", {
+        packId: ext.packId,
+        formatId: soloFmt.formatId,
+        roomMode: "bot",
+      });
+      assert.equal(extBot.ok, true, JSON.stringify(extBot));
+      const botSock = await connectSocket(tokA);
+      botSock.send({ cid: "ext-bot-1", match_join: { match_id: extBot.value.matchId } });
+      const botProj = decodeMatchData(
+        await botSock.waitFor((m) => m.match_data && Number(m.match_data.op_code) === 3),
+      );
+      assert.equal(botProj.packId, ext.packId);
+      assert.ok(botProj.legalActions?.prompt, "Setup prompt delivered for external pack solo bot");
+      botSock.close();
+      console.log(
+        `✔ External pack ${ext.packId} Practice Bot match booted live (${extBot.value.matchId})`,
+      );
+    }
+  }
+
+  sockA.close();
+  sockSpec.close();
+  console.log("ALL_NAKAMA_SMOKE_TESTS_PASSED");
+}
+
+main().catch((err) => {
+  console.error("SMOKE_TEST_FAILED:", err);
+  process.exit(1);
+});

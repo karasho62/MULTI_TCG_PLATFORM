@@ -1,0 +1,116 @@
+{
+  "cards": [
+    {
+      "cardId": "EL-001", "setId": "CORE",
+      "name": { "en": "Ember Scout", "ja": " embersカウト", "zh": "余烬斥候" },
+      "cardType": "creature", "colors": ["crimson"], "cost": 1, "level": 1,
+      "stats": { "ap": 2, "hp": 2 }, "traits": ["Flame"], "keywords": [],
+      "text": { "en": "Swift vanguard of the volcanic border.", "ja": "火山の境界を駆ける斥候。", "zh": "火山边境的迅捷先锋。" }
+    },
+    {
+      "cardId": "EL-002", "setId": "CORE",
+      "name": { "en": "Cinder Striker", "ja": "シンダーストライカー", "zh": "灰烬突袭者" },
+      "cardType": "creature", "colors": ["crimson"], "cost": 2, "level": 2,
+      "stats": { "ap": 3, "hp": 2 }, "traits": ["Flame"], "keywords": ["OnDeploy"],
+      "text": { "en": "[Deploy] Deal 1 damage to an enemy creature.", "ja": "【配備時】敵クリーチャー1体に1ダメージ。", "zh": "【登场】对1个敌方生物造成1点伤害。" }
+    },
+    {
+      "cardId": "EL-003", "setId": "CORE",
+      "name": { "en": "Ivory Sentinel", "ja": "アイボリーセンチネル", "zh": "象牙哨卫" },
+      "cardType": "creature", "colors": ["ivory"], "cost": 2, "level": 2,
+      "stats": { "ap": 2, "hp": 4 }, "traits": ["Bastion"], "keywords": ["Guard"],
+      "text": { "en": "<Guard> (Rest this creature to redirect an incoming attack to it.)", "ja": "《ガード》（レストして攻撃対象を自身に変更できる）", "zh": "《守护》（横置此生物以将一次攻击目标转为自身。）" }
+    },
+    {
+      "cardId": "EL-004", "setId": "CORE",
+      "name": { "en": "Solar Sovereign", "ja": "ソーラーソブリン", "zh": "烈阳君王" },
+      "cardType": "creature", "colors": ["crimson"], "cost": 4, "level": 4,
+      "stats": { "ap": 5, "hp": 5 }, "traits": ["Flame", "Sovereign"], "keywords": ["FirstStrike"],
+      "text": { "en": "<First Strike> Deals combat damage before defenders.", "ja": "《先制攻撃》防御側より先に戦闘ダメージを与える。", "zh": "《先攻》在防御方之前造成战斗伤害。" }
+    },
+    {
+      "cardId": "EL-005", "setId": "CORE",
+      "name": { "en": "Tide Runner", "ja": "タイドランナー", "zh": "潮汐行者" },
+      "cardType": "creature", "colors": ["azure"], "cost": 1, "level": 1,
+      "stats": { "ap": 2, "hp": 2 }, "traits": ["Ocean"], "keywords": [],
+      "text": { "en": "Glides effortlessly across the coral shoals.", "ja": "珊瑚礁を滑るように駆け抜ける。", "zh": "轻盈掠过珊瑚浅滩。" }
+    },
+    {
+      "cardId": "EL-006", "setId": "CORE",
+      "name": { "en": "Mist Weaver", "ja": "ミストウィーバー", "zh": "织雾者" },
+      "cardType": "creature", "colors": ["azure"], "cost": 2, "level": 2,
+      "stats": { "ap": 2, "hp": 3 }, "traits": ["Ocean"], "keywords": ["OnDeploy"],
+      "text": { "en": "[Deploy] Draw 1 card.", "ja": "【配備時】1枚引く。", "zh": "【登场】抽1张牌。" }
+    },
+    {
+      "cardId": "EL-007", "setId": "CORE",
+      "name": { "en": "Gale Warden", "ja": "ゲイルウォーデン", "zh": "疾风守望者" },
+      "cardType": "creature", "colors": ["emerald"], "cost": 2, "level": 2,
+      "stats": { "ap": 2, "hp": 4 }, "traits": ["Wind"], "keywords": ["Guard"],
+      "text": { "en": "<Guard> Protects allied lanes.", "ja": "《ガード》味方の戦線を守る。", "zh": "《守护》守护友方战线。" }
+    },
+    {
+      "cardId": "EL-008", "setId": "CORE",
+      "name": { "en": "Tempest Leviathan", "ja": "テンペスト・リヴァイアサン", "zh": "风暴海兽" },
+      "cardType": "creature", "colors": ["azure"], "cost": 4, "level": 4,
+      "stats": { "ap": 5, "hp": 5 }, "traits": ["Ocean", "Sovereign"], "keywords": ["Repair 1"],
+      "text": { "en": "<Repair 1> At the end of your turn, recover 1 damage.", "ja": "《修復1》自分のターン終了時、ダメージを1回復する。", "zh": "《修复1》己方回合结束时，恢复1点伤害。" }
+    },
+    {
+      "cardId": "EL-009", "setId": "CORE",
+      "name": { "en": "Flame Crest", "ja": "炎の紋章", "zh": "烈焰纹章" },
+      "cardType": "relic", "colors": ["crimson"], "cost": 1, "level": 2,
+      "stats": { "apBonus": 2, "hpBonus": 1 }, "traits": ["Flame"], "keywords": ["Attach"],
+      "text": { "en": "Attach to a friendly creature (+2 AP / +1 HP). Grants immediate attack if attached to Flame.", "ja": "味方クリーチャーに装備（AP+2/HP+1）。Flameに装備すると即攻撃可能。", "zh": "挂载给1个友方生物（AP+2/HP+1）；挂载给Flame特征生物时本回合可直接攻击。" }
+    },
+    {
+      "cardId": "EL-010", "setId": "CORE",
+      "name": { "en": "Radiant Bolt", "ja": "ラディアントボルト", "zh": "炽光雷击" },
+      "cardType": "spell", "colors": ["crimson"], "cost": 2, "level": 2,
+      "stats": {}, "traits": ["Flame"], "keywords": ["Burst"],
+      "text": { "en": "[Main] Deal 2 damage to an enemy creature. [Burst] Draw 1 card.", "ja": "【メイン】敵クリーチャー1体に2ダメージ。【バースト】1枚引く。", "zh": "【主阶段】对1个敌方生物造成2点伤害。【爆发】抽1张牌。" }
+    },
+    {
+      "cardId": "EL-011", "setId": "CORE",
+      "name": { "en": "Zephyr Charm", "ja": "ゼファーチャーム", "zh": "和风护符" },
+      "cardType": "relic", "colors": ["emerald"], "cost": 1, "level": 2,
+      "stats": { "apBonus": 1, "hpBonus": 2 }, "traits": ["Wind"], "keywords": ["Attach"],
+      "text": { "en": "Attach to a friendly creature (+1 AP / +2 HP) and draw 1 card.", "ja": "味方クリーチャーに装備（AP+1/HP+2）し、1枚引く。", "zh": "挂载给1个友方生物（AP+1/HP+2）并抽1张牌。" }
+    },
+    {
+      "cardId": "EL-012", "setId": "CORE",
+      "name": { "en": "Tidal Surge", "ja": "タイダルサージ", "zh": "怒潮奔涌" },
+      "cardType": "spell", "colors": ["azure"], "cost": 2, "level": 2,
+      "stats": {}, "traits": ["Ocean"], "keywords": ["Burst"],
+      "text": { "en": "[Main] Draw 2 cards. [Burst] Add this card to your hand.", "ja": "【メイン】2枚引く。【バースト】このカードを手札に加える。", "zh": "【主阶段】抽2张牌。【爆发】将此卡加入手牌。" }
+    },
+    {
+      "cardId": "EL-013", "setId": "CORE",
+      "name": { "en": "Citadel of Dawn", "ja": "夜明けの城塞", "zh": "黎明要塞" },
+      "cardType": "bastion", "colors": ["ivory"], "cost": 2, "level": 2,
+      "stats": { "ap": 0, "hp": 5 }, "traits": ["Bastion"], "keywords": ["Burst"],
+      "text": { "en": "[Deploy] Add your top shield to hand. [Burst] Deploy this bastion.", "ja": "【配備時】一番上のシールドを手札に加える。【バースト】この拠点を配備する。", "zh": "【登场】将最上方1张护盾加入手牌。【爆发】部署此要塞。" }
+    },
+    {
+      "cardId": "EL-014", "setId": "CORE",
+      "name": { "en": "Coral Spire", "ja": "コーラルスパイア", "zh": "珊瑚尖塔" },
+      "cardType": "bastion", "colors": ["azure"], "cost": 2, "level": 2,
+      "stats": { "ap": 0, "hp": 5 }, "traits": ["Ocean"], "keywords": ["Burst"],
+      "text": { "en": "[Deploy] Add your top shield to hand. [Burst] Deploy this bastion.", "ja": "【配備時】一番上のシールドを手札に加える。【バースト】この拠点を配備する。", "zh": "【登场】将最上方1张护盾加入手牌。【爆发】部署此要塞。" }
+    },
+    {
+      "cardId": "EL-015", "setId": "CORE",
+      "name": { "en": "Sunforge Smith", "ja": "サンフォージの鍛冶師", "zh": "日炉铁匠" },
+      "cardType": "creature", "colors": ["ivory"], "cost": 3, "level": 3,
+      "stats": { "ap": 2, "hp": 4 }, "traits": ["Bastion"], "keywords": ["Support 2"],
+      "text": { "en": "[Activate: Main] Rest this creature: Give another friendly creature +2 AP this turn.", "ja": "【起動・メイン】このクリーチャーをレスト：他の味方1体をこのターンAP+2。", "zh": "【启动·主阶段】横置此生物：令另1个友方生物本回合AP+2。" }
+    },
+    {
+      "cardId": "EL-016", "setId": "CORE",
+      "name": { "en": "Abyssal Scout", "ja": "アビススカウト", "zh": "深渊斥候" },
+      "cardType": "creature", "colors": ["emerald"], "cost": 3, "level": 3,
+      "stats": { "ap": 4, "hp": 3 }, "traits": ["Wind"], "keywords": ["Unblockable"],
+      "text": { "en": "<Unblockable> Cannot be intercepted by Guard creatures.", "ja": "《ブロック不可》ガードでブロックされない。", "zh": "《不可阻挡》无法被守护生物阻挡。" }
+    }
+  ]
+}

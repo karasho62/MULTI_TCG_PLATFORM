@@ -1,0 +1,163 @@
+{
+  "schema": "tcg-pack-manifest-1",
+  "packId": "demo-elements",
+  "packVersion": "1.0.0",
+  "name": {
+    "en": "Elemental Vanguard (Demo)",
+    "ja": "エレメンタル・ヴァンガード（デモ）",
+    "zh": "元素先锋（演示包）"
+  },
+  "description": {
+    "en": "Original IP-free demonstration pack verifying 1v1, 2v2 Team, and 3-4P FFA engine mechanics.",
+    "ja": "1v1・2v2チーム戦・3〜4人バトルロイヤルを検証するオリジナルデモパック。",
+    "zh": "100% 原创无 IP 演示模组包，用于验证 1v1、2v2 团队战、3-4 人大乱斗及桌面端完整功能。"
+  },
+  "locales": ["en", "ja", "zh"],
+  "defaultLocale": "en",
+  "cardFiles": ["cards/core.json"],
+  "boardFile": "board.json",
+  "rulesEntry": "src/index.ts",
+  "assetNamespace": "demo-elements",
+  "formats": [
+    {
+      "formatId": "demo-1v1",
+      "name": { "en": "Standard 1v1", "ja": "スタンダード 1v1", "zh": "标准 1v1" },
+      "seatCount": 2,
+      "turnSchedule": "alternating_seat",
+      "roomKind": "single_table",
+      "params": { "startingShields": 4, "maxUnitsPerSide": 5 },
+      "deckRules": {
+        "sections": [
+          {
+            "sectionId": "main",
+            "label": { "en": "Main Deck", "ja": "メインデッキ", "zh": "主卡组" },
+            "minCards": 20,
+            "maxCards": 40,
+            "maxCopiesPerCard": 4,
+            "allowedCardTypes": ["creature", "relic", "spell", "bastion"]
+          }
+        ],
+        "minColors": 1,
+        "maxColors": 2
+      },
+      "banlist": {}
+    },
+    {
+      "formatId": "demo-2v2",
+      "name": { "en": "Team Battle 2v2", "ja": "チーム戦 2v2", "zh": "2v2 团队战" },
+      "seatCount": 4,
+      "teams": [
+        { "teamId": "alpha", "seats": [0, 1], "leaderSeat": 1 },
+        { "teamId": "beta", "seats": [2, 3], "leaderSeat": 3 }
+      ],
+      "turnSchedule": "simultaneous_team",
+      "roomKind": "single_table",
+      "params": { "shieldsPerPlayer": 3, "maxUnitsPerSide": 6 },
+      "deckRules": {
+        "sections": [
+          {
+            "sectionId": "main",
+            "label": { "en": "Main Deck", "ja": "メインデッキ", "zh": "主卡组" },
+            "minCards": 20,
+            "maxCards": 40,
+            "maxCopiesPerCard": 4,
+            "allowedCardTypes": ["creature", "relic", "spell", "bastion"]
+          }
+        ],
+        "minColors": 1,
+        "maxColors": 2
+      },
+      "banlist": {}
+    },
+    {
+      "formatId": "demo-ffa",
+      "name": { "en": "Free-For-All (3-4P)", "ja": "バトルロイヤル (3-4人)", "zh": "大乱斗 (3-4人)" },
+      "seatCount": 4,
+      "minSeats": 3,
+      "turnSchedule": "alternating_seat",
+      "roomKind": "single_table",
+      "params": { "startingShields": 3, "maxUnitsPerSide": 5, "winMode": "last_player_standing" },
+      "deckRules": {
+        "sections": [
+          {
+            "sectionId": "main",
+            "label": { "en": "Main Deck", "ja": "メインデッキ", "zh": "主卡组" },
+            "minCards": 20,
+            "maxCards": 40,
+            "maxCopiesPerCard": 4,
+            "allowedCardTypes": ["creature", "relic", "spell", "bastion"]
+          }
+        ],
+        "minColors": 1,
+        "maxColors": 2
+      },
+      "banlist": {}
+    },
+    {
+      "formatId": "demo-3on3",
+      "name": { "en": "3on3 Team Series", "ja": "3on3 団体戦", "zh": "3on3 团体赛" },
+      "seatCount": 2,
+      "turnSchedule": "alternating_seat",
+      "roomKind": "team_series",
+      "parallelBoards": 3,
+      "params": { "startingShields": 4, "maxUnitsPerSide": 5 },
+      "deckRules": {
+        "sections": [
+          {
+            "sectionId": "main",
+            "label": { "en": "Main Deck", "ja": "メインデッキ", "zh": "主卡组" },
+            "minCards": 20,
+            "maxCards": 40,
+            "maxCopiesPerCard": 4,
+            "allowedCardTypes": ["creature", "relic", "spell", "bastion"]
+          }
+        ],
+        "minColors": 1,
+        "maxColors": 2
+      },
+      "banlist": {}
+    }
+  ],
+  "presets": [
+    {
+      "id": "demo-ember-aegis",
+      "name": { "en": "Ember & Aegis", "ja": "炎と盾", "zh": "烈焰与圣盾" },
+      "colors": ["crimson", "ivory"],
+      "formatIds": ["demo-1v1", "demo-2v2", "demo-ffa", "demo-3on3"],
+      "deck": {
+        "sections": {
+          "main": [
+            "EL-001", "EL-001", "EL-001", "EL-001",
+            "EL-002", "EL-002", "EL-002",
+            "EL-003", "EL-003", "EL-003",
+            "EL-004", "EL-004",
+            "EL-009", "EL-009",
+            "EL-010", "EL-010",
+            "EL-013", "EL-013",
+            "EL-015", "EL-015"
+          ]
+        }
+      }
+    },
+    {
+      "id": "demo-tide-gale",
+      "name": { "en": "Tide & Gale", "ja": "潮と疾風", "zh": "潮汐与疾风" },
+      "colors": ["azure", "emerald"],
+      "formatIds": ["demo-1v1", "demo-2v2", "demo-ffa", "demo-3on3"],
+      "deck": {
+        "sections": {
+          "main": [
+            "EL-005", "EL-005", "EL-005", "EL-005",
+            "EL-006", "EL-006", "EL-006",
+            "EL-007", "EL-007", "EL-007",
+            "EL-008", "EL-008",
+            "EL-011", "EL-011",
+            "EL-012", "EL-012",
+            "EL-014", "EL-014",
+            "EL-016", "EL-016"
+          ]
+        }
+      }
+    }
+  ]
+}

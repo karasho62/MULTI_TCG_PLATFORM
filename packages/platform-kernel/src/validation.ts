@@ -1,0 +1,194 @@
+import { decodeBoundedJson, isIdentifier, isPlainObject, isSafeNonNegativeInt } from "./json.js";
+import { fail, ok, type CardCatalog, type DeckSubmission, type FormatPolicy, type Outcome } from "./types.js";
+import { PLATFORM_PROTOCOL_VERSION } from "./game-module.js";
+
+export type WireIntentEnvelope = {
+  protocolVersion: typeof PLATFORM_PROTOCOL_VERSION;
+  matchId: string;
+  requestId: string;
+  expectedRevision: number;
+  actingSeat?: number;
+  concede?: boolean;
+  intent?: Record<string, unknown>;
+};
+
+export type ValidationErrorCode =
+  | "INVALID_JSON"
+  | "INPUT_LIMIT"
+  | "INVALID_REQUEST"
+  | "PROTOCOL_VERSION_MISMATCH";
+
+export function parseWireIntentEnvelope(
+  raw: string | unknown,
+):
+  | { ok: true; value: WireIntentEnvelope }
+  | { ok: false; code: ValidationErrorCode; message: string } {
+  let obj: unknown = raw;
+  if (typeof raw === "string") {
+    const decoded = decodeBoundedJson(raw);
+    if (!decoded.ok) {
+      return {
+        ok: false,
+        code: decoded.code,
+        message: "Failed to decode JSON envelope",
+      };
+    }
+    obj = decoded.value;
+  }
+  if (!isPlainObject(obj)) {
+    return { ok: false, code: "INVALID_REQUEST", message: "Envelope must be an object" };
+  }
+  if (obj.protocolVersion !== PLATFORM_PROTOCOL_VERSION) {
+    return {
+      ok: false,
+      code: "PROTOCOL_VERSION_MISMATCH",
+      message: `Expected protocolVersion ${PLATFORM_PROTOCOL_VERSION}`,
+    };
+  }
+  if (!isIdentifier(obj.matchId) || !isIdentifier(obj.requestId)) {
+    return {
+      ok: false,
+      code: "INVALID_REQUEST",
+      message: "matchId and requestId must be valid identifiers",
+    };
+  }
+  if (!isSafeNonNegativeInt(obj.expectedRevision)) {
+    return {
+      ok: false,
+      code: "INVALID_REQUEST",
+      message: "expectedRevision must be a non-negative integer",
+    };
+  }
+  if (obj.actingSeat !== undefined && !isSafeNonNegativeInt(obj.actingSeat)) {
+    return {
+      ok: false,
+      code: "INVALID_REQUEST",
+      message: "actingSeat must be a non-negative integer",
+    };
+  }
+  if (obj.concede !== undefined && typeof obj.concede !== "boolean") {
+    return {
+      ok: false,
+      code: "INVALID_REQUEST",
+      message: "concede must be a boolean",
+    };
+  }
+  if (!obj.concede && !isPlainObject(obj.intent)) {
+    return {
+      ok: false,
+      code: "INVALID_REQUEST",
+      message: "intent object is required unless conceding",
+    };
+  }
+  const envelope: WireIntentEnvelope = {
+    protocolVersion: PLATFORM_PROTOCOL_VERSION,
+    matchId: obj.matchId,
+    requestId: obj.requestId,
+    expectedRevision: obj.expectedRevision,
+  };
+  if (obj.actingSeat !== undefined) envelope.actingSeat = obj.actingSeat;
+  if (obj.concede === true) envelope.concede = true;
+  if (isPlainObject(obj.intent)) envelope.intent = obj.intent;
+  return { ok: true, value: envelope };
+}
+
+/**
+ * Standard format-driven deck validation: checks section sizes, allowed types,
+ * max copies per card, format banlist overrides, and color constraints.
+ */
+export function validateDeckAgainstFormat(
+  deck: DeckSubmission,
+  format: FormatPolicy,
+  catalog: CardCatalog,
+): Outcome<true> {
+  if (!isPlainObject(deck) || !isPlainObject(deck.sections)) {
+    return fail("INVALID_DECK", "Deck must contain a sections map");
+  }
+  const rules = format.deckRules;
+  const globalColors = new Set<string>();
+
+  for (let i = 0; i < rules.sections.length; i++) {
+    const spec = rules.sections[i]!;
+    const cards = deck.sections[spec.sectionId];
+    if (!Array.isArray(cards)) {
+      return fail(
+        "MISSING_SECTION",
+        `Missing deck section '${spec.sectionId}'`,
+        `/sections/${spec.sectionId}`,
+      );
+    }
+    if (cards.length < spec.minCards || cards.length > spec.maxCards) {
+      return fail(
+        "SECTION_SIZE_INVALID",
+        `Section '${spec.sectionId}' requires ${spec.minCards}..${spec.maxCards} cards, got ${cards.length}`,
+        `/sections/${spec.sectionId}`,
+      );
+    }
+    const copies = new Map<string, number>();
+    for (let j = 0; j < cards.length; j++) {
+      const cardId = cards[j];
+      if (typeof cardId !== "string") {
+        return fail("INVALID_CARD_ID", "Card ID must be a string");
+      }
+      const meta = catalog.cards[cardId];
+      if (!meta) {
+        return fail(
+          "UNKNOWN_CARD",
+          `Unknown card '${cardId}' in catalog '${catalog.packId}'`,
+          `/sections/${spec.sectionId}/${j}`,
+        );
+      }
+      if (
+        spec.allowedCardTypes.length > 0 &&
+        spec.allowedCardTypes.indexOf(meta.cardType) < 0
+      ) {
+        return fail(
+          "DISALLOWED_CARD_TYPE",
+          `Card '${cardId}' of type '${meta.cardType}' is not allowed in '${spec.sectionId}'`,
+          `/sections/${spec.sectionId}/${j}`,
+        );
+      }
+      const nextCount = (copies.get(cardId) ?? 0) + 1;
+      copies.set(cardId, nextCount);
+      const banLimit = format.banlist[cardId];
+      const maxAllowed =
+        banLimit !== undefined
+          ? Math.min(banLimit, spec.maxCopiesPerCard)
+          : spec.maxCopiesPerCard;
+      if (maxAllowed === 0) {
+        return fail(
+          "BANNED_CARD",
+          `Card '${cardId}' is banned in format '${format.formatId}'`,
+          `/sections/${spec.sectionId}/${j}`,
+        );
+      }
+      if (nextCount > maxAllowed) {
+        return fail(
+          "COPY_LIMIT_EXCEEDED",
+          `Card '${cardId}' exceeds limit of ${maxAllowed} copies`,
+          `/sections/${spec.sectionId}/${j}`,
+        );
+      }
+      if (spec.sectionId === "main") {
+        for (let c = 0; c < meta.colors.length; c++) {
+          const color = meta.colors[c]!;
+          if (color !== "colorless") globalColors.add(color);
+        }
+      }
+    }
+  }
+
+  if (rules.minColors !== undefined && globalColors.size < rules.minColors) {
+    return fail(
+      "COLOR_COUNT_INVALID",
+      `Deck uses ${globalColors.size} colors; minimum is ${rules.minColors}`,
+    );
+  }
+  if (rules.maxColors !== undefined && globalColors.size > rules.maxColors) {
+    return fail(
+      "COLOR_COUNT_INVALID",
+      `Deck uses ${globalColors.size} colors; maximum is ${rules.maxColors}`,
+    );
+  }
+  return ok(true);
+}

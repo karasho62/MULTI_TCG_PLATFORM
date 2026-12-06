@@ -1,0 +1,168 @@
+class_name CosmeticsScene
+extends Control
+
+## Cosmetics & Local Asset Pack Settings:
+## - Playmat theme picker & Card Sleeve picker
+## - Square-Cards default toggle & Smart Auto-Pay toggle & SFX Mute toggle
+## - Custom Local Asset Pack root path (user://asset-packs) + Reload Textures button
+
+signal cosmetics_updated
+
+var cosmetics: CosmeticsManager
+var assets: PackAssetLoader
+var i18n: TcgI18n
+
+var _playmat_opt: OptionButton
+var _sleeve_opt: OptionButton
+var _square_check: CheckButton
+var _autopay_check: CheckButton
+var _mute_check: CheckButton
+var _asset_root_edit: LineEdit
+var _feedback_label: Label
+
+func _init() -> void:
+	size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_build_ui()
+
+func _build_ui() -> void:
+	var pad := MarginContainer.new()
+	pad.set_anchors_preset(Control.PRESET_FULL_RECT)
+	pad.add_theme_constant_override("margin_left", 24)
+	pad.add_theme_constant_override("margin_right", 24)
+	pad.add_theme_constant_override("margin_top", 18)
+	pad.add_theme_constant_override("margin_bottom", 18)
+	add_child(pad)
+
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size = Vector2(560, 0)
+	panel.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	panel.add_theme_stylebox_override(
+		"panel",
+		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL, TcgThemeFactory.BORDER_SUBTLE, 10, 1, 18),
+	)
+	pad.add_child(panel)
+
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 12)
+	panel.add_child(v)
+
+	var hdr := Label.new()
+	hdr.text = "COSMETICS & LOCAL ASSET PACKS"
+	hdr.add_theme_font_size_override("font_size", 14)
+	hdr.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
+	v.add_child(hdr)
+
+	var pm_lbl := Label.new()
+	pm_lbl.text = "Tabletop Playmat Theme"
+	v.add_child(pm_lbl)
+	_playmat_opt = OptionButton.new()
+	for pid in TcgThemeFactory.PLAYMAT_THEMES.keys():
+		_playmat_opt.add_item(str(TcgThemeFactory.PLAYMAT_THEMES[pid]["name"]))
+		_playmat_opt.set_item_metadata(_playmat_opt.item_count - 1, pid)
+	_playmat_opt.item_selected.connect(_on_playmat_selected)
+	v.add_child(_playmat_opt)
+
+	var sl_lbl := Label.new()
+	sl_lbl.text = "Card Sleeve Design"
+	v.add_child(sl_lbl)
+	_sleeve_opt = OptionButton.new()
+	for sid in TcgThemeFactory.SLEEVE_THEMES.keys():
+		_sleeve_opt.add_item(str(TcgThemeFactory.SLEEVE_THEMES[sid]["name"]))
+		_sleeve_opt.set_item_metadata(_sleeve_opt.item_count - 1, sid)
+	_sleeve_opt.item_selected.connect(_on_sleeve_selected)
+	v.add_child(_sleeve_opt)
+
+	v.add_child(HSeparator.new())
+
+	_square_check = CheckButton.new()
+	_square_check.text = "Default to Compact Square-Cards View on Board"
+	_square_check.toggled.connect(func(on: bool) -> void:
+		if cosmetics:
+			cosmetics.set_square_cards(on)
+			cosmetics_updated.emit()
+	)
+	v.add_child(_square_check)
+
+	_autopay_check = CheckButton.new()
+	_autopay_check.text = "Enable Smart Auto-Pay Resource Suggestions"
+	_autopay_check.toggled.connect(func(on: bool) -> void:
+		if cosmetics:
+			cosmetics.smart_auto_pay = on
+			cosmetics.save_settings()
+	)
+	v.add_child(_autopay_check)
+
+	_mute_check = CheckButton.new()
+	_mute_check.text = "Mute Tabletop Procedural Audio SFX"
+	_mute_check.toggled.connect(func(on: bool) -> void:
+		if cosmetics:
+			cosmetics.sfx_muted = on
+			cosmetics.save_settings()
+	)
+	v.add_child(_mute_check)
+
+	v.add_child(HSeparator.new())
+
+	var art_lbl := Label.new()
+	art_lbl.text = "Local Card Artwork Directory (Zero Bundled IP Art)"
+	v.add_child(art_lbl)
+
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	_asset_root_edit = LineEdit.new()
+	_asset_root_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_asset_root_edit.text = "user://asset-packs"
+	row.add_child(_asset_root_edit)
+
+	var reload_btn := Button.new()
+	reload_btn.text = "Apply & Reload Art"
+	TcgThemeFactory.style_button(reload_btn, true)
+	reload_btn.pressed.connect(_on_reload_art)
+	row.add_child(reload_btn)
+	v.add_child(row)
+
+	_feedback_label = Label.new()
+	_feedback_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
+	v.add_child(_feedback_label)
+
+func bind_services(p_cosmetics: CosmeticsManager, p_assets: PackAssetLoader, p_i18n: TcgI18n) -> void:
+	cosmetics = p_cosmetics
+	assets = p_assets
+	i18n = p_i18n
+	_sync_from_state()
+
+func _sync_from_state() -> void:
+	if cosmetics == null:
+		return
+	for i in range(_playmat_opt.item_count):
+		if str(_playmat_opt.get_item_metadata(i)) == cosmetics.playmat_id:
+			_playmat_opt.select(i)
+			break
+	for i in range(_sleeve_opt.item_count):
+		if str(_sleeve_opt.get_item_metadata(i)) == cosmetics.sleeve_id:
+			_sleeve_opt.select(i)
+			break
+	_square_check.set_pressed_no_signal(cosmetics.square_cards_mode)
+	_autopay_check.set_pressed_no_signal(cosmetics.smart_auto_pay)
+	_mute_check.set_pressed_no_signal(cosmetics.sfx_muted)
+	_asset_root_edit.text = cosmetics.custom_asset_root
+
+func _on_playmat_selected(idx: int) -> void:
+	if cosmetics:
+		cosmetics.set_playmat(str(_playmat_opt.get_item_metadata(idx)))
+		cosmetics_updated.emit()
+
+func _on_sleeve_selected(idx: int) -> void:
+	if cosmetics:
+		cosmetics.set_sleeve(str(_sleeve_opt.get_item_metadata(idx)))
+		cosmetics_updated.emit()
+
+func _on_reload_art() -> void:
+	if cosmetics and assets:
+		cosmetics.custom_asset_root = _asset_root_edit.text.strip_edges()
+		cosmetics.save_settings()
+		assets.asset_root = cosmetics.custom_asset_root
+		assets.clear_texture_cache()
+		_feedback_label.text = "Cleared texture cache; loading art from: " + assets.asset_root
+		cosmetics_updated.emit()
