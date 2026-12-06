@@ -1,6 +1,7 @@
 import type {
   EntityRef,
   LocalizedText,
+  PromptCandidateMeta,
   PromptSpec,
 } from "@tcg/platform-kernel";
 
@@ -71,6 +72,11 @@ export type ContinuationRunnerContext<TState> = {
     frame: ContinuationFrame,
   ) => unknown;
   allocatePromptId: () => string;
+  describeCandidate?: (
+    state: TState,
+    ref: EntityRef,
+    seatIndex: number,
+  ) => PromptCandidateMeta | undefined;
 };
 
 export function createContinuationFrame(params: {
@@ -114,6 +120,21 @@ export function advanceContinuation<TState>(
         frame.bindings[next.bind] = [];
         continue;
       }
+      let candidateMeta: Record<string, PromptCandidateMeta> | undefined;
+      if (ctx.describeCandidate) {
+        const collected: Record<string, PromptCandidateMeta> = {};
+        let hasMeta = false;
+        for (const r of next.candidateRefs) {
+          const meta = ctx.describeCandidate(ctx.state, r, next.seatIndex);
+          if (meta !== undefined) {
+            collected[r.entityId] = meta;
+            hasMeta = true;
+          }
+        }
+        if (hasMeta) {
+          candidateMeta = collected;
+        }
+      }
       const prompt: PromptSpec = {
         kind: "select_entities",
         promptId: ctx.allocatePromptId(),
@@ -123,6 +144,7 @@ export function advanceContinuation<TState>(
         max: Math.min(next.max, next.candidateRefs.length),
         ordered: next.ordered === true,
         candidateRefs: next.candidateRefs.map((r) => ({ ...r })),
+        ...(candidateMeta !== undefined ? { candidateMeta } : {}),
         cancelable: next.cancelable === true,
       };
       frame.waitingPrompt = prompt;

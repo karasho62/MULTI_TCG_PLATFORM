@@ -20,6 +20,8 @@ import {
   type CardCatalog,
   type FormatPolicy,
   type GameModule,
+  type PromptCandidateMeta,
+  type PromptSpec,
   type SeatStatus,
   type TeamConfig,
 } from "../src/index.js";
@@ -427,4 +429,45 @@ test("LifecycleClockManager arbitrates earliest expiry across turn, decision, an
   assert.equal(exp.length, 1);
   assert.equal(exp[0]!.kind, "disconnect");
   assert.equal(exp[0]!.seatIndex, 1);
+});
+
+test("PromptSpec select_entities and pay_cost support optional candidateMeta", () => {
+  const meta: PromptCandidateMeta = {
+    cardId: "DM-01",
+    zoneId: "hand",
+    ownerSeat: 0,
+    orientation: "active",
+    stats: { ap: 3, hp: 4 },
+    label: { en: "Sparkling Sprite" },
+  };
+  const selectPrompt: PromptSpec = {
+    kind: "select_entities",
+    promptId: "p-1",
+    seatIndex: 0,
+    label: { en: "Select a unit" },
+    min: 1,
+    max: 1,
+    ordered: false,
+    candidateRefs: [{ entityId: "e-1", generation: 1 }],
+    candidateMeta: { "e-1": meta },
+    cancelable: false,
+  };
+  const payPrompt: PromptSpec = {
+    kind: "pay_cost",
+    promptId: "p-2",
+    seatIndex: 0,
+    label: { en: "Pay 1 resource" },
+    amount: 1,
+    poolRefs: [{ entityId: "r-1", generation: 0 }],
+    suggestedRefs: [{ entityId: "r-1", generation: 0 }],
+    allowManualOverride: true,
+    candidateMeta: {
+      "r-1": { zoneId: "resources", ownerSeat: 0, orientation: "active" },
+    },
+    cancelable: true,
+  };
+
+  assert.equal(selectPrompt.candidateMeta?.["e-1"]?.cardId, "DM-01");
+  assert.equal(selectPrompt.candidateMeta?.["e-1"]?.stats?.ap, 3);
+  assert.equal(payPrompt.candidateMeta?.["r-1"]?.zoneId, "resources");
 });

@@ -179,6 +179,15 @@ export type PromptOption = {
   payload?: Record<string, unknown>;
 };
 
+export type PromptCandidateMeta = {
+  cardId?: string;
+  zoneId?: string;
+  ownerSeat?: number;
+  orientation?: "active" | "rested" | "face_down";
+  stats?: Record<string, number | string>;
+  label?: LocalizedText | string;
+};
+
 export type PromptSpec =
   | {
       kind: "select_entities";
@@ -189,6 +198,7 @@ export type PromptSpec =
       max: number;
       ordered: boolean;
       candidateRefs: EntityRef[];
+      candidateMeta?: Record<string, PromptCandidateMeta>;
       cancelable: boolean;
     }
   | {
@@ -208,6 +218,7 @@ export type PromptSpec =
       poolRefs: EntityRef[];
       suggestedRefs: EntityRef[];
       allowManualOverride: boolean;
+      candidateMeta?: Record<string, PromptCandidateMeta>;
       cancelable: boolean;
     };
 

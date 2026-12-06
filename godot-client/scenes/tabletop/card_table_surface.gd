@@ -15,12 +15,17 @@ var _center_strip: HBoxContainer
 var _player_box: VBoxContainer
 var _teammate_hand_panel: PanelContainer
 var _teammate_hand_row: HBoxContainer
+var _action_bar: HBoxContainer
 var _hand_row: HBoxContainer
 var _direction_badge: Label
 
 var _current_projection: Dictionary = {}
 var _current_legal_by_source: Dictionary = {}
 var _pending_attack_source: Dictionary = {}
+var _pending_targeted_action: Dictionary = {}
+var _prompt_active: bool = false
+var _last_selected_refs: Array = []
+var _last_highlight_ids: Dictionary = {}
 var _i18n: TcgI18n
 var _assets: PackAssetLoader
 var _cosmetics: CosmeticsManager
@@ -84,6 +89,13 @@ func _build_layout() -> void:
 	_teammate_hand_panel.add_child(mate_v)
 	_root.add_child(_teammate_hand_panel)
 
+	# Inline Action Choice / Target Selection Bar
+	_action_bar = HBoxContainer.new()
+	_action_bar.visible = false
+	_action_bar.alignment = BoxContainer.ALIGNMENT_CENTER
+	_action_bar.add_theme_constant_override("separation", 8)
+	_root.add_child(_action_bar)
+
 	# Own hand fan strip
 	var hand_panel := PanelContainer.new()
 	hand_panel.add_theme_stylebox_override(
@@ -105,18 +117,27 @@ func render_projection(
 	assets: PackAssetLoader,
 	cosmetics: CosmeticsManager,
 	selected_refs: Array,
-	highlight_candidate_ids: Dictionary
+	highlight_candidate_ids: Dictionary,
+	prompt_active: bool = false
 ) -> void:
 	_current_projection = projection
 	_i18n = i18n
 	_assets = assets
 	_cosmetics = cosmetics
-	_pending_attack_source = {}
-
-	var mat := cosmetics.get_playmat()
-	_bg.add_theme_stylebox_override("panel", TcgThemeFactory.make_panel_style(mat["bg"], mat["border"], 8, 1, 8))
+	_prompt_active = prompt_active
+	_last_selected_refs = selected_refs.duplicate()
+	_last_highlight_ids = highlight_candidate_ids.duplicate()
+	_clear_pending_selections()
 
 	_index_legal_actions(projection)
+	_rebuild_board_ui()
+
+func _rebuild_board_ui() -> void:
+	if _current_projection.is_empty() or _cosmetics == null or _i18n == null or _assets == null:
+		return
+	var projection := _current_projection
+	var mat := _cosmetics.get_playmat()
+	_bg.add_theme_stylebox_override("panel", TcgThemeFactory.make_panel_style(mat["bg"], mat["border"], 8, 1, 8))
 
 	var viewer: Dictionary = projection.get("viewer", {"kind": "spectator"})
 	var viewer_seat: int = int(viewer.get("seatIndex", 0)) if str(viewer.get("kind", "")) == "seat" else 0
@@ -148,9 +169,11 @@ func render_projection(
 
 	var is_multi_team := layout_mode == "team_2v2"
 	var selected_ids := {}
-	for r in selected_refs:
+	for r in _last_selected_refs:
 		if r is Dictionary:
 			selected_ids[str(r.get("entityId", ""))] = true
+
+	var highlight_candidate_ids := _merged_highlight_ids()
 
 	# Render opposing teams (top row)
 	for t in teams:
@@ -186,10 +209,10 @@ func render_projection(
 						show_mate = true
 						var title_lbl := _teammate_hand_panel.find_child("MateTitle", true, false) as Label
 						if title_lbl:
-							title_lbl.text = "%s (P%d — %d)" % [i18n.tr_key("table.teammate_hand"), z_seat + 1, ents.size()]
+							title_lbl.text = "%s (P%d — %d)" % [_i18n.tr_key("table.teammate_hand"), z_seat + 1, ents.size()]
 						for ent in ents:
 							var cv := CardView.new()
-							cv.setup(str(projection.get("packId", "")), ent, i18n, assets, cosmetics, false, false, [], false, false, true)
+							cv.setup(str(projection.get("packId", "")), ent, _i18n, _assets, _cosmetics, false, false, [], false, false, true)
 							cv.card_hovered.connect(func(e: Dictionary, m: Dictionary) -> void: entity_hovered.emit(e, m))
 							_teammate_hand_row.add_child(cv)
 	_teammate_hand_panel.visible = show_mate
@@ -206,9 +229,9 @@ func render_projection(
 					cv.setup(
 						str(projection.get("packId", "")),
 						ent,
-						i18n,
-						assets,
-						cosmetics,
+						_i18n,
+						_assets,
+						_cosmetics,
 						can_act,
 						selected_ids.has(ref_id),
 						acts,
@@ -219,6 +242,21 @@ func render_projection(
 					cv.card_hovered.connect(func(e: Dictionary, m: Dictionary) -> void: entity_hovered.emit(e, m))
 					cv.card_clicked.connect(_on_hand_card_clicked)
 					_hand_row.add_child(cv)
+
+func _merged_highlight_ids() -> Dictionary:
+	var merged := _last_highlight_ids.duplicate()
+	if not _pending_targeted_action.is_empty():
+		for t_ref in _pending_targeted_action.get("validTargetRefs", []):
+			if t_ref is Dictionary:
+				merged[str(t_ref.get("entityId", ""))] = true
+	elif not _pending_attack_source.is_empty():
+		var sid := str(_pending_attack_source.get("entityId", ""))
+		for act in _current_legal_by_source.get(sid, []):
+			if act is Dictionary and str(act.get("intentKind", "")) == "attack":
+				for t_ref in act.get("validTargetRefs", []):
+					if t_ref is Dictionary:
+						merged[str(t_ref.get("entityId", ""))] = true
+	return merged
 
 func _build_team_side_panel(
 	projection: Dictionary,
@@ -405,6 +443,17 @@ func _index_legal_actions(projection: Dictionary) -> void:
 			_current_legal_by_source[sid].append(act)
 
 func _can_attack_team(team_id: String) -> bool:
+	if not _pending_targeted_action.is_empty():
+		var t_teams: Variant = _pending_targeted_action.get("validTargetTeams", [])
+		return t_teams is Array and (t_teams as Array).has(team_id)
+	if not _pending_attack_source.is_empty():
+		var sid := str(_pending_attack_source.get("entityId", ""))
+		for act in _current_legal_by_source.get(sid, []):
+			if act is Dictionary and str(act.get("intentKind", "")) == "attack":
+				var teams: Array = act.get("validTargetTeams", [])
+				if teams.has(team_id):
+					return true
+		return false
 	var legal: Variant = _current_projection.get("legalActions")
 	if not (legal is Dictionary):
 		return false
@@ -415,35 +464,192 @@ func _can_attack_team(team_id: String) -> bool:
 				return true
 	return false
 
+func _is_targeted_action(act: Dictionary) -> bool:
+	var refs: Variant = act.get("validTargetRefs")
+	if refs is Array and not (refs as Array).is_empty():
+		return true
+	var teams: Variant = act.get("validTargetTeams")
+	if teams is Array and not (teams as Array).is_empty():
+		return true
+	var seats: Variant = act.get("validTargetSeats")
+	if seats is Array and not (seats as Array).is_empty():
+		return true
+	return false
+
+func _clear_action_bar() -> void:
+	if _action_bar == null:
+		return
+	_clear_children(_action_bar)
+	_action_bar.visible = false
+
+func _clear_pending_selections() -> void:
+	_pending_attack_source = {}
+	_pending_targeted_action = {}
+	_clear_action_bar()
+
+func begin_action_target_selection(act: Dictionary) -> void:
+	if _prompt_active:
+		return
+	_pending_attack_source = {}
+	_pending_targeted_action = act
+	_clear_action_bar()
+	_action_bar.visible = true
+
+	var act_label := _i18n.resolve_text(act.get("label", act.get("intentKind", "Action"))) if _i18n else str(act.get("intentKind", "Action"))
+	var hint := Label.new()
+	hint.text = "Select target for: %s" % act_label
+	hint.add_theme_font_size_override("font_size", 12)
+	hint.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
+	_action_bar.add_child(hint)
+
+	var teams: Variant = act.get("validTargetTeams", [])
+	if teams is Array:
+		for tid in teams:
+			var t_str := str(tid)
+			var t_btn := Button.new()
+			t_btn.text = "Target %s" % t_str.to_upper()
+			TcgThemeFactory.style_button(t_btn, true)
+			t_btn.pressed.connect(func() -> void:
+				var intent := _build_intent(act)
+				intent["targetTeamId"] = t_str
+				_clear_pending_selections()
+				action_triggered.emit(intent)
+			)
+			_action_bar.add_child(t_btn)
+
+	var cancel_btn := Button.new()
+	cancel_btn.text = "Cancel"
+	TcgThemeFactory.style_button(cancel_btn, false)
+	cancel_btn.pressed.connect(func() -> void:
+		_clear_pending_selections()
+		_rebuild_board_ui()
+	)
+	_action_bar.add_child(cancel_btn)
+	_rebuild_board_ui()
+
+func _begin_attack_selection(source_entity: Dictionary) -> void:
+	_pending_targeted_action = {}
+	_pending_attack_source = source_entity.get("ref", {})
+	_clear_action_bar()
+	_action_bar.visible = true
+
+	var hint := Label.new()
+	hint.text = "Select attack target (enemy unit or Attack Shield/Base)"
+	hint.add_theme_font_size_override("font_size", 12)
+	hint.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK)
+	_action_bar.add_child(hint)
+
+	var cancel_btn := Button.new()
+	cancel_btn.text = "Cancel"
+	TcgThemeFactory.style_button(cancel_btn, false)
+	cancel_btn.pressed.connect(func() -> void:
+		_clear_pending_selections()
+		_rebuild_board_ui()
+	)
+	_action_bar.add_child(cancel_btn)
+	_rebuild_board_ui()
+
+func _show_action_bar_choices(acts: Array, source_entity: Dictionary) -> void:
+	_clear_pending_selections()
+	_action_bar.visible = true
+	for act in acts:
+		if not (act is Dictionary):
+			continue
+		var btn := Button.new()
+		var ik := str(act.get("intentKind", ""))
+		btn.text = _i18n.resolve_text(act.get("label", ik)) if _i18n else ik
+		TcgThemeFactory.style_button(btn, true)
+		var captured_act: Dictionary = act
+		btn.pressed.connect(func() -> void:
+			_execute_or_select_action(captured_act, source_entity)
+		)
+		_action_bar.add_child(btn)
+
+	var cancel_btn := Button.new()
+	cancel_btn.text = "Cancel"
+	TcgThemeFactory.style_button(cancel_btn, false)
+	cancel_btn.pressed.connect(func() -> void:
+		_clear_pending_selections()
+		_rebuild_board_ui()
+	)
+	_action_bar.add_child(cancel_btn)
+
+func _execute_or_select_action(act: Dictionary, source_entity: Dictionary) -> void:
+	if str(act.get("intentKind", "")) == "attack":
+		_begin_attack_selection(source_entity)
+	elif _is_targeted_action(act):
+		begin_action_target_selection(act)
+	else:
+		_clear_pending_selections()
+		action_triggered.emit(_build_intent(act))
+
 func _on_hand_card_clicked(entity: Dictionary, meta: Dictionary) -> void:
 	entity_clicked.emit(entity, meta)
+	if _prompt_active:
+		return
 	var ref_id := str(entity.get("ref", {}).get("entityId", ""))
+	if not _pending_targeted_action.is_empty():
+		for t_ref in _pending_targeted_action.get("validTargetRefs", []):
+			if t_ref is Dictionary and str(t_ref.get("entityId", "")) == ref_id:
+				var intent := _build_intent(_pending_targeted_action)
+				intent["targetRef"] = entity["ref"]
+				_clear_pending_selections()
+				action_triggered.emit(intent)
+				return
+		_clear_pending_selections()
+		_rebuild_board_ui()
+
 	var acts: Array = _current_legal_by_source.get(ref_id, [])
 	if acts.size() == 1:
 		var act: Dictionary = acts[0]
-		if not act.has("validTargetRefs") or act["validTargetRefs"].is_empty():
+		if _is_targeted_action(act):
+			begin_action_target_selection(act)
+		else:
+			_clear_pending_selections()
 			action_triggered.emit(_build_intent(act))
+	elif acts.size() >= 2:
+		_show_action_bar_choices(acts, entity)
 
 func _on_board_card_clicked(entity: Dictionary, meta: Dictionary) -> void:
 	entity_clicked.emit(entity, meta)
+	if _prompt_active:
+		return
 	var ref_id := str(entity.get("ref", {}).get("entityId", ""))
-	# If an attacker was already selected, clicking a valid enemy unit launches attack
-	if not _pending_attack_source.is_empty():
+	if not _pending_targeted_action.is_empty():
+		for t_ref in _pending_targeted_action.get("validTargetRefs", []):
+			if t_ref is Dictionary and str(t_ref.get("entityId", "")) == ref_id:
+				var intent := _build_intent(_pending_targeted_action)
+				intent["targetRef"] = entity["ref"]
+				_clear_pending_selections()
+				action_triggered.emit(intent)
+				return
+		_pending_targeted_action = {}
+	elif not _pending_attack_source.is_empty():
 		var atk_acts: Array = _current_legal_by_source.get(str(_pending_attack_source.get("entityId", "")), [])
 		for act in atk_acts:
-			if str(act.get("intentKind", "")) == "attack":
+			if act is Dictionary and str(act.get("intentKind", "")) == "attack":
 				for t_ref in act.get("validTargetRefs", []):
-					if str(t_ref.get("entityId", "")) == ref_id:
+					if t_ref is Dictionary and str(t_ref.get("entityId", "")) == ref_id:
 						var intent := _build_intent(act)
 						intent["targetRef"] = entity["ref"]
-						_pending_attack_source = {}
+						_clear_pending_selections()
 						action_triggered.emit(intent)
 						return
+		_pending_attack_source = {}
+
 	var acts: Array = _current_legal_by_source.get(ref_id, [])
-	if acts.size() > 0 and str(acts[0].get("intentKind", "")) == "attack":
-		_pending_attack_source = entity.get("ref", {})
+	if acts.is_empty():
+		_clear_action_bar()
+		_rebuild_board_ui()
+		return
+	if acts.size() == 1:
+		_execute_or_select_action(acts[0], entity)
+	else:
+		_show_action_bar_choices(acts, entity)
 
 func _on_card_dropped_on_entity(drag_payload: Dictionary, target_entity: Dictionary) -> void:
+	if _prompt_active:
+		return
 	var target_ref: Dictionary = target_entity.get("ref", {})
 	var target_id := str(target_ref.get("entityId", ""))
 	for act in drag_payload.get("actions", []):
@@ -452,24 +658,35 @@ func _on_card_dropped_on_entity(drag_payload: Dictionary, target_entity: Diction
 				if str(ref.get("entityId", "")) == target_id:
 					var intent := _build_intent(act)
 					intent["targetRef"] = target_ref
+					_clear_pending_selections()
 					action_triggered.emit(intent)
 					return
 
 func trigger_attack_against_team(team_id: String) -> void:
+	if _prompt_active:
+		return
+	if not _pending_targeted_action.is_empty():
+		var t_teams: Variant = _pending_targeted_action.get("validTargetTeams", [])
+		if t_teams is Array and (t_teams as Array).has(team_id):
+			var intent := _build_intent(_pending_targeted_action)
+			intent["targetTeamId"] = team_id
+			_clear_pending_selections()
+			action_triggered.emit(intent)
+			return
 	var legal: Variant = _current_projection.get("legalActions")
 	if not (legal is Dictionary):
 		return
 	var chosen_source_id := str(_pending_attack_source.get("entityId", ""))
-	for act in legal.get("actions", []):
+	var candidates: Array = _current_legal_by_source.get(chosen_source_id, []) if chosen_source_id != "" else legal.get("actions", [])
+	for act in candidates:
 		if act is Dictionary and str(act.get("intentKind", "")) == "attack":
 			var teams: Array = act.get("validTargetTeams", [])
 			if teams.has(team_id):
-				if chosen_source_id == "" or str(act.get("sourceRef", {}).get("entityId", "")) == chosen_source_id:
-					var intent := _build_intent(act)
-					intent["targetTeamId"] = team_id
-					_pending_attack_source = {}
-					action_triggered.emit(intent)
-					return
+				var intent := _build_intent(act)
+				intent["targetTeamId"] = team_id
+				_clear_pending_selections()
+				action_triggered.emit(intent)
+				return
 
 func _build_intent(act: Dictionary) -> Dictionary:
 	var intent: Dictionary = {"kind": str(act.get("intentKind", ""))}

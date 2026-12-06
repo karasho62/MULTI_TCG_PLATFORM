@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import type { EntityRef, PromptCandidateMeta } from "@tcg/platform-kernel";
 import {
   advanceContinuation,
   buildInterleavedTeamStack,
@@ -288,4 +289,91 @@ test("checkEngineCompat validates protocol and SDK version bounds", () => {
   const sdk = createRuntimeSdk();
   assert.equal(sdk.sdkApiVersion, SDK_API_VERSION);
   assert.equal(sdk.SDK_API_VERSION, SDK_API_VERSION);
+});
+
+test("advanceContinuation attaches candidateMeta when describeCandidate returns entries and omits when empty", () => {
+  type State = { cards: Record<string, PromptCandidateMeta> };
+  const state: State = {
+    cards: {
+      "e-1": {
+        cardId: "DM-01",
+        zoneId: "deck",
+        ownerSeat: 0,
+        orientation: "face_down",
+        stats: { ap: 2, hp: 3 },
+      },
+    },
+  };
+
+  const frameWithMeta = createContinuationFrame({
+    frameId: "f-meta-1",
+    sourceRef: { entityId: "src-1", generation: 1 },
+    controllerSeat: 0,
+    cardId: "DM-02",
+    abilityId: "look",
+    steps: [
+      fx.chooseEntities(
+        "picked",
+        0,
+        { en: "Pick a card" },
+        [
+          { entityId: "e-1", generation: 1 },
+          { entityId: "e-missing", generation: 1 },
+        ],
+        1,
+        1,
+      ),
+    ],
+  });
+
+  const resWithMeta = advanceContinuation(frameWithMeta, {
+    state,
+    allocatePromptId: () => "p-meta-1",
+    executeOp: () => null,
+    describeCandidate: (s: State, ref: EntityRef, seatIndex: number) => {
+      assert.equal(seatIndex, 0);
+      return s.cards[ref.entityId];
+    },
+  });
+
+  assert.equal(resWithMeta.done, false);
+  assert.equal(resWithMeta.prompt?.kind, "select_entities");
+  if (resWithMeta.prompt?.kind === "select_entities") {
+    assert.deepEqual(resWithMeta.prompt.candidateMeta, {
+      "e-1": state.cards["e-1"],
+    });
+    assert.equal(
+      "e-missing" in (resWithMeta.prompt.candidateMeta ?? {}),
+      false,
+    );
+  }
+
+  const frameWithoutMeta = createContinuationFrame({
+    frameId: "f-meta-2",
+    sourceRef: { entityId: "src-2", generation: 1 },
+    controllerSeat: 0,
+    cardId: "DM-02",
+    abilityId: "look",
+    steps: [
+      fx.chooseEntities(
+        "picked",
+        0,
+        { en: "Pick a card" },
+        [{ entityId: "e-missing", generation: 1 }],
+        1,
+        1,
+      ),
+    ],
+  });
+
+  const resWithoutMeta = advanceContinuation(frameWithoutMeta, {
+    state,
+    allocatePromptId: () => "p-meta-2",
+    executeOp: () => null,
+    describeCandidate: (s: State, ref: EntityRef) => s.cards[ref.entityId],
+  });
+
+  assert.equal(resWithoutMeta.done, false);
+  assert.equal(resWithoutMeta.prompt?.kind, "select_entities");
+  assert.equal("candidateMeta" in resWithoutMeta.prompt!, false);
 });

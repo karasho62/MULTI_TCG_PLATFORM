@@ -9,6 +9,7 @@ signal pass_pressed
 signal concede_pressed
 signal hotseat_seat_selected(seat_index: int)
 signal quick_action_triggered(intent: Dictionary)
+signal action_target_selection_requested(action: Dictionary)
 signal square_mode_toggled(enabled: bool)
 signal rematch_pressed
 
@@ -264,16 +265,21 @@ func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: 
 			TcgThemeFactory.style_button(btn, false)
 			var captured: Dictionary = act
 			btn.pressed.connect(func() -> void:
+				var target_refs: Array = captured.get("validTargetRefs", []) if captured.get("validTargetRefs") is Array else []
+				var target_teams: Array = captured.get("validTargetTeams", []) if captured.get("validTargetTeams") is Array else []
+				if target_refs.size() > 1 or target_teams.size() > 1:
+					action_target_selection_requested.emit(captured)
+					return
 				var intent: Dictionary = {"kind": str(captured.get("intentKind", ""))}
 				if captured.has("payload") and captured["payload"] is Dictionary:
 					for k in captured["payload"]:
 						intent[k] = captured["payload"][k]
 				if captured.has("sourceRef"):
 					intent["sourceRef"] = captured["sourceRef"]
-				if captured.has("validTargetRefs") and captured["validTargetRefs"].size() > 0:
-					intent["targetRef"] = captured["validTargetRefs"][0]
-				elif captured.has("validTargetTeams") and captured["validTargetTeams"].size() > 0:
-					intent["targetTeamId"] = captured["validTargetTeams"][0]
+				if target_refs.size() > 0:
+					intent["targetRef"] = target_refs[0]
+				elif target_teams.size() > 0:
+					intent["targetTeamId"] = target_teams[0]
 				if captured.has("requiresCost") and captured["requiresCost"] is Dictionary:
 					intent["paymentRefs"] = captured["requiresCost"].get("suggestedRefs", [])
 				quick_action_triggered.emit(intent)
