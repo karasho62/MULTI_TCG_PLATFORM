@@ -66,9 +66,16 @@ function generateRoomCode(nk: nkruntime.Nakama): string {
   return code;
 }
 
-function readRoom(nk: nkruntime.Nakama, roomCode: string): PrivateRoomRecord | null {
+function readRoom(
+  nk: nkruntime.Nakama,
+  roomCode: string,
+): PrivateRoomRecord | null {
   const rows = nk.storageRead([
-    { collection: ROOM_COLLECTION, key: roomCode.toUpperCase(), userId: SYSTEM_USER_ID },
+    {
+      collection: ROOM_COLLECTION,
+      key: roomCode.toUpperCase(),
+      userId: SYSTEM_USER_ID,
+    },
   ]);
   return (rows[0]?.value as PrivateRoomRecord | undefined) ?? null;
 }
@@ -110,11 +117,17 @@ export function createPrivateRoom(
     Math.min(format.seatCount, requestedSeats),
   );
 
-  const hostDeck = resolveDeckSelection(nk, userId, input.packId, input.formatId, {
-    ...(input.presetId ? { presetId: input.presetId } : {}),
-    ...(input.deckId ? { deckId: input.deckId } : {}),
-    ...(input.deck ? { deck: input.deck } : {}),
-  });
+  const hostDeck = resolveDeckSelection(
+    nk,
+    userId,
+    input.packId,
+    input.formatId,
+    {
+      ...(input.presetId ? { presetId: input.presetId } : {}),
+      ...(input.deckId ? { deckId: input.deckId } : {}),
+      ...(input.deck ? { deck: input.deck } : {}),
+    },
+  );
   const secondPreset = pack.manifest.presets[1] ?? pack.manifest.presets[0];
   const fallbackDeck = secondPreset ? secondPreset.deck : hostDeck;
 
@@ -227,7 +240,9 @@ export function joinPrivateRoom(
     slot.ready = true;
   }
 
-  if (room.seats.every((s) => s.userId !== null && s.ready && s.deck !== null)) {
+  if (
+    room.seats.every((s) => s.userId !== null && s.ready && s.deck !== null)
+  ) {
     room.matchId = launchMatchFromRoom(nk, room);
   }
   writeRoom(nk, room);
@@ -335,11 +350,17 @@ export function createTeamSeries(
     2,
     Math.min(5, input.boardCount ?? format.parallelBoards ?? 3),
   );
-  const hostDeck = resolveDeckSelection(nk, userId, input.packId, input.formatId, {
-    ...(input.presetId ? { presetId: input.presetId } : {}),
-    ...(input.deckId ? { deckId: input.deckId } : {}),
-    ...(input.deck ? { deck: input.deck } : {}),
-  });
+  const hostDeck = resolveDeckSelection(
+    nk,
+    userId,
+    input.packId,
+    input.formatId,
+    {
+      ...(input.presetId ? { presetId: input.presetId } : {}),
+      ...(input.deckId ? { deckId: input.deckId } : {}),
+      ...(input.deck ? { deck: input.deck } : {}),
+    },
+  );
 
   const boards: TeamSeriesBoard[] = [];
   for (let i = 0; i < boardCount; i++) {
@@ -389,11 +410,17 @@ export function joinTeamSeries(
 
   const board = series.boards[input.boardIndex];
   if (!board) throw new Error("INVALID_BOARD_INDEX");
-  const deck = resolveDeckSelection(nk, userId, series.packId, series.formatId, {
-    ...(input.presetId ? { presetId: input.presetId } : {}),
-    ...(input.deckId ? { deckId: input.deckId } : {}),
-    ...(input.deck ? { deck: input.deck } : {}),
-  });
+  const deck = resolveDeckSelection(
+    nk,
+    userId,
+    series.packId,
+    series.formatId,
+    {
+      ...(input.presetId ? { presetId: input.presetId } : {}),
+      ...(input.deckId ? { deckId: input.deckId } : {}),
+      ...(input.deck ? { deck: input.deck } : {}),
+    },
+  );
 
   if (input.team === "A") {
     board.teamAUserId = userId;

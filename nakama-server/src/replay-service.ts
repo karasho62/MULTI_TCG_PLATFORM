@@ -84,8 +84,7 @@ export function getMatchReplay(
     { collection: REPLAY_COLLECTION, key: replayId, userId: SYSTEM_USER_ID },
   ]);
   const stored = rows[0]?.value as
-    | { summary: ReplaySummary; replay: ReplayRecord }
-    | undefined;
+    { summary: ReplaySummary; replay: ReplayRecord } | undefined;
   if (!stored) return null;
   if (
     stored.summary.participants.length > 0 &&
@@ -101,7 +100,13 @@ export function buildMatchReplayFrames(
   userId: string,
   replayId: string,
   viewer: SeatViewer,
-): { replayId: string; packId: string; formatId: string; seatCount: number; frames: ReplayFrame[] } {
+): {
+  replayId: string;
+  packId: string;
+  formatId: string;
+  seatCount: number;
+  frames: ReplayFrame[];
+} {
   const replay = getMatchReplay(nk, userId, replayId);
   if (!replay) throw new Error("REPLAY_NOT_FOUND");
   const pack = loadPack(nk, replay.packId);
