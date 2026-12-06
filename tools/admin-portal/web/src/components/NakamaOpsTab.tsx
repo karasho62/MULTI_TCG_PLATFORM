@@ -181,7 +181,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
                 rel="noreferrer"
                 className="pill info"
               >
-                Open Nakama Console ({status.consoleUrl}) &nearr;
+                Open Nakama Console ({status.consoleUrl}) ↗
               </a>
             )}
             <button onClick={() => void refreshStatus()} disabled={loading}>
