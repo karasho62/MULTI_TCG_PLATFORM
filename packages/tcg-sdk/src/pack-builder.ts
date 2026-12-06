@@ -51,7 +51,9 @@ export async function buildGamePack(
   }
   const compat = checkEngineCompat(manifest.engineCompat);
   if (!compat.ok) {
-    throw new Error(`Incompatible pack ${manifest.packId}: ${compat.errors.join(" ")}`);
+    throw new Error(
+      `Incompatible pack ${manifest.packId}: ${compat.errors.join(" ")}`,
+    );
   }
 
   const boardPath = path.join(packDir, manifest.boardFile);
@@ -63,8 +65,7 @@ export async function buildGamePack(
   for (const relCardFile of manifest.cardFiles) {
     const full = path.join(packDir, relCardFile);
     const raw = JSON.parse(fs.readFileSync(full, "utf8")) as
-      | CardMetadata[]
-      | { cards: CardMetadata[] };
+      CardMetadata[] | { cards: CardMetadata[] };
     const list = Array.isArray(raw) ? raw : raw.cards;
     for (const card of list) {
       mergedCards[card.cardId] = card;

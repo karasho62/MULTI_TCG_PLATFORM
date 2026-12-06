@@ -48,8 +48,14 @@ test("SeatRing supports CW/CCW direction, elimination skipping, neighbor adjacen
   ];
 
   // CW & CCW Battle Royale order
-  assert.deepEqual(orderedPriorityRing(seats, 0, "clockwise", true), [0, 1, 2, 3]);
-  assert.deepEqual(orderedPriorityRing(seats, 0, "counterclockwise", true), [0, 3, 2, 1]);
+  assert.deepEqual(
+    orderedPriorityRing(seats, 0, "clockwise", true),
+    [0, 1, 2, 3],
+  );
+  assert.deepEqual(
+    orderedPriorityRing(seats, 0, "counterclockwise", true),
+    [0, 3, 2, 1],
+  );
 
   // Immediate left/right neighbor adjacency (cannot target seat 2 across table!)
   assert.deepEqual(adjacentActiveSeats(seats, 0), [3, 1]);
@@ -183,7 +189,8 @@ test("AuthorityOwner enforces idempotency, stale revision, hotseat seat-switchin
     validateDeck: () => ok(true),
     createInitialState: () => ok({ turn: 1, active: 0, hp: [2, 2] }),
     dispatch(state, seatIndex, intent) {
-      if (seatIndex !== state.active) return fail("NOT_ACTIVE", "Not your turn");
+      if (seatIndex !== state.active)
+        return fail("NOT_ACTIVE", "Not your turn");
       const next: MiniState = {
         turn: state.turn,
         active: state.active,
@@ -198,7 +205,9 @@ test("AuthorityOwner enforces idempotency, stale revision, hotseat seat-switchin
             : null;
         return ok({
           state: next,
-          events: [{ seq: 0, kind: "hit", actorSeat: seatIndex, payload: { opp } }],
+          events: [
+            { seq: 0, kind: "hit", actorSeat: seatIndex, payload: { opp } },
+          ],
           gameOver,
         });
       }
@@ -206,7 +215,9 @@ test("AuthorityOwner enforces idempotency, stale revision, hotseat seat-switchin
       next.turn++;
       return ok({
         state: next,
-        events: [{ seq: 0, kind: "end_turn", actorSeat: seatIndex, payload: {} }],
+        events: [
+          { seq: 0, kind: "end_turn", actorSeat: seatIndex, payload: {} },
+        ],
         gameOver: null,
       });
     },
@@ -264,7 +275,11 @@ test("AuthorityOwner enforces idempotency, stale revision, hotseat seat-switchin
     deckRules: { sections: [] },
     banlist: {},
   };
-  const catalog: CardCatalog = { packId: "mini", packVersion: "0.1.0", cards: {} };
+  const catalog: CardCatalog = {
+    packId: "mini",
+    packVersion: "0.1.0",
+    cards: {},
+  };
   const seed = {
     matchId: "m1",
     packId: "mini",

@@ -1,5 +1,17 @@
-import { decodeBoundedJson, isIdentifier, isPlainObject, isSafeNonNegativeInt } from "./json.js";
-import { fail, ok, type CardCatalog, type DeckSubmission, type FormatPolicy, type Outcome } from "./types.js";
+import {
+  decodeBoundedJson,
+  isIdentifier,
+  isPlainObject,
+  isSafeNonNegativeInt,
+} from "./json.js";
+import {
+  fail,
+  ok,
+  type CardCatalog,
+  type DeckSubmission,
+  type FormatPolicy,
+  type Outcome,
+} from "./types.js";
 import { PLATFORM_PROTOCOL_VERSION } from "./game-module.js";
 
 export type WireIntentEnvelope = {
@@ -36,7 +48,11 @@ export function parseWireIntentEnvelope(
     obj = decoded.value;
   }
   if (!isPlainObject(obj)) {
-    return { ok: false, code: "INVALID_REQUEST", message: "Envelope must be an object" };
+    return {
+      ok: false,
+      code: "INVALID_REQUEST",
+      message: "Envelope must be an object",
+    };
   }
   if (obj.protocolVersion !== PLATFORM_PROTOCOL_VERSION) {
     return {

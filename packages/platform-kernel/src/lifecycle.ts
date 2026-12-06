@@ -6,11 +6,7 @@ export const DEFAULT_RECONNECT_BUDGET_MS = 120_000;
 export const DEFAULT_ADMISSION_TIMEOUT_MS = 30_000;
 
 export type RoomPhase =
-  | "waiting_for_players"
-  | "opening"
-  | "playing"
-  | "closing"
-  | "closed";
+  "waiting_for_players" | "opening" | "playing" | "closing" | "closed";
 
 export type SeatClockState = {
   seatIndex: number;

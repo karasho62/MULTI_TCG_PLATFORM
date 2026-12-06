@@ -24,13 +24,7 @@ export function suggestResourcePayment(
   if (active.length < cost) return null;
   const sorted = active.slice().sort((a, b) => {
     if (a.consumable === b.consumable) return 0;
-    return preferConsumable
-      ? a.consumable
-        ? -1
-        : 1
-      : a.consumable
-        ? 1
-        : -1;
+    return preferConsumable ? (a.consumable ? -1 : 1) : a.consumable ? 1 : -1;
   });
   return sorted.slice(0, cost).map((r) => ({ ...r.ref }));
 }

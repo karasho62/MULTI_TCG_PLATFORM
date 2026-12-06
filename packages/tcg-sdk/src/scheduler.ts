@@ -1,4 +1,8 @@
-import type { EntityRef, TurnDirection, SeatStatus } from "@tcg/platform-kernel";
+import type {
+  EntityRef,
+  TurnDirection,
+  SeatStatus,
+} from "@tcg/platform-kernel";
 import { orderedPriorityRing } from "@tcg/platform-kernel";
 
 /**
@@ -97,7 +101,9 @@ export function enqueueTriggerBatch(
   return added;
 }
 
-export function getRunningTrigger(queue: TriggerQueueState): TriggerItem | null {
+export function getRunningTrigger(
+  queue: TriggerQueueState,
+): TriggerItem | null {
   const top = queue.frames[queue.frames.length - 1];
   if (!top || !top.runningId) return null;
   return queue.items.find((t) => t.id === top.runningId) ?? null;

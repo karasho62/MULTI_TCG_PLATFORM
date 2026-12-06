@@ -106,8 +106,7 @@ export type DemoPendingPrompt =
       seatIndex: number;
       attackerRef: EntityRef;
       defender:
-        | { kind: "entity"; ref: EntityRef }
-        | { kind: "team"; teamId: string };
+        { kind: "entity"; ref: EntityRef } | { kind: "team"; teamId: string };
       guardRefs: EntityRef[];
     };
 
@@ -137,7 +136,12 @@ export type DemoState = {
 
 export type DemoIntent =
   | { kind: "deploy"; sourceRef: EntityRef; paymentRefs?: EntityRef[] }
-  | { kind: "attach"; sourceRef: EntityRef; targetRef: EntityRef; paymentRefs?: EntityRef[] }
+  | {
+      kind: "attach";
+      sourceRef: EntityRef;
+      targetRef: EntityRef;
+      paymentRefs?: EntityRef[];
+    }
   | { kind: "cast_spell"; sourceRef: EntityRef; paymentRefs?: EntityRef[] }
   | { kind: "support"; sourceRef: EntityRef; targetRef: EntityRef }
   | {
@@ -157,13 +161,66 @@ export type DemoIntent =
 export const DEMO_TOPOLOGY: BoardTopologySpec = {
   layoutMode: "1v1",
   cardZones: [
-    { zoneId: "hand", label: { en: "Hand", ja: "手札", zh: "手牌" }, owner: "seat", visibility: "team", kind: "fan", anchor: "hand" },
-    { zoneId: "battlefield", label: { en: "Battlefield", ja: "戦場", zh: "战场" }, owner: "team", visibility: "public", kind: "row", anchor: "front_row", maxSlots: 6 },
-    { zoneId: "bastion", label: { en: "Bastion", ja: "拠点", zh: "要塞" }, owner: "team", visibility: "public", kind: "slot", anchor: "base", maxSlots: 1 },
-    { zoneId: "shields", label: { en: "Shields", ja: "シールド", zh: "护盾" }, owner: "team", visibility: "hidden", kind: "stack", anchor: "shields", ordered: true },
-    { zoneId: "mana", label: { en: "Mana", ja: "マナ", zh: "魔力" }, owner: "seat", visibility: "public", kind: "row", anchor: "resource_row" },
-    { zoneId: "deck", label: { en: "Deck", ja: "デッキ", zh: "牌库" }, owner: "seat", visibility: "hidden", kind: "pile", anchor: "deck", ordered: true },
-    { zoneId: "grave", label: { en: "Discard", ja: "トラッシュ", zh: "弃牌区" }, owner: "seat", visibility: "public", kind: "pile", anchor: "trash" },
+    {
+      zoneId: "hand",
+      label: { en: "Hand", ja: "手札", zh: "手牌" },
+      owner: "seat",
+      visibility: "team",
+      kind: "fan",
+      anchor: "hand",
+    },
+    {
+      zoneId: "battlefield",
+      label: { en: "Battlefield", ja: "戦場", zh: "战场" },
+      owner: "team",
+      visibility: "public",
+      kind: "row",
+      anchor: "front_row",
+      maxSlots: 6,
+    },
+    {
+      zoneId: "bastion",
+      label: { en: "Bastion", ja: "拠点", zh: "要塞" },
+      owner: "team",
+      visibility: "public",
+      kind: "slot",
+      anchor: "base",
+      maxSlots: 1,
+    },
+    {
+      zoneId: "shields",
+      label: { en: "Shields", ja: "シールド", zh: "护盾" },
+      owner: "team",
+      visibility: "hidden",
+      kind: "stack",
+      anchor: "shields",
+      ordered: true,
+    },
+    {
+      zoneId: "mana",
+      label: { en: "Mana", ja: "マナ", zh: "魔力" },
+      owner: "seat",
+      visibility: "public",
+      kind: "row",
+      anchor: "resource_row",
+    },
+    {
+      zoneId: "deck",
+      label: { en: "Deck", ja: "デッキ", zh: "牌库" },
+      owner: "seat",
+      visibility: "hidden",
+      kind: "pile",
+      anchor: "deck",
+      ordered: true,
+    },
+    {
+      zoneId: "grave",
+      label: { en: "Discard", ja: "トラッシュ", zh: "弃牌区" },
+      owner: "seat",
+      visibility: "public",
+      kind: "pile",
+      anchor: "trash",
+    },
   ],
 };
 
@@ -171,27 +228,43 @@ function teamIdForSeat(state: DemoState, seatIndex: number): string {
   return state.seats[seatIndex]?.teamId ?? `seat-${seatIndex}`;
 }
 
-function getEffectiveAp(state: DemoState, unit: DemoUnit, catalog: CardCatalog): number {
+function getEffectiveAp(
+  state: DemoState,
+  unit: DemoUnit,
+  catalog: CardCatalog,
+): number {
   const meta = catalog.cards[unit.cardId];
   const base = Number(meta?.stats.ap ?? 0);
   const attachBonus = unit.attachment
     ? Number(catalog.cards[unit.attachment.cardId]?.stats.apBonus ?? 0)
     : 0;
-  return Math.max(0, base + attachBonus + sumStatModifiers(state.modifiers, unit.ref, "ap"));
+  return Math.max(
+    0,
+    base + attachBonus + sumStatModifiers(state.modifiers, unit.ref, "ap"),
+  );
 }
 
-function getEffectiveHp(state: DemoState, unit: DemoUnit, catalog: CardCatalog): number {
+function getEffectiveHp(
+  state: DemoState,
+  unit: DemoUnit,
+  catalog: CardCatalog,
+): number {
   const meta = catalog.cards[unit.cardId];
   const base = Number(meta?.stats.hp ?? 1);
   const attachBonus = unit.attachment
     ? Number(catalog.cards[unit.attachment.cardId]?.stats.hpBonus ?? 0)
     : 0;
-  return Math.max(1, base + attachBonus + sumStatModifiers(state.modifiers, unit.ref, "hp"));
+  return Math.max(
+    1,
+    base + attachBonus + sumStatModifiers(state.modifiers, unit.ref, "hp"),
+  );
 }
 
 function hasKeyword(unit: DemoUnit, catalog: CardCatalog, kw: string): boolean {
   const meta = catalog.cards[unit.cardId];
-  return meta ? meta.keywords.some((k) => k === kw || k.indexOf(kw + " ") === 0) : false;
+  return meta
+    ? meta.keywords.some((k) => k === kw || k.indexOf(kw + " ") === 0)
+    : false;
 }
 
 function isLinked(unit: DemoUnit, catalog: CardCatalog): boolean {
@@ -352,8 +425,7 @@ function resolveCombat(
   state: DemoState,
   attacker: DemoUnit,
   defender:
-    | { kind: "entity"; ref: EntityRef }
-    | { kind: "team"; teamId: string },
+    { kind: "entity"; ref: EntityRef } | { kind: "team"; teamId: string },
   catalog: CardCatalog,
   events: MatchEvent[],
 ): void {
@@ -594,7 +666,8 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       // Opening hand of 5
       for (let i = 0; i < 5; i++) {
         const card = decks[s.seatIndex]!.shift();
-        if (card) hands[s.seatIndex]!.push({ ...card, ref: nextGeneration(card.ref) });
+        if (card)
+          hands[s.seatIndex]!.push({ ...card, ref: nextGeneration(card.ref) });
       }
       // Non-first team / seat gets 1 consumable EX Crystal
       const firstTeam = teams[0]!;
@@ -626,7 +699,8 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       };
     }
 
-    const isFfaMulti = seats.length >= 3 && (!format.teams || format.teams.length === 0);
+    const isFfaMulti =
+      seats.length >= 3 && (!format.teams || format.teams.length === 0);
     const firstTeam = teams[0]!;
     const state: DemoState = {
       matchId: seed.matchId,
@@ -672,7 +746,10 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
     const events: MatchEvent[] = [];
 
     if (state.pending) {
-      if (intent.kind !== "prompt_response" || intent.promptId !== state.pending.promptId) {
+      if (
+        intent.kind !== "prompt_response" ||
+        intent.promptId !== state.pending.promptId
+      ) {
         return fail("PROMPT_PENDING", "Must answer active prompt first");
       }
       if (seatIndex !== state.pending.seatIndex) {
@@ -680,7 +757,10 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       }
 
       if (state.pending.kind === "choose_direction") {
-        if (intent.optionId !== "clockwise" && intent.optionId !== "counterclockwise") {
+        if (
+          intent.optionId !== "clockwise" &&
+          intent.optionId !== "counterclockwise"
+        ) {
           return fail("INVALID_OPTION", "Choose clockwise or counterclockwise");
         }
         state.turnDirection = intent.optionId;
@@ -694,7 +774,9 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         const chosen = intent.selectedRefs?.[0];
         if (!chosen) return fail("MISSING_TARGET", "Must pick target unit");
         const target = state.units.find(
-          (u) => u.ref.entityId === chosen.entityId && u.ref.generation === chosen.generation,
+          (u) =>
+            u.ref.entityId === chosen.entityId &&
+            u.ref.generation === chosen.generation,
         );
         if (!target) return fail("INVALID_TARGET", "Target not found");
         const amt = state.pending.amount;
@@ -713,9 +795,12 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         const guardRef = intent.selectedRefs?.[0];
         if (guardRef) {
           const guard = state.units.find(
-            (u) => u.ref.entityId === guardRef.entityId && u.orientation === "active",
+            (u) =>
+              u.ref.entityId === guardRef.entityId &&
+              u.orientation === "active",
           );
-          if (!guard) return fail("INVALID_GUARD", "Selected guard is not active");
+          if (!guard)
+            return fail("INVALID_GUARD", "Selected guard is not active");
           guard.orientation = "rested";
           events.push({
             seq: 0,
@@ -724,7 +809,13 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
             payload: { guardRef: guard.ref, attackerRef: attacker.ref },
             visibility: { kind: "public" },
           });
-          resolveCombat(state, attacker, { kind: "entity", ref: guard.ref }, ctx.catalog, events);
+          resolveCombat(
+            state,
+            attacker,
+            { kind: "entity", ref: guard.ref },
+            ctx.catalog,
+            events,
+          );
         } else {
           resolveCombat(state, attacker, p.defender, ctx.catalog, events);
         }
@@ -740,7 +831,9 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       if (state.readyToEndSeats.indexOf(seatIndex) < 0) {
         state.readyToEndSeats.push(seatIndex);
       }
-      const activeTeam = state.teams.find((t) => t.teamId === state.activeTeamId);
+      const activeTeam = state.teams.find(
+        (t) => t.teamId === state.activeTeamId,
+      );
       const leaderConfirmed =
         activeTeam !== undefined && seatIndex === activeTeam.leaderSeat;
       const allReady = state.activeSeats.every(
@@ -749,7 +842,10 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       if (allReady || leaderConfirmed) {
         // End-of-turn Repair triggers
         for (const u of state.units) {
-          if (state.activeSeats.indexOf(u.controllerSeat) >= 0 && u.damage > 0) {
+          if (
+            state.activeSeats.indexOf(u.controllerSeat) >= 0 &&
+            u.damage > 0
+          ) {
             if (hasKeyword(u, ctx.catalog, "Repair")) {
               u.damage = Math.max(0, u.damage - 1);
               events.push({
@@ -761,7 +857,10 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
             }
           }
         }
-        state.modifiers = pruneModifiersByTurn(state.modifiers, state.turnNumber);
+        state.modifiers = pruneModifiersByTurn(
+          state.modifiers,
+          state.turnNumber,
+        );
         const next = nextTurnSeats({
           seats: state.seats,
           teams: state.teams,
@@ -783,7 +882,9 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
     if (intent.kind === "deploy") {
       const hand = state.hands[seatIndex]!;
       const idx = hand.findIndex(
-        (c) => c.ref.entityId === intent.sourceRef.entityId && c.ref.generation === intent.sourceRef.generation,
+        (c) =>
+          c.ref.entityId === intent.sourceRef.entityId &&
+          c.ref.generation === intent.sourceRef.generation,
       );
       if (idx < 0) return fail("NOT_IN_HAND", "Card not in hand");
       const card = hand[idx]!;
@@ -835,7 +936,10 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       const maxUnits = Number(ctx.format.params?.maxUnitsPerSide ?? 6);
       const teamUnits = state.units.filter((u) => u.teamId === tId);
       if (teamUnits.length >= maxUnits) {
-        return fail("BOARD_FULL", `Team battlefield limit (${maxUnits}) reached`);
+        return fail(
+          "BOARD_FULL",
+          `Team battlefield limit (${maxUnits}) reached`,
+        );
       }
 
       const unit: DemoUnit = {
@@ -882,16 +986,31 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
 
     if (intent.kind === "attach") {
       const hand = state.hands[seatIndex]!;
-      const idx = hand.findIndex((c) => c.ref.entityId === intent.sourceRef.entityId);
+      const idx = hand.findIndex(
+        (c) => c.ref.entityId === intent.sourceRef.entityId,
+      );
       if (idx < 0) return fail("NOT_IN_HAND", "Relic not in hand");
       const card = hand[idx]!;
       const meta = ctx.catalog.cards[card.cardId]!;
-      if (meta.cardType !== "relic") return fail("INVALID_TYPE", "Must be a relic");
+      if (meta.cardType !== "relic")
+        return fail("INVALID_TYPE", "Must be a relic");
       const target = state.units.find(
-        (u) => u.ref.entityId === intent.targetRef.entityId && u.controllerSeat === seatIndex && !u.attachment,
+        (u) =>
+          u.ref.entityId === intent.targetRef.entityId &&
+          u.controllerSeat === seatIndex &&
+          !u.attachment,
       );
-      if (!target) return fail("INVALID_TARGET", "Must attach to your own unattached creature");
-      const paid = payMana(state, seatIndex, meta.cost ?? 0, intent.paymentRefs);
+      if (!target)
+        return fail(
+          "INVALID_TARGET",
+          "Must attach to your own unattached creature",
+        );
+      const paid = payMana(
+        state,
+        seatIndex,
+        meta.cost ?? 0,
+        intent.paymentRefs,
+      );
       if (!paid.ok) return paid;
       hand.splice(idx, 1);
       target.attachment = { ...card, ref: nextGeneration(card.ref) };
@@ -899,7 +1018,11 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         seq: 0,
         kind: "relic_attached",
         actorSeat: seatIndex,
-        payload: { targetRef: target.ref, cardId: card.cardId, linked: isLinked(target, ctx.catalog) },
+        payload: {
+          targetRef: target.ref,
+          cardId: card.cardId,
+          linked: isLinked(target, ctx.catalog),
+        },
         visibility: { kind: "public" },
       });
       if (card.cardId === "EL-011") {
@@ -910,12 +1033,20 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
 
     if (intent.kind === "cast_spell") {
       const hand = state.hands[seatIndex]!;
-      const idx = hand.findIndex((c) => c.ref.entityId === intent.sourceRef.entityId);
+      const idx = hand.findIndex(
+        (c) => c.ref.entityId === intent.sourceRef.entityId,
+      );
       if (idx < 0) return fail("NOT_IN_HAND", "Spell not in hand");
       const card = hand[idx]!;
       const meta = ctx.catalog.cards[card.cardId]!;
-      if (meta.cardType !== "spell") return fail("INVALID_TYPE", "Must be a spell");
-      const paid = payMana(state, seatIndex, meta.cost ?? 0, intent.paymentRefs);
+      if (meta.cardType !== "spell")
+        return fail("INVALID_TYPE", "Must be a spell");
+      const paid = payMana(
+        state,
+        seatIndex,
+        meta.cost ?? 0,
+        intent.paymentRefs,
+      );
       if (!paid.ok) return paid;
       hand.splice(idx, 1);
       state.graves[seatIndex]!.push({ ...card, ref: nextGeneration(card.ref) });
@@ -949,9 +1080,13 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
 
     if (intent.kind === "support") {
       const src = state.units.find(
-        (u) => u.ref.entityId === intent.sourceRef.entityId && u.controllerSeat === seatIndex && u.orientation === "active",
+        (u) =>
+          u.ref.entityId === intent.sourceRef.entityId &&
+          u.controllerSeat === seatIndex &&
+          u.orientation === "active",
       );
-      if (!src || src.cardId !== "EL-015") return fail("INVALID_SOURCE", "Not an active support unit");
+      if (!src || src.cardId !== "EL-015")
+        return fail("INVALID_SOURCE", "Not an active support unit");
       const tgt = state.units.find(
         (u) =>
           u.ref.entityId === intent.targetRef.entityId &&
@@ -982,16 +1117,28 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
 
     if (intent.kind === "attack") {
       const attacker = state.units.find(
-        (u) => u.ref.entityId === intent.sourceRef.entityId && u.controllerSeat === seatIndex && u.orientation === "active",
+        (u) =>
+          u.ref.entityId === intent.sourceRef.entityId &&
+          u.controllerSeat === seatIndex &&
+          u.orientation === "active",
       );
-      if (!attacker) return fail("INVALID_ATTACKER", "Must attack with your own active unit");
-      if (attacker.deployedTurn === state.turnNumber && !isLinked(attacker, ctx.catalog)) {
-        return fail("SUMMONING_SICKNESS", "Newly deployed units cannot attack unless linked");
+      if (!attacker)
+        return fail(
+          "INVALID_ATTACKER",
+          "Must attack with your own active unit",
+        );
+      if (
+        attacker.deployedTurn === state.turnNumber &&
+        !isLinked(attacker, ctx.catalog)
+      ) {
+        return fail(
+          "SUMMONING_SICKNESS",
+          "Newly deployed units cannot attack unless linked",
+        );
       }
 
       let defender:
-        | { kind: "entity"; ref: EntityRef }
-        | { kind: "team"; teamId: string };
+        { kind: "entity"; ref: EntityRef } | { kind: "team"; teamId: string };
       let defendingTeamId: string;
 
       if (intent.targetRef) {
@@ -1001,7 +1148,8 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
             !isSameTeam(state.teams, u.controllerSeat, seatIndex) &&
             u.orientation === "rested",
         );
-        if (!target) return fail("INVALID_TARGET", "Can only attack enemy rested units");
+        if (!target)
+          return fail("INVALID_TARGET", "Can only attack enemy rested units");
         defender = { kind: "entity", ref: target.ref };
         defendingTeamId = target.teamId;
       } else if (intent.targetTeamId) {
@@ -1037,7 +1185,8 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
               u.teamId === defendingTeamId &&
               u.orientation === "active" &&
               hasKeyword(u, ctx.catalog, "Guard") &&
-              (defender.kind !== "entity" || u.ref.entityId !== defender.ref.entityId),
+              (defender.kind !== "entity" ||
+                u.ref.entityId !== defender.ref.entityId),
           );
 
       if (guards.length > 0) {
@@ -1061,7 +1210,10 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
     return fail("UNKNOWN_INTENT", "Unsupported intent");
   },
 
-  concede(state: DemoState, seatIndex: number): Outcome<DispatchTransition<DemoState>> {
+  concede(
+    state: DemoState,
+    seatIndex: number,
+  ): Outcome<DispatchTransition<DemoState>> {
     const next = clone(state);
     const events: MatchEvent[] = [];
     eliminateSeatOrTeam(next, seatIndex, "concession", events);
@@ -1074,12 +1226,24 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
     ctx: DispatchContext,
   ): LegalActionSet {
     if (state.gameOver || state.seats[seatIndex]?.eliminated) {
-      return { seatIndex, revision: 0, actions: [], prompt: null, canConcede: false };
+      return {
+        seatIndex,
+        revision: 0,
+        actions: [],
+        prompt: null,
+        canConcede: false,
+      };
     }
 
     if (state.pending) {
       if (state.pending.seatIndex !== seatIndex) {
-        return { seatIndex, revision: 0, actions: [], prompt: null, canConcede: true };
+        return {
+          seatIndex,
+          revision: 0,
+          actions: [],
+          prompt: null,
+          canConcede: true,
+        };
       }
       let prompt: PromptSpec;
       if (state.pending.kind === "choose_direction") {
@@ -1087,10 +1251,20 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
           kind: "choose_option",
           promptId: state.pending.promptId,
           seatIndex,
-          label: { en: "Choose turn direction", ja: "ターン方向を選択", zh: "选择回合顺序方向" },
+          label: {
+            en: "Choose turn direction",
+            ja: "ターン方向を選択",
+            zh: "选择回合顺序方向",
+          },
           options: [
-            { id: "clockwise", label: { en: "Clockwise", ja: "時計回り", zh: "顺时针" } },
-            { id: "counterclockwise", label: { en: "Counterclockwise", ja: "反時計回り", zh: "逆时针" } },
+            {
+              id: "clockwise",
+              label: { en: "Clockwise", ja: "時計回り", zh: "顺时针" },
+            },
+            {
+              id: "counterclockwise",
+              label: { en: "Counterclockwise", ja: "反時計回り", zh: "逆时针" },
+            },
           ],
           cancelable: false,
         };
@@ -1131,7 +1305,13 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
     }
 
     if (state.activeSeats.indexOf(seatIndex) < 0) {
-      return { seatIndex, revision: 0, actions: [], prompt: null, canConcede: true };
+      return {
+        seatIndex,
+        revision: 0,
+        actions: [],
+        prompt: null,
+        canConcede: true,
+      };
     }
 
     const actions: LegalAction[] = [];
@@ -1158,20 +1338,38 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
           kind: "play_or_act",
           actionId: `deploy:${card.ref.entityId}`,
           intentKind: "deploy",
-          label: { en: `Deploy ${meta.name.en}`, ja: `${meta.name.ja ?? meta.name.en}を配備`, zh: `部署 ${meta.name.zh ?? meta.name.en}` },
+          label: {
+            en: `Deploy ${meta.name.en}`,
+            ja: `${meta.name.ja ?? meta.name.en}を配備`,
+            zh: `部署 ${meta.name.zh ?? meta.name.en}`,
+          },
           sourceRef: card.ref,
           targetZoneId: "battlefield",
-          requiresCost: { amount: cost, poolRefs: activePoolRefs, suggestedRefs: suggested, allowManualOverride: true },
+          requiresCost: {
+            amount: cost,
+            poolRefs: activePoolRefs,
+            suggestedRefs: suggested,
+            allowManualOverride: true,
+          },
         });
       } else if (meta.cardType === "bastion") {
         actions.push({
           kind: "play_or_act",
           actionId: `deploy:${card.ref.entityId}`,
           intentKind: "deploy",
-          label: { en: `Deploy ${meta.name.en}`, ja: `${meta.name.ja ?? meta.name.en}を配備`, zh: `部署 ${meta.name.zh ?? meta.name.en}` },
+          label: {
+            en: `Deploy ${meta.name.en}`,
+            ja: `${meta.name.ja ?? meta.name.en}を配備`,
+            zh: `部署 ${meta.name.zh ?? meta.name.en}`,
+          },
           sourceRef: card.ref,
           targetZoneId: "bastion",
-          requiresCost: { amount: cost, poolRefs: activePoolRefs, suggestedRefs: suggested, allowManualOverride: true },
+          requiresCost: {
+            amount: cost,
+            poolRefs: activePoolRefs,
+            suggestedRefs: suggested,
+            allowManualOverride: true,
+          },
         });
       } else if (meta.cardType === "relic") {
         const targets = state.units
@@ -1182,10 +1380,19 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
             kind: "play_or_act",
             actionId: `attach:${card.ref.entityId}`,
             intentKind: "attach",
-            label: { en: `Attach ${meta.name.en}`, ja: `${meta.name.ja ?? meta.name.en}を装備`, zh: `挂载 ${meta.name.zh ?? meta.name.en}` },
+            label: {
+              en: `Attach ${meta.name.en}`,
+              ja: `${meta.name.ja ?? meta.name.en}を装備`,
+              zh: `挂载 ${meta.name.zh ?? meta.name.en}`,
+            },
             sourceRef: card.ref,
             validTargetRefs: targets,
-            requiresCost: { amount: cost, poolRefs: activePoolRefs, suggestedRefs: suggested, allowManualOverride: true },
+            requiresCost: {
+              amount: cost,
+              poolRefs: activePoolRefs,
+              suggestedRefs: suggested,
+              allowManualOverride: true,
+            },
           });
         }
       } else if (meta.cardType === "spell") {
@@ -1193,24 +1400,42 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
           kind: "play_or_act",
           actionId: `spell:${card.ref.entityId}`,
           intentKind: "cast_spell",
-          label: { en: `Cast ${meta.name.en}`, ja: `${meta.name.ja ?? meta.name.en}を発動`, zh: `施放 ${meta.name.zh ?? meta.name.en}` },
+          label: {
+            en: `Cast ${meta.name.en}`,
+            ja: `${meta.name.ja ?? meta.name.en}を発動`,
+            zh: `施放 ${meta.name.zh ?? meta.name.en}`,
+          },
           sourceRef: card.ref,
-          requiresCost: { amount: cost, poolRefs: activePoolRefs, suggestedRefs: suggested, allowManualOverride: true },
+          requiresCost: {
+            amount: cost,
+            poolRefs: activePoolRefs,
+            suggestedRefs: suggested,
+            allowManualOverride: true,
+          },
         });
       }
     }
 
     // Battlefield attacks & support
     const enemyRestedUnits = state.units
-      .filter((u) => !isSameTeam(state.teams, u.controllerSeat, seatIndex) && u.orientation === "rested")
+      .filter(
+        (u) =>
+          !isSameTeam(state.teams, u.controllerSeat, seatIndex) &&
+          u.orientation === "rested",
+      )
       .map((u) => u.ref);
     const enemyTeams = state.teams
-      .filter((t) => t.teamId !== tId && t.seats.some((s) => !state.seats[s]!.eliminated))
+      .filter(
+        (t) =>
+          t.teamId !== tId && t.seats.some((s) => !state.seats[s]!.eliminated),
+      )
       .map((t) => t.teamId);
 
     for (const u of state.units) {
-      if (u.controllerSeat !== seatIndex || u.orientation !== "active") continue;
-      const canAttack = u.deployedTurn < state.turnNumber || isLinked(u, ctx.catalog);
+      if (u.controllerSeat !== seatIndex || u.orientation !== "active")
+        continue;
+      const canAttack =
+        u.deployedTurn < state.turnNumber || isLinked(u, ctx.catalog);
       if (canAttack && (enemyRestedUnits.length > 0 || enemyTeams.length > 0)) {
         actions.push({
           kind: "play_or_act",
@@ -1224,14 +1449,22 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       }
       if (u.cardId === "EL-015") {
         const allies = state.units
-          .filter((a) => a.ref.entityId !== u.ref.entityId && isSameTeam(state.teams, a.controllerSeat, seatIndex))
+          .filter(
+            (a) =>
+              a.ref.entityId !== u.ref.entityId &&
+              isSameTeam(state.teams, a.controllerSeat, seatIndex),
+          )
           .map((a) => a.ref);
         if (allies.length > 0) {
           actions.push({
             kind: "play_or_act",
             actionId: `support:${u.ref.entityId}`,
             intentKind: "support",
-            label: { en: "Support (+2 AP)", ja: "支援 (AP+2)", zh: "支援 (AP+2)" },
+            label: {
+              en: "Support (+2 AP)",
+              ja: "支援 (AP+2)",
+              zh: "支援 (AP+2)",
+            },
             sourceRef: u.ref,
             validTargetRefs: allies,
           });
@@ -1255,7 +1488,8 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
     ctx: DispatchContext,
   ): RecipientProjection {
     const viewerSeat = viewer.kind === "seat" ? viewer.seatIndex : -1;
-    const viewerTeam = viewerSeat >= 0 ? teamIdForSeat(state, viewerSeat) : null;
+    const viewerTeam =
+      viewerSeat >= 0 ? teamIdForSeat(state, viewerSeat) : null;
     const zones: ZoneStateView[] = [];
 
     for (const seat of state.seats) {
@@ -1313,7 +1547,9 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
           orientation: r.active ? "active" : "rested",
           stats: {},
           counters: {},
-          badges: r.consumable ? [{ id: "ex", label: "EX", tone: "accent" }] : [],
+          badges: r.consumable
+            ? [{ id: "ex", label: "EX", tone: "accent" }]
+            : [],
           attachments: [],
         })),
       });
@@ -1390,7 +1626,9 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
                     ownerSeat: u.attachment.ownerSeat,
                     controllerSeat: u.controllerSeat,
                     zoneId: "battlefield",
-                    stats: clone(ctx.catalog.cards[u.attachment.cardId]?.stats ?? {}),
+                    stats: clone(
+                      ctx.catalog.cards[u.attachment.cardId]?.stats ?? {},
+                    ),
                     counters: {},
                     badges: [],
                     attachments: [],

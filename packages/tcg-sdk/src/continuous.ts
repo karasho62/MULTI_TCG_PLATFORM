@@ -92,8 +92,7 @@ export function pruneModifiersByCombat<T extends { expiry: ModifierExpiry }>(
   return items.filter(
     (item) =>
       !(
-        item.expiry.kind === "combat" &&
-        item.expiry.combatId === endingCombatId
+        item.expiry.kind === "combat" && item.expiry.combatId === endingCombatId
       ),
   );
 }

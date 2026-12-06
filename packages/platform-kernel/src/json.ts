@@ -4,7 +4,10 @@ export const MAX_INPUT_BYTES = 128 * 1024;
 export const MAX_INPUT_DEPTH = 32;
 export const MAX_INPUT_VALUES = 16384;
 
-export function isIdentifier(value: unknown, maxCodePoints = 160): value is string {
+export function isIdentifier(
+  value: unknown,
+  maxCodePoints = 160,
+): value is string {
   if (typeof value !== "string" || value.length === 0) return false;
   let length = 0;
   for (let i = 0; i < value.length; i++) {
@@ -33,7 +36,9 @@ export function isSafeNonNegativeInt(value: unknown): value is number {
   );
 }
 
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(
+  value: unknown,
+): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return false;
   }

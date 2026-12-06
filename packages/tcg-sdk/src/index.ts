@@ -56,7 +56,10 @@ export function checkEngineCompat(
         `Protocol mismatch: pack requires ${compat.protocolVersion}, host provides ${currentProtocol}.`,
       );
     }
-    if (compat.minSdkVersion && compareSemver(currentSdk, compat.minSdkVersion) < 0) {
+    if (
+      compat.minSdkVersion &&
+      compareSemver(currentSdk, compat.minSdkVersion) < 0
+    ) {
       errors.push(
         `SDK version too old: pack requires >= ${compat.minSdkVersion}, host provides ${currentSdk}.`,
       );

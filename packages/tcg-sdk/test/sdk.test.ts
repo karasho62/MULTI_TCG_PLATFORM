@@ -80,14 +80,23 @@ test("ContinuationStack pauses on player choice, resumes with bindings, and bran
   const ctx = {
     state,
     allocatePromptId: () => `p-${pid++}`,
-    executeOp: (s: State, op: string, params: Record<string, unknown>, f: typeof frame) => {
+    executeOp: (
+      s: State,
+      op: string,
+      params: Record<string, unknown>,
+      f: typeof frame,
+    ) => {
       if (op === "rest_units") {
-        const refs = f.bindings[params.binding as string] as { entityId: string }[];
+        const refs = f.bindings[params.binding as string] as {
+          entityId: string;
+        }[];
         for (const r of refs) s.rested.push(r.entityId);
         return refs.length === 2;
       }
       if (op === "deal_damage") {
-        const refs = f.bindings[params.binding as string] as { entityId: string }[];
+        const refs = f.bindings[params.binding as string] as {
+          entityId: string;
+        }[];
         for (const r of refs) s.damaged.push(`${r.entityId}:${params.amount}`);
         return true;
       }
@@ -111,7 +120,9 @@ test("ContinuationStack pauses on player choice, resumes with bindings, and bran
   assert.equal(s2.done, false);
   assert.deepEqual(state.rested, ["u1", "u2"]);
   assert.ok(
-    resumeContinuation(frame, s2.prompt!.promptId, [{ entityId: "e1", generation: 1 }]),
+    resumeContinuation(frame, s2.prompt!.promptId, [
+      { entityId: "e1", generation: 1 },
+    ]),
   );
 
   // Step 3 deals 3 damage and completes
@@ -170,9 +181,21 @@ test("TriggerScheduler prioritizes burst over ordinary and pauses for controller
 
 test("ResourceShieldKit smart auto-pay prefers normal resources over consumable EX and interleaves team shields", () => {
   const pool = [
-    { ref: { entityId: "ex-1", generation: 0 }, active: true, consumable: true },
-    { ref: { entityId: "r-1", generation: 0 }, active: true, consumable: false },
-    { ref: { entityId: "r-2", generation: 0 }, active: true, consumable: false },
+    {
+      ref: { entityId: "ex-1", generation: 0 },
+      active: true,
+      consumable: true,
+    },
+    {
+      ref: { entityId: "r-1", generation: 0 },
+      active: true,
+      consumable: false,
+    },
+    {
+      ref: { entityId: "r-2", generation: 0 },
+      active: true,
+      consumable: false,
+    },
   ];
   const pay2 = suggestResourcePayment(pool, 2);
   assert.deepEqual(
@@ -225,7 +248,10 @@ test("StackKit priority window tracks multi-seat Action pass cycle and Continuou
       expiry: { kind: "turn", turnNumber: 1 },
     },
   ];
-  assert.equal(sumStatModifiers(mods, { entityId: "u1", generation: 1 }, "ap"), 3);
+  assert.equal(
+    sumStatModifiers(mods, { entityId: "u1", generation: 1 }, "ap"),
+    3,
+  );
   assert.equal(pruneModifiersByTurn(mods, 1).length, 0);
 });
 

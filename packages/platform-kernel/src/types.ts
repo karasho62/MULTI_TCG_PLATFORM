@@ -7,8 +7,7 @@ export type DiagnosticError = {
 };
 
 export type Outcome<T> =
-  | { ok: true; value: T }
-  | { ok: false; errors: DiagnosticError[] };
+  { ok: true; value: T } | { ok: false; errors: DiagnosticError[] };
 
 export function ok<T>(value: T): Outcome<T> {
   return { ok: true, value };
@@ -21,7 +20,8 @@ export function fail(
 ): Outcome<never> {
   return {
     ok: false,
-    errors: path !== undefined ? [{ code, message, path }] : [{ code, message }],
+    errors:
+      path !== undefined ? [{ code, message, path }] : [{ code, message }],
   };
 }
 
@@ -224,8 +224,7 @@ export type MatchSeed = {
 };
 
 export type SeatViewer =
-  | { kind: "seat"; seatIndex: number }
-  | { kind: "spectator" };
+  { kind: "seat"; seatIndex: number } | { kind: "spectator" };
 
 export type GameOverSummary = {
   reason: string;

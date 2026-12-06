@@ -17,7 +17,10 @@ import {
   type Outcome,
   type SeatViewer,
 } from "./types.js";
-import { parseWireIntentEnvelope, type WireIntentEnvelope } from "./validation.js";
+import {
+  parseWireIntentEnvelope,
+  type WireIntentEnvelope,
+} from "./validation.js";
 
 export const MAX_LEDGER_RECORDS = 4096;
 export const MAX_LEDGER_BYTES = 4 * 1024 * 1024;
@@ -196,7 +199,10 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     };
   }
 
-  projectForUser(userId: string, hotseatViewSeat?: number): RecipientProjection {
+  projectForUser(
+    userId: string,
+    hotseatViewSeat?: number,
+  ): RecipientProjection {
     if (
       this.hotseatOwnerUserId &&
       userId === this.hotseatOwnerUserId &&
@@ -411,7 +417,9 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
             );
 
       if (!result.ok) {
-        const msg = result.errors.map((e) => `${e.code}: ${e.message}`).join("; ");
+        const msg = result.errors
+          .map((e) => `${e.code}: ${e.message}`)
+          .join("; ");
         const receipt: AuthorityReceipt = {
           protocolVersion: PLATFORM_PROTOCOL_VERSION,
           matchId: this.matchId,
@@ -459,7 +467,12 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
         result: "accepted",
         revision: this.revision,
       };
-      const recorded = this.recordLedger(userId, env.requestId, canonicalReq, receipt);
+      const recorded = this.recordLedger(
+        userId,
+        env.requestId,
+        canonicalReq,
+        receipt,
+      );
       if (!recorded.ok) {
         return {
           receipt: {

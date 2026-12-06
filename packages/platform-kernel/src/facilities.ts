@@ -213,9 +213,7 @@ export function canonicalJson(value: unknown): string {
     .sort();
   return (
     "{" +
-    keys
-      .map((k) => JSON.stringify(k) + ":" + canonicalJson(obj[k]))
-      .join(",") +
+    keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(obj[k])).join(",") +
     "}"
   );
 }

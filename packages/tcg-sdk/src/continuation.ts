@@ -1,4 +1,8 @@
-import type { EntityRef, LocalizedText, PromptSpec } from "@tcg/platform-kernel";
+import type {
+  EntityRef,
+  LocalizedText,
+  PromptSpec,
+} from "@tcg/platform-kernel";
 
 /**
  * Serializable Pause/Resume Continuation Stack for composable card effects.
@@ -26,7 +30,11 @@ export type EffectStep =
       bind: string;
       seatIndex: number;
       label: LocalizedText;
-      options: { id: string; label: LocalizedText; description?: LocalizedText }[];
+      options: {
+        id: string;
+        label: LocalizedText;
+        description?: LocalizedText;
+      }[];
       cancelable?: boolean;
     }
   | {
@@ -199,11 +207,19 @@ export const fx = {
     bind: string,
     seatIndex: number,
     label: LocalizedText,
-    options: { id: string; label: LocalizedText; description?: LocalizedText }[],
+    options: {
+      id: string;
+      label: LocalizedText;
+      description?: LocalizedText;
+    }[],
   ): EffectStep {
     return { step: "choose_option", bind, seatIndex, label, options };
   },
-  op(op: string, params: Record<string, unknown> = {}, bind?: string): EffectStep {
+  op(
+    op: string,
+    params: Record<string, unknown> = {},
+    bind?: string,
+  ): EffectStep {
     return bind !== undefined
       ? { step: "action", op, params, bind }
       : { step: "action", op, params };
