@@ -1,0 +1,430 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PLATFORM_PROTOCOL_VERSION } from "@tcg/platform-kernel";
+import { checkEngineCompat, SDK_API_VERSION } from "@tcg/sdk";
+import {
+  JobManager,
+  StudioError,
+  parseCommandString,
+  runSubprocess,
+} from "./command-utils.js";
+import { computeDistFreshness, readPackManifest } from "./pack-service.js";
+import type {
+  DoctorCheckItem,
+  DoctorPackCheck,
+  DoctorReport,
+  JobRecord,
+} from "./studio-types.js";
+import type { WorkspaceRegistry } from "./workspace-registry.js";
+
+const NAKAMA_BUNDLE_BUDGET_BYTES = 1_572_864; // 1.5 MB
+
+function resolveGodotBinaryPath(): string | null {
+  const candidates: string[] = [];
+  if (process.env.GODOT_BIN && process.env.GODOT_BIN.trim() !== "") {
+    candidates.push(process.env.GODOT_BIN.trim());
+  }
+  candidates.push(path.join(os.homedir(), ".local", "bin", "godot43"));
+  candidates.push("/Applications/Godot.app/Contents/MacOS/Godot");
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export async function runDoctorReport(
+  registry: WorkspaceRegistry,
+): Promise<DoctorReport> {
+  const checks: DoctorCheckItem[] = [];
+
+  // 1. Node.js version
+  const nodeMajor = Number.parseInt(
+    process.version.replace(/^v/, "").split(".")[0] ?? "0",
+    10,
+  );
+  checks.push({
+    id: "node",
+    label: "Node.js Runtime",
+    status: nodeMajor >= 22 ? "ok" : nodeMajor >= 20 ? "warn" : "error",
+    value: process.version,
+    details:
+      nodeMajor >= 22
+        ? "Matches recommended Node.js 22+ runtime."
+        : "Recommended Node.js 22+ for native fetch/WebSocket and test runner.",
+  });
+
+  // 2. npm version
+  const npmRes = await runSubprocess("npm", ["--version"], {
+    cwd: registry.platformRoot,
+    timeoutMs: 5000,
+  });
+  checks.push({
+    id: "npm",
+    label: "npm CLI",
+    status: npmRes.exitCode === 0 ? "ok" : "error",
+    value: npmRes.exitCode === 0 ? `v${npmRes.stdout.trim()}` : "Unavailable",
+    ...(npmRes.exitCode !== 0 && npmRes.stderr
+      ? { details: npmRes.stderr.trim() }
+      : {}),
+  });
+
+  // 3. Docker CLI & Nakama/Postgres containers
+  const dockerVer = await runSubprocess("docker", ["--version"], {
+    cwd: registry.platformRoot,
+    timeoutMs: 5000,
+  });
+  if (dockerVer.exitCode !== 0) {
+    checks.push({
+      id: "docker",
+      label: "Docker & Nakama Stack",
+      status: "warn",
+      value: "Docker CLI not found",
+      details:
+        "Install Docker Desktop/Engine to run local Nakama + PostgreSQL.",
+    });
+  } else {
+    const psRes = await runSubprocess(
+      "docker",
+      ["ps", "--format", "{{.Names}} ({{.Status}})"],
+      {
+        cwd: registry.platformRoot,
+        timeoutMs: 5000,
+      },
+    );
+    if (psRes.exitCode !== 0) {
+      checks.push({
+        id: "docker",
+        label: "Docker & Nakama Stack",
+        status: "warn",
+        value: "Daemon offline",
+        details: `${dockerVer.stdout.trim()} — Docker daemon is not running.`,
+      });
+    } else {
+      const runningLines = psRes.stdout
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const stackLines = runningLines.filter((line) =>
+        /nakama|postgres/i.test(line),
+      );
+      checks.push({
+        id: "docker",
+        label: "Docker & Nakama Stack",
+        status: stackLines.length >= 2 ? "ok" : "warn",
+        value:
+          stackLines.length > 0
+            ? `${stackLines.length} stack container(s) running`
+            : "No Nakama/Postgres containers running",
+        details:
+          stackLines.length > 0
+            ? stackLines.join("; ")
+            : `${dockerVer.stdout.trim()} — Start with: docker compose up -d --wait`,
+      });
+    }
+  }
+
+  // 4. Godot 4.3 binary
+  let godotBin = resolveGodotBinaryPath();
+  if (!godotBin) {
+    const whichRes = await runSubprocess("which", ["godot"], {
+      cwd: registry.platformRoot,
+      timeoutMs: 3000,
+    });
+    if (whichRes.exitCode === 0 && whichRes.stdout.trim()) {
+      godotBin = whichRes.stdout.trim();
+    }
+  }
+  if (!godotBin) {
+    checks.push({
+      id: "godot",
+      label: "Godot Desktop Binary",
+      status: "warn",
+      value: "Not detected",
+      details:
+        "Set GODOT_BIN or install Godot 4.3 at ~/.local/bin/godot43 to run headless client tests.",
+    });
+  } else {
+    const gVer = await runSubprocess(godotBin, ["--version"], {
+      cwd: registry.platformRoot,
+      timeoutMs: 5000,
+    });
+    const versionText = gVer.stdout.trim().split("\n")[0] || "detected";
+    checks.push({
+      id: "godot",
+      label: "Godot Desktop Binary",
+      status: gVer.exitCode === 0 ? "ok" : "warn",
+      value: versionText,
+      details: godotBin,
+    });
+  }
+
+  // 5. Kernel Protocol & SDK API versions
+  checks.push({
+    id: "protocol",
+    label: "Platform Protocol",
+    status: "ok",
+    value: PLATFORM_PROTOCOL_VERSION,
+    details: "@tcg/platform-kernel authoritative wire protocol.",
+  });
+  checks.push({
+    id: "sdk",
+    label: "SDK API Version",
+    status: "ok",
+    value: SDK_API_VERSION,
+    details: "@tcg/sdk runtime surface injected into Goja packs.",
+  });
+
+  // 6. Nakama ES5 bundle budget check
+  const bundlePath = path.join(
+    registry.platformRoot,
+    "nakama-server",
+    "dist",
+    "index.js",
+  );
+  if (!fs.existsSync(bundlePath)) {
+    checks.push({
+      id: "nakama-bundle",
+      label: "Nakama ES5 Bundle",
+      status: "warn",
+      value: "Not built",
+      details: "Run build:server to compile nakama-server/dist/index.js.",
+    });
+  } else {
+    const sizeBytes = fs.statSync(bundlePath).size;
+    const kb = (sizeBytes / 1024).toFixed(1);
+    const pct = ((sizeBytes / NAKAMA_BUNDLE_BUDGET_BYTES) * 100).toFixed(1);
+    const withinBudget = sizeBytes <= NAKAMA_BUNDLE_BUDGET_BYTES;
+    checks.push({
+      id: "nakama-bundle",
+      label: "Nakama ES5 Bundle",
+      status: withinBudget ? "ok" : "error",
+      value: `${kb} KB (${pct}% of 1.5 MB budget)`,
+      details: bundlePath,
+    });
+  }
+
+  // 7. Staged .local-packs/index.json
+  const stagedIndexPath = path.join(
+    registry.platformRoot,
+    ".local-packs",
+    "index.json",
+  );
+  let stagedPacks: DoctorReport["stagedPacks"] = [];
+  if (!fs.existsSync(stagedIndexPath)) {
+    checks.push({
+      id: "staged-packs",
+      label: "Staged Nakama Packs",
+      status: "warn",
+      value: "None staged",
+      details: "Run stage:packs to populate .local-packs/index.json.",
+    });
+  } else {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(stagedIndexPath, "utf8")) as {
+        packs?: Array<{
+          packId: string;
+          packVersion: string;
+          manifestPath: string;
+          rulesPath: string;
+        }>;
+      };
+      stagedPacks = Array.isArray(parsed.packs) ? parsed.packs : [];
+      checks.push({
+        id: "staged-packs",
+        label: "Staged Nakama Packs",
+        status: stagedPacks.length > 0 ? "ok" : "warn",
+        value: `${stagedPacks.length} pack(s) staged`,
+        details:
+          stagedPacks.map((p) => `${p.packId}@${p.packVersion}`).join(", ") ||
+          "Empty index.json",
+      });
+    } catch (err) {
+      checks.push({
+        id: "staged-packs",
+        label: "Staged Nakama Packs",
+        status: "error",
+        value: "Corrupt index.json",
+        details: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // 8. Engine compatibility across EVERY discovered pack
+  const packs: DoctorPackCheck[] = [];
+  for (const discovered of registry.listDiscoveredPacks()) {
+    const manifest = readPackManifest(discovered);
+    const compat = checkEngineCompat(manifest.engineCompat);
+    const { hasDist, distFreshness } = computeDistFreshness(
+      discovered,
+      manifest,
+    );
+    packs.push({
+      packId: manifest.packId,
+      packVersion: manifest.packVersion,
+      source: discovered.source,
+      packDir: discovered.packDir,
+      compat,
+      hasDist,
+      distFreshness,
+    });
+  }
+
+  return {
+    generatedAt: new Date().toISOString(),
+    platformRoot: registry.platformRoot,
+    protocolVersion: PLATFORM_PROTOCOL_VERSION,
+    sdkApiVersion: SDK_API_VERSION,
+    checks,
+    stagedPacks,
+    packs,
+  };
+}
+
+export type PlatformDoctorTask =
+  | "ci:fast"
+  | "format:check"
+  | "build:server"
+  | "stage:packs"
+  | "test:godot"
+  | "test:nakama-smoke";
+
+export type PackDoctorTask =
+  "pack:typecheck" | "pack:test" | "pack:build" | "pack:audit";
+
+const PLATFORM_TASK_SPECS: Record<
+  PlatformDoctorTask,
+  { label: string; executable: string; args: string[] }
+> = {
+  "ci:fast": {
+    label: "Platform CI Fast Gate",
+    executable: "npm",
+    args: ["run", "ci:fast"],
+  },
+  "format:check": {
+    label: "Prettier Format Check",
+    executable: "npm",
+    args: ["run", "format:check"],
+  },
+  "build:server": {
+    label: "Build Nakama ES5 Server",
+    executable: "npm",
+    args: ["run", "build:server"],
+  },
+  "stage:packs": {
+    label: "Stage All Built Packs to .local-packs",
+    executable: "npm",
+    args: ["run", "stage:packs"],
+  },
+  "test:godot": {
+    label: "Godot 4.3 Headless Test Suite",
+    executable: "npm",
+    args: ["run", "test:godot"],
+  },
+  "test:nakama-smoke": {
+    label: "Nakama Live Docker Smoke Test",
+    executable: "npm",
+    args: ["run", "test:nakama-smoke"],
+  },
+};
+
+export function runDoctorTask(
+  registry: WorkspaceRegistry,
+  jobManager: JobManager,
+  task: string,
+  packId?: string,
+): JobRecord {
+  if (Object.prototype.hasOwnProperty.call(PLATFORM_TASK_SPECS, task)) {
+    const spec = PLATFORM_TASK_SPECS[task as PlatformDoctorTask];
+    const env: NodeJS.ProcessEnv = {};
+
+    if (task === "stage:packs") {
+      const externalBuiltDists: string[] = [];
+      for (const pack of registry.listDiscoveredPacks()) {
+        if (pack.source === "builtin" && pack.packId === "demo-elements") {
+          continue;
+        }
+        const distDir = path.join(pack.packDir, "dist");
+        if (fs.existsSync(path.join(distDir, "manifest.json"))) {
+          externalBuiltDists.push(distDir);
+        }
+      }
+      if (externalBuiltDists.length > 0) {
+        env.TCG_PACKS = externalBuiltDists.join(",");
+      }
+    }
+
+    if (task === "test:godot") {
+      const godotBin = resolveGodotBinaryPath();
+      if (godotBin) {
+        env.GODOT_BIN = godotBin;
+      }
+    }
+
+    if (task === "test:nakama-smoke") {
+      const settings = registry.getSettings();
+      env.NAKAMA_HTTP_URL = settings.nakama.httpUrl;
+      env.NAKAMA_SERVER_KEY = settings.nakama.serverKey;
+    }
+
+    return jobManager.startJob({
+      task,
+      label: spec.label,
+      executable: spec.executable,
+      args: spec.args,
+      cwd: registry.platformRoot,
+      env,
+    });
+  }
+
+  if (
+    task === "pack:typecheck" ||
+    task === "pack:test" ||
+    task === "pack:build" ||
+    task === "pack:audit"
+  ) {
+    if (!packId) {
+      throw new StudioError(
+        400,
+        "PACK_ID_REQUIRED",
+        `Task '${task}' requires a packId`,
+      );
+    }
+    const pack = registry.getDiscoveredPack(packId);
+    const cmds = pack.studioConfig?.commands;
+    let commandStr: string | undefined;
+    if (task === "pack:typecheck") {
+      commandStr = cmds?.typecheck ?? "npm run typecheck";
+    } else if (task === "pack:test") {
+      commandStr = cmds?.test ?? "npm test";
+    } else if (task === "pack:build") {
+      commandStr = cmds?.build ?? "npm run build";
+    } else {
+      commandStr = cmds?.audit;
+      if (!commandStr) {
+        throw new StudioError(
+          400,
+          "AUDIT_COMMAND_UNCONFIGURED",
+          `Pack '${packId}' does not define commands.audit in studio.config.json`,
+        );
+      }
+    }
+
+    const parsed = parseCommandString(commandStr);
+    return jobManager.startJob({
+      task,
+      label: `${packId} — ${task.replace("pack:", "")}`,
+      executable: parsed.executable,
+      args: parsed.args,
+      cwd: pack.packDir,
+    });
+  }
+
+  throw new StudioError(
+    400,
+    "UNKNOWN_TASK",
+    `Task '${task}' is not in the whitelisted runner commands`,
+  );
+}

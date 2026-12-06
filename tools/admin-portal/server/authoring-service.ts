@@ -1,0 +1,1318 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { CardMetadata } from "@tcg/platform-kernel";
+import {
+  JobManager,
+  StudioError,
+  appendCommandArgs,
+  parseCommandString,
+  resolveInsideDir,
+  runSubprocess,
+  sanitizeFilename,
+} from "./command-utils.js";
+import { generateCardRulesWithLlm } from "./llm-client.js";
+import {
+  buildCardCatalog,
+  computeCardSourceDigest,
+  loadPackCardRecords,
+  readPackBoard,
+  readPackManifest,
+  validateAllPresets,
+} from "./pack-service.js";
+import type {
+  AgentBatchBundle,
+  AgentBatchCardItem,
+  AgentBatchExportResult,
+  AgentBatchImportEntry,
+  AgentBatchImportResult,
+  AgentBatchSummary,
+  AuthoringCardDraft,
+  AuthoringProposal,
+  AuthoringStore,
+  CardTestResult,
+  CompileOutcomeItem,
+  CompileResult,
+  DiscoveredPack,
+  DraftCardView,
+  InboxFileEntry,
+  InboxScanResult,
+  JobRecord,
+  LlmCardGenerationOutcome,
+  LlmGenerateResult,
+  PackAuditReport,
+  ReviewStatus,
+} from "./studio-types.js";
+import type { WorkspaceRegistry } from "./workspace-registry.js";
+
+const AUTHORING_STORE_SCHEMA = "tcg-authoring-drafts-1" as const;
+
+function getInboxDir(pack: DiscoveredPack): string {
+  const rel = pack.studioConfig?.inboxDir?.trim() || "inbox";
+  return resolveInsideDir(pack.packDir, rel);
+}
+
+function getAuthoringDir(pack: DiscoveredPack): string {
+  const rel = pack.studioConfig?.authoringDir?.trim() || "authoring";
+  return resolveInsideDir(pack.packDir, rel);
+}
+
+function getDraftsFilePath(pack: DiscoveredPack): string {
+  return path.join(getAuthoringDir(pack), "drafts.json");
+}
+
+function getAgentBatchesDir(pack: DiscoveredPack): string {
+  return path.join(getAuthoringDir(pack), "agent-batches");
+}
+
+export function loadAuthoringStore(pack: DiscoveredPack): AuthoringStore {
+  const filePath = getDraftsFilePath(pack);
+  if (!fs.existsSync(filePath)) {
+    return {
+      schema: AUTHORING_STORE_SCHEMA,
+      packId: pack.packId,
+      updatedAt: new Date().toISOString(),
+      drafts: {},
+    };
+  }
+  const raw = JSON.parse(
+    fs.readFileSync(filePath, "utf8"),
+  ) as Partial<AuthoringStore>;
+  return {
+    schema: AUTHORING_STORE_SCHEMA,
+    packId: typeof raw.packId === "string" ? raw.packId : pack.packId,
+    updatedAt:
+      typeof raw.updatedAt === "string"
+        ? raw.updatedAt
+        : new Date().toISOString(),
+    drafts: raw.drafts && typeof raw.drafts === "object" ? raw.drafts : {},
+  };
+}
+
+export function saveAuthoringStore(
+  pack: DiscoveredPack,
+  store: AuthoringStore,
+): AuthoringStore {
+  const filePath = getDraftsFilePath(pack);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const next: AuthoringStore = {
+    ...store,
+    schema: AUTHORING_STORE_SCHEMA,
+    packId: pack.packId,
+    updatedAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(filePath, JSON.stringify(next, null, 2) + "\n", "utf8");
+  return next;
+}
+
+export function getDraftCardViews(pack: DiscoveredPack): {
+  store: AuthoringStore;
+  cards: DraftCardView[];
+} {
+  const manifest = readPackManifest(pack);
+  const records = loadPackCardRecords(pack, manifest);
+  const store = loadAuthoringStore(pack);
+  const cards: DraftCardView[] = records.map((rec) => {
+    const draft = store.drafts[rec.card.cardId] ?? null;
+    const staleDigest =
+      draft !== null && draft.sourceDigest !== rec.sourceDigest;
+    return {
+      card: rec.card,
+      cardFile: rec.cardFile,
+      currentDigest: rec.sourceDigest,
+      staleDigest,
+      draft,
+    };
+  });
+  return { store, cards };
+}
+
+export type UpsertDraftInput = {
+  status?: ReviewStatus;
+  engineMode?: "declarative" | "script" | "hybrid";
+  declarativeSpec?: Record<string, unknown> | null;
+  scriptSnippet?: string;
+  unparsedClauses?: string[];
+  reviewNotes?: string;
+  lockedFields?: string[];
+  autoLockEdited?: boolean;
+  acceptProposalIndex?: number;
+  dismissProposalIndex?: number;
+};
+
+export function upsertCardDraft(
+  pack: DiscoveredPack,
+  cardId: string,
+  input: UpsertDraftInput,
+): AuthoringCardDraft {
+  const manifest = readPackManifest(pack);
+  const records = loadPackCardRecords(pack, manifest);
+  const rec = records.find((r) => r.card.cardId === cardId);
+  if (!rec) {
+    throw new StudioError(
+      404,
+      "CARD_NOT_FOUND",
+      `Card '${cardId}' not found in pack '${pack.packId}'`,
+    );
+  }
+
+  const store = loadAuthoringStore(pack);
+  const now = new Date().toISOString();
+  const existing = store.drafts[cardId];
+
+  const locked = new Set<string>(existing?.manualOverrides.lockedFields ?? []);
+  const draft: AuthoringCardDraft = existing
+    ? {
+        ...existing,
+        manualOverrides: {
+          ...existing.manualOverrides,
+          lockedFields: Array.from(locked),
+        },
+        ...(existing.pendingProposals
+          ? { pendingProposals: existing.pendingProposals.slice() }
+          : {}),
+      }
+    : {
+        cardId: rec.card.cardId,
+        setId: rec.card.setId,
+        sourceDigest: rec.sourceDigest,
+        status: "draft",
+        engineMode: "declarative",
+        manualOverrides: {
+          lockedFields: [],
+        },
+      };
+
+  // Accept or dismiss a pending proposal first
+  if (typeof input.acceptProposalIndex === "number") {
+    const proposals = draft.pendingProposals ?? [];
+    const target = proposals[input.acceptProposalIndex];
+    if (!target) {
+      throw new StudioError(
+        404,
+        "PROPOSAL_NOT_FOUND",
+        `Pending proposal index ${input.acceptProposalIndex} not found`,
+      );
+    }
+    if (target.declarativeSpec !== undefined) {
+      draft.declarativeSpec = target.declarativeSpec;
+    }
+    if (target.scriptSnippet !== undefined) {
+      draft.scriptSnippet = target.scriptSnippet;
+    }
+    if (target.notes) {
+      draft.reviewNotes = target.notes;
+    }
+    draft.sourceDigest = rec.sourceDigest;
+    draft.lastGeneratedBy = target.source;
+    draft.lastGeneratedAt = target.createdAt;
+    proposals.splice(input.acceptProposalIndex, 1);
+    draft.pendingProposals = proposals;
+  } else if (typeof input.dismissProposalIndex === "number") {
+    const proposals = draft.pendingProposals ?? [];
+    if (
+      input.dismissProposalIndex < 0 ||
+      input.dismissProposalIndex >= proposals.length
+    ) {
+      throw new StudioError(
+        404,
+        "PROPOSAL_NOT_FOUND",
+        `Pending proposal index ${input.dismissProposalIndex} not found`,
+      );
+    }
+    proposals.splice(input.dismissProposalIndex, 1);
+    draft.pendingProposals = proposals;
+  }
+
+  const autoLock = input.autoLockEdited !== false;
+
+  if (input.status !== undefined) {
+    draft.status = input.status;
+    if (autoLock) locked.add("status");
+  }
+  if (input.engineMode !== undefined) {
+    draft.engineMode = input.engineMode;
+    if (autoLock) locked.add("engineMode");
+  }
+  if (input.declarativeSpec !== undefined) {
+    draft.declarativeSpec = input.declarativeSpec;
+    if (autoLock) locked.add("declarativeSpec");
+  }
+  if (input.scriptSnippet !== undefined) {
+    draft.scriptSnippet = input.scriptSnippet;
+    if (autoLock) locked.add("scriptSnippet");
+  }
+  if (input.unparsedClauses !== undefined) {
+    draft.unparsedClauses = input.unparsedClauses;
+  }
+  if (input.reviewNotes !== undefined) {
+    draft.reviewNotes = input.reviewNotes;
+  }
+
+  // Explicit lockedFields array overrides auto-locking when provided by user toggle
+  if (Array.isArray(input.lockedFields)) {
+    draft.manualOverrides = {
+      lockedFields: Array.from(
+        new Set(
+          input.lockedFields.filter((f): f is string => typeof f === "string"),
+        ),
+      ),
+      updatedAt: now,
+      updatedBy: "human",
+    };
+  } else {
+    draft.manualOverrides = {
+      lockedFields: Array.from(locked),
+      updatedAt: now,
+      updatedBy: "human",
+    };
+  }
+
+  draft.sourceDigest = rec.sourceDigest;
+  draft.setId = rec.card.setId;
+  if (
+    input.acceptProposalIndex === undefined &&
+    input.dismissProposalIndex === undefined
+  ) {
+    draft.lastGeneratedBy = "manual";
+    draft.lastGeneratedAt = now;
+  }
+
+  store.drafts[cardId] = draft;
+  saveAuthoringStore(pack, store);
+  return draft;
+}
+
+/**
+ * Applies a generated rule proposal while strictly enforcing `manualOverrides.lockedFields`.
+ * Locked fields are NEVER overwritten; instead, a proposal is queued in `pendingProposals`.
+ */
+export function applyGeneratedProposalToStore(
+  store: AuthoringStore,
+  card: CardMetadata,
+  incoming: {
+    source: "compiler" | "llm" | "agent";
+    engineMode?: "declarative" | "script" | "hybrid";
+    status?: ReviewStatus;
+    declarativeSpec?: Record<string, unknown> | null;
+    scriptSnippet?: string;
+    unparsedClauses?: string[];
+    notes?: string;
+  },
+): {
+  action: "updated" | "proposed";
+  draft: AuthoringCardDraft;
+  reason?: string;
+} {
+  const digest = computeCardSourceDigest(card);
+  const now = new Date().toISOString();
+  const existing = store.drafts[card.cardId];
+  const lockedSet = new Set<string>(
+    existing?.manualOverrides.lockedFields ?? [],
+  );
+
+  const touchesLockedSpec =
+    incoming.declarativeSpec !== undefined && lockedSet.has("declarativeSpec");
+  const touchesLockedScript =
+    incoming.scriptSnippet !== undefined && lockedSet.has("scriptSnippet");
+  const touchesLockedStatus =
+    incoming.status !== undefined && lockedSet.has("status");
+  const isVerifiedLocked =
+    existing?.status === "verified" && lockedSet.has("status");
+
+  if (
+    existing &&
+    (touchesLockedSpec ||
+      touchesLockedScript ||
+      touchesLockedStatus ||
+      isVerifiedLocked)
+  ) {
+    const proposal: AuthoringProposal = {
+      source: incoming.source,
+      createdAt: now,
+      ...(incoming.declarativeSpec !== undefined
+        ? { declarativeSpec: incoming.declarativeSpec }
+        : {}),
+      ...(incoming.scriptSnippet !== undefined
+        ? { scriptSnippet: incoming.scriptSnippet }
+        : {}),
+      ...(incoming.notes !== undefined
+        ? { notes: incoming.notes }
+        : {
+            notes: `Queued by ${incoming.source} because fields [${Array.from(lockedSet).join(", ")}] are locked`,
+          }),
+    };
+    const nextProposals = [...(existing.pendingProposals ?? []), proposal];
+    const updated: AuthoringCardDraft = {
+      ...existing,
+      pendingProposals: nextProposals,
+    };
+    store.drafts[card.cardId] = updated;
+    return {
+      action: "proposed",
+      draft: updated,
+      reason: `Locked fields preserved (${Array.from(lockedSet).join(", ")})`,
+    };
+  }
+
+  const nextUnparsed =
+    incoming.unparsedClauses ?? existing?.unparsedClauses ?? [];
+  const defaultStatus: ReviewStatus =
+    nextUnparsed.length > 0 ? "needs_review" : "draft";
+
+  const nextDraft: AuthoringCardDraft = {
+    cardId: card.cardId,
+    setId: card.setId,
+    sourceDigest: digest,
+    status: incoming.status ?? defaultStatus,
+    engineMode:
+      incoming.engineMode ??
+      existing?.engineMode ??
+      (incoming.scriptSnippet ? "hybrid" : "declarative"),
+    manualOverrides: existing?.manualOverrides ?? { lockedFields: [] },
+    lastGeneratedBy: incoming.source,
+    lastGeneratedAt: now,
+    ...(incoming.declarativeSpec !== undefined
+      ? { declarativeSpec: incoming.declarativeSpec }
+      : existing?.declarativeSpec !== undefined
+        ? { declarativeSpec: existing.declarativeSpec }
+        : {}),
+    ...(incoming.scriptSnippet !== undefined
+      ? { scriptSnippet: incoming.scriptSnippet }
+      : existing?.scriptSnippet !== undefined
+        ? { scriptSnippet: existing.scriptSnippet }
+        : {}),
+    ...(nextUnparsed.length > 0 ? { unparsedClauses: nextUnparsed } : {}),
+    ...(incoming.notes !== undefined
+      ? { reviewNotes: incoming.notes }
+      : existing?.reviewNotes !== undefined
+        ? { reviewNotes: existing.reviewNotes }
+        : {}),
+    ...(existing?.pendingProposals && existing.pendingProposals.length > 0
+      ? { pendingProposals: existing.pendingProposals }
+      : {}),
+  };
+
+  store.drafts[card.cardId] = nextDraft;
+  return { action: "updated", draft: nextDraft };
+}
+
+// --- Inbox Operations ---
+
+export function scanInbox(pack: DiscoveredPack): InboxScanResult {
+  const inboxDir = getInboxDir(pack);
+  const files: InboxFileEntry[] = [];
+  if (fs.existsSync(inboxDir)) {
+    const entries = fs.readdirSync(inboxDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.name.startsWith(".")) continue;
+      const full = path.join(inboxDir, entry.name);
+      const stat = fs.statSync(full);
+      const ext = path.extname(entry.name).toLowerCase();
+      const item: InboxFileEntry = {
+        name: entry.name,
+        relativePath: path.relative(pack.packDir, full),
+        sizeBytes: stat.size,
+        modifiedAt: stat.mtime.toISOString(),
+        ext,
+      };
+      if (ext === ".json" && stat.size < 10_000_000) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(full, "utf8")) as unknown;
+          const list = Array.isArray(parsed)
+            ? parsed
+            : parsed &&
+                typeof parsed === "object" &&
+                Array.isArray((parsed as { cards?: unknown }).cards)
+              ? (parsed as { cards: unknown[] }).cards
+              : null;
+          if (list) {
+            item.detectedCardCount = list.length;
+            const sets = new Set<string>();
+            for (const row of list) {
+              if (row && typeof row === "object") {
+                const s =
+                  (row as { setId?: unknown; set?: unknown }).setId ??
+                  (row as { set?: unknown }).set;
+                if (typeof s === "string" && s.trim()) sets.add(s.trim());
+              }
+            }
+            if (sets.size > 0) item.detectedSets = Array.from(sets).sort();
+          }
+        } catch {
+          // Non-card JSON file
+        }
+      }
+      files.push(item);
+    }
+  }
+  files.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
+  return {
+    packId: pack.packId,
+    inboxDir,
+    files,
+  };
+}
+
+export function uploadInboxFile(
+  pack: DiscoveredPack,
+  input: {
+    filename: string;
+    contentText?: string;
+    contentBase64?: string;
+  },
+): { file: InboxFileEntry; scan: InboxScanResult } {
+  const safeName = sanitizeFilename(input.filename);
+  const inboxDir = getInboxDir(pack);
+  fs.mkdirSync(inboxDir, { recursive: true });
+  const targetPath = resolveInsideDir(inboxDir, safeName);
+
+  if (typeof input.contentBase64 === "string") {
+    const buffer = Buffer.from(input.contentBase64, "base64");
+    fs.writeFileSync(targetPath, buffer);
+  } else if (typeof input.contentText === "string") {
+    fs.writeFileSync(targetPath, input.contentText, "utf8");
+  } else {
+    throw new StudioError(
+      400,
+      "MISSING_CONTENT",
+      "Provide either contentText or contentBase64 when uploading to inbox",
+    );
+  }
+
+  const scan = scanInbox(pack);
+  const file = scan.files.find((f) => f.name === safeName);
+  if (!file) {
+    throw new StudioError(
+      500,
+      "UPLOAD_FAILED",
+      "Uploaded file could not be verified",
+    );
+  }
+  return { file, scan };
+}
+
+// --- Plugin Hooks (Fetch & Art Extract) ---
+
+export function runFetchHook(
+  pack: DiscoveredPack,
+  jobManager: JobManager,
+  input: {
+    sets?: string[];
+    withArt?: boolean;
+    checkUpdates?: boolean;
+    fromFile?: string;
+  },
+): JobRecord {
+  const fetchHook = pack.studioConfig?.hooks?.fetch;
+  if (!fetchHook || !fetchHook.command) {
+    throw new StudioError(
+      400,
+      "HOOK_UNCONFIGURED",
+      `Pack '${pack.packId}' does not define hooks.fetch in studio.config.json`,
+    );
+  }
+
+  const extraArgs: string[] = [];
+  if (Array.isArray(input.sets) && input.sets.length > 0) {
+    const cleanSets = input.sets
+      .map((s) => s.trim())
+      .filter((s) => /^[A-Za-z0-9._-]+$/.test(s));
+    if (cleanSets.length > 0) {
+      extraArgs.push("--sets", cleanSets.join(","));
+    }
+  }
+  if (input.withArt) {
+    extraArgs.push("--with-art");
+  }
+  if (input.checkUpdates) {
+    extraArgs.push("--check-updates");
+  }
+  if (typeof input.fromFile === "string" && input.fromFile.trim() !== "") {
+    const inboxDir = getInboxDir(pack);
+    const resolved = resolveInsideDir(
+      inboxDir,
+      sanitizeFilename(input.fromFile),
+    );
+    if (!fs.existsSync(resolved)) {
+      throw new StudioError(
+        404,
+        "INBOX_FILE_NOT_FOUND",
+        `Inbox file '${input.fromFile}' not found`,
+      );
+    }
+    extraArgs.push("--from-file", resolved);
+  }
+
+  const parsed = appendCommandArgs(
+    parseCommandString(fetchHook.command),
+    extraArgs,
+  );
+  return jobManager.startJob({
+    task: "hook:fetch",
+    label: `${pack.packId} — Fetch Cards`,
+    executable: parsed.executable,
+    args: parsed.args,
+    cwd: pack.packDir,
+  });
+}
+
+export function runArtExtractHook(
+  pack: DiscoveredPack,
+  jobManager: JobManager,
+  input: { fromFile?: string },
+): JobRecord {
+  const artHook = pack.studioConfig?.hooks?.artExtract;
+  if (!artHook || !artHook.command) {
+    throw new StudioError(
+      400,
+      "HOOK_UNCONFIGURED",
+      `Pack '${pack.packId}' does not define hooks.artExtract in studio.config.json`,
+    );
+  }
+
+  const extraArgs: string[] = [];
+  if (typeof input.fromFile === "string" && input.fromFile.trim() !== "") {
+    const inboxDir = getInboxDir(pack);
+    const resolved = resolveInsideDir(
+      inboxDir,
+      sanitizeFilename(input.fromFile),
+    );
+    if (!fs.existsSync(resolved)) {
+      throw new StudioError(
+        404,
+        "INBOX_FILE_NOT_FOUND",
+        `Inbox file '${input.fromFile}' not found`,
+      );
+    }
+    extraArgs.push("--from-file", resolved);
+  }
+
+  const parsed = appendCommandArgs(
+    parseCommandString(artHook.command),
+    extraArgs,
+  );
+  return jobManager.startJob({
+    task: "hook:art-extract",
+    label: `${pack.packId} — Extract Card Art`,
+    executable: parsed.executable,
+    args: parsed.args,
+    cwd: pack.packDir,
+  });
+}
+
+// --- Dual-Entry Generation: 1) Deterministic Compiler / Fallback ---
+
+function buildFallbackDeclarativeSpec(card: CardMetadata): {
+  declarativeSpec: Record<string, unknown>;
+  unparsedClauses: string[];
+} {
+  const text = card.text?.en?.trim() ?? "";
+  const triggers: Array<{ timing: string; rawText: string }> = [];
+  const unparsedClauses: string[] = [];
+
+  if (text) {
+    const bracketMatches = text.match(/\[[^\]]+\][^[\n]*/g);
+    if (bracketMatches && bracketMatches.length > 0) {
+      for (const clause of bracketMatches) {
+        const tagMatch = clause.match(/^\[([^\]]+)\]\s*(.*)$/);
+        if (tagMatch && tagMatch[1]) {
+          triggers.push({
+            timing: tagMatch[1].trim(),
+            rawText: (tagMatch[2] ?? "").trim(),
+          });
+        }
+      }
+    } else if (!text.startsWith("<")) {
+      unparsedClauses.push(text);
+    }
+  }
+
+  return {
+    declarativeSpec: {
+      cardId: card.cardId,
+      cardType: card.cardType,
+      keywords: card.keywords,
+      traits: card.traits,
+      stats: card.stats,
+      triggers,
+    },
+    unparsedClauses,
+  };
+}
+
+export async function compilePackCards(
+  pack: DiscoveredPack,
+  input: { cardIds?: string[]; setId?: string },
+): Promise<CompileResult> {
+  const manifest = readPackManifest(pack);
+  const records = loadPackCardRecords(pack, manifest);
+  const selected = records.filter((r) => {
+    if (input.cardIds && input.cardIds.length > 0) {
+      return input.cardIds.includes(r.card.cardId);
+    }
+    if (input.setId && input.setId.trim() !== "") {
+      return r.card.setId === input.setId.trim();
+    }
+    return true;
+  });
+
+  const compileHook = pack.studioConfig?.hooks?.compile;
+  const beforeStore = loadAuthoringStore(pack);
+
+  if (compileHook && compileHook.command) {
+    // Snapshot locked drafts before executing external compiler hook
+    const lockedSnapshots = new Map<string, AuthoringCardDraft>();
+    for (const [id, draft] of Object.entries(beforeStore.drafts)) {
+      if (draft.manualOverrides.lockedFields.length > 0) {
+        lockedSnapshots.set(id, structuredClone(draft));
+      }
+    }
+
+    const extraArgs: string[] = [];
+    if (input.cardIds && input.cardIds.length > 0) {
+      const cleanIds = input.cardIds.filter((id) =>
+        /^[A-Za-z0-9._-]+$/.test(id),
+      );
+      if (cleanIds.length > 0) {
+        extraArgs.push("--cards", cleanIds.join(","));
+      }
+    } else if (input.setId && /^[A-Za-z0-9._-]+$/.test(input.setId)) {
+      extraArgs.push("--set", input.setId);
+    }
+
+    const parsed = appendCommandArgs(
+      parseCommandString(compileHook.command),
+      extraArgs,
+    );
+    const proc = await runSubprocess(parsed.executable, parsed.args, {
+      cwd: pack.packDir,
+      timeoutMs: 120_000,
+    });
+
+    // Reconcile drafts.json to strictly enforce manualOverrides protection
+    const afterStore = loadAuthoringStore(pack);
+    const results: CompileOutcomeItem[] = [];
+    let updatedCount = 0;
+    let proposedCount = 0;
+
+    for (const rec of selected) {
+      const id = rec.card.cardId;
+      const lockedPrev = lockedSnapshots.get(id);
+      const afterDraft = afterStore.drafts[id];
+      if (lockedPrev && afterDraft) {
+        const lockedFields = lockedPrev.manualOverrides.lockedFields;
+        const specChanged =
+          lockedFields.includes("declarativeSpec") &&
+          JSON.stringify(afterDraft.declarativeSpec ?? null) !==
+            JSON.stringify(lockedPrev.declarativeSpec ?? null);
+        const scriptChanged =
+          lockedFields.includes("scriptSnippet") &&
+          (afterDraft.scriptSnippet ?? "") !== (lockedPrev.scriptSnippet ?? "");
+        const statusChanged =
+          lockedFields.includes("status") &&
+          afterDraft.status !== lockedPrev.status;
+
+        if (specChanged || scriptChanged || statusChanged) {
+          const proposal: AuthoringProposal = {
+            source: "compiler",
+            createdAt: new Date().toISOString(),
+            ...(afterDraft.declarativeSpec !== undefined
+              ? { declarativeSpec: afterDraft.declarativeSpec }
+              : {}),
+            ...(afterDraft.scriptSnippet !== undefined
+              ? { scriptSnippet: afterDraft.scriptSnippet }
+              : {}),
+            notes: `Compiler attempted update on locked fields [${lockedFields.join(", ")}]`,
+          };
+          afterStore.drafts[id] = {
+            ...lockedPrev,
+            pendingProposals: [
+              ...(lockedPrev.pendingProposals ?? []),
+              proposal,
+            ],
+          };
+          proposedCount++;
+          results.push({
+            cardId: id,
+            action: "proposed",
+            reason: "Manual override lock preserved",
+          });
+          continue;
+        }
+      }
+
+      if (
+        afterDraft &&
+        JSON.stringify(afterDraft) !==
+          JSON.stringify(beforeStore.drafts[id] ?? null)
+      ) {
+        updatedCount++;
+        results.push({ cardId: id, action: "updated" });
+      } else {
+        results.push({ cardId: id, action: "unchanged" });
+      }
+    }
+
+    if (proposedCount > 0) {
+      saveAuthoringStore(pack, afterStore);
+    }
+
+    return {
+      packId: pack.packId,
+      mode: "hook",
+      command: [parsed.executable, ...parsed.args].join(" "),
+      exitCode: proc.exitCode,
+      stdout: proc.stdout,
+      stderr: proc.stderr,
+      results,
+      updatedCount,
+      proposedCount,
+    };
+  }
+
+  // Built-in deterministic IP-free fallback compiler scaffold
+  const results: CompileOutcomeItem[] = [];
+  let updatedCount = 0;
+  let proposedCount = 0;
+
+  for (const rec of selected) {
+    const { declarativeSpec, unparsedClauses } = buildFallbackDeclarativeSpec(
+      rec.card,
+    );
+    const applied = applyGeneratedProposalToStore(beforeStore, rec.card, {
+      source: "compiler",
+      engineMode: "declarative",
+      declarativeSpec,
+      unparsedClauses,
+      notes: "Generated by built-in deterministic studio scaffold",
+    });
+    if (applied.action === "proposed") {
+      proposedCount++;
+      results.push({
+        cardId: rec.card.cardId,
+        action: "proposed",
+        ...(applied.reason ? { reason: applied.reason } : {}),
+      });
+    } else {
+      updatedCount++;
+      results.push({ cardId: rec.card.cardId, action: "updated" });
+    }
+  }
+
+  saveAuthoringStore(pack, beforeStore);
+
+  return {
+    packId: pack.packId,
+    mode: "fallback",
+    exitCode: 0,
+    stdout: `Compiled ${selected.length} card(s) with deterministic fallback (${updatedCount} updated, ${proposedCount} proposed).`,
+    stderr: "",
+    results,
+    updatedCount,
+    proposedCount,
+  };
+}
+
+// --- Dual-Entry Generation: 2) LLM API Generation ---
+
+export async function generatePackCardsWithLlm(
+  registry: WorkspaceRegistry,
+  pack: DiscoveredPack,
+  input: {
+    cardIds: string[];
+    dryRun?: boolean;
+    instructions?: string;
+  },
+): Promise<LlmGenerateResult> {
+  if (!Array.isArray(input.cardIds) || input.cardIds.length === 0) {
+    throw new StudioError(
+      400,
+      "CARD_IDS_REQUIRED",
+      "Provide at least one cardId for LLM generation",
+    );
+  }
+
+  const settings = registry.getSettings();
+  const manifest = readPackManifest(pack);
+  const board = readPackBoard(pack, manifest);
+  const records = loadPackCardRecords(pack, manifest);
+  const recordMap = new Map(records.map((r) => [r.card.cardId, r]));
+  const store = loadAuthoringStore(pack);
+  const dryRun = input.dryRun === true;
+
+  const outcomes: LlmCardGenerationOutcome[] = [];
+  let dirty = false;
+
+  for (const cardId of input.cardIds) {
+    const rec = recordMap.get(cardId);
+    if (!rec) {
+      outcomes.push({
+        cardId,
+        action: "error",
+        error: `Card '${cardId}' not found`,
+      });
+      continue;
+    }
+
+    const generated = await generateCardRulesWithLlm({
+      config: settings.llm,
+      manifest,
+      board,
+      card: rec.card,
+      ...(input.instructions !== undefined
+        ? { instructions: input.instructions }
+        : {}),
+    });
+
+    const proposal: AuthoringProposal = {
+      source: "llm",
+      createdAt: new Date().toISOString(),
+      declarativeSpec: generated.declarativeSpec,
+      ...(generated.scriptSnippet !== undefined
+        ? { scriptSnippet: generated.scriptSnippet }
+        : {}),
+      ...(generated.notes !== undefined ? { notes: generated.notes } : {}),
+    };
+
+    if (dryRun) {
+      outcomes.push({
+        cardId,
+        action: "preview",
+        proposal,
+        engineMode: generated.engineMode,
+        unparsedClauses: generated.unparsedClauses,
+      });
+      continue;
+    }
+
+    const res = applyGeneratedProposalToStore(store, rec.card, {
+      source: "llm",
+      engineMode: generated.engineMode,
+      declarativeSpec: generated.declarativeSpec,
+      ...(generated.scriptSnippet !== undefined
+        ? { scriptSnippet: generated.scriptSnippet }
+        : {}),
+      unparsedClauses: generated.unparsedClauses,
+      ...(generated.notes !== undefined ? { notes: generated.notes } : {}),
+    });
+    dirty = true;
+    outcomes.push({
+      cardId,
+      action: res.action,
+      proposal,
+      engineMode: generated.engineMode,
+      unparsedClauses: generated.unparsedClauses,
+    });
+  }
+
+  if (dirty) {
+    saveAuthoringStore(pack, store);
+  }
+
+  return {
+    packId: pack.packId,
+    provider: settings.llm.provider,
+    model: settings.llm.model,
+    dryRun,
+    outcomes,
+  };
+}
+
+// --- Dual-Entry Generation: 3) Agent Collaboration Batch Export & Import ---
+
+function renderAgentBatchMarkdown(bundle: AgentBatchBundle): string {
+  const lines: string[] = [
+    `# Agent Authoring Batch: ${bundle.batchId}`,
+    "",
+    `- **Pack**: \`${bundle.packId}@${bundle.packVersion}\``,
+    `- **Created**: ${bundle.createdAt}`,
+    `- **Cards**: ${bundle.items.length}`,
+    "",
+    "## Instructions",
+    bundle.instructions,
+    "",
+    "## Return Payload Format",
+    "Import JSON with an `items` array containing entries of shape:",
+    "```json",
+    JSON.stringify(
+      {
+        batchId: bundle.batchId,
+        items: [
+          {
+            cardId: "CARD-001",
+            engineMode: "declarative",
+            status: "needs_review",
+            declarativeSpec: {},
+            scriptSnippet: "",
+            unparsedClauses: [],
+            notes: "Implementation summary",
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    "```",
+    "",
+    "## Cards",
+  ];
+
+  for (const item of bundle.items) {
+    lines.push(
+      `### ${item.cardId} — ${item.card.name.en} (${item.card.setId} / ${item.card.cardType})`,
+    );
+    lines.push(`- **Digest**: \`${item.sourceDigest.slice(0, 12)}\``);
+    lines.push(`- **Colors**: ${item.card.colors.join(", ") || "none"}`);
+    lines.push(
+      `- **Cost / Level**: ${item.card.cost ?? "-"} / ${item.card.level ?? "-"}`,
+    );
+    lines.push(`- **Stats**: \`${JSON.stringify(item.card.stats)}\``);
+    lines.push(`- **Keywords**: ${item.card.keywords.join(", ") || "none"}`);
+    if (item.card.text?.en) {
+      lines.push(`- **Text (EN)**: ${item.card.text.en}`);
+    }
+    if (item.card.text?.ja) {
+      lines.push(`- **Text (JA)**: ${item.card.text.ja}`);
+    }
+    if (item.card.text?.zh) {
+      lines.push(`- **Text (ZH)**: ${item.card.text.zh}`);
+    }
+    if (item.lockedFields.length > 0) {
+      lines.push(
+        `- **Manual Override Locks**: \`${item.lockedFields.join(", ")}\` (changes will be queued as pendingProposals)`,
+      );
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n") + "\n";
+}
+
+export function exportAgentBatch(
+  pack: DiscoveredPack,
+  input: {
+    cardIds?: string[];
+    setId?: string;
+    statusFilter?: ReviewStatus;
+    instructions?: string;
+  },
+): AgentBatchExportResult {
+  const manifest = readPackManifest(pack);
+  const { cards } = getDraftCardViews(pack);
+
+  const selected = cards.filter((view) => {
+    if (input.cardIds && input.cardIds.length > 0) {
+      return input.cardIds.includes(view.card.cardId);
+    }
+    if (input.setId && view.card.setId !== input.setId) {
+      return false;
+    }
+    if (input.statusFilter) {
+      const currentStatus: ReviewStatus = view.draft?.status ?? "unparsed";
+      if (currentStatus !== input.statusFilter) return false;
+    }
+    return true;
+  });
+
+  if (selected.length === 0) {
+    throw new StudioError(
+      400,
+      "EMPTY_BATCH",
+      "No cards matched the export criteria",
+    );
+  }
+
+  const batchId = `batch_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
+  const items: AgentBatchCardItem[] = selected.map((view) => ({
+    cardId: view.card.cardId,
+    setId: view.card.setId,
+    sourceDigest: view.currentDigest,
+    card: view.card,
+    existingDraft: view.draft,
+    lockedFields: view.draft?.manualOverrides.lockedFields ?? [],
+  }));
+
+  const bundle: AgentBatchBundle = {
+    schema: "tcg-agent-batch-1",
+    batchId,
+    packId: manifest.packId,
+    packVersion: manifest.packVersion,
+    createdAt: new Date().toISOString(),
+    instructions:
+      input.instructions?.trim() ||
+      "Author declarativeSpec and/or scriptSnippet for each card. Respect locked fields; conflicts will be imported as pendingProposals for human review.",
+    items,
+  };
+
+  const batchesDir = getAgentBatchesDir(pack);
+  fs.mkdirSync(batchesDir, { recursive: true });
+  const jsonPath = path.join(batchesDir, `${batchId}.json`);
+  const markdownPath = path.join(batchesDir, `${batchId}.md`);
+
+  fs.writeFileSync(jsonPath, JSON.stringify(bundle, null, 2) + "\n", "utf8");
+  fs.writeFileSync(markdownPath, renderAgentBatchMarkdown(bundle), "utf8");
+
+  return {
+    batchId,
+    jsonPath,
+    markdownPath,
+    cardCount: items.length,
+    bundle,
+  };
+}
+
+export function listAgentBatches(pack: DiscoveredPack): AgentBatchSummary[] {
+  const batchesDir = getAgentBatchesDir(pack);
+  if (!fs.existsSync(batchesDir)) return [];
+  const entries = fs.readdirSync(batchesDir, { withFileTypes: true });
+  const list: AgentBatchSummary[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    const jsonPath = path.join(batchesDir, entry.name);
+    try {
+      const parsed = JSON.parse(
+        fs.readFileSync(jsonPath, "utf8"),
+      ) as Partial<AgentBatchBundle>;
+      const batchId =
+        typeof parsed.batchId === "string"
+          ? parsed.batchId
+          : entry.name.replace(/\.json$/, "");
+      const mdCandidate = path.join(batchesDir, `${batchId}.md`);
+      list.push({
+        batchId,
+        jsonPath,
+        ...(fs.existsSync(mdCandidate) ? { markdownPath: mdCandidate } : {}),
+        createdAt:
+          typeof parsed.createdAt === "string"
+            ? parsed.createdAt
+            : fs.statSync(jsonPath).mtime.toISOString(),
+        cardCount: Array.isArray(parsed.items) ? parsed.items.length : 0,
+      });
+    } catch {
+      // skip invalid JSON
+    }
+  }
+  list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return list;
+}
+
+export function importAgentBatch(
+  pack: DiscoveredPack,
+  input: {
+    batchId?: string;
+    items?: AgentBatchImportEntry[];
+  },
+): AgentBatchImportResult {
+  let entries: AgentBatchImportEntry[] | undefined = input.items;
+  if (!entries && input.batchId) {
+    const safeId = sanitizeFilename(input.batchId).replace(/\.json$/, "");
+    const batchesDir = getAgentBatchesDir(pack);
+    const filePath = resolveInsideDir(batchesDir, `${safeId}.json`);
+    if (!fs.existsSync(filePath)) {
+      throw new StudioError(
+        404,
+        "BATCH_NOT_FOUND",
+        `Agent batch '${safeId}' not found`,
+      );
+    }
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
+      items?: AgentBatchImportEntry[];
+    };
+    entries = raw.items;
+  }
+
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw new StudioError(
+      400,
+      "INVALID_BATCH_PAYLOAD",
+      "Provide a non-empty items array or valid batchId to import",
+    );
+  }
+
+  const manifest = readPackManifest(pack);
+  const records = loadPackCardRecords(pack, manifest);
+  const cardMap = new Map(records.map((r) => [r.card.cardId, r.card]));
+  const store = loadAuthoringStore(pack);
+
+  const applied: string[] = [];
+  const proposed: string[] = [];
+  const skipped: Array<{ cardId: string; reason: string }> = [];
+
+  for (const item of entries) {
+    if (!item || typeof item.cardId !== "string") {
+      skipped.push({ cardId: "(unknown)", reason: "Missing cardId" });
+      continue;
+    }
+    const card = cardMap.get(item.cardId);
+    if (!card) {
+      skipped.push({
+        cardId: item.cardId,
+        reason: "Card not found in pack catalog",
+      });
+      continue;
+    }
+
+    const res = applyGeneratedProposalToStore(store, card, {
+      source: "agent",
+      ...(item.engineMode !== undefined ? { engineMode: item.engineMode } : {}),
+      ...(item.status !== undefined ? { status: item.status } : {}),
+      ...(item.declarativeSpec !== undefined
+        ? { declarativeSpec: item.declarativeSpec }
+        : {}),
+      ...(item.scriptSnippet !== undefined
+        ? { scriptSnippet: item.scriptSnippet }
+        : {}),
+      ...(item.unparsedClauses !== undefined
+        ? { unparsedClauses: item.unparsedClauses }
+        : {}),
+      ...(item.notes !== undefined ? { notes: item.notes } : {}),
+    });
+    if (res.action === "proposed") {
+      proposed.push(item.cardId);
+    } else {
+      applied.push(item.cardId);
+    }
+  }
+
+  saveAuthoringStore(pack, store);
+  return {
+    packId: pack.packId,
+    applied,
+    proposed,
+    skipped,
+  };
+}
+
+// --- Targeted Card Test Runner ---
+
+export async function runTargetedCardTest(
+  pack: DiscoveredPack,
+  cardId: string,
+): Promise<CardTestResult> {
+  if (!cardId || !/^[A-Za-z0-9._-]+$/.test(cardId)) {
+    throw new StudioError(400, "INVALID_CARD_ID", "Invalid cardId format");
+  }
+
+  const testCmd = pack.studioConfig?.commands?.test ?? "npm test";
+  const parsed = appendCommandArgs(parseCommandString(testCmd), [
+    "--test-name-pattern",
+    cardId,
+  ]);
+  const proc = await runSubprocess(parsed.executable, parsed.args, {
+    cwd: pack.packDir,
+    timeoutMs: 60_000,
+  });
+
+  return {
+    packId: pack.packId,
+    cardId,
+    command: [parsed.executable, ...parsed.args].join(" "),
+    exitCode: proc.exitCode,
+    passed: proc.exitCode === 0,
+    durationMs: proc.durationMs,
+    stdout: proc.stdout,
+    stderr: proc.stderr,
+  };
+}
+
+// --- Pack Audit ---
+
+export async function runPackAudit(
+  pack: DiscoveredPack,
+): Promise<PackAuditReport> {
+  const manifest = readPackManifest(pack);
+  const { store, cards } = getDraftCardViews(pack);
+  const catalog = buildCardCatalog(
+    manifest,
+    cards.map((c) => ({
+      card: c.card,
+      cardFile: c.cardFile,
+      sourceDigest: c.currentDigest,
+    })),
+  );
+
+  const cardsBySet: Record<string, number> = {};
+  const cardsByType: Record<string, number> = {};
+  const draftCounts: Record<ReviewStatus, number> = {
+    unparsed: 0,
+    draft: 0,
+    needs_review: 0,
+    verified: 0,
+    blocked: 0,
+  };
+  const staleDigestCards: string[] = [];
+  const pendingProposalCards: string[] = [];
+  let missingJa = 0;
+  let missingZh = 0;
+
+  for (const view of cards) {
+    cardsBySet[view.card.setId] = (cardsBySet[view.card.setId] ?? 0) + 1;
+    cardsByType[view.card.cardType] =
+      (cardsByType[view.card.cardType] ?? 0) + 1;
+    const st: ReviewStatus = view.draft?.status ?? "unparsed";
+    draftCounts[st] = (draftCounts[st] ?? 0) + 1;
+    if (view.staleDigest) staleDigestCards.push(view.card.cardId);
+    if (
+      view.draft?.pendingProposals &&
+      view.draft.pendingProposals.length > 0
+    ) {
+      pendingProposalCards.push(view.card.cardId);
+    }
+    if (!view.card.name.ja || (view.card.text?.en && !view.card.text?.ja)) {
+      missingJa++;
+    }
+    if (!view.card.name.zh || (view.card.text?.en && !view.card.text?.zh)) {
+      missingZh++;
+    }
+  }
+
+  const presetValidations = validateAllPresets(manifest, catalog);
+  const illegalPresets = presetValidations.filter((p) => !p.legal);
+
+  const auditCommand = pack.studioConfig?.commands?.audit;
+  let rawOutput: unknown;
+  let source: "custom_command" | "builtin" = "builtin";
+
+  if (auditCommand) {
+    const parsed = appendCommandArgs(parseCommandString(auditCommand), [
+      "--json",
+    ]);
+    const proc = await runSubprocess(parsed.executable, parsed.args, {
+      cwd: pack.packDir,
+      timeoutMs: 60_000,
+    });
+    source = "custom_command";
+    try {
+      rawOutput = JSON.parse(proc.stdout.trim());
+    } catch {
+      rawOutput = {
+        exitCode: proc.exitCode,
+        stdout: proc.stdout,
+        stderr: proc.stderr,
+      };
+    }
+  }
+
+  // Ensure drafts store schema metadata is accounted for
+  void store;
+
+  return {
+    packId: manifest.packId,
+    packVersion: manifest.packVersion,
+    source,
+    generatedAt: new Date().toISOString(),
+    totalCards: cards.length,
+    cardsBySet,
+    cardsByType,
+    draftCounts,
+    staleDigestCards,
+    pendingProposalCards,
+    missingLocalization: {
+      ja: missingJa,
+      zh: missingZh,
+    },
+    illegalPresets,
+    ...(rawOutput !== undefined ? { rawOutput } : {}),
+  };
+}

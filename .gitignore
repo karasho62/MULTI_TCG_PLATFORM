@@ -16,6 +16,8 @@ build/
 .local-packs/
 local-packs/
 assets-local/
+.studio.local.json
+tools/admin-portal/.studio.local.json
 
 # Python / Scripts
 __pycache__/

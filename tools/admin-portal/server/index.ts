@@ -1,0 +1,879 @@
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { CardMetadata, DeckSubmission } from "@tcg/platform-kernel";
+import {
+  compilePackCards,
+  exportAgentBatch,
+  generatePackCardsWithLlm,
+  getDraftCardViews,
+  importAgentBatch,
+  listAgentBatches,
+  runArtExtractHook,
+  runFetchHook,
+  runPackAudit,
+  runTargetedCardTest,
+  scanInbox,
+  uploadInboxFile,
+  upsertCardDraft,
+  type UpsertDraftInput,
+} from "./authoring-service.js";
+import { JobManager, StudioError, resolveInsideDir } from "./command-utils.js";
+import { runDoctorReport, runDoctorTask } from "./doctor-service.js";
+import {
+  createNakamaRoom,
+  getNakamaReplay,
+  getNakamaRoomStatus,
+  getNakamaSeriesStatus,
+  getNakamaStatus,
+  listNakamaReplays,
+} from "./nakama-ops-service.js";
+import {
+  getPackDetail,
+  listPackSummaries,
+  loadPackCardRecords,
+  resolveCardArtFile,
+  updatePackCard,
+  updatePackManifest,
+  validateDeckForPack,
+} from "./pack-service.js";
+import type {
+  AgentBatchImportEntry,
+  ApiErrorBody,
+  ReviewStatus,
+} from "./studio-types.js";
+import {
+  WorkspaceRegistry,
+  type WorkspaceRegistryOptions,
+} from "./workspace-registry.js";
+
+const MAX_JSON_BODY_BYTES = 25 * 1024 * 1024; // 25 MB to support inbox file drops
+
+const STATIC_MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
+function sendJson(
+  res: http.ServerResponse,
+  statusCode: number,
+  body: unknown,
+  headers?: Record<string, string>,
+): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...(headers ?? {}),
+  });
+  res.end(payload);
+}
+
+function sendError(res: http.ServerResponse, err: unknown): void {
+  if (err instanceof StudioError) {
+    const body: ApiErrorBody = {
+      error: {
+        code: err.code,
+        message: err.message,
+        ...(err.details !== undefined ? { details: err.details } : {}),
+      },
+    };
+    sendJson(res, err.statusCode, body);
+    return;
+  }
+  const message = err instanceof Error ? err.message : "Internal server error";
+  const body: ApiErrorBody = {
+    error: {
+      code: "INTERNAL_ERROR",
+      message,
+    },
+  };
+  sendJson(res, 500, body);
+}
+
+async function readJsonBody(
+  req: http.IncomingMessage,
+): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > MAX_JSON_BODY_BYTES) {
+      throw new StudioError(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        "Request payload exceeds 25 MB limit",
+      );
+    }
+    chunks.push(buf);
+  }
+
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed)
+    ) {
+      throw new StudioError(
+        400,
+        "INVALID_JSON_OBJECT",
+        "Request body must be a JSON object",
+      );
+    }
+    return parsed as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof StudioError) throw err;
+    throw new StudioError(400, "INVALID_JSON", "Malformed JSON request body");
+  }
+}
+
+function decodeSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new StudioError(400, "INVALID_PATH_ENCODING", "Invalid URL segment");
+  }
+}
+
+function serveStaticFile(
+  res: http.ServerResponse,
+  webDistDir: string,
+  pathname: string,
+): boolean {
+  if (!fs.existsSync(webDistDir)) {
+    return false;
+  }
+  const cleanRel = pathname.replace(/^\/+/, "");
+  let targetPath: string;
+  try {
+    targetPath = cleanRel
+      ? resolveInsideDir(webDistDir, cleanRel)
+      : path.join(webDistDir, "index.html");
+  } catch {
+    return false;
+  }
+
+  if (!fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
+    // SPA history fallback
+    const indexPath = path.join(webDistDir, "index.html");
+    if (!fs.existsSync(indexPath)) return false;
+    const html = fs.readFileSync(indexPath);
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(html);
+    return true;
+  }
+
+  const ext = path.extname(targetPath).toLowerCase();
+  const mime = STATIC_MIME_TYPES[ext] ?? "application/octet-stream";
+  const content = fs.readFileSync(targetPath);
+  res.writeHead(200, {
+    "Content-Type": mime,
+    "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=3600",
+  });
+  res.end(content);
+  return true;
+}
+
+export type CreateStudioAppOptions = WorkspaceRegistryOptions & {
+  webDistDir?: string;
+};
+
+export type StudioAppHandle = {
+  server: http.Server;
+  registry: WorkspaceRegistry;
+  jobManager: JobManager;
+  start: (
+    port?: number,
+    host?: string,
+  ) => Promise<{ host: string; port: number; url: string }>;
+  close: () => Promise<void>;
+};
+
+export function createStudioApp(
+  options?: CreateStudioAppOptions,
+): StudioAppHandle {
+  const registry = new WorkspaceRegistry(options);
+  const jobManager = new JobManager();
+  const webDistDir = path.resolve(
+    options?.webDistDir ?? path.join(registry.portalRoot, "dist", "web"),
+  );
+
+  const handleApiRequest = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    url: URL,
+  ): Promise<void> => {
+    const method = (req.method ?? "GET").toUpperCase();
+    const pathname = url.pathname;
+    const segments = pathname.split("/").filter(Boolean); // ["api", ...]
+
+    // --- Health & Settings ---
+    if (method === "GET" && pathname === "/api/health") {
+      sendJson(res, 200, {
+        ok: true,
+        service: "multi-tcg-pack-studio",
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/settings") {
+      sendJson(res, 200, registry.getPublicSettings());
+      return;
+    }
+
+    if (method === "PUT" && pathname === "/api/settings") {
+      const body = await readJsonBody(req);
+      const updated = registry.updateSettings(
+        body as Parameters<WorkspaceRegistry["updateSettings"]>[0],
+      );
+      sendJson(res, 200, updated);
+      return;
+    }
+
+    // --- Module 1: Platform Upgrade & Health Doctor + Jobs ---
+    if (method === "GET" && pathname === "/api/doctor") {
+      const report = await runDoctorReport(registry);
+      sendJson(res, 200, report);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/doctor/run") {
+      const body = await readJsonBody(req);
+      const task = typeof body.task === "string" ? body.task : "";
+      const packId =
+        typeof body.packId === "string" && body.packId.trim() !== ""
+          ? body.packId.trim()
+          : undefined;
+      const job = runDoctorTask(registry, jobManager, task, packId);
+      sendJson(res, 202, job);
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/jobs") {
+      sendJson(res, 200, { jobs: jobManager.listJobs() });
+      return;
+    }
+
+    if (
+      method === "GET" &&
+      segments.length === 3 &&
+      segments[0] === "api" &&
+      segments[1] === "jobs"
+    ) {
+      const jobId = decodeSegment(segments[2]!);
+      const job = jobManager.getJob(jobId);
+      if (!job) {
+        throw new StudioError(404, "JOB_NOT_FOUND", `Job '${jobId}' not found`);
+      }
+      sendJson(res, 200, job);
+      return;
+    }
+
+    if (
+      method === "GET" &&
+      segments.length === 4 &&
+      segments[0] === "api" &&
+      segments[1] === "jobs" &&
+      segments[3] === "stream"
+    ) {
+      const jobId = decodeSegment(segments[2]!);
+      const job = jobManager.getJob(jobId);
+      if (!job) {
+        throw new StudioError(404, "JOB_NOT_FOUND", `Job '${jobId}' not found`);
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+      res.write(
+        `event: snapshot\ndata: ${JSON.stringify({
+          jobId: job.jobId,
+          status: job.status,
+          exitCode: job.exitCode,
+          output: job.output,
+        })}\n\n`,
+      );
+      if (job.status !== "running") {
+        res.write(
+          `event: done\ndata: ${JSON.stringify({
+            status: job.status,
+            exitCode: job.exitCode ?? 0,
+          })}\n\n`,
+        );
+        res.end();
+        return;
+      }
+
+      const unsubscribe = jobManager.subscribe(jobId, (event) => {
+        if (event.type === "chunk") {
+          res.write(
+            `event: chunk\ndata: ${JSON.stringify({ chunk: event.chunk })}\n\n`,
+          );
+        } else {
+          res.write(
+            `event: done\ndata: ${JSON.stringify({
+              status: event.status,
+              exitCode: event.exitCode,
+            })}\n\n`,
+          );
+          unsubscribe();
+          res.end();
+        }
+      });
+      req.on("close", () => {
+        unsubscribe();
+      });
+      return;
+    }
+
+    // --- Module 2: Packs, Formats, Banlists, Overrides, Presets, Cards, Art ---
+    if (method === "GET" && pathname === "/api/packs") {
+      sendJson(res, 200, { packs: listPackSummaries(registry) });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/packs/mount") {
+      const body = await readJsonBody(req);
+      const rawPath = typeof body.path === "string" ? body.path : "";
+      const mounted = registry.mountPackPath(rawPath);
+      const detail = getPackDetail(mounted);
+      sendJson(res, 201, detail, {
+        Location: `/api/packs/${encodeURIComponent(mounted.packId)}`,
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/packs/unmount") {
+      const body = await readJsonBody(req);
+      const rawPath = typeof body.path === "string" ? body.path : "";
+      const removed = registry.unmountPackPath(rawPath);
+      sendJson(res, 200, { removed, packs: listPackSummaries(registry) });
+      return;
+    }
+
+    // All pack-scoped routes: /api/packs/:packId/...
+    if (
+      segments[0] === "api" &&
+      segments[1] === "packs" &&
+      segments.length >= 3
+    ) {
+      const packId = decodeSegment(segments[2]!);
+      const pack = registry.getDiscoveredPack(packId);
+      const sub = segments.slice(3).map(decodeSegment);
+
+      // GET /api/packs/:packId
+      if (method === "GET" && sub.length === 0) {
+        sendJson(res, 200, getPackDetail(pack));
+        return;
+      }
+
+      // PUT /api/packs/:packId/manifest
+      if (method === "PUT" && sub.length === 1 && sub[0] === "manifest") {
+        const body = await readJsonBody(req);
+        const detail = updatePackManifest(
+          pack,
+          body as Parameters<typeof updatePackManifest>[1],
+        );
+        sendJson(res, 200, detail);
+        return;
+      }
+
+      // POST /api/packs/:packId/validate-deck
+      if (method === "POST" && sub.length === 1 && sub[0] === "validate-deck") {
+        const body = await readJsonBody(req);
+        const formatId = typeof body.formatId === "string" ? body.formatId : "";
+        const deck = body.deck as DeckSubmission;
+        const result = validateDeckForPack(pack, formatId, deck);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // GET /api/packs/:packId/cards
+      if (method === "GET" && sub.length === 1 && sub[0] === "cards") {
+        const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
+        const setId = (url.searchParams.get("setId") ?? "").trim();
+        const cardType = (url.searchParams.get("cardType") ?? "").trim();
+        const color = (url.searchParams.get("color") ?? "").trim();
+
+        const records = loadPackCardRecords(pack).filter(({ card }) => {
+          if (setId && card.setId !== setId) return false;
+          if (cardType && card.cardType !== cardType) return false;
+          if (color && !card.colors.includes(color)) return false;
+          if (q) {
+            const hay = [
+              card.cardId,
+              card.setId,
+              card.name.en,
+              card.name.ja ?? "",
+              card.name.zh ?? "",
+              card.text?.en ?? "",
+              card.text?.ja ?? "",
+              card.text?.zh ?? "",
+              ...card.traits,
+              ...card.keywords,
+            ]
+              .join(" ")
+              .toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+
+        sendJson(res, 200, {
+          packId: pack.packId,
+          total: records.length,
+          cards: records,
+        });
+        return;
+      }
+
+      // PUT /api/packs/:packId/cards/:cardId
+      if (method === "PUT" && sub.length === 2 && sub[0] === "cards") {
+        const cardId = sub[1]!;
+        const body = await readJsonBody(req);
+        const updated = updatePackCard(
+          pack,
+          cardId,
+          body as Partial<Omit<CardMetadata, "cardId">>,
+        );
+        sendJson(res, 200, updated);
+        return;
+      }
+
+      // GET /api/packs/:packId/art/:cardId
+      if (method === "GET" && sub.length === 2 && sub[0] === "art") {
+        const cardId = sub[1]!;
+        const found = resolveCardArtFile(registry, pack, cardId);
+        if (!found) {
+          throw new StudioError(
+            404,
+            "ART_NOT_FOUND",
+            `No local artwork found for card '${cardId}'`,
+          );
+        }
+        const bytes = fs.readFileSync(found.filePath);
+        res.writeHead(200, {
+          "Content-Type": found.mimeType,
+          "Cache-Control": "no-cache",
+        });
+        res.end(bytes);
+        return;
+      }
+
+      // --- Module 3: Inbox, Hooks, Drafts, Dual-Entry Authoring, Audit ---
+
+      // GET /api/packs/:packId/inbox
+      if (method === "GET" && sub.length === 1 && sub[0] === "inbox") {
+        sendJson(res, 200, scanInbox(pack));
+        return;
+      }
+
+      // POST /api/packs/:packId/inbox/upload
+      if (
+        method === "POST" &&
+        sub.length === 2 &&
+        sub[0] === "inbox" &&
+        sub[1] === "upload"
+      ) {
+        const body = await readJsonBody(req);
+        const filename = typeof body.filename === "string" ? body.filename : "";
+        const uploadInput: {
+          filename: string;
+          contentText?: string;
+          contentBase64?: string;
+        } = { filename };
+        if (typeof body.contentText === "string") {
+          uploadInput.contentText = body.contentText;
+        }
+        if (typeof body.contentBase64 === "string") {
+          uploadInput.contentBase64 = body.contentBase64;
+        }
+        const result = uploadInboxFile(pack, uploadInput);
+        sendJson(res, 201, result);
+        return;
+      }
+
+      // POST /api/packs/:packId/hooks/fetch
+      if (
+        method === "POST" &&
+        sub.length === 2 &&
+        sub[0] === "hooks" &&
+        sub[1] === "fetch"
+      ) {
+        const body = await readJsonBody(req);
+        const fetchInput: {
+          sets?: string[];
+          withArt?: boolean;
+          checkUpdates?: boolean;
+          fromFile?: string;
+        } = {};
+        if (Array.isArray(body.sets)) {
+          fetchInput.sets = body.sets.filter(
+            (s): s is string => typeof s === "string",
+          );
+        }
+        if (typeof body.withArt === "boolean")
+          fetchInput.withArt = body.withArt;
+        if (typeof body.checkUpdates === "boolean") {
+          fetchInput.checkUpdates = body.checkUpdates;
+        }
+        if (typeof body.fromFile === "string") {
+          fetchInput.fromFile = body.fromFile;
+        }
+        const job = runFetchHook(pack, jobManager, fetchInput);
+        sendJson(res, 202, job);
+        return;
+      }
+
+      // POST /api/packs/:packId/hooks/art-extract
+      if (
+        method === "POST" &&
+        sub.length === 2 &&
+        sub[0] === "hooks" &&
+        sub[1] === "art-extract"
+      ) {
+        const body = await readJsonBody(req);
+        const extractInput: { fromFile?: string } = {};
+        if (typeof body.fromFile === "string") {
+          extractInput.fromFile = body.fromFile;
+        }
+        const job = runArtExtractHook(pack, jobManager, extractInput);
+        sendJson(res, 202, job);
+        return;
+      }
+
+      // GET /api/packs/:packId/drafts
+      if (method === "GET" && sub.length === 1 && sub[0] === "drafts") {
+        sendJson(res, 200, getDraftCardViews(pack));
+        return;
+      }
+
+      // PUT /api/packs/:packId/drafts/:cardId
+      if (method === "PUT" && sub.length === 2 && sub[0] === "drafts") {
+        const cardId = sub[1]!;
+        const body = await readJsonBody(req);
+        const draft = upsertCardDraft(pack, cardId, body as UpsertDraftInput);
+        sendJson(res, 200, draft);
+        return;
+      }
+
+      // POST /api/packs/:packId/authoring/compile
+      if (
+        method === "POST" &&
+        sub.length === 2 &&
+        sub[0] === "authoring" &&
+        sub[1] === "compile"
+      ) {
+        const body = await readJsonBody(req);
+        const compileInput: { cardIds?: string[]; setId?: string } = {};
+        if (Array.isArray(body.cardIds)) {
+          compileInput.cardIds = body.cardIds.filter(
+            (id): id is string => typeof id === "string",
+          );
+        }
+        if (typeof body.setId === "string" && body.setId.trim() !== "") {
+          compileInput.setId = body.setId.trim();
+        }
+        const result = await compilePackCards(pack, compileInput);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // POST /api/packs/:packId/authoring/llm-generate
+      if (
+        method === "POST" &&
+        sub.length === 2 &&
+        sub[0] === "authoring" &&
+        sub[1] === "llm-generate"
+      ) {
+        const body = await readJsonBody(req);
+        const cardIds = Array.isArray(body.cardIds)
+          ? body.cardIds.filter((id): id is string => typeof id === "string")
+          : [];
+        const llmInput: {
+          cardIds: string[];
+          dryRun?: boolean;
+          instructions?: string;
+        } = { cardIds };
+        if (typeof body.dryRun === "boolean") llmInput.dryRun = body.dryRun;
+        if (typeof body.instructions === "string") {
+          llmInput.instructions = body.instructions;
+        }
+        const result = await generatePackCardsWithLlm(registry, pack, llmInput);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // GET /api/packs/:packId/authoring/agent-batches
+      if (
+        method === "GET" &&
+        sub.length === 2 &&
+        sub[0] === "authoring" &&
+        sub[1] === "agent-batches"
+      ) {
+        sendJson(res, 200, { batches: listAgentBatches(pack) });
+        return;
+      }
+
+      // POST /api/packs/:packId/authoring/agent-batch/export
+      if (
+        method === "POST" &&
+        sub.length === 3 &&
+        sub[0] === "authoring" &&
+        sub[1] === "agent-batch" &&
+        sub[2] === "export"
+      ) {
+        const body = await readJsonBody(req);
+        const exportInput: {
+          cardIds?: string[];
+          setId?: string;
+          statusFilter?: ReviewStatus;
+          instructions?: string;
+        } = {};
+        if (Array.isArray(body.cardIds)) {
+          exportInput.cardIds = body.cardIds.filter(
+            (id): id is string => typeof id === "string",
+          );
+        }
+        if (typeof body.setId === "string" && body.setId.trim() !== "") {
+          exportInput.setId = body.setId.trim();
+        }
+        if (
+          body.statusFilter === "unparsed" ||
+          body.statusFilter === "draft" ||
+          body.statusFilter === "needs_review" ||
+          body.statusFilter === "verified" ||
+          body.statusFilter === "blocked"
+        ) {
+          exportInput.statusFilter = body.statusFilter;
+        }
+        if (typeof body.instructions === "string") {
+          exportInput.instructions = body.instructions;
+        }
+        const result = exportAgentBatch(pack, exportInput);
+        sendJson(res, 201, result);
+        return;
+      }
+
+      // POST /api/packs/:packId/authoring/agent-batch/import
+      if (
+        method === "POST" &&
+        sub.length === 3 &&
+        sub[0] === "authoring" &&
+        sub[1] === "agent-batch" &&
+        sub[2] === "import"
+      ) {
+        const body = await readJsonBody(req);
+        const importInput: {
+          batchId?: string;
+          items?: AgentBatchImportEntry[];
+        } = {};
+        if (typeof body.batchId === "string" && body.batchId.trim() !== "") {
+          importInput.batchId = body.batchId.trim();
+        }
+        if (Array.isArray(body.items)) {
+          importInput.items = body.items as AgentBatchImportEntry[];
+        }
+        const result = importAgentBatch(pack, importInput);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // POST /api/packs/:packId/authoring/test-card
+      if (
+        method === "POST" &&
+        sub.length === 2 &&
+        sub[0] === "authoring" &&
+        sub[1] === "test-card"
+      ) {
+        const body = await readJsonBody(req);
+        const cardId = typeof body.cardId === "string" ? body.cardId : "";
+        const result = await runTargetedCardTest(pack, cardId);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // GET /api/packs/:packId/audit
+      if (method === "GET" && sub.length === 1 && sub[0] === "audit") {
+        const report = await runPackAudit(pack);
+        sendJson(res, 200, report);
+        return;
+      }
+    }
+
+    // --- Module 4: Live Nakama Ops ---
+    if (method === "GET" && pathname === "/api/nakama/status") {
+      const report = await getNakamaStatus(registry);
+      sendJson(res, 200, report);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/nakama/rooms/create") {
+      const body = await readJsonBody(req);
+      const room = await createNakamaRoom(
+        registry,
+        body as Parameters<typeof createNakamaRoom>[1],
+      );
+      sendJson(res, 201, room);
+      return;
+    }
+
+    if (
+      method === "GET" &&
+      segments.length === 4 &&
+      segments[0] === "api" &&
+      segments[1] === "nakama" &&
+      segments[2] === "rooms"
+    ) {
+      const code = decodeSegment(segments[3]!);
+      const room = await getNakamaRoomStatus(registry, code);
+      sendJson(res, 200, room);
+      return;
+    }
+
+    if (
+      method === "GET" &&
+      segments.length === 4 &&
+      segments[0] === "api" &&
+      segments[1] === "nakama" &&
+      segments[2] === "series"
+    ) {
+      const code = decodeSegment(segments[3]!);
+      const series = await getNakamaSeriesStatus(registry, code);
+      sendJson(res, 200, series);
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/nakama/replays") {
+      const list = await listNakamaReplays(registry);
+      sendJson(res, 200, list);
+      return;
+    }
+
+    if (
+      method === "GET" &&
+      segments.length === 4 &&
+      segments[0] === "api" &&
+      segments[1] === "nakama" &&
+      segments[2] === "replays"
+    ) {
+      const replayId = decodeSegment(segments[3]!);
+      const replay = await getNakamaReplay(registry, replayId);
+      sendJson(res, 200, replay);
+      return;
+    }
+
+    throw new StudioError(
+      404,
+      "NOT_FOUND",
+      `API route not found: ${method} ${pathname}`,
+    );
+  };
+
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      try {
+        const rawUrl = req.url ?? "/";
+        // Guard against encoded path traversal before URL parsing collapses segments
+        if (
+          rawUrl.includes("%2e%2e") ||
+          rawUrl.includes("%2E%2E") ||
+          rawUrl.includes("..")
+        ) {
+          if (rawUrl.startsWith("/api/")) {
+            throw new StudioError(
+              400,
+              "PATH_TRAVERSAL",
+              "Path traversal sequences are not allowed",
+            );
+          }
+        }
+
+        const url = new URL(rawUrl, "http://127.0.0.1");
+        if (url.pathname.startsWith("/api/")) {
+          await handleApiRequest(req, res, url);
+          return;
+        }
+
+        if ((req.method ?? "GET").toUpperCase() === "GET") {
+          const served = serveStaticFile(res, webDistDir, url.pathname);
+          if (served) return;
+        }
+
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(
+          "Multi-TCG Pack Studio UI has not been built yet. Run `npm run build --workspace=@tcg/admin-portal` or open Vite dev server.",
+        );
+      } catch (err) {
+        if (!res.headersSent) {
+          sendError(res, err);
+        } else {
+          res.end();
+        }
+      }
+    })();
+  });
+
+  return {
+    server,
+    registry,
+    jobManager,
+    start(port?: number, host = "127.0.0.1") {
+      const targetPort =
+        port !== undefined
+          ? port
+          : Number.parseInt(process.env.STUDIO_PORT || "4173", 10);
+      return new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(targetPort, host, () => {
+          server.off("error", reject);
+          const addr = server.address() as AddressInfo;
+          const url = `http://${host}:${addr.port}`;
+          resolve({ host, port: addr.port, url });
+        });
+      });
+    },
+    close() {
+      return new Promise((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+    },
+  };
+}
+
+const isDirectEntry =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) ===
+    path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectEntry) {
+  const app = createStudioApp();
+  app
+    .start()
+    .then(({ url }) => {
+      console.log(`Multi-TCG Pack Studio running at ${url}`);
+    })
+    .catch((err) => {
+      console.error("Failed to start Pack Studio:", err);
+      process.exit(1);
+    });
+}
