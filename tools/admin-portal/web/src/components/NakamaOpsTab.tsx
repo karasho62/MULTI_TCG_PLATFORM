@@ -37,6 +37,11 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
     string,
     unknown
   > | null>(null);
+  const [inspectedPackId, setInspectedPackId] = useState<string>("");
+  const [inspectedPack, setInspectedPack] = useState<Record<
+    string,
+    unknown
+  > | null>(null);
 
   const refreshStatus = async () => {
     setLoading(true);
@@ -118,6 +123,18 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
     try {
       const res = await studioApi.getNakamaSeries(lookupSeriesCode.trim());
       setSeriesResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleInspectPack = async (targetPackId: string) => {
+    if (!targetPackId) return;
+    setError(null);
+    setInspectedPackId(targetPackId);
+    try {
+      const data = await studioApi.getNakamaPack(targetPackId);
+      setInspectedPack(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -363,6 +380,37 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
             <div className="console">{JSON.stringify(seriesResult, null, 2)}</div>
           )}
         </div>
+      </div>
+
+      <div className="panel stack">
+        <div className="panel-header" style={{ marginBottom: 0 }}>
+          <div>
+            <h3 className="panel-title">
+              Mounted Pack Inspector (<span className="mono">tcg_get_pack</span>)
+            </h3>
+            <div className="muted">
+              Inspect the live client-pack JSON served by Nakama for any mounted
+              pack.
+            </div>
+          </div>
+          <div className="row">
+            {(status?.packs ?? []).map((p) => (
+              <button
+                key={p.packId}
+                className={`sm ${inspectedPackId === p.packId ? "primary" : ""}`}
+                disabled={!status?.online}
+                onClick={() => void handleInspectPack(p.packId)}
+              >
+                Inspect {p.packId}
+              </button>
+            ))}
+          </div>
+        </div>
+        {inspectedPack && (
+          <div className="console">
+            {JSON.stringify(inspectedPack, null, 2)}
+          </div>
+        )}
       </div>
 
       <div className="panel stack">

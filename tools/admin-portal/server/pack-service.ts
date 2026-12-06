@@ -1,17 +1,23 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
   PACK_MANIFEST_SCHEMA,
   applyFormatOverrides,
+  computeCardSourceDigest,
   validateDeckAgainstFormat,
+  type BoardLayoutMode,
   type BoardTopologySpec,
   type CardCatalog,
   type CardMetadata,
   type DeckSubmission,
   type FormatPolicy,
+  type LocalizedText,
   type PackManifest,
   type PresetDeckSpec,
+  type ZoneKind,
+  type ZoneOwnerScope,
+  type ZoneSpec,
+  type ZoneVisibility,
 } from "@tcg/platform-kernel";
 import { checkEngineCompat } from "@tcg/sdk";
 import { StudioError, resolveInsideDir } from "./command-utils.js";
@@ -25,45 +31,77 @@ import type {
 } from "./studio-types.js";
 import type { WorkspaceRegistry } from "./workspace-registry.js";
 
-function canonicalize(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(canonicalize);
-  }
-  if (value !== null && typeof value === "object") {
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      const v = (value as Record<string, unknown>)[key];
-      if (v !== undefined) {
-        sorted[key] = canonicalize(v);
-      }
-    }
-    return sorted;
-  }
-  return value;
+const VALID_LAYOUT_MODES = new Set<BoardLayoutMode>([
+  "1v1",
+  "team_2v2",
+  "ffa_ring",
+  "hex_wargame",
+  "custom",
+]);
+const VALID_ZONE_OWNERS = new Set<ZoneOwnerScope>(["seat", "team", "shared"]);
+const VALID_ZONE_VISIBILITIES = new Set<ZoneVisibility>([
+  "public",
+  "team",
+  "owner_only",
+  "hidden",
+]);
+const VALID_ZONE_KINDS = new Set<ZoneKind>([
+  "pile",
+  "fan",
+  "row",
+  "grid",
+  "slot",
+  "stack",
+]);
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
 }
 
-/**
- * Deterministic SHA-256 digest of a card's printed metadata and localized text.
- * Used to detect stale authoring drafts when upstream card data changes.
- */
-export function computeCardSourceDigest(card: CardMetadata): string {
-  const printedFacts = {
-    cardId: card.cardId,
-    setId: card.setId,
-    name: card.name,
-    cardType: card.cardType,
-    colors: card.colors,
-    cost: card.cost ?? null,
-    level: card.level ?? null,
-    stats: card.stats,
-    traits: card.traits,
-    keywords: card.keywords,
-    text: card.text ?? null,
-    extra: card.extra ?? null,
-  };
-  const payload = JSON.stringify(canonicalize(printedFacts));
-  return crypto.createHash("sha256").update(payload, "utf8").digest("hex");
+function isStringArray(val: unknown): val is string[] {
+  return Array.isArray(val) && val.every((item) => typeof item === "string");
 }
+
+function validateLocalizedText(
+  val: unknown,
+  field: string,
+  allowEmptyEn = false,
+): LocalizedText {
+  if (!isPlainObject(val) || typeof val.en !== "string") {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `${field} must be an object with a string 'en' property`,
+    );
+  }
+  if (!allowEmptyEn && val.en.trim() === "") {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `${field}.en must be a non-empty string`,
+    );
+  }
+  if (val.ja !== undefined && typeof val.ja !== "string") {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `${field}.ja must be a string when provided`,
+    );
+  }
+  if (val.zh !== undefined && typeof val.zh !== "string") {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `${field}.zh must be a string when provided`,
+    );
+  }
+  const out: LocalizedText = { en: val.en };
+  if (val.ja !== undefined) out.ja = val.ja;
+  if (val.zh !== undefined) out.zh = val.zh;
+  return out;
+}
+
+export { computeCardSourceDigest };
 
 export function readPackManifest(pack: DiscoveredPack): PackManifest {
   const raw = JSON.parse(
@@ -92,6 +130,186 @@ export function readPackBoard(
     );
   }
   return JSON.parse(fs.readFileSync(boardPath, "utf8")) as BoardTopologySpec;
+}
+
+export function updatePackBoard(
+  pack: DiscoveredPack,
+  input: unknown,
+): PackDetail {
+  if (!isPlainObject(input)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "Board specification must be a JSON object",
+    );
+  }
+  const layoutMode = input.layoutMode;
+  if (
+    typeof layoutMode !== "string" ||
+    !VALID_LAYOUT_MODES.has(layoutMode as BoardLayoutMode)
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `layoutMode must be one of: ${Array.from(VALID_LAYOUT_MODES).join(", ")}`,
+    );
+  }
+  if (!Array.isArray(input.cardZones) || input.cardZones.length === 0) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "cardZones must be a non-empty array of zone definitions",
+    );
+  }
+
+  const seenZoneIds = new Set<string>();
+  const validatedZones: ZoneSpec[] = [];
+
+  for (let i = 0; i < input.cardZones.length; i++) {
+    const rawZone = input.cardZones[i];
+    if (!isPlainObject(rawZone)) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `cardZones[${i}] must be an object`,
+      );
+    }
+    if (typeof rawZone.zoneId !== "string" || rawZone.zoneId.trim() === "") {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `cardZones[${i}].zoneId must be a non-empty string`,
+      );
+    }
+    const zoneId = rawZone.zoneId.trim();
+    if (seenZoneIds.has(zoneId)) {
+      throw new StudioError(
+        422,
+        "DUPLICATE_ZONE_ID",
+        `Duplicate zoneId '${zoneId}' in cardZones`,
+      );
+    }
+    seenZoneIds.add(zoneId);
+
+    const label = validateLocalizedText(rawZone.label, `cardZones[${i}].label`);
+
+    if (
+      typeof rawZone.owner !== "string" ||
+      !VALID_ZONE_OWNERS.has(rawZone.owner as ZoneOwnerScope)
+    ) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `cardZones[${i}].owner must be one of: seat, team, shared`,
+      );
+    }
+    if (
+      typeof rawZone.visibility !== "string" ||
+      !VALID_ZONE_VISIBILITIES.has(rawZone.visibility as ZoneVisibility)
+    ) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `cardZones[${i}].visibility must be one of: public, team, owner_only, hidden`,
+      );
+    }
+    if (
+      typeof rawZone.kind !== "string" ||
+      !VALID_ZONE_KINDS.has(rawZone.kind as ZoneKind)
+    ) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `cardZones[${i}].kind must be one of: pile, fan, row, grid, slot, stack`,
+      );
+    }
+    if (typeof rawZone.anchor !== "string" || rawZone.anchor.trim() === "") {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `cardZones[${i}].anchor must be a non-empty string`,
+      );
+    }
+
+    const zone: ZoneSpec = {
+      zoneId,
+      label,
+      owner: rawZone.owner as ZoneOwnerScope,
+      visibility: rawZone.visibility as ZoneVisibility,
+      kind: rawZone.kind as ZoneKind,
+      anchor: rawZone.anchor as ZoneSpec["anchor"],
+    };
+    if (rawZone.maxSlots !== undefined) {
+      if (
+        typeof rawZone.maxSlots !== "number" ||
+        !Number.isInteger(rawZone.maxSlots) ||
+        rawZone.maxSlots < 0
+      ) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          `cardZones[${i}].maxSlots must be a non-negative integer`,
+        );
+      }
+      zone.maxSlots = rawZone.maxSlots;
+    }
+    if (rawZone.rowIndex !== undefined) {
+      if (
+        typeof rawZone.rowIndex !== "number" ||
+        !Number.isInteger(rawZone.rowIndex)
+      ) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          `cardZones[${i}].rowIndex must be an integer`,
+        );
+      }
+      zone.rowIndex = rawZone.rowIndex;
+    }
+    if (rawZone.ordered !== undefined) {
+      if (typeof rawZone.ordered !== "boolean") {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          `cardZones[${i}].ordered must be a boolean`,
+        );
+      }
+      zone.ordered = rawZone.ordered;
+    }
+    validatedZones.push(zone);
+  }
+
+  const nextBoard: BoardTopologySpec = {
+    layoutMode: layoutMode as BoardLayoutMode,
+    cardZones: validatedZones,
+  };
+  if (input.hexMap !== undefined) {
+    nextBoard.hexMap = input.hexMap as NonNullable<BoardTopologySpec["hexMap"]>;
+  }
+  if (input.tracks !== undefined) {
+    if (!Array.isArray(input.tracks)) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        "tracks must be an array when provided",
+      );
+    }
+    nextBoard.tracks = input.tracks as NonNullable<BoardTopologySpec["tracks"]>;
+  }
+  if (input.dicePool !== undefined) {
+    nextBoard.dicePool = input.dicePool as NonNullable<
+      BoardTopologySpec["dicePool"]
+    >;
+  }
+
+  const manifest = readPackManifest(pack);
+  const boardPath = resolveInsideDir(pack.packDir, manifest.boardFile);
+  fs.writeFileSync(
+    boardPath,
+    JSON.stringify(nextBoard, null, 2) + "\n",
+    "utf8",
+  );
+  return getPackDetail(pack);
 }
 
 type CardFileEnvelope =
@@ -333,17 +551,14 @@ export function updatePackManifest(
     next.packVersion = patch.packVersion.trim();
   }
   if (patch.name !== undefined) {
-    if (!patch.name.en || typeof patch.name.en !== "string") {
-      throw new StudioError(
-        422,
-        "VALIDATION_ERROR",
-        "Manifest name.en is required",
-      );
-    }
-    next.name = patch.name;
+    next.name = validateLocalizedText(patch.name, "name");
   }
   if (patch.description !== undefined) {
-    next.description = patch.description;
+    next.description = validateLocalizedText(
+      patch.description,
+      "description",
+      true,
+    );
   }
   if (patch.engineCompat !== undefined) {
     next.engineCompat = patch.engineCompat;
@@ -442,11 +657,150 @@ export function validateDeckForPack(
   };
 }
 
+function validateCardPatch(
+  rawPatch: Record<string, unknown>,
+): Partial<Omit<CardMetadata, "cardId">> {
+  const validated: Partial<Omit<CardMetadata, "cardId">> = {};
+
+  if (rawPatch.setId !== undefined) {
+    if (typeof rawPatch.setId !== "string" || rawPatch.setId.trim() === "") {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        "setId must be a non-empty string",
+      );
+    }
+    validated.setId = rawPatch.setId.trim();
+  }
+  if (rawPatch.name !== undefined) {
+    validated.name = validateLocalizedText(rawPatch.name, "name");
+  }
+  if (rawPatch.cardType !== undefined) {
+    if (
+      typeof rawPatch.cardType !== "string" ||
+      rawPatch.cardType.trim() === ""
+    ) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        "cardType must be a non-empty string",
+      );
+    }
+    validated.cardType = rawPatch.cardType.trim();
+  }
+  if (rawPatch.colors !== undefined) {
+    if (!isStringArray(rawPatch.colors)) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        "colors must be an array of strings",
+      );
+    }
+    validated.colors = rawPatch.colors;
+  }
+  if (rawPatch.cost !== undefined) {
+    if (typeof rawPatch.cost !== "number" || !Number.isFinite(rawPatch.cost)) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        "cost must be a finite number",
+      );
+    }
+    validated.cost = rawPatch.cost;
+  }
+  if (rawPatch.level !== undefined) {
+    if (
+      typeof rawPatch.level !== "number" ||
+      !Number.isFinite(rawPatch.level)
+    ) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        "level must be a finite number",
+      );
+    }
+    validated.level = rawPatch.level;
+  }
+  if (rawPatch.stats !== undefined) {
+    if (!isPlainObject(rawPatch.stats)) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        "stats must be a key-value map of numbers or strings",
+      );
+    }
+    const cleanStats: Record<string, number | string> = {};
+    for (const [k, v] of Object.entries(rawPatch.stats)) {
+      if (typeof v !== "number" && typeof v !== "string") {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          `stats.${k} must be a number or string`,
+        );
+      }
+      cleanStats[k] = v;
+    }
+    validated.stats = cleanStats;
+  }
+  if (rawPatch.traits !== undefined) {
+    if (!isStringArray(rawPatch.traits)) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        "traits must be an array of strings",
+      );
+    }
+    validated.traits = rawPatch.traits;
+  }
+  if (rawPatch.keywords !== undefined) {
+    if (!isStringArray(rawPatch.keywords)) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        "keywords must be an array of strings",
+      );
+    }
+    validated.keywords = rawPatch.keywords;
+  }
+  if (rawPatch.text !== undefined) {
+    validated.text = validateLocalizedText(rawPatch.text, "text", true);
+  }
+  if (rawPatch.artKey !== undefined) {
+    if (typeof rawPatch.artKey !== "string") {
+      throw new StudioError(422, "VALIDATION_ERROR", "artKey must be a string");
+    }
+    validated.artKey = rawPatch.artKey;
+  }
+  if (rawPatch.altArts !== undefined) {
+    if (!isStringArray(rawPatch.altArts)) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        "altArts must be an array of strings",
+      );
+    }
+    validated.altArts = rawPatch.altArts;
+  }
+  if (rawPatch.extra !== undefined) {
+    if (!isPlainObject(rawPatch.extra)) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        "extra must be a plain object",
+      );
+    }
+    validated.extra = rawPatch.extra;
+  }
+
+  return validated;
+}
+
 export function updatePackCard(
   pack: DiscoveredPack,
   cardId: string,
-  patch: Partial<Omit<CardMetadata, "cardId">>,
+  rawPatch: Record<string, unknown>,
 ): CardRecordWithSource {
+  const patch = validateCardPatch(rawPatch);
   const manifest = readPackManifest(pack);
   for (const relFile of manifest.cardFiles) {
     const full = resolveInsideDir(pack.packDir, relFile);
@@ -502,9 +856,18 @@ const IMAGE_EXTENSIONS: ReadonlyArray<{ ext: string; mime: string }> = [
   { ext: ".jpeg", mime: "image/jpeg" },
 ];
 
+function isRegularFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Resolves a local card artwork image from the configured Godot user asset directory
- * (or optional pack-local assets directory), strictly guarding against path traversal.
+ * (or optional pack-local assets directory), strictly guarding against path traversal
+ * and symlink escape.
  */
 export function resolveCardArtFile(
   registry: WorkspaceRegistry,
@@ -515,7 +878,8 @@ export function resolveCardArtFile(
     !cardId ||
     cardId.includes("..") ||
     cardId.includes("/") ||
-    cardId.includes("\\")
+    cardId.includes("\\") ||
+    cardId.includes("\0")
   ) {
     throw new StudioError(400, "INVALID_CARD_ID", "Invalid cardId parameter");
   }
@@ -537,51 +901,48 @@ export function resolveCardArtFile(
   const namespaceDir = resolveInsideDir(baseDir, assetNamespace);
 
   const candidateBases: string[] = [];
-  if (setId && !setId.includes("..") && !setId.includes("/")) {
-    candidateBases.push(resolveInsideDir(namespaceDir, setId, artKey));
-    if (artKey !== cardId) {
-      candidateBases.push(resolveInsideDir(namespaceDir, setId, cardId));
-    }
-  }
-  candidateBases.push(resolveInsideDir(namespaceDir, artKey));
-  if (artKey !== cardId) {
-    candidateBases.push(resolveInsideDir(namespaceDir, cardId));
-  }
-
-  // Also check nested relative artKey if it does not escape namespaceDir
-  if (artKey.includes("/")) {
+  const tryPush = (dir: string, ...segs: string[]): void => {
     try {
-      const relResolved = resolveInsideDir(namespaceDir, artKey);
-      candidateBases.unshift(relResolved);
+      candidateBases.push(resolveInsideDir(dir, ...segs));
     } catch {
-      // ignore invalid artKey path
+      // ignore untrusted artKey/setId segments that attempt traversal
     }
+  };
+
+  // Explicit relative artKey inside namespaceDir (e.g. "SET01/CARD-001")
+  if (artKey.includes("/")) {
+    tryPush(namespaceDir, artKey);
+  }
+  if (setId && !setId.includes("..") && !setId.includes("/")) {
+    tryPush(namespaceDir, setId, artKey);
+    if (artKey !== cardId) {
+      tryPush(namespaceDir, setId, cardId);
+    }
+  }
+  tryPush(namespaceDir, artKey);
+  if (artKey !== cardId) {
+    tryPush(namespaceDir, cardId);
   }
 
   // Optional pack-local assets directory
   const localAssetsDir = path.join(pack.packDir, "assets");
   if (fs.existsSync(localAssetsDir)) {
-    try {
-      if (setId) {
-        candidateBases.push(resolveInsideDir(localAssetsDir, setId, artKey));
-      }
-      candidateBases.push(resolveInsideDir(localAssetsDir, artKey));
-    } catch {
-      // ignore
+    if (setId) {
+      tryPush(localAssetsDir, setId, artKey);
     }
+    tryPush(localAssetsDir, artKey);
   }
 
   for (const base of candidateBases) {
-    // Check exact path first if artKey already includes an image extension
     const lower = base.toLowerCase();
     for (const item of IMAGE_EXTENSIONS) {
-      if (lower.endsWith(item.ext) && fs.existsSync(base)) {
+      if (lower.endsWith(item.ext) && isRegularFile(base)) {
         return { filePath: base, mimeType: item.mime };
       }
     }
     for (const item of IMAGE_EXTENSIONS) {
       const full = `${base}${item.ext}`;
-      if (fs.existsSync(full)) {
+      if (isRegularFile(full)) {
         return { filePath: full, mimeType: item.mime };
       }
     }

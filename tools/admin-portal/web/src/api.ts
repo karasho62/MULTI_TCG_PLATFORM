@@ -12,6 +12,7 @@ import type {
   CompileResult,
   DoctorReport,
   DraftCardView,
+  EmitPackCodeResult,
   InboxScanResult,
   JobRecord,
   LlmGenerateResult,
@@ -24,12 +25,19 @@ import type {
 } from "../../server/studio-types.js";
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? "GET").toUpperCase();
+  const isMutating =
+    method === "POST" ||
+    method === "PUT" ||
+    method === "PATCH" ||
+    method === "DELETE";
   const res = await fetch(url, {
     ...init,
     headers: {
-      "Content-Type": "application/json",
+      ...(isMutating ? { "Content-Type": "application/json" } : {}),
       ...(init?.headers ?? {}),
     },
+    ...(isMutating && init?.body === undefined ? { body: "{}" } : {}),
   });
   const text = await res.text();
   const data = text ? (JSON.parse(text) as unknown) : {};
@@ -97,6 +105,15 @@ export const studioApi = {
     return requestJson(`/api/packs/${encodeURIComponent(packId)}/manifest`, {
       method: "PUT",
       body: JSON.stringify(patch),
+    });
+  },
+  updateBoard(
+    packId: string,
+    board: Record<string, unknown>,
+  ): Promise<PackDetail> {
+    return requestJson(`/api/packs/${encodeURIComponent(packId)}/board`, {
+      method: "PUT",
+      body: JSON.stringify(board),
     });
   },
   validateDeck(
@@ -192,6 +209,18 @@ export const studioApi = {
       },
     );
   },
+  emitPackCode(
+    packId: string,
+    payload: { cardIds?: string[]; includeDrafts?: boolean },
+  ): Promise<EmitPackCodeResult> {
+    return requestJson(
+      `/api/packs/${encodeURIComponent(packId)}/authoring/emit`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
   llmGenerate(
     packId: string,
     payload: { cardIds: string[]; dryRun?: boolean; instructions?: string },
@@ -254,6 +283,9 @@ export const studioApi = {
   // Module 4: Live Nakama Ops
   getNakamaStatus(): Promise<NakamaStatusReport> {
     return requestJson("/api/nakama/status");
+  },
+  getNakamaPack(packId: string): Promise<Record<string, unknown>> {
+    return requestJson(`/api/nakama/packs/${encodeURIComponent(packId)}`);
   },
   createNakamaRoom(payload: {
     packId: string;

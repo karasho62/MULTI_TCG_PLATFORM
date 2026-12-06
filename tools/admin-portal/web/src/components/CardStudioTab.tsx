@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState, type DragEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import type {
   AgentBatchImportEntry,
   AgentBatchSummary,
   CardTestResult,
   DraftCardView,
+  EmitPackCodeResult,
   InboxScanResult,
   JobRecord,
   PackAuditReport,
@@ -76,6 +77,14 @@ export function CardStudioTab({ packId, settings, onOpenSettings }: Props) {
   const [fetchWithArt, setFetchWithArt] = useState(false);
   const [hookJob, setHookJob] = useState<JobRecord | null>(null);
   const [hookLog, setHookLog] = useState("");
+  const hookUnsubRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      hookUnsubRef.current?.();
+      hookUnsubRef.current = null;
+    };
+  }, []);
 
   // Active Card Artwork fallback
   const [artFailed, setArtFailed] = useState(false);
@@ -97,11 +106,13 @@ export function CardStudioTab({ packId, settings, onOpenSettings }: Props) {
   const [scriptSnippet, setScriptSnippet] = useState("");
   const [reviewNotes, setReviewNotes] = useState("");
   const [lockedFields, setLockedFields] = useState<string[]>([]);
+  const [locksDirty, setLocksDirty] = useState(false);
 
-  // Test & Modals
+  // Test, Emit & Modals
   const [cardTestResult, setCardTestResult] = useState<CardTestResult | null>(
     null,
   );
+  const [emitResult, setEmitResult] = useState<EmitPackCodeResult | null>(null);
   const [showImportModal, setShowImportModal] = useState(false);
   const [importBatchId, setImportBatchId] = useState("");
   const [importJsonText, setImportJsonText] = useState("");
@@ -195,6 +206,7 @@ export function CardStudioTab({ packId, settings, onOpenSettings }: Props) {
     setScriptSnippet(draft?.scriptSnippet ?? "");
     setReviewNotes(draft?.reviewNotes ?? "");
     setLockedFields(draft?.manualOverrides.lockedFields ?? []);
+    setLocksDirty(false);
   }, [activeCardView]);
 
   const filteredCards = useMemo(() => {
@@ -276,9 +288,11 @@ export function CardStudioTab({ packId, settings, onOpenSettings }: Props) {
   };
 
   const watchHookJob = (job: JobRecord) => {
+    hookUnsubRef.current?.();
+    hookUnsubRef.current = null;
     setHookJob(job);
     setHookLog(job.output);
-    subscribeToJobStream(job.jobId, {
+    hookUnsubRef.current = subscribeToJobStream(job.jobId, {
       onSnapshot: (snap) => setHookLog(snap.output),
       onChunk: (chunk) => setHookLog((prev) => prev + chunk),
       onDone: (done) => {
@@ -466,6 +480,31 @@ export function CardStudioTab({ packId, settings, onOpenSettings }: Props) {
     }
   };
 
+  const handleEmitPackCode = async () => {
+    if (!packId) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const payload =
+        selectedIds.size > 0
+          ? { cardIds: Array.from(selectedIds) }
+          : { includeDrafts: false };
+      const res = await studioApi.emitPackCode(packId, payload);
+      setEmitResult(res);
+      setBanner({
+        kind: "ok",
+        text: `Emitted ${res.cardCount} card draft(s) -> ${res.outputPath}`,
+      });
+    } catch (err) {
+      setBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSaveLocalization = async () => {
     if (!packId || !activeCardView) return;
     setBusy(true);
@@ -511,18 +550,29 @@ export function CardStudioTab({ packId, settings, onOpenSettings }: Props) {
       const parsedSpec = specJson.trim()
         ? (JSON.parse(specJson) as Record<string, unknown>)
         : null;
-      await studioApi.saveDraft(packId, activeCardView.card.cardId, {
+      const payload: Record<string, unknown> = {
         status: draftStatus,
         engineMode,
         declarativeSpec: parsedSpec,
         scriptSnippet,
         reviewNotes,
-        lockedFields,
-      });
+      };
+      // Only send explicit lockedFields when the user intentionally toggled lock checkboxes;
+      // otherwise let server autoLockEdited preserve & lock human-edited fields automatically.
+      if (locksDirty) {
+        payload.lockedFields = lockedFields;
+      }
+      const savedDraft = await studioApi.saveDraft(
+        packId,
+        activeCardView.card.cardId,
+        payload,
+      );
+      setLockedFields(savedDraft.manualOverrides.lockedFields);
+      setLocksDirty(false);
       await refreshDraftsAndAudit();
       setBanner({
         kind: "ok",
-        text: `Saved draft for ${activeCardView.card.cardId} (locks: ${lockedFields.join(", ") || "none"}).`,
+        text: `Saved draft for ${activeCardView.card.cardId} (locks: ${savedDraft.manualOverrides.lockedFields.join(", ") || "none"}).`,
       });
     } catch (err) {
       setBanner({
@@ -542,13 +592,15 @@ export function CardStudioTab({ packId, settings, onOpenSettings }: Props) {
     setBusy(true);
     setBanner(null);
     try {
-      await studioApi.saveDraft(
-        packId,
-        activeCardView.card.cardId,
+      const payload: Record<string, unknown> =
         action === "accept"
-          ? { acceptProposalIndex: index, lockedFields }
-          : { dismissProposalIndex: index, lockedFields },
-      );
+          ? { acceptProposalIndex: index }
+          : { dismissProposalIndex: index };
+      if (locksDirty) {
+        payload.lockedFields = lockedFields;
+      }
+      await studioApi.saveDraft(packId, activeCardView.card.cardId, payload);
+      setLocksDirty(false);
       await refreshDraftsAndAudit();
       setBanner({
         kind: "ok",
@@ -588,6 +640,7 @@ export function CardStudioTab({ packId, settings, onOpenSettings }: Props) {
   };
 
   const toggleLockField = (field: string) => {
+    setLocksDirty(true);
     setLockedFields((prev) =>
       prev.includes(field) ? prev.filter((f) => f !== field) : [...prev, field],
     );
@@ -906,6 +959,14 @@ export function CardStudioTab({ packId, settings, onOpenSettings }: Props) {
                 onClick={() => void handleBatchVerify()}
               >
                 Mark Verified
+              </button>
+              <button
+                className="sm primary"
+                disabled={busy}
+                onClick={() => void handleEmitPackCode()}
+                title="Emit verified (or selected) drafts into authoring/generated-cards.ts"
+              >
+                Emit Pack Code
               </button>
             </div>
           </div>
@@ -1384,6 +1445,37 @@ export function CardStudioTab({ packId, settings, onOpenSettings }: Props) {
           )}
         </div>
       </div>
+
+      {/* Emit Pack Code Preview Modal */}
+      {emitResult && (
+        <div className="modal-backdrop" onClick={() => setEmitResult(null)}>
+          <div
+            className="modal stack"
+            style={{ maxWidth: 720 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="row-between">
+              <h3 className="panel-title">Emitted Pack Code Artifact</h3>
+              <button
+                className="sm ghost"
+                onClick={() => setEmitResult(null)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="row">
+              <span className="pill ok">Emitted: {emitResult.cardCount}</span>
+              <span className="pill">
+                Skipped: {emitResult.skippedCardIds.length}
+              </span>
+              <span className="muted mono">{emitResult.outputPath}</span>
+            </div>
+            <div className="console" style={{ maxHeight: 400 }}>
+              {emitResult.preview}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Agent Batch Import Modal */}
       {showImportModal && (

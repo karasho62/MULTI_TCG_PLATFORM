@@ -27,9 +27,23 @@ export type CompatCheckResult = {
   warnings: string[];
 };
 
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+export function isValidSemver(version: string): boolean {
+  return SEMVER_RE.test(version);
+}
+
 export function compareSemver(a: string, b: string): number {
-  const pa = a.split(".").map((part) => Number.parseInt(part, 10) || 0);
-  const pb = b.split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const pa = a
+    .split("-")[0]!
+    .split("+")[0]!
+    .split(".")
+    .map((part) => Number.parseInt(part, 10) || 0);
+  const pb = b
+    .split("-")[0]!
+    .split("+")[0]!
+    .split(".")
+    .map((part) => Number.parseInt(part, 10) || 0);
   const len = Math.max(pa.length, pb.length, 3);
   for (let i = 0; i < len; i++) {
     const da = pa[i] ?? 0;
@@ -56,13 +70,16 @@ export function checkEngineCompat(
         `Protocol mismatch: pack requires ${compat.protocolVersion}, host provides ${currentProtocol}.`,
       );
     }
-    if (
-      compat.minSdkVersion &&
-      compareSemver(currentSdk, compat.minSdkVersion) < 0
-    ) {
-      errors.push(
-        `SDK version too old: pack requires >= ${compat.minSdkVersion}, host provides ${currentSdk}.`,
-      );
+    if (compat.minSdkVersion) {
+      if (!isValidSemver(compat.minSdkVersion)) {
+        errors.push(
+          `Invalid minSdkVersion "${compat.minSdkVersion}": expected strict semver (e.g. "1.0.0").`,
+        );
+      } else if (compareSemver(currentSdk, compat.minSdkVersion) < 0) {
+        errors.push(
+          `SDK version too old: pack requires >= ${compat.minSdkVersion}, host provides ${currentSdk}.`,
+        );
+      }
     }
   }
   return {
@@ -81,7 +98,11 @@ export function checkEngineCompat(
 export function createRuntimeSdk() {
   return {
     sdkApiVersion: SDK_API_VERSION,
+    SDK_API_VERSION,
     protocolVersion: PLATFORM_PROTOCOL_VERSION,
+    isValidSemver,
+    compareSemver,
+    checkEngineCompat,
     kernel,
     rng,
     continuous,

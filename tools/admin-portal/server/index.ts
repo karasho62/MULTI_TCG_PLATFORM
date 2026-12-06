@@ -3,9 +3,10 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { CardMetadata, DeckSubmission } from "@tcg/platform-kernel";
+import type { DeckSubmission } from "@tcg/platform-kernel";
 import {
   compilePackCards,
+  emitPackCode,
   exportAgentBatch,
   generatePackCardsWithLlm,
   getDraftCardViews,
@@ -24,6 +25,7 @@ import { JobManager, StudioError, resolveInsideDir } from "./command-utils.js";
 import { runDoctorReport, runDoctorTask } from "./doctor-service.js";
 import {
   createNakamaRoom,
+  getNakamaPack,
   getNakamaReplay,
   getNakamaRoomStatus,
   getNakamaSeriesStatus,
@@ -35,6 +37,7 @@ import {
   listPackSummaries,
   loadPackCardRecords,
   resolveCardArtFile,
+  updatePackBoard,
   updatePackCard,
   updatePackManifest,
   validateDeckForPack,
@@ -50,6 +53,8 @@ import {
 } from "./workspace-registry.js";
 
 const MAX_JSON_BODY_BYTES = 25 * 1024 * 1024; // 25 MB to support inbox file drops
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 const STATIC_MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -100,6 +105,47 @@ function sendError(res: http.ServerResponse, err: unknown): void {
     },
   };
   sendJson(res, 500, body);
+}
+
+function assertLocalhostMutationSafety(
+  req: http.IncomingMessage,
+  method: string,
+): void {
+  if (!MUTATING_METHODS.has(method)) return;
+
+  const originHeader = req.headers.origin;
+  if (originHeader !== undefined) {
+    let parsedOrigin: URL;
+    try {
+      parsedOrigin = new URL(originHeader);
+    } catch {
+      throw new StudioError(
+        403,
+        "CSRF_ORIGIN_REJECTED",
+        "Malformed Origin header on mutating request",
+      );
+    }
+    const isHttp =
+      parsedOrigin.protocol === "http:" || parsedOrigin.protocol === "https:";
+    const isLoopback = LOOPBACK_HOSTS.has(parsedOrigin.hostname.toLowerCase());
+    if (!isHttp || !isLoopback) {
+      throw new StudioError(
+        403,
+        "CSRF_ORIGIN_REJECTED",
+        `Cross-origin mutating request from '${originHeader}' is not permitted`,
+      );
+    }
+  }
+
+  const contentType = req.headers["content-type"] ?? "";
+  const mediaType = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (mediaType !== "application/json") {
+    throw new StudioError(
+      415,
+      "UNSUPPORTED_MEDIA_TYPE",
+      "Content-Type: application/json is required for mutating API requests",
+    );
+  }
 }
 
 async function readJsonBody(
@@ -221,6 +267,8 @@ export function createStudioApp(
     url: URL,
   ): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
+    assertLocalhostMutationSafety(req, method);
+
     const pathname = url.pathname;
     const segments = pathname.split("/").filter(Boolean); // ["api", ...]
 
@@ -345,7 +393,7 @@ export function createStudioApp(
       return;
     }
 
-    // --- Module 2: Packs, Formats, Banlists, Overrides, Presets, Cards, Art ---
+    // --- Module 2: Packs, Formats, Banlists, Overrides, Board, Presets, Cards, Art ---
     if (method === "GET" && pathname === "/api/packs") {
       sendJson(res, 200, { packs: listPackSummaries(registry) });
       return;
@@ -393,6 +441,14 @@ export function createStudioApp(
           pack,
           body as Parameters<typeof updatePackManifest>[1],
         );
+        sendJson(res, 200, detail);
+        return;
+      }
+
+      // PUT /api/packs/:packId/board
+      if (method === "PUT" && sub.length === 1 && sub[0] === "board") {
+        const body = await readJsonBody(req);
+        const detail = updatePackBoard(pack, body);
         sendJson(res, 200, detail);
         return;
       }
@@ -450,11 +506,7 @@ export function createStudioApp(
       if (method === "PUT" && sub.length === 2 && sub[0] === "cards") {
         const cardId = sub[1]!;
         const body = await readJsonBody(req);
-        const updated = updatePackCard(
-          pack,
-          cardId,
-          body as Partial<Omit<CardMetadata, "cardId">>,
-        );
+        const updated = updatePackCard(pack, cardId, body);
         sendJson(res, 200, updated);
         return;
       }
@@ -479,7 +531,7 @@ export function createStudioApp(
         return;
       }
 
-      // --- Module 3: Inbox, Hooks, Drafts, Dual-Entry Authoring, Audit ---
+      // --- Module 3: Inbox, Hooks, Drafts, Dual-Entry Authoring, Emit, Audit ---
 
       // GET /api/packs/:packId/inbox
       if (method === "GET" && sub.length === 1 && sub[0] === "inbox") {
@@ -594,6 +646,28 @@ export function createStudioApp(
           compileInput.setId = body.setId.trim();
         }
         const result = await compilePackCards(pack, compileInput);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // POST /api/packs/:packId/authoring/emit
+      if (
+        method === "POST" &&
+        sub.length === 2 &&
+        sub[0] === "authoring" &&
+        sub[1] === "emit"
+      ) {
+        const body = await readJsonBody(req);
+        const emitInput: { cardIds?: string[]; includeDrafts?: boolean } = {};
+        if (Array.isArray(body.cardIds)) {
+          emitInput.cardIds = body.cardIds.filter(
+            (id): id is string => typeof id === "string",
+          );
+        }
+        if (typeof body.includeDrafts === "boolean") {
+          emitInput.includeDrafts = body.includeDrafts;
+        }
+        const result = emitPackCode(pack, emitInput);
         sendJson(res, 200, result);
         return;
       }
@@ -727,6 +801,19 @@ export function createStudioApp(
       return;
     }
 
+    if (
+      method === "GET" &&
+      segments.length === 4 &&
+      segments[0] === "api" &&
+      segments[1] === "nakama" &&
+      segments[2] === "packs"
+    ) {
+      const packId = decodeSegment(segments[3]!);
+      const clientPack = await getNakamaPack(registry, packId);
+      sendJson(res, 200, clientPack);
+      return;
+    }
+
     if (method === "POST" && pathname === "/api/nakama/rooms/create") {
       const body = await readJsonBody(req);
       const room = await createNakamaRoom(
@@ -793,19 +880,20 @@ export function createStudioApp(
     void (async () => {
       try {
         const rawUrl = req.url ?? "/";
-        // Guard against encoded path traversal before URL parsing collapses segments
+        const qIdx = rawUrl.indexOf("?");
+        const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+        const lowerPath = rawPath.toLowerCase();
+
+        // Guard against encoded or literal path traversal ONLY on the pathname (not query string!)
         if (
-          rawUrl.includes("%2e%2e") ||
-          rawUrl.includes("%2E%2E") ||
-          rawUrl.includes("..")
+          lowerPath.startsWith("/api/") &&
+          (lowerPath.includes("%2e%2e") || lowerPath.includes(".."))
         ) {
-          if (rawUrl.startsWith("/api/")) {
-            throw new StudioError(
-              400,
-              "PATH_TRAVERSAL",
-              "Path traversal sequences are not allowed",
-            );
-          }
+          throw new StudioError(
+            400,
+            "PATH_TRAVERSAL",
+            "Path traversal sequences are not allowed",
+          );
         }
 
         const url = new URL(rawUrl, "http://127.0.0.1");

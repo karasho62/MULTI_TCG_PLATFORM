@@ -22,7 +22,7 @@
     "test:godot": "node scripts/godot-test.mjs",
     "format": "prettier --write \"packages/*/src/**/*.ts\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\" \"tools/*/server/**/*.ts\" \"tools/*/test/**/*.ts\"",
     "format:check": "prettier --check \"packages/*/src/**/*.ts\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\" \"tools/*/server/**/*.ts\" \"tools/*/test/**/*.ts\"",
-    "ci:fast": "npm run typecheck && npm test && npm run build && npm run build:studio"
+    "ci:fast": "npm run typecheck && npm run build:packs && npm test && npm run build:server && npm run stage:packs && npm run build:studio"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

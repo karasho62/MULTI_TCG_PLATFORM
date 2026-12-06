@@ -1,7 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PLATFORM_PROTOCOL_VERSION } from "@tcg/platform-kernel";
+import {
+  PLATFORM_PROTOCOL_VERSION,
+  type PackManifest,
+} from "@tcg/platform-kernel";
 import { checkEngineCompat, SDK_API_VERSION } from "@tcg/sdk";
 import {
   JobManager,
@@ -15,6 +18,7 @@ import type {
   DoctorPackCheck,
   DoctorReport,
   JobRecord,
+  StagingFreshness,
 } from "./studio-types.js";
 import type { WorkspaceRegistry } from "./workspace-registry.js";
 
@@ -33,6 +37,95 @@ function resolveGodotBinaryPath(): string | null {
     }
   }
   return null;
+}
+
+function inspectPackStaging(
+  platformRoot: string,
+  packDir: string,
+  packId: string,
+  manifestVersion: string,
+  hasDist: boolean,
+): {
+  stagingStatus: StagingFreshness;
+  stagedVersion?: string;
+  stagingDetails?: string;
+} {
+  const stagedManifestPath = path.join(
+    platformRoot,
+    ".local-packs",
+    packId,
+    "manifest.json",
+  );
+  const stagedRulesPath = path.join(
+    platformRoot,
+    ".local-packs",
+    packId,
+    "rules.es5.js",
+  );
+
+  if (!fs.existsSync(stagedManifestPath)) {
+    return {
+      stagingStatus: "unstaged",
+      stagingDetails: "Not staged in .local-packs/",
+    };
+  }
+
+  let stagedVersion = "";
+  try {
+    const stagedManifest = JSON.parse(
+      fs.readFileSync(stagedManifestPath, "utf8"),
+    ) as Partial<PackManifest>;
+    stagedVersion =
+      typeof stagedManifest.packVersion === "string"
+        ? stagedManifest.packVersion
+        : "";
+  } catch {
+    return {
+      stagingStatus: "stale",
+      stagingDetails: "Staged manifest.json is unreadable",
+    };
+  }
+
+  if (stagedVersion && stagedVersion !== manifestVersion) {
+    return {
+      stagingStatus: "stale",
+      stagedVersion,
+      stagingDetails: `Staged v${stagedVersion} differs from source v${manifestVersion}`,
+    };
+  }
+
+  if (hasDist) {
+    const distManifestPath = path.join(packDir, "dist", "manifest.json");
+    const distRulesPath = path.join(packDir, "dist", "rules.es5.js");
+    try {
+      const distLatest = Math.max(
+        fs.statSync(distManifestPath).mtimeMs,
+        fs.statSync(distRulesPath).mtimeMs,
+      );
+      const stagedOldest = fs.existsSync(stagedRulesPath)
+        ? Math.min(
+            fs.statSync(stagedManifestPath).mtimeMs,
+            fs.statSync(stagedRulesPath).mtimeMs,
+          )
+        : fs.statSync(stagedManifestPath).mtimeMs;
+
+      if (distLatest > stagedOldest + 1000) {
+        return {
+          stagingStatus: "stale",
+          ...(stagedVersion ? { stagedVersion } : {}),
+          stagingDetails:
+            "Built dist/ is newer than .local-packs/; re-run stage:packs",
+        };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  return {
+    stagingStatus: "fresh",
+    ...(stagedVersion ? { stagedVersion } : {}),
+  };
 }
 
 export async function runDoctorReport(
@@ -206,13 +299,70 @@ export async function runDoctorReport(
     });
   }
 
-  // 7. Staged .local-packs/index.json
+  // 7. Engine compatibility & staging staleness across EVERY discovered pack
+  // Wrapped per-pack in try/catch so one corrupt pack never crashes /api/doctor.
+  const packs: DoctorPackCheck[] = [];
+  for (const discovered of registry.listDiscoveredPacks()) {
+    try {
+      const manifest = readPackManifest(discovered);
+      const compat = checkEngineCompat(manifest.engineCompat);
+      const { hasDist, distFreshness } = computeDistFreshness(
+        discovered,
+        manifest,
+      );
+      const staging = inspectPackStaging(
+        registry.platformRoot,
+        discovered.packDir,
+        manifest.packId,
+        manifest.packVersion,
+        hasDist,
+      );
+      packs.push({
+        packId: manifest.packId,
+        packVersion: manifest.packVersion,
+        source: discovered.source,
+        packDir: discovered.packDir,
+        compat,
+        hasDist,
+        distFreshness,
+        stagingStatus: staging.stagingStatus,
+        ...(staging.stagedVersion !== undefined
+          ? { stagedVersion: staging.stagedVersion }
+          : {}),
+        ...(staging.stagingDetails !== undefined
+          ? { stagingDetails: staging.stagingDetails }
+          : {}),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      packs.push({
+        packId: discovered.packId,
+        packVersion: "unknown",
+        source: discovered.source,
+        packDir: discovered.packDir,
+        compat: {
+          ok: false,
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          sdkApiVersion: SDK_API_VERSION,
+          errors: [`Failed to inspect pack manifest: ${message}`],
+          warnings: [],
+        },
+        hasDist: false,
+        distFreshness: "missing",
+        stagingStatus: "unstaged",
+      });
+    }
+  }
+
+  // 8. Staged .local-packs/index.json + staleness summary
   const stagedIndexPath = path.join(
     registry.platformRoot,
     ".local-packs",
     "index.json",
   );
   let stagedPacks: DoctorReport["stagedPacks"] = [];
+  const staleStagedPacks = packs.filter((p) => p.stagingStatus === "stale");
+
   if (!fs.existsSync(stagedIndexPath)) {
     checks.push({
       id: "staged-packs",
@@ -232,14 +382,20 @@ export async function runDoctorReport(
         }>;
       };
       stagedPacks = Array.isArray(parsed.packs) ? parsed.packs : [];
+      const hasStale = staleStagedPacks.length > 0;
+      const summaryNames =
+        stagedPacks.map((p) => `${p.packId}@${p.packVersion}`).join(", ") ||
+        "Empty index.json";
       checks.push({
         id: "staged-packs",
         label: "Staged Nakama Packs",
-        status: stagedPacks.length > 0 ? "ok" : "warn",
-        value: `${stagedPacks.length} pack(s) staged`,
-        details:
-          stagedPacks.map((p) => `${p.packId}@${p.packVersion}`).join(", ") ||
-          "Empty index.json",
+        status: stagedPacks.length === 0 || hasStale ? "warn" : "ok",
+        value: hasStale
+          ? `${stagedPacks.length} staged (${staleStagedPacks.length} stale)`
+          : `${stagedPacks.length} pack(s) staged`,
+        details: hasStale
+          ? `Stale: ${staleStagedPacks.map((p) => p.packId).join(", ")} — re-run stage:packs. Current: ${summaryNames}`
+          : summaryNames,
       });
     } catch (err) {
       checks.push({
@@ -250,26 +406,6 @@ export async function runDoctorReport(
         details: err instanceof Error ? err.message : String(err),
       });
     }
-  }
-
-  // 8. Engine compatibility across EVERY discovered pack
-  const packs: DoctorPackCheck[] = [];
-  for (const discovered of registry.listDiscoveredPacks()) {
-    const manifest = readPackManifest(discovered);
-    const compat = checkEngineCompat(manifest.engineCompat);
-    const { hasDist, distFreshness } = computeDistFreshness(
-      discovered,
-      manifest,
-    );
-    packs.push({
-      packId: manifest.packId,
-      packVersion: manifest.packVersion,
-      source: discovered.source,
-      packDir: discovered.packDir,
-      compat,
-      hasDist,
-      distFreshness,
-    });
   }
 
   return {

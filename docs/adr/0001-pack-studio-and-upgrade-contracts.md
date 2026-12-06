@@ -6,7 +6,7 @@
 
 ## Context
 
-The Multi-TCG Platform Engine (`MULTI_TCG_PLATFORM`) hosts multiple trading card games via dynamically mounted external Game Packs (starting with `tcg-pack-gcg` and later custom multi-system TCGs). Earlier single-game experiments showed two failure modes:
+The Multi-TCG Platform Engine (`MULTI_TCG_PLATFORM`) hosts multiple trading card games via dynamically mounted external Game Packs (both single-system packs and future custom multi-system TCGs). Earlier single-game experiments showed two failure modes:
 1. Encoding every cross-game card effect inside one monolithic JSON Schema AST explodes in schema complexity and validator footprint while still failing on game-specific mechanics.
 2. Scattering card scraping, PDF art extraction, catalog compilation, deck validation, pack staging, and Nakama runtime inspection across disconnected CLI scripts slows down multi-set authoring and makes platform upgrades (Nakama, Godot, SDK) risky.
 

@@ -23,6 +23,13 @@ const DEFAULT_EXTERNAL_PACKS_ROOT = path.resolve(
 );
 const DEFAULT_SETTINGS_FILE = path.join(PORTAL_ROOT, ".studio.local.json");
 
+type PersistedStudioSettings = {
+  mountedPackPaths?: string[];
+  godotAssetDir?: string;
+  nakama?: Partial<StudioLocalSettings["nakama"]>;
+  llm?: Partial<LlmProviderConfig>;
+};
+
 export function getDefaultGodotAssetDir(): string {
   const home = os.homedir();
   if (process.platform === "darwin") {
@@ -58,20 +65,57 @@ export function getDefaultGodotAssetDir(): string {
   );
 }
 
+function defaultEnvForProvider(provider: LlmProviderKind): string {
+  if (provider === "gemini") return "GEMINI_API_KEY";
+  if (provider === "anthropic") return "ANTHROPIC_API_KEY";
+  return "OPENAI_API_KEY";
+}
+
+function defaultBaseUrlForProvider(provider: LlmProviderKind): string {
+  if (provider === "gemini") {
+    return "https://generativelanguage.googleapis.com/v1beta";
+  }
+  if (provider === "anthropic") {
+    return "https://api.anthropic.com/v1";
+  }
+  return "https://api.openai.com/v1";
+}
+
+function parseProviderKind(raw: string | undefined): LlmProviderKind | null {
+  if (raw === "openai-compatible" || raw === "gemini" || raw === "anthropic") {
+    return raw;
+  }
+  return null;
+}
+
 export function createDefaultSettings(): StudioLocalSettings {
+  const envProvider =
+    parseProviderKind(process.env.STUDIO_LLM_PROVIDER?.trim()) ??
+    "openai-compatible";
+  const envBaseUrl =
+    process.env.STUDIO_LLM_BASE_URL?.trim() ||
+    defaultBaseUrlForProvider(envProvider);
+  const envModel = process.env.STUDIO_LLM_MODEL?.trim() || "gpt-4o-mini";
+  const envApiKeyEnv = defaultEnvForProvider(envProvider);
+
   return {
     mountedPackPaths: [],
     godotAssetDir: getDefaultGodotAssetDir(),
     nakama: {
-      httpUrl: process.env.NAKAMA_HTTP_URL || "http://127.0.0.1:7350",
-      consoleUrl: process.env.NAKAMA_CONSOLE_URL || "http://127.0.0.1:7351",
+      httpUrl: (process.env.NAKAMA_HTTP_URL || "http://127.0.0.1:7350").replace(
+        /\/+$/,
+        "",
+      ),
+      consoleUrl: (
+        process.env.NAKAMA_CONSOLE_URL || "http://127.0.0.1:7351"
+      ).replace(/\/+$/, ""),
       serverKey: process.env.NAKAMA_SERVER_KEY || "defaultkey",
     },
     llm: {
-      provider: "openai-compatible",
-      baseUrl: "https://api.openai.com/v1",
-      model: "gpt-4o-mini",
-      apiKeyEnv: "OPENAI_API_KEY",
+      provider: envProvider,
+      baseUrl: envBaseUrl.replace(/\/+$/, ""),
+      model: envModel,
+      apiKeyEnv: envApiKeyEnv,
     },
   };
 }
@@ -116,10 +160,13 @@ function readManifestPackId(manifestPath: string): string | null {
   }
 }
 
-function defaultEnvForProvider(provider: LlmProviderKind): string {
-  if (provider === "gemini") return "GEMINI_API_KEY";
-  if (provider === "anthropic") return "ANTHROPIC_API_KEY";
-  return "OPENAI_API_KEY";
+function expandHomeDir(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/")) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
 }
 
 export function resolveEffectiveLlmApiKey(
@@ -127,6 +174,10 @@ export function resolveEffectiveLlmApiKey(
 ): string | null {
   if (llm.apiKey && llm.apiKey.trim() !== "") {
     return llm.apiKey.trim();
+  }
+  const studioEnvKey = process.env.STUDIO_LLM_API_KEY?.trim();
+  if (studioEnvKey) {
+    return studioEnvKey;
   }
   const envName = llm.apiKeyEnv?.trim() || defaultEnvForProvider(llm.provider);
   const fromEnv = process.env[envName];
@@ -158,78 +209,92 @@ export class WorkspaceRegistry {
     );
   }
 
-  getSettings(): StudioLocalSettings {
-    const defaults = createDefaultSettings();
+  private readPersistedSettings(): PersistedStudioSettings {
     if (!fs.existsSync(this.settingsFile)) {
-      return defaults;
+      return {};
     }
     try {
-      const raw = JSON.parse(
+      const parsed = JSON.parse(
         fs.readFileSync(this.settingsFile, "utf8"),
-      ) as Partial<StudioLocalSettings>;
-      const mountedPackPaths = Array.isArray(raw.mountedPackPaths)
-        ? raw.mountedPackPaths.filter(
-            (p): p is string => typeof p === "string" && p.trim() !== "",
-          )
-        : defaults.mountedPackPaths;
-
-      const llm: LlmProviderConfig = {
-        provider:
-          raw.llm?.provider === "gemini" ||
-          raw.llm?.provider === "anthropic" ||
-          raw.llm?.provider === "openai-compatible"
-            ? raw.llm.provider
-            : defaults.llm.provider,
-        baseUrl:
-          typeof raw.llm?.baseUrl === "string" && raw.llm.baseUrl.trim() !== ""
-            ? raw.llm.baseUrl.trim()
-            : defaults.llm.baseUrl,
-        model:
-          typeof raw.llm?.model === "string" && raw.llm.model.trim() !== ""
-            ? raw.llm.model.trim()
-            : defaults.llm.model,
-      };
-      if (
-        typeof raw.llm?.apiKeyEnv === "string" &&
-        raw.llm.apiKeyEnv.trim() !== ""
-      ) {
-        llm.apiKeyEnv = raw.llm.apiKeyEnv.trim();
-      } else if (defaults.llm.apiKeyEnv !== undefined) {
-        llm.apiKeyEnv = defaults.llm.apiKeyEnv;
+      ) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as PersistedStudioSettings;
       }
-      if (typeof raw.llm?.apiKey === "string" && raw.llm.apiKey.trim() !== "") {
-        llm.apiKey = raw.llm.apiKey.trim();
-      }
-
-      return {
-        mountedPackPaths,
-        godotAssetDir:
-          typeof raw.godotAssetDir === "string" &&
-          raw.godotAssetDir.trim() !== ""
-            ? raw.godotAssetDir.trim()
-            : defaults.godotAssetDir,
-        nakama: {
-          httpUrl:
-            typeof raw.nakama?.httpUrl === "string" &&
-            raw.nakama.httpUrl.trim() !== ""
-              ? raw.nakama.httpUrl.trim().replace(/\/+$/, "")
-              : defaults.nakama.httpUrl,
-          consoleUrl:
-            typeof raw.nakama?.consoleUrl === "string" &&
-            raw.nakama.consoleUrl.trim() !== ""
-              ? raw.nakama.consoleUrl.trim().replace(/\/+$/, "")
-              : defaults.nakama.consoleUrl,
-          serverKey:
-            typeof raw.nakama?.serverKey === "string" &&
-            raw.nakama.serverKey.trim() !== ""
-              ? raw.nakama.serverKey.trim()
-              : defaults.nakama.serverKey,
-        },
-        llm,
-      };
+      return {};
     } catch {
-      return defaults;
+      return {};
     }
+  }
+
+  private writePersistedSettings(data: PersistedStudioSettings): void {
+    fs.mkdirSync(path.dirname(this.settingsFile), { recursive: true });
+    fs.writeFileSync(
+      this.settingsFile,
+      JSON.stringify(data, null, 2) + "\n",
+      "utf8",
+    );
+  }
+
+  getSettings(): StudioLocalSettings {
+    const defaults = createDefaultSettings();
+    const raw = this.readPersistedSettings();
+
+    const mountedPackPaths = Array.isArray(raw.mountedPackPaths)
+      ? raw.mountedPackPaths.filter(
+          (p): p is string => typeof p === "string" && p.trim() !== "",
+        )
+      : defaults.mountedPackPaths;
+
+    const llmProvider =
+      parseProviderKind(raw.llm?.provider) ?? defaults.llm.provider;
+    const llm: LlmProviderConfig = {
+      provider: llmProvider,
+      baseUrl:
+        typeof raw.llm?.baseUrl === "string" && raw.llm.baseUrl.trim() !== ""
+          ? raw.llm.baseUrl.trim().replace(/\/+$/, "")
+          : defaults.llm.baseUrl,
+      model:
+        typeof raw.llm?.model === "string" && raw.llm.model.trim() !== ""
+          ? raw.llm.model.trim()
+          : defaults.llm.model,
+    };
+    if (
+      typeof raw.llm?.apiKeyEnv === "string" &&
+      raw.llm.apiKeyEnv.trim() !== ""
+    ) {
+      llm.apiKeyEnv = raw.llm.apiKeyEnv.trim();
+    } else if (defaults.llm.apiKeyEnv !== undefined) {
+      llm.apiKeyEnv = defaults.llm.apiKeyEnv;
+    }
+    if (typeof raw.llm?.apiKey === "string" && raw.llm.apiKey.trim() !== "") {
+      llm.apiKey = raw.llm.apiKey.trim();
+    }
+
+    return {
+      mountedPackPaths,
+      godotAssetDir:
+        typeof raw.godotAssetDir === "string" && raw.godotAssetDir.trim() !== ""
+          ? raw.godotAssetDir.trim()
+          : defaults.godotAssetDir,
+      nakama: {
+        httpUrl:
+          typeof raw.nakama?.httpUrl === "string" &&
+          raw.nakama.httpUrl.trim() !== ""
+            ? raw.nakama.httpUrl.trim().replace(/\/+$/, "")
+            : defaults.nakama.httpUrl,
+        consoleUrl:
+          typeof raw.nakama?.consoleUrl === "string" &&
+          raw.nakama.consoleUrl.trim() !== ""
+            ? raw.nakama.consoleUrl.trim().replace(/\/+$/, "")
+            : defaults.nakama.consoleUrl,
+        serverKey:
+          typeof raw.nakama?.serverKey === "string" &&
+          raw.nakama.serverKey.trim() !== ""
+            ? raw.nakama.serverKey.trim()
+            : defaults.nakama.serverKey,
+      },
+      llm,
+    };
   }
 
   getPublicSettings(): PublicStudioSettings {
@@ -253,12 +318,7 @@ export class WorkspaceRegistry {
   }
 
   saveSettings(settings: StudioLocalSettings): void {
-    fs.mkdirSync(path.dirname(this.settingsFile), { recursive: true });
-    fs.writeFileSync(
-      this.settingsFile,
-      JSON.stringify(settings, null, 2) + "\n",
-      "utf8",
-    );
+    this.writePersistedSettings(settings);
   }
 
   updateSettings(patch: {
@@ -266,85 +326,89 @@ export class WorkspaceRegistry {
     nakama?: Partial<StudioLocalSettings["nakama"]>;
     llm?: Partial<LlmProviderConfig> & { clearLocalApiKey?: boolean };
   }): PublicStudioSettings {
-    const current = this.getSettings();
-    const next: StudioLocalSettings = {
-      mountedPackPaths: current.mountedPackPaths.slice(),
-      godotAssetDir:
-        typeof patch.godotAssetDir === "string" &&
-        patch.godotAssetDir.trim() !== ""
-          ? patch.godotAssetDir.trim()
-          : current.godotAssetDir,
-      nakama: {
-        httpUrl:
-          typeof patch.nakama?.httpUrl === "string" &&
-          patch.nakama.httpUrl.trim() !== ""
-            ? patch.nakama.httpUrl.trim().replace(/\/+$/, "")
-            : current.nakama.httpUrl,
-        consoleUrl:
-          typeof patch.nakama?.consoleUrl === "string" &&
-          patch.nakama.consoleUrl.trim() !== ""
-            ? patch.nakama.consoleUrl.trim().replace(/\/+$/, "")
-            : current.nakama.consoleUrl,
-        serverKey:
-          typeof patch.nakama?.serverKey === "string" &&
-          patch.nakama.serverKey.trim() !== ""
-            ? patch.nakama.serverKey.trim()
-            : current.nakama.serverKey,
-      },
-      llm: { ...current.llm },
-    };
+    const persisted = this.readPersistedSettings();
+
+    if (
+      typeof patch.godotAssetDir === "string" &&
+      patch.godotAssetDir.trim() !== ""
+    ) {
+      persisted.godotAssetDir = patch.godotAssetDir.trim();
+    }
+
+    if (patch.nakama) {
+      const nextNakama: Partial<StudioLocalSettings["nakama"]> = {
+        ...(persisted.nakama ?? {}),
+      };
+      if (
+        typeof patch.nakama.httpUrl === "string" &&
+        patch.nakama.httpUrl.trim() !== ""
+      ) {
+        nextNakama.httpUrl = patch.nakama.httpUrl.trim().replace(/\/+$/, "");
+      }
+      if (
+        typeof patch.nakama.consoleUrl === "string" &&
+        patch.nakama.consoleUrl.trim() !== ""
+      ) {
+        nextNakama.consoleUrl = patch.nakama.consoleUrl
+          .trim()
+          .replace(/\/+$/, "");
+      }
+      if (
+        typeof patch.nakama.serverKey === "string" &&
+        patch.nakama.serverKey.trim() !== ""
+      ) {
+        nextNakama.serverKey = patch.nakama.serverKey.trim();
+      }
+      persisted.nakama = nextNakama;
+    }
 
     if (patch.llm) {
-      if (
-        patch.llm.provider === "openai-compatible" ||
-        patch.llm.provider === "gemini" ||
-        patch.llm.provider === "anthropic"
-      ) {
-        next.llm.provider = patch.llm.provider;
+      const nextLlm: Partial<LlmProviderConfig> = { ...(persisted.llm ?? {}) };
+      const provider = parseProviderKind(patch.llm.provider);
+      if (provider) {
+        nextLlm.provider = provider;
       }
       if (
         typeof patch.llm.baseUrl === "string" &&
         patch.llm.baseUrl.trim() !== ""
       ) {
-        next.llm.baseUrl = patch.llm.baseUrl.trim().replace(/\/+$/, "");
+        nextLlm.baseUrl = patch.llm.baseUrl.trim().replace(/\/+$/, "");
       }
       if (
         typeof patch.llm.model === "string" &&
         patch.llm.model.trim() !== ""
       ) {
-        next.llm.model = patch.llm.model.trim();
+        nextLlm.model = patch.llm.model.trim();
       }
       if (typeof patch.llm.apiKeyEnv === "string") {
         const trimmed = patch.llm.apiKeyEnv.trim();
-        if (trimmed) next.llm.apiKeyEnv = trimmed;
-        else delete next.llm.apiKeyEnv;
+        if (trimmed) nextLlm.apiKeyEnv = trimmed;
+        else delete nextLlm.apiKeyEnv;
       }
       if (patch.llm.clearLocalApiKey) {
-        delete next.llm.apiKey;
+        delete nextLlm.apiKey;
       } else if (
         typeof patch.llm.apiKey === "string" &&
         patch.llm.apiKey.trim() !== ""
       ) {
-        next.llm.apiKey = patch.llm.apiKey.trim();
+        nextLlm.apiKey = patch.llm.apiKey.trim();
       }
+      persisted.llm = nextLlm;
     }
 
-    this.saveSettings(next);
+    this.writePersistedSettings(persisted);
     return this.getPublicSettings();
   }
 
   mountPackPath(rawPath: string): DiscoveredPack {
-    const trimmed = rawPath.trim();
-    if (!trimmed) {
+    const expanded = expandHomeDir(rawPath);
+    if (!expanded) {
       throw new StudioError(
         400,
         "INVALID_PACK_PATH",
         "Pack directory path is required",
       );
     }
-    const expanded = trimmed.startsWith("~/")
-      ? path.join(os.homedir(), trimmed.slice(2))
-      : trimmed;
     const resolved = path.resolve(this.platformRoot, expanded);
     const manifestPath = path.join(resolved, "manifest.json");
     if (!fs.existsSync(manifestPath)) {
@@ -363,10 +427,14 @@ export class WorkspaceRegistry {
       );
     }
 
-    const settings = this.getSettings();
-    if (!settings.mountedPackPaths.includes(resolved)) {
-      settings.mountedPackPaths.push(resolved);
-      this.saveSettings(settings);
+    const persisted = this.readPersistedSettings();
+    const list = Array.isArray(persisted.mountedPackPaths)
+      ? persisted.mountedPackPaths.slice()
+      : [];
+    if (!list.includes(resolved)) {
+      list.push(resolved);
+      persisted.mountedPackPaths = list;
+      this.writePersistedSettings(persisted);
     }
 
     return {
@@ -379,14 +447,17 @@ export class WorkspaceRegistry {
   }
 
   unmountPackPath(rawPath: string): boolean {
-    const resolved = path.resolve(this.platformRoot, rawPath.trim());
-    const settings = this.getSettings();
-    const before = settings.mountedPackPaths.length;
-    settings.mountedPackPaths = settings.mountedPackPaths.filter(
-      (p) => path.resolve(p) !== resolved,
-    );
-    if (settings.mountedPackPaths.length !== before) {
-      this.saveSettings(settings);
+    const expanded = expandHomeDir(rawPath);
+    if (!expanded) return false;
+    const resolved = path.resolve(this.platformRoot, expanded);
+    const persisted = this.readPersistedSettings();
+    const list = Array.isArray(persisted.mountedPackPaths)
+      ? persisted.mountedPackPaths
+      : [];
+    const next = list.filter((p) => path.resolve(p) !== resolved);
+    if (next.length !== list.length) {
+      persisted.mountedPackPaths = next;
+      this.writePersistedSettings(persisted);
       return true;
     }
     return false;

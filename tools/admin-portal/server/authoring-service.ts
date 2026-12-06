@@ -35,6 +35,7 @@ import type {
   CompileResult,
   DiscoveredPack,
   DraftCardView,
+  EmitPackCodeResult,
   InboxFileEntry,
   InboxScanResult,
   JobRecord,
@@ -249,7 +250,7 @@ export function upsertCardDraft(
     draft.reviewNotes = input.reviewNotes;
   }
 
-  // Explicit lockedFields array overrides auto-locking when provided by user toggle
+  // Explicit lockedFields array overrides auto-locking only when intentionally provided
   if (Array.isArray(input.lockedFields)) {
     draft.manualOverrides = {
       lockedFields: Array.from(
@@ -285,7 +286,9 @@ export function upsertCardDraft(
 
 /**
  * Applies a generated rule proposal while strictly enforcing `manualOverrides.lockedFields`.
- * Locked fields are NEVER overwritten; instead, a proposal is queued in `pendingProposals`.
+ * Locked fields (`declarativeSpec`, `scriptSnippet`, `status`, `engineMode`) are NEVER
+ * overwritten — conflicting writes are queued in `pendingProposals` and non-conflicting
+ * locked fields (such as a locked `status` of any value or locked `engineMode`) are strictly preserved.
  */
 export function applyGeneratedProposalToStore(
   store: AuthoringStore,
@@ -311,48 +314,64 @@ export function applyGeneratedProposalToStore(
     existing?.manualOverrides.lockedFields ?? [],
   );
 
-  const touchesLockedSpec =
-    incoming.declarativeSpec !== undefined && lockedSet.has("declarativeSpec");
-  const touchesLockedScript =
-    incoming.scriptSnippet !== undefined && lockedSet.has("scriptSnippet");
-  const touchesLockedStatus =
-    incoming.status !== undefined && lockedSet.has("status");
-  const isVerifiedLocked =
-    existing?.status === "verified" && lockedSet.has("status");
+  if (existing) {
+    const touchesLockedSpec =
+      incoming.declarativeSpec !== undefined &&
+      lockedSet.has("declarativeSpec");
+    const touchesLockedScript =
+      incoming.scriptSnippet !== undefined && lockedSet.has("scriptSnippet");
+    const touchesLockedEngineMode =
+      incoming.engineMode !== undefined &&
+      lockedSet.has("engineMode") &&
+      incoming.engineMode !== existing.engineMode;
+    const touchesLockedStatus =
+      lockedSet.has("status") &&
+      (existing.status === "verified" ||
+        (incoming.status !== undefined && incoming.status !== existing.status));
 
-  if (
-    existing &&
-    (touchesLockedSpec ||
+    if (
+      touchesLockedSpec ||
       touchesLockedScript ||
-      touchesLockedStatus ||
-      isVerifiedLocked)
-  ) {
-    const proposal: AuthoringProposal = {
-      source: incoming.source,
-      createdAt: now,
-      ...(incoming.declarativeSpec !== undefined
-        ? { declarativeSpec: incoming.declarativeSpec }
-        : {}),
-      ...(incoming.scriptSnippet !== undefined
-        ? { scriptSnippet: incoming.scriptSnippet }
-        : {}),
-      ...(incoming.notes !== undefined
-        ? { notes: incoming.notes }
-        : {
-            notes: `Queued by ${incoming.source} because fields [${Array.from(lockedSet).join(", ")}] are locked`,
-          }),
-    };
-    const nextProposals = [...(existing.pendingProposals ?? []), proposal];
-    const updated: AuthoringCardDraft = {
-      ...existing,
-      pendingProposals: nextProposals,
-    };
-    store.drafts[card.cardId] = updated;
-    return {
-      action: "proposed",
-      draft: updated,
-      reason: `Locked fields preserved (${Array.from(lockedSet).join(", ")})`,
-    };
+      touchesLockedEngineMode ||
+      touchesLockedStatus
+    ) {
+      const noteParts: string[] = [];
+      if (incoming.notes) noteParts.push(incoming.notes);
+      if (touchesLockedEngineMode && incoming.engineMode) {
+        noteParts.push(`Suggested engineMode=${incoming.engineMode}`);
+      }
+      if (touchesLockedStatus && incoming.status) {
+        noteParts.push(`Suggested status=${incoming.status}`);
+      }
+      if (noteParts.length === 0) {
+        noteParts.push(
+          `Queued by ${incoming.source} because fields [${Array.from(lockedSet).join(", ")}] are locked`,
+        );
+      }
+
+      const proposal: AuthoringProposal = {
+        source: incoming.source,
+        createdAt: now,
+        ...(incoming.declarativeSpec !== undefined
+          ? { declarativeSpec: incoming.declarativeSpec }
+          : {}),
+        ...(incoming.scriptSnippet !== undefined
+          ? { scriptSnippet: incoming.scriptSnippet }
+          : {}),
+        notes: noteParts.join(" | "),
+      };
+      const nextProposals = [...(existing.pendingProposals ?? []), proposal];
+      const updated: AuthoringCardDraft = {
+        ...existing,
+        pendingProposals: nextProposals,
+      };
+      store.drafts[card.cardId] = updated;
+      return {
+        action: "proposed",
+        draft: updated,
+        reason: `Locked fields preserved (${Array.from(lockedSet).join(", ")})`,
+      };
+    }
   }
 
   const nextUnparsed =
@@ -360,15 +379,26 @@ export function applyGeneratedProposalToStore(
   const defaultStatus: ReviewStatus =
     nextUnparsed.length > 0 ? "needs_review" : "draft";
 
+  // Strictly preserve locked status (of ANY value: blocked/needs_review/draft/verified)
+  // and locked engineMode even when unlocked fields are updated.
+  const nextStatus: ReviewStatus =
+    existing && lockedSet.has("status")
+      ? existing.status
+      : (incoming.status ?? defaultStatus);
+
+  const nextEngineMode: "declarative" | "script" | "hybrid" =
+    existing && lockedSet.has("engineMode")
+      ? existing.engineMode
+      : (incoming.engineMode ??
+        existing?.engineMode ??
+        (incoming.scriptSnippet ? "hybrid" : "declarative"));
+
   const nextDraft: AuthoringCardDraft = {
     cardId: card.cardId,
     setId: card.setId,
     sourceDigest: digest,
-    status: incoming.status ?? defaultStatus,
-    engineMode:
-      incoming.engineMode ??
-      existing?.engineMode ??
-      (incoming.scriptSnippet ? "hybrid" : "declarative"),
+    status: nextStatus,
+    engineMode: nextEngineMode,
     manualOverrides: existing?.manualOverrides ?? { lockedFields: [] },
     lastGeneratedBy: incoming.source,
     lastGeneratedAt: now,
@@ -406,7 +436,7 @@ export function scanInbox(pack: DiscoveredPack): InboxScanResult {
     const entries = fs.readdirSync(inboxDir, { withFileTypes: true });
     for (const entry of entries) {
       if (!entry.isFile() || entry.name.startsWith(".")) continue;
-      const full = path.join(inboxDir, entry.name);
+      const full = resolveInsideDir(inboxDir, entry.name);
       const stat = fs.statSync(full);
       const ext = path.extname(entry.name).toLowerCase();
       const item: InboxFileEntry = {
@@ -661,7 +691,7 @@ export async function compilePackCards(
   const beforeStore = loadAuthoringStore(pack);
 
   if (compileHook && compileHook.command) {
-    // Snapshot locked drafts before executing external compiler hook
+    // Snapshot ALL locked drafts across the entire store (not just selected) before running hook
     const lockedSnapshots = new Map<string, AuthoringCardDraft>();
     for (const [id, draft] of Object.entries(beforeStore.drafts)) {
       if (draft.manualOverrides.lockedFields.length > 0) {
@@ -690,71 +720,117 @@ export async function compilePackCards(
       timeoutMs: 120_000,
     });
 
-    // Reconcile drafts.json to strictly enforce manualOverrides protection
+    // Reconcile drafts.json across ALL locked drafts so hooks can never delete drafts,
+    // strip manualOverrides.lockedFields, or overwrite locked spec/script/status/engineMode.
     const afterStore = loadAuthoringStore(pack);
-    const results: CompileOutcomeItem[] = [];
+    const selectedIds = new Set(selected.map((r) => r.card.cardId));
+    const resultsMap = new Map<string, CompileOutcomeItem>();
     let updatedCount = 0;
     let proposedCount = 0;
+    let storeModifiedByReconcile = false;
+
+    for (const [id, lockedPrev] of lockedSnapshots.entries()) {
+      const afterDraft = afterStore.drafts[id];
+      const lockedFields = lockedPrev.manualOverrides.lockedFields;
+
+      // 1. Hook deleted a locked draft -> restore it completely
+      if (!afterDraft) {
+        afterStore.drafts[id] = structuredClone(lockedPrev);
+        storeModifiedByReconcile = true;
+        if (selectedIds.has(id)) {
+          resultsMap.set(id, {
+            cardId: id,
+            action: "unchanged",
+            reason: "Restored locked draft removed by compiler hook",
+          });
+        }
+        continue;
+      }
+
+      // 2. Check every locked field for unauthorized hook modification
+      const specChanged =
+        lockedFields.includes("declarativeSpec") &&
+        JSON.stringify(afterDraft.declarativeSpec ?? null) !==
+          JSON.stringify(lockedPrev.declarativeSpec ?? null);
+      const scriptChanged =
+        lockedFields.includes("scriptSnippet") &&
+        (afterDraft.scriptSnippet ?? "") !== (lockedPrev.scriptSnippet ?? "");
+      const statusChanged =
+        lockedFields.includes("status") &&
+        afterDraft.status !== lockedPrev.status;
+      const engineModeChanged =
+        lockedFields.includes("engineMode") &&
+        afterDraft.engineMode !== lockedPrev.engineMode;
+
+      const afterLocks = new Set(
+        afterDraft.manualOverrides?.lockedFields ?? [],
+      );
+      const locksStripped = lockedFields.some((f) => !afterLocks.has(f));
+
+      if (specChanged || scriptChanged || statusChanged || engineModeChanged) {
+        const noteParts: string[] = [
+          `Compiler attempted update on locked fields [${lockedFields.join(", ")}]`,
+        ];
+        if (engineModeChanged) {
+          noteParts.push(`Suggested engineMode=${afterDraft.engineMode}`);
+        }
+        if (statusChanged) {
+          noteParts.push(`Suggested status=${afterDraft.status}`);
+        }
+        const proposal: AuthoringProposal = {
+          source: "compiler",
+          createdAt: new Date().toISOString(),
+          ...(afterDraft.declarativeSpec !== undefined
+            ? { declarativeSpec: afterDraft.declarativeSpec }
+            : {}),
+          ...(afterDraft.scriptSnippet !== undefined
+            ? { scriptSnippet: afterDraft.scriptSnippet }
+            : {}),
+          notes: noteParts.join(" | "),
+        };
+        afterStore.drafts[id] = {
+          ...lockedPrev,
+          pendingProposals: [...(lockedPrev.pendingProposals ?? []), proposal],
+        };
+        storeModifiedByReconcile = true;
+        proposedCount++;
+        resultsMap.set(id, {
+          cardId: id,
+          action: "proposed",
+          reason: "Manual override lock preserved",
+        });
+      } else if (locksStripped) {
+        // Hook stripped lockedFields without changing values -> restore lock metadata
+        afterStore.drafts[id] = {
+          ...afterDraft,
+          manualOverrides: {
+            ...lockedPrev.manualOverrides,
+            lockedFields: Array.from(
+              new Set([...lockedFields, ...Array.from(afterLocks)]),
+            ),
+          },
+        };
+        storeModifiedByReconcile = true;
+      }
+    }
 
     for (const rec of selected) {
       const id = rec.card.cardId;
-      const lockedPrev = lockedSnapshots.get(id);
+      if (resultsMap.has(id)) continue;
       const afterDraft = afterStore.drafts[id];
-      if (lockedPrev && afterDraft) {
-        const lockedFields = lockedPrev.manualOverrides.lockedFields;
-        const specChanged =
-          lockedFields.includes("declarativeSpec") &&
-          JSON.stringify(afterDraft.declarativeSpec ?? null) !==
-            JSON.stringify(lockedPrev.declarativeSpec ?? null);
-        const scriptChanged =
-          lockedFields.includes("scriptSnippet") &&
-          (afterDraft.scriptSnippet ?? "") !== (lockedPrev.scriptSnippet ?? "");
-        const statusChanged =
-          lockedFields.includes("status") &&
-          afterDraft.status !== lockedPrev.status;
-
-        if (specChanged || scriptChanged || statusChanged) {
-          const proposal: AuthoringProposal = {
-            source: "compiler",
-            createdAt: new Date().toISOString(),
-            ...(afterDraft.declarativeSpec !== undefined
-              ? { declarativeSpec: afterDraft.declarativeSpec }
-              : {}),
-            ...(afterDraft.scriptSnippet !== undefined
-              ? { scriptSnippet: afterDraft.scriptSnippet }
-              : {}),
-            notes: `Compiler attempted update on locked fields [${lockedFields.join(", ")}]`,
-          };
-          afterStore.drafts[id] = {
-            ...lockedPrev,
-            pendingProposals: [
-              ...(lockedPrev.pendingProposals ?? []),
-              proposal,
-            ],
-          };
-          proposedCount++;
-          results.push({
-            cardId: id,
-            action: "proposed",
-            reason: "Manual override lock preserved",
-          });
-          continue;
-        }
-      }
-
       if (
         afterDraft &&
         JSON.stringify(afterDraft) !==
           JSON.stringify(beforeStore.drafts[id] ?? null)
       ) {
         updatedCount++;
-        results.push({ cardId: id, action: "updated" });
+        resultsMap.set(id, { cardId: id, action: "updated" });
       } else {
-        results.push({ cardId: id, action: "unchanged" });
+        resultsMap.set(id, { cardId: id, action: "unchanged" });
       }
     }
 
-    if (proposedCount > 0) {
+    if (storeModifiedByReconcile) {
       saveAuthoringStore(pack, afterStore);
     }
 
@@ -765,7 +841,7 @@ export async function compilePackCards(
       exitCode: proc.exitCode,
       stdout: proc.stdout,
       stderr: proc.stderr,
-      results,
+      results: Array.from(resultsMap.values()),
       updatedCount,
       proposedCount,
     };
@@ -1047,8 +1123,8 @@ export function exportAgentBatch(
 
   const batchesDir = getAgentBatchesDir(pack);
   fs.mkdirSync(batchesDir, { recursive: true });
-  const jsonPath = path.join(batchesDir, `${batchId}.json`);
-  const markdownPath = path.join(batchesDir, `${batchId}.md`);
+  const jsonPath = resolveInsideDir(batchesDir, `${batchId}.json`);
+  const markdownPath = resolveInsideDir(batchesDir, `${batchId}.md`);
 
   fs.writeFileSync(jsonPath, JSON.stringify(bundle, null, 2) + "\n", "utf8");
   fs.writeFileSync(markdownPath, renderAgentBatchMarkdown(bundle), "utf8");
@@ -1069,18 +1145,24 @@ export function listAgentBatches(pack: DiscoveredPack): AgentBatchSummary[] {
   const list: AgentBatchSummary[] = [];
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-    const jsonPath = path.join(batchesDir, entry.name);
+    let jsonPath: string;
+    try {
+      jsonPath = resolveInsideDir(batchesDir, entry.name);
+    } catch {
+      continue;
+    }
     try {
       const parsed = JSON.parse(
         fs.readFileSync(jsonPath, "utf8"),
       ) as Partial<AgentBatchBundle>;
-      const batchId =
+      const rawBatchId =
         typeof parsed.batchId === "string"
           ? parsed.batchId
           : entry.name.replace(/\.json$/, "");
-      const mdCandidate = path.join(batchesDir, `${batchId}.md`);
+      const safeBatchId = sanitizeFilename(rawBatchId);
+      const mdCandidate = resolveInsideDir(batchesDir, `${safeBatchId}.md`);
       list.push({
-        batchId,
+        batchId: safeBatchId,
         jsonPath,
         ...(fs.existsSync(mdCandidate) ? { markdownPath: mdCandidate } : {}),
         createdAt:
@@ -1184,7 +1266,169 @@ export function importAgentBatch(
   };
 }
 
+// --- Emit Pack Code (Writes strictly into <authoringDir>/generated-cards.ts) ---
+
+export function emitPackCode(
+  pack: DiscoveredPack,
+  input?: {
+    cardIds?: string[];
+    includeDrafts?: boolean;
+  },
+): EmitPackCodeResult {
+  const manifest = readPackManifest(pack);
+  const { cards } = getDraftCardViews(pack);
+  const requestedIds =
+    Array.isArray(input?.cardIds) && input.cardIds.length > 0
+      ? new Set(input.cardIds)
+      : null;
+  const includeDrafts = input?.includeDrafts === true;
+
+  const emitted: Array<{
+    cardId: string;
+    setId: string;
+    sourceDigest: string;
+    status: ReviewStatus;
+    engineMode: "declarative" | "script" | "hybrid";
+    lastGeneratedBy: string;
+    declarativeSpec: Record<string, unknown> | null;
+    scriptSnippet?: string;
+  }> = [];
+  const skippedCardIds: string[] = [];
+
+  for (const view of cards) {
+    const id = view.card.cardId;
+    if (requestedIds && !requestedIds.has(id)) continue;
+    const draft = view.draft;
+    if (!draft) {
+      skippedCardIds.push(id);
+      continue;
+    }
+    const eligible =
+      requestedIds !== null
+        ? true
+        : draft.status === "verified" ||
+          (includeDrafts &&
+            (draft.status === "draft" || draft.status === "needs_review"));
+    if (!eligible) {
+      skippedCardIds.push(id);
+      continue;
+    }
+    emitted.push({
+      cardId: draft.cardId,
+      setId: draft.setId,
+      sourceDigest: draft.sourceDigest,
+      status: draft.status,
+      engineMode: draft.engineMode,
+      lastGeneratedBy: draft.lastGeneratedBy ?? "manual",
+      declarativeSpec: draft.declarativeSpec ?? null,
+      ...(draft.scriptSnippet && draft.scriptSnippet.trim() !== ""
+        ? { scriptSnippet: draft.scriptSnippet }
+        : {}),
+    });
+  }
+
+  emitted.sort((a, b) => a.cardId.localeCompare(b.cardId));
+
+  if (emitted.length === 0) {
+    throw new StudioError(
+      400,
+      "NO_EMITTABLE_DRAFTS",
+      "No eligible drafts found to emit. Select cards with drafts or mark drafts as verified first.",
+    );
+  }
+
+  const specsRecord: Record<
+    string,
+    {
+      cardId: string;
+      setId: string;
+      sourceDigest: string;
+      status: ReviewStatus;
+      engineMode: "declarative" | "script" | "hybrid";
+      lastGeneratedBy: string;
+      declarativeSpec: Record<string, unknown> | null;
+    }
+  > = {};
+  const snippetsRecord: Record<string, string> = {};
+
+  for (const item of emitted) {
+    specsRecord[item.cardId] = {
+      cardId: item.cardId,
+      setId: item.setId,
+      sourceDigest: item.sourceDigest,
+      status: item.status,
+      engineMode: item.engineMode,
+      lastGeneratedBy: item.lastGeneratedBy,
+      declarativeSpec: item.declarativeSpec,
+    };
+    if (item.scriptSnippet !== undefined) {
+      snippetsRecord[item.cardId] = item.scriptSnippet;
+    }
+  }
+
+  const generatedAt = new Date().toISOString();
+  const lines: string[] = [
+    "/**",
+    ` * Auto-generated by Multi-TCG Pack Studio for pack '${manifest.packId}@${manifest.packVersion}'.`,
+    ` * Generated at: ${generatedAt}`,
+    ` * Cards emitted: ${emitted.length}`,
+    " * Source of truth: authoring/drafts.json (do not hand-edit this generated artifact).",
+    " */",
+    "",
+    "export type GeneratedCardSpecEntry = {",
+    "  readonly cardId: string;",
+    "  readonly setId: string;",
+    "  readonly sourceDigest: string;",
+    '  readonly status: "unparsed" | "draft" | "needs_review" | "verified" | "blocked";',
+    '  readonly engineMode: "declarative" | "script" | "hybrid";',
+    "  readonly lastGeneratedBy: string;",
+    "  readonly declarativeSpec: Record<string, unknown> | null;",
+    "};",
+    "",
+    `export const GENERATED_PACK_ID = ${JSON.stringify(manifest.packId)} as const;`,
+    `export const GENERATED_PACK_VERSION = ${JSON.stringify(manifest.packVersion)} as const;`,
+    "",
+    `export const GENERATED_CARD_SPECS: Readonly<Record<string, GeneratedCardSpecEntry>> = ${JSON.stringify(specsRecord, null, 2)};`,
+    "",
+    `export const GENERATED_CARD_SCRIPT_SNIPPETS: Readonly<Record<string, string>> = ${JSON.stringify(snippetsRecord, null, 2)};`,
+    "",
+  ];
+  const content = lines.join("\n");
+
+  const authoringDir = getAuthoringDir(pack);
+  fs.mkdirSync(authoringDir, { recursive: true });
+  const outputPath = resolveInsideDir(authoringDir, "generated-cards.ts");
+  fs.writeFileSync(outputPath, content, "utf8");
+
+  return {
+    packId: manifest.packId,
+    outputPath,
+    cardCount: emitted.length,
+    emittedCardIds: emitted.map((e) => e.cardId),
+    skippedCardIds,
+    preview: content.slice(0, 8000),
+  };
+}
+
 // --- Targeted Card Test Runner ---
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function discoverPackTestFiles(packDir: string): string[] {
+  const testDir = resolveInsideDir(packDir, "test");
+  if (!fs.existsSync(testDir)) return [];
+  try {
+    return fs
+      .readdirSync(testDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.endsWith(".test.ts"))
+      .map((e) => path.join("test", e.name))
+      .sort();
+  } catch {
+    return [];
+  }
+}
 
 export async function runTargetedCardTest(
   pack: DiscoveredPack,
@@ -1194,12 +1438,26 @@ export async function runTargetedCardTest(
     throw new StudioError(400, "INVALID_CARD_ID", "Invalid cardId format");
   }
 
-  const testCmd = pack.studioConfig?.commands?.test ?? "npm test";
-  const parsed = appendCommandArgs(parseCommandString(testCmd), [
-    "--test-name-pattern",
-    cardId,
-  ]);
-  const proc = await runSubprocess(parsed.executable, parsed.args, {
+  const pattern = escapeRegExp(cardId);
+  const testFiles = discoverPackTestFiles(pack.packDir);
+
+  let executable: string;
+  let args: string[];
+
+  if (testFiles.length > 0) {
+    executable = "npx";
+    args = ["tsx", "--test", "--test-name-pattern", pattern, ...testFiles];
+  } else {
+    const testCmd = pack.studioConfig?.commands?.test ?? "npm test";
+    const parsed = appendCommandArgs(parseCommandString(testCmd), [
+      "--test-name-pattern",
+      pattern,
+    ]);
+    executable = parsed.executable;
+    args = parsed.args;
+  }
+
+  const proc = await runSubprocess(executable, args, {
     cwd: pack.packDir,
     timeoutMs: 60_000,
   });
@@ -1207,7 +1465,7 @@ export async function runTargetedCardTest(
   return {
     packId: pack.packId,
     cardId,
-    command: [parsed.executable, ...parsed.args].join(" "),
+    command: [executable, ...args].join(" "),
     exitCode: proc.exitCode,
     passed: proc.exitCode === 0,
     durationMs: proc.durationMs,
@@ -1222,7 +1480,7 @@ export async function runPackAudit(
   pack: DiscoveredPack,
 ): Promise<PackAuditReport> {
   const manifest = readPackManifest(pack);
-  const { store, cards } = getDraftCardViews(pack);
+  const { cards } = getDraftCardViews(pack);
   const catalog = buildCardCatalog(
     manifest,
     cards.map((c) => ({
@@ -1293,9 +1551,6 @@ export async function runPackAudit(
       };
     }
   }
-
-  // Ensure drafts store schema metadata is accounted for
-  void store;
 
   return {
     packId: manifest.packId,

@@ -7,6 +7,8 @@ import { StudioError } from "./command-utils.js";
 import type { LlmProviderConfig } from "./studio-types.js";
 import { resolveEffectiveLlmApiKey } from "./workspace-registry.js";
 
+const LLM_TIMEOUT_MS = 30_000;
+
 export type LlmRuleGenerationOutput = {
   engineMode: "declarative" | "script" | "hybrid";
   declarativeSpec: Record<string, unknown> | null;
@@ -118,6 +120,34 @@ function normalizeLlmOutput(
   return result;
 }
 
+async function fetchWithLlmTimeout(
+  url: string,
+  init: RequestInit,
+): Promise<Response> {
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
+    });
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.name === "TimeoutError" || err.name === "AbortError")
+    ) {
+      throw new StudioError(
+        504,
+        "LLM_TIMEOUT",
+        `LLM API request timed out after ${LLM_TIMEOUT_MS}ms`,
+      );
+    }
+    throw new StudioError(
+      502,
+      "LLM_NETWORK_ERROR",
+      `LLM API request failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
 export async function generateCardRulesWithLlm(
   req: LlmGenerateRequest,
 ): Promise<LlmRuleGenerationOutput> {
@@ -133,7 +163,7 @@ export async function generateCardRulesWithLlm(
     throw new StudioError(
       400,
       "LLM_NOT_CONFIGURED",
-      `No API key configured for LLM provider '${req.config.provider}'. Set environment variable ${envHint} or configure a local API key in Studio Settings.`,
+      `No API key configured for LLM provider '${req.config.provider}'. Set STUDIO_LLM_API_KEY or ${envHint}, or configure a local API key in Studio Settings.`,
     );
   }
 
@@ -145,7 +175,7 @@ export async function generateCardRulesWithLlm(
     const endpoint = baseUrl.endsWith("/chat/completions")
       ? baseUrl
       : `${baseUrl}/chat/completions`;
-    const res = await fetch(endpoint, {
+    const res = await fetchWithLlmTimeout(endpoint, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -185,10 +215,13 @@ export async function generateCardRulesWithLlm(
 
   if (req.config.provider === "gemini") {
     const root = baseUrl || "https://generativelanguage.googleapis.com/v1beta";
-    const endpoint = `${root}/models/${encodeURIComponent(req.config.model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const res = await fetch(endpoint, {
+    const endpoint = `${root}/models/${encodeURIComponent(req.config.model)}:generateContent`;
+    const res = await fetchWithLlmTimeout(endpoint, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents: [{ role: "user", parts: [{ text: userPrompt }] }],
@@ -226,7 +259,7 @@ export async function generateCardRulesWithLlm(
   const endpoint = baseUrl.endsWith("/messages")
     ? baseUrl
     : `${baseUrl}/messages`;
-  const res = await fetch(endpoint, {
+  const res = await fetchWithLlmTimeout(endpoint, {
     method: "POST",
     headers: {
       "x-api-key": apiKey,

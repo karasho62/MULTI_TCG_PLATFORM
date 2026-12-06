@@ -8,6 +8,7 @@ import {
   applyFormatOverrides,
   buildNPatternOrder,
   buildReplayTimeline,
+  computeCardSourceDigest,
   nextActiveSeat,
   nextTurnSeats,
   ok,
@@ -28,6 +29,32 @@ test("pure-JS sha256 matches standard NIST test vector", () => {
     sha256("abc"),
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
   );
+});
+
+test("computeCardSourceDigest is deterministic and idempotent when extra.sourceDigest is stored", () => {
+  const baseCard = {
+    cardId: "T-1",
+    setId: "S1",
+    name: { en: "Spark" },
+    cardType: "unit",
+    colors: ["red"],
+    cost: 2,
+    level: 2,
+    stats: { ap: 2, hp: 2 },
+    traits: ["Mech"],
+    keywords: [],
+    text: { en: "Deal 1 damage." },
+    extra: { rarity: "C" },
+  };
+  const d1 = computeCardSourceDigest(baseCard);
+  const d2 = computeCardSourceDigest({
+    ...baseCard,
+    extra: { rarity: "C", sourceDigest: d1 },
+  });
+  assert.equal(d1, d2);
+  assert.equal(d1.length, 64);
+  const d3 = computeCardSourceDigest({ ...baseCard, cost: 3 });
+  assert.notEqual(d1, d3);
 });
 
 test("localization resolves EN primary -> JA secondary -> ZH tertiary with EN fallback", () => {

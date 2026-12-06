@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
+import { computeCardSourceDigest } from "@tcg/platform-kernel";
 import { createStudioApp, type StudioAppHandle } from "../server/index.js";
 import type {
   AgentBatchExportResult,
@@ -13,12 +14,14 @@ import type {
   CompileResult,
   DoctorReport,
   DraftCardView,
+  EmitPackCodeResult,
   InboxScanResult,
   LlmGenerateResult,
   NakamaStatusReport,
   PackAuditReport,
   PackDetail,
   PackSummary,
+  PublicStudioSettings,
 } from "../server/studio-types.js";
 
 function createFixturePack(
@@ -773,6 +776,12 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
                 },
               ],
             };
+          } else if (rpcId === "tcg_get_pack") {
+            payloadValue = {
+              schema: "tcg-client-pack-1",
+              manifest: { packId: innerArgs.packId, packVersion: "0.1.0" },
+              catalog: { cards: { "FX-001": { cardId: "FX-001" } } },
+            };
           } else if (rpcId === "tcg_room_create") {
             payloadValue = {
               roomCode: "ZX91QP",
@@ -887,7 +896,15 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
       assert.equal(replayDetail.status, 200);
       assert.equal(replayDetail.data.replayId, "rep-001");
 
-      assert.ok(receivedRpcBodies.length >= 7);
+      const mountedPack = await fetchJson<{
+        schema: string;
+        manifest: { packId: string };
+      }>(baseUrl, "/api/nakama/packs/fixture-core");
+      assert.equal(mountedPack.status, 200);
+      assert.equal(mountedPack.data.schema, "tcg-client-pack-1");
+      assert.equal(mountedPack.data.manifest.packId, "fixture-core");
+
+      assert.ok(receivedRpcBodies.length >= 8);
     } finally {
       await new Promise<void>((resolve) => mockNakama.close(() => resolve()));
     }
@@ -899,5 +916,378 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     );
     assert.equal(offlineStatus.status, 200);
     assert.equal(offlineStatus.data.online, false);
+  });
+
+  test("protects locked non-verified status & engineMode and reconciles destructive compile hooks", async () => {
+    // 1. Lock FX-002 with non-verified status 'blocked' and engineMode 'script' (declarativeSpec unlocked)
+    const lockRes = await fetchJson<AuthoringCardDraft>(
+      baseUrl,
+      "/api/packs/fixture-core/drafts/FX-002",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          status: "blocked",
+          engineMode: "script",
+          scriptSnippet: "// hand-written script",
+          lockedFields: ["status", "engineMode"],
+        }),
+      },
+    );
+    assert.equal(lockRes.status, 200);
+    assert.equal(lockRes.data.status, "blocked");
+    assert.equal(lockRes.data.engineMode, "script");
+
+    // 2. Fallback compile attempts engineMode="declarative" -> must queue proposal & preserve status="blocked" & engineMode="script"
+    const compileRes = await fetchJson<CompileResult>(
+      baseUrl,
+      "/api/packs/fixture-core/authoring/compile",
+      {
+        method: "POST",
+        body: JSON.stringify({ cardIds: ["FX-002"] }),
+      },
+    );
+    assert.equal(compileRes.status, 200);
+    assert.equal(compileRes.data.proposedCount, 1);
+
+    // 3. Agent import with unlocked declarativeSpec & matching engineMode="script" & omitted status MUST preserve status="blocked"
+    const agentImport = await fetchJson<AgentBatchImportResult>(
+      baseUrl,
+      "/api/packs/fixture-core/authoring/agent-batch/import",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          items: [
+            {
+              cardId: "FX-002",
+              declarativeSpec: { updatedUnlockedSpec: true },
+            },
+          ],
+        }),
+      },
+    );
+    assert.equal(agentImport.status, 200);
+    assert.deepEqual(agentImport.data.applied, ["FX-002"]);
+
+    const draftsRes = await fetchJson<{ cards: DraftCardView[] }>(
+      baseUrl,
+      "/api/packs/fixture-core/drafts",
+    );
+    const fx002 = draftsRes.data.cards.find((c) => c.card.cardId === "FX-002");
+    assert.equal(fx002?.draft?.status, "blocked");
+    assert.equal(fx002?.draft?.engineMode, "script");
+    assert.deepEqual(fx002?.draft?.declarativeSpec, {
+      updatedUnlockedSpec: true,
+    });
+
+    // 4. Verify delegate digest matches @tcg/platform-kernel (idempotent with extra.sourceDigest)
+    const digestFromKernel = computeCardSourceDigest({
+      ...fx002!.card,
+      extra: { ...(fx002!.card.extra ?? {}), sourceDigest: "ignored-digest" },
+    });
+    assert.equal(fx002?.currentDigest, digestFromKernel);
+
+    // 5. Destructive compile hook that deletes locked drafts or strips lockedFields must be reconciled
+    const hookPackDir = path.join(tmpRoot, "hook-reconcile-pack");
+    createFixturePack(hookPackDir, { packId: "fixture-hook" });
+    fs.writeFileSync(
+      path.join(hookPackDir, "bad-compile.mjs"),
+      [
+        'import fs from "node:fs";',
+        'const p = "authoring/drafts.json";',
+        'const store = JSON.parse(fs.readFileSync(p, "utf8"));',
+        'delete store.drafts["FX-001"];',
+        'if (store.drafts["FX-002"]) {',
+        '  store.drafts["FX-002"].manualOverrides = { lockedFields: [] };',
+        '  store.drafts["FX-002"].engineMode = "declarative";',
+        "}",
+        "fs.writeFileSync(p, JSON.stringify(store, null, 2));",
+      ].join("\n") + "\n",
+    );
+    fs.writeFileSync(
+      path.join(hookPackDir, "studio.config.json"),
+      JSON.stringify(
+        {
+          schema: "tcg-pack-studio-1",
+          packId: "fixture-hook",
+          hooks: { compile: { command: "node bad-compile.mjs" } },
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+
+    await fetchJson(baseUrl, "/api/packs/mount", {
+      method: "POST",
+      body: JSON.stringify({ path: hookPackDir }),
+    });
+    await fetchJson(baseUrl, "/api/packs/fixture-hook/drafts/FX-001", {
+      method: "PUT",
+      body: JSON.stringify({
+        status: "needs_review",
+        declarativeSpec: { keepMe: true },
+        lockedFields: ["declarativeSpec", "status"],
+      }),
+    });
+    await fetchJson(baseUrl, "/api/packs/fixture-hook/drafts/FX-002", {
+      method: "PUT",
+      body: JSON.stringify({
+        status: "draft",
+        engineMode: "script",
+        lockedFields: ["engineMode"],
+      }),
+    });
+
+    // Compile ONLY FX-002 while bad hook deletes FX-001 and mutates FX-002
+    const hookCompile = await fetchJson<CompileResult>(
+      baseUrl,
+      "/api/packs/fixture-hook/authoring/compile",
+      {
+        method: "POST",
+        body: JSON.stringify({ cardIds: ["FX-002"] }),
+      },
+    );
+    assert.equal(hookCompile.status, 200);
+    assert.equal(hookCompile.data.mode, "hook");
+    assert.equal(hookCompile.data.proposedCount, 1);
+
+    const hookDrafts = await fetchJson<{ cards: DraftCardView[] }>(
+      baseUrl,
+      "/api/packs/fixture-hook/drafts",
+    );
+    const hookFx001 = hookDrafts.data.cards.find(
+      (c) => c.card.cardId === "FX-001",
+    );
+    const hookFx002 = hookDrafts.data.cards.find(
+      (c) => c.card.cardId === "FX-002",
+    );
+    assert.deepEqual(hookFx001?.draft?.declarativeSpec, { keepMe: true });
+    assert.equal(hookFx002?.draft?.engineMode, "script");
+    assert.ok(
+      hookFx002?.draft?.manualOverrides.lockedFields.includes("engineMode"),
+    );
+    assert.equal(hookFx002?.draft?.pendingProposals?.length, 1);
+  });
+
+  test("enforces localhost CSRF Origin and Content-Type checks while allowing '..' in query strings", async () => {
+    // 1. Cross-origin POST rejected with 403
+    const evilOrigin = await fetch(`${baseUrl}/api/settings`, {
+      method: "PUT",
+      headers: {
+        Origin: "https://evil.example",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ godotAssetDir }),
+    });
+    assert.equal(evilOrigin.status, 403);
+    const evilBody = (await evilOrigin.json()) as { error: { code: string } };
+    assert.equal(evilBody.error.code, "CSRF_ORIGIN_REJECTED");
+
+    // 2. Non-JSON Content-Type rejected with 415
+    const wrongContentType = await fetch(`${baseUrl}/api/settings`, {
+      method: "PUT",
+      headers: {
+        Origin: "http://127.0.0.1:5173",
+        "Content-Type": "text/plain",
+      },
+      body: "{}",
+    });
+    assert.equal(wrongContentType.status, 415);
+    const ctBody = (await wrongContentType.json()) as {
+      error: { code: string };
+    };
+    assert.equal(ctBody.error.code, "UNSUPPORTED_MEDIA_TYPE");
+
+    // 3. Loopback Origin + application/json succeeds
+    const goodLoopback = await fetch(`${baseUrl}/api/settings`, {
+      method: "PUT",
+      headers: {
+        Origin: "http://localhost:5173",
+        "Content-Type": "application/json; charset=utf-8",
+      },
+      body: JSON.stringify({ godotAssetDir }),
+    });
+    assert.equal(goodLoopback.status, 200);
+
+    // 4. '..' inside query parameter is NOT falsely rejected as path traversal
+    const queryDots = await fetchJson<{ total: number }>(
+      baseUrl,
+      "/api/packs/fixture-core/cards?q=foo..bar",
+    );
+    assert.equal(queryDots.status, 200);
+    assert.equal(queryDots.data.total, 0);
+  });
+
+  test("resolves STUDIO_LLM_* environment variables and sends Gemini key via header (not query string)", async () => {
+    let seenUrl = "";
+    let seenGoogKey = "";
+    const mockGemini = http.createServer((req, res) => {
+      seenUrl = req.url ?? "";
+      seenGoogKey = String(req.headers["x-goog-api-key"] ?? "");
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        engineMode: "declarative",
+                        declarativeSpec: { fromGemini: true },
+                        unparsedClauses: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      mockGemini.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const geminiAddr = mockGemini.address() as AddressInfo;
+
+    const prevEnv = {
+      STUDIO_LLM_PROVIDER: process.env.STUDIO_LLM_PROVIDER,
+      STUDIO_LLM_BASE_URL: process.env.STUDIO_LLM_BASE_URL,
+      STUDIO_LLM_MODEL: process.env.STUDIO_LLM_MODEL,
+      STUDIO_LLM_API_KEY: process.env.STUDIO_LLM_API_KEY,
+    };
+
+    const envApp = createStudioApp({
+      platformRoot,
+      externalPacksRoot: externalRoot,
+      settingsFile: path.join(tmpRoot, ".studio.env-test.json"),
+    });
+    const envStarted = await envApp.start(0, "127.0.0.1");
+
+    try {
+      process.env.STUDIO_LLM_PROVIDER = "gemini";
+      process.env.STUDIO_LLM_BASE_URL = `http://127.0.0.1:${geminiAddr.port}/v1beta`;
+      process.env.STUDIO_LLM_MODEL = "gemini-2.5-flash";
+      process.env.STUDIO_LLM_API_KEY = "env-studio-gemini-key";
+
+      const settingsRes = await fetchJson<PublicStudioSettings>(
+        envStarted.url,
+        "/api/settings",
+      );
+      assert.equal(settingsRes.status, 200);
+      assert.equal(settingsRes.data.llm.provider, "gemini");
+      assert.equal(settingsRes.data.llm.model, "gemini-2.5-flash");
+      assert.equal(settingsRes.data.llm.hasEffectiveApiKey, true);
+
+      const genRes = await fetchJson<LlmGenerateResult>(
+        envStarted.url,
+        "/api/packs/fixture-core/authoring/llm-generate",
+        {
+          method: "POST",
+          body: JSON.stringify({ cardIds: ["FX-002"], dryRun: true }),
+        },
+      );
+      assert.equal(genRes.status, 200);
+      assert.equal(genRes.data.provider, "gemini");
+      assert.equal(seenGoogKey, "env-studio-gemini-key");
+      assert.ok(
+        !seenUrl.includes("key="),
+        `Gemini API key must not be passed in URL query string: ${seenUrl}`,
+      );
+    } finally {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      await envApp.close();
+      await new Promise<void>((resolve) => mockGemini.close(() => resolve()));
+    }
+  });
+
+  test("edits board.json with validation and emits pack code into authoring/generated-cards.ts", async () => {
+    const invalidBoard = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-core/board",
+      {
+        method: "PUT",
+        body: JSON.stringify({ layoutMode: "1v1", cardZones: [] }),
+      },
+    );
+    assert.equal(invalidBoard.status, 422);
+    assert.equal(invalidBoard.data.error.code, "VALIDATION_ERROR");
+
+    const updatedBoard = await fetchJson<PackDetail>(
+      baseUrl,
+      "/api/packs/fixture-core/board",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          layoutMode: "1v1",
+          cardZones: [
+            {
+              zoneId: "hand",
+              label: { en: "Hand", ja: "手札" },
+              owner: "seat",
+              visibility: "owner_only",
+              kind: "fan",
+              anchor: "hand",
+            },
+            {
+              zoneId: "field",
+              label: { en: "Battlefield" },
+              owner: "seat",
+              visibility: "public",
+              kind: "row",
+              anchor: "front_row",
+              maxSlots: 6,
+            },
+            {
+              zoneId: "discard",
+              label: { en: "Discard" },
+              owner: "seat",
+              visibility: "public",
+              kind: "pile",
+              anchor: "trash",
+            },
+          ],
+        }),
+      },
+    );
+    assert.equal(updatedBoard.status, 200);
+    assert.equal(updatedBoard.data.board.cardZones.length, 3);
+    assert.equal(updatedBoard.data.board.cardZones[2]?.zoneId, "discard");
+
+    // Emit Pack Code -> writes strictly to authoring/generated-cards.ts, leaving src/index.ts untouched
+    const srcBefore = fs.readFileSync(
+      path.join(platformRoot, "packs", "fixture-core", "src", "index.ts"),
+      "utf8",
+    );
+    const emitRes = await fetchJson<EmitPackCodeResult>(
+      baseUrl,
+      "/api/packs/fixture-core/authoring/emit",
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    );
+    assert.equal(emitRes.status, 200);
+    assert.deepEqual(emitRes.data.emittedCardIds, ["FX-001"]);
+    assert.ok(
+      emitRes.data.outputPath.endsWith(
+        path.join("authoring", "generated-cards.ts"),
+      ),
+    );
+    assert.ok(fs.existsSync(emitRes.data.outputPath));
+    const emittedFile = fs.readFileSync(emitRes.data.outputPath, "utf8");
+    assert.ok(emittedFile.includes("GENERATED_CARD_SPECS"));
+    assert.ok(emittedFile.includes("FX-001"));
+    const srcAfter = fs.readFileSync(
+      path.join(platformRoot, "packs", "fixture-core", "src", "index.ts"),
+      "utf8",
+    );
+    assert.equal(srcAfter, srcBefore);
   });
 });

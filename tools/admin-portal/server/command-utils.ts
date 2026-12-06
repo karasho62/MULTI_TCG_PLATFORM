@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import type { JobRecord } from "./studio-types.js";
 
-const FORBIDDEN_SHELL_PATTERNS = [/[;&|`$<>]/, /\r|\n/];
+const FORBIDDEN_SHELL_PATTERNS = [/[;&|`$<>]/, /\r|\n|\0/];
 
 export class StudioError extends Error {
   readonly statusCode: number;
@@ -26,8 +27,28 @@ export class StudioError extends Error {
   }
 }
 
+function resolveRealTargetPath(targetPath: string): string {
+  let probe = targetPath;
+  const trailingSegments: string[] = [];
+
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) {
+      return targetPath;
+    }
+    trailingSegments.unshift(path.basename(probe));
+    probe = parent;
+  }
+
+  const realExisting = fs.realpathSync(probe);
+  return trailingSegments.length > 0
+    ? path.join(realExisting, ...trailingSegments)
+    : realExisting;
+}
+
 /**
- * Ensures `targetPath` resolves strictly inside `baseDir` (or equals `baseDir`).
+ * Ensures `targetPath` resolves strictly inside `baseDir` (or equals `baseDir`),
+ * checking both lexical path resolution and filesystem symlinks (`realpathSync`).
  * Throws StudioError(400, "PATH_TRAVERSAL") on escape attempts.
  */
 export function resolveInsideDir(
@@ -36,14 +57,28 @@ export function resolveInsideDir(
 ): string {
   const resolvedBase = path.resolve(baseDir);
   const resolvedTarget = path.resolve(resolvedBase, ...segments);
-  const rel = path.relative(resolvedBase, resolvedTarget);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+  const lexicalRel = path.relative(resolvedBase, resolvedTarget);
+  if (lexicalRel.startsWith("..") || path.isAbsolute(lexicalRel)) {
     throw new StudioError(
       400,
       "PATH_TRAVERSAL",
       "Path escapes the permitted workspace directory",
     );
   }
+
+  const realBase = fs.existsSync(resolvedBase)
+    ? fs.realpathSync(resolvedBase)
+    : resolveRealTargetPath(resolvedBase);
+  const realTarget = resolveRealTargetPath(resolvedTarget);
+  const realRel = path.relative(realBase, realTarget);
+  if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+    throw new StudioError(
+      400,
+      "PATH_TRAVERSAL",
+      "Symlink target escapes the permitted workspace directory",
+    );
+  }
+
   return resolvedTarget;
 }
 
@@ -72,7 +107,7 @@ export function sanitizeFilename(raw: string): string {
 
 /**
  * Parses a command string into argv tokens without invoking a shell.
- * Rejects shell control metacharacters so plugin commands stay injection-safe.
+ * Rejects shell control metacharacters and NUL bytes so plugin commands stay injection-safe.
  */
 export function parseCommandString(command: string): {
   executable: string;
@@ -147,20 +182,24 @@ export function parseCommandString(command: string): {
 }
 
 /**
- * Appends extra arguments cleanly; inserts "--" when forwarding flags through `npm run`.
+ * Appends extra arguments cleanly; inserts "--" when forwarding flags through
+ * `npm run <script>` or `npm test` / `npm t`.
  */
 export function appendCommandArgs(
   parsed: { executable: string; args: string[] },
   extraArgs: string[],
 ): { executable: string; args: string[] } {
   if (extraArgs.length === 0) return parsed;
-  const isNpmRun =
-    (parsed.executable === "npm" || parsed.executable.endsWith("/npm")) &&
-    parsed.args[0] === "run" &&
+  const isNpm =
+    parsed.executable === "npm" || parsed.executable.endsWith("/npm");
+  const sub = parsed.args[0];
+  const needsDoubleDash =
+    isNpm &&
+    (sub === "run" || sub === "test" || sub === "t") &&
     !parsed.args.includes("--");
   return {
     executable: parsed.executable,
-    args: isNpmRun
+    args: needsDoubleDash
       ? [...parsed.args, "--", ...extraArgs]
       : [...parsed.args, ...extraArgs],
   };
@@ -194,6 +233,14 @@ export function runSubprocess(
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let settled = false;
+
+    const finish = (result: SubprocessResult): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
 
     const timer =
       options.timeoutMs !== undefined && options.timeoutMs > 0
@@ -210,8 +257,7 @@ export function runSubprocess(
       stderr += chunk.toString("utf8");
     });
     child.on("error", (err) => {
-      if (timer) clearTimeout(timer);
-      resolve({
+      finish({
         exitCode: 127,
         stdout,
         stderr: stderr ? `${stderr}\n${err.message}` : err.message,
@@ -219,8 +265,7 @@ export function runSubprocess(
       });
     });
     child.on("close", (code) => {
-      if (timer) clearTimeout(timer);
-      resolve({
+      finish({
         exitCode: timedOut ? 124 : (code ?? 1),
         stdout,
         stderr: timedOut ? `${stderr}\n[process timed out]` : stderr,
@@ -319,6 +364,21 @@ export class JobManager {
       emit({ type: "chunk", chunk });
     };
 
+    let settled = false;
+    const settle = (
+      status: JobRecord["status"],
+      exitCode: number,
+      tail?: string,
+    ): void => {
+      if (settled) return;
+      settled = true;
+      if (tail) append(tail);
+      record.exitCode = exitCode;
+      record.status = status;
+      record.finishedAt = new Date().toISOString();
+      emit({ type: "done", status, exitCode });
+    };
+
     const child = spawn(params.executable, params.args, {
       cwd: params.cwd,
       env: params.env ? { ...process.env, ...params.env } : process.env,
@@ -330,20 +390,16 @@ export class JobManager {
     child.stderr.on("data", (buf: Buffer) => append(buf.toString("utf8")));
 
     child.on("error", (err) => {
-      append(`\n[spawn error] ${err.message}\n`);
-      record.status = "failed";
-      record.exitCode = 127;
-      record.finishedAt = new Date().toISOString();
-      emit({ type: "done", status: "failed", exitCode: 127 });
+      settle("failed", 127, `\n[spawn error] ${err.message}\n`);
     });
 
     child.on("close", (code) => {
       const exitCode = code ?? 1;
-      record.exitCode = exitCode;
-      record.status = exitCode === 0 ? "succeeded" : "failed";
-      record.finishedAt = new Date().toISOString();
-      append(`\n[exit ${exitCode}]\n`);
-      emit({ type: "done", status: record.status, exitCode });
+      settle(
+        exitCode === 0 ? "succeeded" : "failed",
+        exitCode,
+        `\n[exit ${exitCode}]\n`,
+      );
     });
 
     return record;

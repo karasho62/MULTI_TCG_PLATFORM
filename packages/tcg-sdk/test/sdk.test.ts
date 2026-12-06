@@ -278,6 +278,14 @@ test("checkEngineCompat validates protocol and SDK version bounds", () => {
   assert.equal(badRes.ok, false);
   assert.equal(badRes.errors.length, 2);
 
+  const malformedRes = checkEngineCompat({
+    protocolVersion: "tcg-platform-v1",
+    minSdkVersion: "v2.0.0",
+  });
+  assert.equal(malformedRes.ok, false);
+  assert.match(malformedRes.errors[0]!, /Invalid minSdkVersion/);
+
   const sdk = createRuntimeSdk();
   assert.equal(sdk.sdkApiVersion, SDK_API_VERSION);
+  assert.equal(sdk.SDK_API_VERSION, SDK_API_VERSION);
 });

@@ -105,7 +105,7 @@ export async function buildGamePack(
             }
             return {
               contents:
-                "module.exports = Object.assign({}, sdk.rng, sdk.continuous, sdk.scheduler, sdk.continuation, { fx: sdk.fx }, sdk.resourceShieldKit, sdk.stackKit);",
+                "module.exports = Object.assign({}, sdk.rng, sdk.continuous, sdk.scheduler, sdk.continuation, { fx: sdk.fx, SDK_API_VERSION: sdk.SDK_API_VERSION, isValidSemver: sdk.isValidSemver, compareSemver: sdk.compareSemver, checkEngineCompat: sdk.checkEngineCompat }, sdk.resourceShieldKit, sdk.stackKit);",
               loader: "js",
             };
           });

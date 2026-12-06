@@ -7,6 +7,7 @@ import type {
 import type { WorkspaceRegistry } from "./workspace-registry.js";
 
 const STUDIO_DEVICE_ID = "multi-tcg-pack-studio-ops-v1";
+const NAKAMA_TIMEOUT_MS = 8_000;
 
 type TokenCacheEntry = {
   endpointKey: string;
@@ -15,6 +16,34 @@ type TokenCacheEntry = {
 };
 
 let cachedAuth: TokenCacheEntry | null = null;
+
+async function fetchWithNakamaTimeout(
+  url: string,
+  init: RequestInit,
+): Promise<Response> {
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: AbortSignal.timeout(NAKAMA_TIMEOUT_MS),
+    });
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.name === "TimeoutError" || err.name === "AbortError")
+    ) {
+      throw new StudioError(
+        504,
+        "NAKAMA_TIMEOUT",
+        `Nakama request timed out after ${NAKAMA_TIMEOUT_MS}ms`,
+      );
+    }
+    throw new StudioError(
+      502,
+      "NAKAMA_UNREACHABLE",
+      `Unable to reach Nakama: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
 
 async function authenticateStudioDevice(
   cfg: NakamaConnectionConfig,
@@ -31,7 +60,7 @@ async function authenticateStudioDevice(
   }
 
   const basic = Buffer.from(`${cfg.serverKey}:`).toString("base64");
-  const res = await fetch(
+  const res = await fetchWithNakamaTimeout(
     `${cfg.httpUrl}/v2/account/authenticate/device?create=true`,
     {
       method: "POST",
@@ -79,7 +108,7 @@ export async function callNakamaRpc<T>(
   allowRetry = true,
 ): Promise<T> {
   const token = await authenticateStudioDevice(cfg, false);
-  const res = await fetch(
+  const res = await fetchWithNakamaTimeout(
     `${cfg.httpUrl}/v2/rpc/${encodeURIComponent(rpcId)}`,
     {
       method: "POST",
@@ -170,6 +199,20 @@ export async function getNakamaStatus(
           : "Unable to reach Nakama HTTP endpoint",
     };
   }
+}
+
+export async function getNakamaPack(
+  registry: WorkspaceRegistry,
+  packId: string,
+): Promise<Record<string, unknown>> {
+  const trimmed = packId.trim();
+  if (!trimmed) {
+    throw new StudioError(400, "INVALID_PACK_ID", "packId is required");
+  }
+  const cfg = registry.getSettings().nakama;
+  return callNakamaRpc<Record<string, unknown>>(cfg, "tcg_get_pack", {
+    packId: trimmed,
+  });
 }
 
 export async function createNakamaRoom(

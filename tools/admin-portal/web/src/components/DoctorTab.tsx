@@ -189,6 +189,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                 <th>Source</th>
                 <th>engineCompat</th>
                 <th>dist/ Status</th>
+                <th>.local-packs</th>
                 <th>Diagnostics</th>
                 <th>Pack Gates</th>
               </tr>
@@ -221,6 +222,21 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                       {p.distFreshness}
                     </span>
                   </td>
+                  <td>
+                    <span
+                      className={`pill ${
+                        p.stagingStatus === "fresh"
+                          ? "ok"
+                          : p.stagingStatus === "stale"
+                            ? "warn"
+                            : ""
+                      }`}
+                      title={p.stagingDetails ?? ""}
+                    >
+                      {p.stagingStatus}
+                      {p.stagedVersion ? ` (v${p.stagedVersion})` : ""}
+                    </span>
+                  </td>
                   <td style={{ maxWidth: 340 }}>
                     {p.compat.errors.map((e, i) => (
                       <div key={i} style={{ color: "var(--err)", fontSize: 12 }}>
@@ -232,8 +248,14 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                         {w}
                       </div>
                     ))}
+                    {p.stagingDetails && p.stagingStatus === "stale" && (
+                      <div style={{ color: "var(--warn)", fontSize: 12 }}>
+                        {p.stagingDetails}
+                      </div>
+                    )}
                     {p.compat.errors.length === 0 &&
-                      p.compat.warnings.length === 0 && (
+                      p.compat.warnings.length === 0 &&
+                      p.stagingStatus !== "stale" && (
                         <span className="muted">
                           Matches {p.compat.protocolVersion} / SDK{" "}
                           {p.compat.sdkApiVersion}
@@ -266,7 +288,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
               ))}
               {report && report.packs.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="muted">
+                  <td colSpan={7} className="muted">
                     No packs discovered yet. Mount an external pack from the top
                     bar.
                   </td>

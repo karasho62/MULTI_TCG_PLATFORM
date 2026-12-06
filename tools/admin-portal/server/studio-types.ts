@@ -294,6 +294,15 @@ export type CardTestResult = {
   stderr: string;
 };
 
+export type EmitPackCodeResult = {
+  packId: string;
+  outputPath: string;
+  cardCount: number;
+  emittedCardIds: string[];
+  skippedCardIds: string[];
+  preview: string;
+};
+
 export type PackAuditReport = {
   packId: string;
   packVersion: string;
@@ -325,6 +334,8 @@ export type DoctorCheckItem = {
   details?: string;
 };
 
+export type StagingFreshness = "fresh" | "stale" | "unstaged";
+
 export type DoctorPackCheck = {
   packId: string;
   packVersion: string;
@@ -333,6 +344,9 @@ export type DoctorPackCheck = {
   compat: CompatCheckResult;
   hasDist: boolean;
   distFreshness: DistFreshness;
+  stagingStatus: StagingFreshness;
+  stagedVersion?: string;
+  stagingDetails?: string;
 };
 
 export type DoctorReport = {

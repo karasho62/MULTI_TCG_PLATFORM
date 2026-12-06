@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   DeckSubmission,
   FormatPolicy,
@@ -32,6 +32,7 @@ export function PacksTab({
   const [formatJson, setFormatJson] = useState<string>("");
   const [selectedPresetId, setSelectedPresetId] = useState<string>("");
   const [presetJson, setPresetJson] = useState<string>("");
+  const [boardJson, setBoardJson] = useState<string>("");
   const [banCardId, setBanCardId] = useState("");
   const [banLimit, setBanLimit] = useState("0");
   const [validateResult, setValidateResult] = useState<{
@@ -43,6 +44,14 @@ export function PacksTab({
   );
   const [jobLog, setJobLog] = useState<string>("");
   const [activeJob, setActiveJob] = useState<JobRecord | null>(null);
+  const jobUnsubRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      jobUnsubRef.current?.();
+      jobUnsubRef.current = null;
+    };
+  }, []);
 
   const loadDetail = async (packId: string) => {
     setMessage(null);
@@ -66,6 +75,7 @@ export function PacksTab({
         setSelectedPresetId("");
         setPresetJson("");
       }
+      setBoardJson(JSON.stringify(d.board, null, 2));
     } catch (err) {
       setMessage({
         kind: "error",
@@ -85,10 +95,12 @@ export function PacksTab({
   const runPackJob = async (task: string, packId?: string) => {
     setMessage(null);
     try {
+      jobUnsubRef.current?.();
+      jobUnsubRef.current = null;
       const job = await studioApi.runDoctorTask(task, packId);
       setActiveJob(job);
       setJobLog(job.output);
-      subscribeToJobStream(job.jobId, {
+      jobUnsubRef.current = subscribeToJobStream(job.jobId, {
         onSnapshot: (snap) => setJobLog(snap.output),
         onChunk: (chunk) => setJobLog((prev) => prev + chunk),
         onDone: (done) => {
@@ -217,6 +229,27 @@ export function PacksTab({
         edited.deck as DeckSubmission,
       );
       setValidateResult(res);
+    } catch (err) {
+      setMessage({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleSaveBoard = async () => {
+    if (!detail) return;
+    setMessage(null);
+    try {
+      const parsed = JSON.parse(boardJson) as Record<string, unknown>;
+      const updated = await studioApi.updateBoard(detail.summary.packId, parsed);
+      setDetail(updated);
+      setBoardJson(JSON.stringify(updated.board, null, 2));
+      setMessage({
+        kind: "ok",
+        text: `Saved board topology (${updated.board.cardZones.length} zones) to ${updated.manifest.boardFile}.`,
+      });
+      onRefreshPacks();
     } catch (err) {
       setMessage({
         kind: "error",
@@ -546,20 +579,28 @@ export function PacksTab({
 
           {subView === "board" && (
             <div className="stack">
-              <div className="row">
-                <span className="pill info">
-                  Layout Mode: {detail.board.layoutMode}
-                </span>
-                {detail.board.tracks && (
-                  <span className="pill">
-                    Tracks: {detail.board.tracks.length}
+              <div className="row-between">
+                <div className="row">
+                  <span className="pill info">
+                    Layout Mode: {detail.board.layoutMode}
                   </span>
-                )}
-                {detail.board.hexMap && (
-                  <span className="pill">
-                    Hex Map: {detail.board.hexMap.mapId}
-                  </span>
-                )}
+                  {detail.board.tracks && (
+                    <span className="pill">
+                      Tracks: {detail.board.tracks.length}
+                    </span>
+                  )}
+                  {detail.board.hexMap && (
+                    <span className="pill">
+                      Hex Map: {detail.board.hexMap.mapId}
+                    </span>
+                  )}
+                </div>
+                <button
+                  className="primary"
+                  onClick={() => void handleSaveBoard()}
+                >
+                  Save Board to {detail.manifest.boardFile}
+                </button>
               </div>
               <div className="table-wrap">
                 <table>
@@ -600,6 +641,15 @@ export function PacksTab({
                     ))}
                   </tbody>
                 </table>
+              </div>
+              <div className="field">
+                <label>Edit Board Topology JSON ({detail.manifest.boardFile})</label>
+                <textarea
+                  className="code"
+                  rows={16}
+                  value={boardJson}
+                  onChange={(e) => setBoardJson(e.target.value)}
+                />
               </div>
             </div>
           )}
