@@ -6,20 +6,24 @@
   "workspaces": [
     "packages/*",
     "packs/*",
-    "nakama-server"
+    "nakama-server",
+    "tools/*"
   ],
   "scripts": {
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "build:packs": "npm run build --workspace=@tcg/pack-demo-elements",
     "build:server": "npm run build --workspace=@tcg/nakama-server",
+    "build:studio": "npm run build --workspace=@tcg/admin-portal",
     "stage:packs": "node scripts/stage-packs.mjs",
     "build": "npm run build:packs && npm run build:server && npm run stage:packs",
+    "studio": "npm run start --workspace=@tcg/admin-portal",
     "test:nakama-smoke": "node scripts/nakama-smoke.mjs",
     "test:godot": "node scripts/godot-test.mjs",
-    "format": "prettier --write \"packages/*/src/**/*.ts\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\"",
-    "format:check": "prettier --check \"packages/*/src/**/*.ts\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\"",
-    "ci:fast": "npm run typecheck && npm test && npm run build"
+    "test:godot-live": "node scripts/godot-live-e2e.mjs",
+    "format": "prettier --write \"packages/*/src/**/*.ts\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\" \"tools/*/server/**/*.ts\" \"tools/*/test/**/*.ts\"",
+    "format:check": "prettier --check \"packages/*/src/**/*.ts\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\" \"tools/*/server/**/*.ts\" \"tools/*/test/**/*.ts\"",
+    "ci:fast": "npm run typecheck && npm run build:packs && npm test && npm run build:server && npm run stage:packs && npm run build:studio"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

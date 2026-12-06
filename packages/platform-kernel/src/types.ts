@@ -1,4 +1,4 @@
-import { clone } from "./facilities.js";
+import { clone, contentDigest } from "./facilities.js";
 
 export type DiagnosticError = {
   code: string;
@@ -7,8 +7,7 @@ export type DiagnosticError = {
 };
 
 export type Outcome<T> =
-  | { ok: true; value: T }
-  | { ok: false; errors: DiagnosticError[] };
+  { ok: true; value: T } | { ok: false; errors: DiagnosticError[] };
 
 export function ok<T>(value: T): Outcome<T> {
   return { ok: true, value };
@@ -21,7 +20,8 @@ export function fail(
 ): Outcome<never> {
   return {
     ok: false,
-    errors: path !== undefined ? [{ code, message, path }] : [{ code, message }],
+    errors:
+      path !== undefined ? [{ code, message, path }] : [{ code, message }],
   };
 }
 
@@ -75,6 +75,33 @@ export type CardMetadata = {
   altArts?: string[];
   extra?: Record<string, unknown>;
 };
+
+/**
+ * Canonical SHA-256 provenance digest of printed card facts.
+ * Strips `extra.sourceDigest` so storing the digest inside `extra` is idempotent.
+ */
+export function computeCardSourceDigest(card: CardMetadata): string {
+  const extraRaw = card.extra ?? {};
+  const extra: Record<string, unknown> = {};
+  for (const k of Object.keys(extraRaw)) {
+    if (k === "sourceDigest") continue;
+    extra[k] = extraRaw[k];
+  }
+  return contentDigest({
+    cardId: card.cardId,
+    setId: card.setId,
+    name: card.name,
+    cardType: card.cardType,
+    colors: card.colors,
+    cost: card.cost ?? null,
+    level: card.level ?? null,
+    stats: card.stats,
+    traits: card.traits,
+    keywords: card.keywords,
+    text: card.text ?? null,
+    extra,
+  });
+}
 
 /** Batch rebalancing / custom format override (natively supports custom/hybrid formats). */
 export type CardStatOverride = {
@@ -224,8 +251,7 @@ export type MatchSeed = {
 };
 
 export type SeatViewer =
-  | { kind: "seat"; seatIndex: number }
-  | { kind: "spectator" };
+  { kind: "seat"; seatIndex: number } | { kind: "spectator" };
 
 export type GameOverSummary = {
   reason: string;

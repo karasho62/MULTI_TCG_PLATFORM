@@ -9,12 +9,15 @@ import path from "node:path";
 import esbuild from "esbuild";
 import ts from "typescript";
 import * as acorn from "acorn";
-import type {
-  BoardTopologySpec,
-  CardCatalog,
-  CardMetadata,
-  PackManifest,
+import {
+  PACK_MANIFEST_SCHEMA,
+  PLATFORM_PROTOCOL_VERSION,
+  type BoardTopologySpec,
+  type CardCatalog,
+  type CardMetadata,
+  type PackManifest,
 } from "@tcg/platform-kernel";
+import { checkEngineCompat, SDK_API_VERSION } from "./index.js";
 
 export type BuildPackOptions = {
   packDir: string;
@@ -24,6 +27,8 @@ export type BuildPackOptions = {
 export type BuiltPackSummary = {
   packId: string;
   packVersion: string;
+  protocolVersion: string;
+  sdkApiVersion: string;
   cardCount: number;
   rulesBytes: number;
   clientPackBytes: number;
@@ -41,8 +46,14 @@ export async function buildGamePack(
     fs.readFileSync(manifestPath, "utf8"),
   ) as PackManifest;
 
-  if (manifest.schema !== "tcg-pack-manifest-1" || !manifest.packId) {
+  if (manifest.schema !== PACK_MANIFEST_SCHEMA || !manifest.packId) {
     throw new Error(`Invalid pack manifest schema in ${manifestPath}`);
+  }
+  const compat = checkEngineCompat(manifest.engineCompat);
+  if (!compat.ok) {
+    throw new Error(
+      `Incompatible pack ${manifest.packId}: ${compat.errors.join(" ")}`,
+    );
   }
 
   const boardPath = path.join(packDir, manifest.boardFile);
@@ -54,8 +65,7 @@ export async function buildGamePack(
   for (const relCardFile of manifest.cardFiles) {
     const full = path.join(packDir, relCardFile);
     const raw = JSON.parse(fs.readFileSync(full, "utf8")) as
-      | CardMetadata[]
-      | { cards: CardMetadata[] };
+      CardMetadata[] | { cards: CardMetadata[] };
     const list = Array.isArray(raw) ? raw : raw.cards;
     for (const card of list) {
       mergedCards[card.cardId] = card;
@@ -95,7 +105,7 @@ export async function buildGamePack(
             }
             return {
               contents:
-                "module.exports = Object.assign({}, sdk.rng, sdk.continuous, sdk.scheduler, sdk.continuation, { fx: sdk.fx }, sdk.resourceShieldKit, sdk.stackKit);",
+                "module.exports = Object.assign({}, sdk.rng, sdk.continuous, sdk.scheduler, sdk.continuation, { fx: sdk.fx, SDK_API_VERSION: sdk.SDK_API_VERSION, isValidSemver: sdk.isValidSemver, compareSemver: sdk.compareSemver, checkEngineCompat: sdk.checkEngineCompat }, sdk.resourceShieldKit, sdk.stackKit);",
               loader: "js",
             };
           });
@@ -144,9 +154,12 @@ export async function buildGamePack(
   // Emit script-free client presentation bundle for Godot
   const clientPack = {
     schema: "tcg-client-pack-1",
+    protocolVersion: PLATFORM_PROTOCOL_VERSION,
+    sdkApiVersion: SDK_API_VERSION,
     manifest: {
       packId: manifest.packId,
       packVersion: manifest.packVersion,
+      ...(manifest.engineCompat ? { engineCompat: manifest.engineCompat } : {}),
       name: manifest.name,
       description: manifest.description,
       locales: manifest.locales,
@@ -164,6 +177,8 @@ export async function buildGamePack(
   return {
     packId: manifest.packId,
     packVersion: manifest.packVersion,
+    protocolVersion: PLATFORM_PROTOCOL_VERSION,
+    sdkApiVersion: SDK_API_VERSION,
     cardCount: Object.keys(mergedCards).length,
     rulesBytes: Buffer.byteLength(finalRules, "utf8"),
     clientPackBytes: Buffer.byteLength(clientPackJson, "utf8"),

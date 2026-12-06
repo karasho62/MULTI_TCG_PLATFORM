@@ -1,0 +1,481 @@
+import { useEffect, useState } from "react";
+import type { NakamaStatusReport } from "../../../server/studio-types.js";
+import { studioApi } from "../api.js";
+
+type Props = {
+  onStatusUpdated: (status: NakamaStatusReport) => void;
+};
+
+export function NakamaOpsTab({ onStatusUpdated }: Props) {
+  const [status, setStatus] = useState<NakamaStatusReport | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [packId, setPackId] = useState("");
+  const [formatId, setFormatId] = useState("");
+  const [presetId, setPresetId] = useState("");
+  const [roomMode, setRoomMode] = useState<"hotseat" | "bot" | "multiplayer">(
+    "hotseat",
+  );
+  const [createdRoom, setCreatedRoom] = useState<Record<string, unknown> | null>(
+    null,
+  );
+  const [copiedText, setCopiedText] = useState<string | null>(null);
+
+  const [lookupRoomCode, setLookupRoomCode] = useState("");
+  const [roomResult, setRoomResult] = useState<Record<string, unknown> | null>(
+    null,
+  );
+
+  const [lookupSeriesCode, setLookupSeriesCode] = useState("");
+  const [seriesResult, setSeriesResult] = useState<Record<string, unknown> | null>(
+    null,
+  );
+
+  const [replays, setReplays] = useState<Array<Record<string, unknown>>>([]);
+  const [selectedReplay, setSelectedReplay] = useState<Record<
+    string,
+    unknown
+  > | null>(null);
+  const [inspectedPackId, setInspectedPackId] = useState<string>("");
+  const [inspectedPack, setInspectedPack] = useState<Record<
+    string,
+    unknown
+  > | null>(null);
+
+  const refreshStatus = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const s = await studioApi.getNakamaStatus();
+      setStatus(s);
+      onStatusUpdated(s);
+      if (s.online && s.packs.length > 0) {
+        const chosen = s.packs.find((p) => p.packId === packId) ?? s.packs[0]!;
+        setPackId(chosen.packId);
+        const fmt = chosen.formats?.[0]?.formatId ?? "";
+        setFormatId((prev) =>
+          chosen.formats?.some((f) => f.formatId === prev) ? prev : fmt,
+        );
+        const pre = chosen.presets?.[0]?.id ?? "";
+        setPresetId((prev) =>
+          chosen.presets?.some((p) => p.id === prev) ? prev : pre,
+        );
+        try {
+          const r = await studioApi.listNakamaReplays();
+          setReplays(r.replays);
+        } catch {
+          // ignore if user has no replays yet
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshStatus();
+  }, []);
+
+  const selectedPack = status?.packs.find((p) => p.packId === packId) ?? null;
+
+  const handlePackChange = (nextPackId: string) => {
+    setPackId(nextPackId);
+    const p = status?.packs.find((item) => item.packId === nextPackId);
+    setFormatId(p?.formats?.[0]?.formatId ?? "");
+    setPresetId(p?.presets?.[0]?.id ?? "");
+  };
+
+  const handleCreateRoom = async () => {
+    setError(null);
+    try {
+      const room = await studioApi.createNakamaRoom({
+        packId,
+        formatId,
+        roomMode,
+        ...(presetId ? { presetId } : {}),
+      });
+      setCreatedRoom(room);
+      if (typeof room.roomCode === "string") {
+        setLookupRoomCode(room.roomCode);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleLookupRoom = async () => {
+    if (!lookupRoomCode.trim()) return;
+    setError(null);
+    try {
+      const res = await studioApi.getNakamaRoom(lookupRoomCode.trim());
+      setRoomResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleLookupSeries = async () => {
+    if (!lookupSeriesCode.trim()) return;
+    setError(null);
+    try {
+      const res = await studioApi.getNakamaSeries(lookupSeriesCode.trim());
+      setSeriesResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleInspectPack = async (targetPackId: string) => {
+    if (!targetPackId) return;
+    setError(null);
+    setInspectedPackId(targetPackId);
+    try {
+      const data = await studioApi.getNakamaPack(targetPackId);
+      setInspectedPack(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleInspectReplay = async (replayId: string) => {
+    setError(null);
+    try {
+      const data = await studioApi.getNakamaReplay(replayId);
+      setSelectedReplay(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const copyValue = async (val: string) => {
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopiedText(val);
+      setTimeout(() => setCopiedText(null), 1500);
+    } catch {
+      // clipboard unavailable
+    }
+  };
+
+  return (
+    <div className="stack">
+      {error && <div className="banner error">{error}</div>}
+
+      <div className="panel">
+        <div className="panel-header">
+          <div className="row">
+            <h2 className="panel-title">Live Nakama Authoritative Server</h2>
+            <span className={`pill ${status?.online ? "ok" : "error"}`}>
+              <span className="dot" />
+              {status?.online ? "ONLINE" : "OFFLINE"}
+            </span>
+          </div>
+          <div className="row">
+            {status && (
+              <a
+                href={status.consoleUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="pill info"
+              >
+                Open Nakama Console ({status.consoleUrl}) ↗
+              </a>
+            )}
+            <button onClick={() => void refreshStatus()} disabled={loading}>
+              {loading ? "Checking..." : "Refresh"}
+            </button>
+          </div>
+        </div>
+
+        {status && !status.online && (
+          <div className="banner warn">
+            Nakama is offline at <span className="mono">{status.httpUrl}</span>.{" "}
+            Start the local stack with{" "}
+            <span className="mono">docker compose up -d --wait</span>, or adjust
+            the endpoint in Studio Settings.
+            {status.error && (
+              <div className="muted mono" style={{ marginTop: 4 }}>
+                {status.error}
+              </div>
+            )}
+          </div>
+        )}
+
+        {status?.online && (
+          <div className="grid-4">
+            <div className="stat-card">
+              <div className="stat-label">HTTP API</div>
+              <div className="stat-value mono">{status.httpUrl}</div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">Protocol</div>
+              <div className="stat-value mono">
+                {status.protocolVersion ?? "tcg-platform-v1"}
+              </div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">Mounted Packs</div>
+              <div className="stat-value">{status.packCount}</div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">Pack Versions</div>
+              <div className="stat-value mono">
+                {status.packRefs.join(", ") || "none"}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="grid-2">
+        <div className="panel stack">
+          <div className="panel-header" style={{ marginBottom: 0 }}>
+            <h3 className="panel-title">One-Click Room Launcher</h3>
+            <span className="muted">Hotseat / Practice Bot / Multiplayer</span>
+          </div>
+          <div className="grid-2">
+            <div className="field">
+              <label>Mounted Pack</label>
+              <select
+                value={packId}
+                onChange={(e) => handlePackChange(e.target.value)}
+                disabled={!status?.online}
+              >
+                {(status?.packs ?? []).map((p) => (
+                  <option key={p.packId} value={p.packId}>
+                    {p.packId} (v{p.packVersion})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>Format</label>
+              <select
+                value={formatId}
+                onChange={(e) => setFormatId(e.target.value)}
+                disabled={!status?.online}
+              >
+                {(selectedPack?.formats ?? []).map((f) => (
+                  <option key={f.formatId} value={f.formatId}>
+                    {f.formatId} ({f.seatCount ?? 2}P)
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>Room Mode</label>
+              <select
+                value={roomMode}
+                onChange={(e) =>
+                  setRoomMode(
+                    e.target.value as "hotseat" | "bot" | "multiplayer",
+                  )
+                }
+                disabled={!status?.online}
+              >
+                <option value="hotseat">Hotseat (Local All-Seats)</option>
+                <option value="bot">Practice Bot</option>
+                <option value="multiplayer">Multiplayer Room Code</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>Host Preset Deck</label>
+              <select
+                value={presetId}
+                onChange={(e) => setPresetId(e.target.value)}
+                disabled={!status?.online}
+              >
+                <option value="">Default Preset</option>
+                {(selectedPack?.presets ?? []).map((pre) => (
+                  <option key={pre.id} value={pre.id}>
+                    {pre.id}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <button
+            className="primary"
+            disabled={!status?.online || !packId || !formatId}
+            onClick={() => void handleCreateRoom()}
+          >
+            Launch {roomMode.toUpperCase()} Room
+          </button>
+
+          {createdRoom && (
+            <div className="banner ok stack" style={{ gap: 6 }}>
+              <div className="row-between">
+                <div>
+                  <strong>Room Code:</strong>{" "}
+                  <span className="mono">{String(createdRoom.roomCode ?? "")}</span>
+                </div>
+                {typeof createdRoom.roomCode === "string" && (
+                  <button
+                    className="sm"
+                    onClick={() => void copyValue(String(createdRoom.roomCode))}
+                  >
+                    {copiedText === createdRoom.roomCode ? "Copied" : "Copy Code"}
+                  </button>
+                )}
+              </div>
+              {typeof createdRoom.matchId === "string" && createdRoom.matchId && (
+                <div className="row-between">
+                  <div>
+                    <strong>Match ID:</strong>{" "}
+                    <span className="mono">{createdRoom.matchId}</span>
+                  </div>
+                  <button
+                    className="sm"
+                    onClick={() => void copyValue(String(createdRoom.matchId))}
+                  >
+                    {copiedText === createdRoom.matchId ? "Copied" : "Copy Match ID"}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="panel stack">
+          <h3 className="panel-title">Room &amp; Team Series Inspector</h3>
+          <div className="row">
+            <input
+              type="text"
+              placeholder="Room Code (e.g. ABC123)"
+              value={lookupRoomCode}
+              onChange={(e) => setLookupRoomCode(e.target.value)}
+              style={{ flex: 1 }}
+            />
+            <button
+              disabled={!status?.online}
+              onClick={() => void handleLookupRoom()}
+            >
+              Inspect Room
+            </button>
+          </div>
+          {roomResult && (
+            <div className="console">{JSON.stringify(roomResult, null, 2)}</div>
+          )}
+
+          <div className="row">
+            <input
+              type="text"
+              placeholder="Team Series Code"
+              value={lookupSeriesCode}
+              onChange={(e) => setLookupSeriesCode(e.target.value)}
+              style={{ flex: 1 }}
+            />
+            <button
+              disabled={!status?.online}
+              onClick={() => void handleLookupSeries()}
+            >
+              Inspect Series
+            </button>
+          </div>
+          {seriesResult && (
+            <div className="console">{JSON.stringify(seriesResult, null, 2)}</div>
+          )}
+        </div>
+      </div>
+
+      <div className="panel stack">
+        <div className="panel-header" style={{ marginBottom: 0 }}>
+          <div>
+            <h3 className="panel-title">
+              Mounted Pack Inspector (<span className="mono">tcg_get_pack</span>)
+            </h3>
+            <div className="muted">
+              Inspect the live client-pack JSON served by Nakama for any mounted
+              pack.
+            </div>
+          </div>
+          <div className="row">
+            {(status?.packs ?? []).map((p) => (
+              <button
+                key={p.packId}
+                className={`sm ${inspectedPackId === p.packId ? "primary" : ""}`}
+                disabled={!status?.online}
+                onClick={() => void handleInspectPack(p.packId)}
+              >
+                Inspect {p.packId}
+              </button>
+            ))}
+          </div>
+        </div>
+        {inspectedPack && (
+          <div className="console">
+            {JSON.stringify(inspectedPack, null, 2)}
+          </div>
+        )}
+      </div>
+
+      <div className="panel stack">
+        <div className="panel-header" style={{ marginBottom: 0 }}>
+          <h3 className="panel-title">Studio Device Replays ({replays.length})</h3>
+          <button
+            className="sm"
+            disabled={!status?.online}
+            onClick={() =>
+              void studioApi.listNakamaReplays().then((r) => setReplays(r.replays))
+            }
+          >
+            Reload Replays
+          </button>
+        </div>
+
+        <div className="grid-2">
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Replay ID</th>
+                  <th>Pack / Format</th>
+                  <th>Actions</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {replays.map((rep) => {
+                  const id = String(rep.replayId ?? "");
+                  return (
+                    <tr key={id}>
+                      <td className="mono">{id}</td>
+                      <td>
+                        {String(rep.packId ?? "")} / {String(rep.formatId ?? "")}
+                      </td>
+                      <td>{String(rep.actionCount ?? 0)}</td>
+                      <td>
+                        <button
+                          className="sm"
+                          onClick={() => void handleInspectReplay(id)}
+                        >
+                          Inspect JSON
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {replays.length === 0 && (
+                  <tr>
+                    <td colSpan={4} className="muted">
+                      No replays recorded for the studio device yet.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+          <div className="console">
+            {selectedReplay
+              ? JSON.stringify(selectedReplay, null, 2)
+              : "Select a replay to inspect its deterministic seed and action stream."}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

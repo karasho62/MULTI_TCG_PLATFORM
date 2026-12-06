@@ -70,7 +70,12 @@ export const rpcListPacks: nkruntime.RpcFunction = (_ctx, _logger, nk) => {
   }
 };
 
-export const rpcGetPack: nkruntime.RpcFunction = (_ctx, _logger, nk, payload) => {
+export const rpcGetPack: nkruntime.RpcFunction = (
+  _ctx,
+  _logger,
+  nk,
+  payload,
+) => {
   try {
     const body = parseJsonPayload(payload);
     const packId = String(body.packId ?? "");
@@ -81,27 +86,52 @@ export const rpcGetPack: nkruntime.RpcFunction = (_ctx, _logger, nk, payload) =>
   }
 };
 
-export const rpcRoomCreate: nkruntime.RpcFunction = (ctx, _logger, nk, payload) => {
+export const rpcRoomCreate: nkruntime.RpcFunction = (
+  ctx,
+  _logger,
+  nk,
+  payload,
+) => {
   try {
     const body = parseJsonPayload(payload);
-    const room = createPrivateRoom(nk, requireUserId(ctx), ctx.username || "Player 1", body as never);
+    const room = createPrivateRoom(
+      nk,
+      requireUserId(ctx),
+      ctx.username || "Player 1",
+      body as never,
+    );
     return rpcOk(room);
   } catch (err) {
     return rpcErr(err);
   }
 };
 
-export const rpcRoomJoin: nkruntime.RpcFunction = (ctx, _logger, nk, payload) => {
+export const rpcRoomJoin: nkruntime.RpcFunction = (
+  ctx,
+  _logger,
+  nk,
+  payload,
+) => {
   try {
     const body = parseJsonPayload(payload);
-    const room = joinPrivateRoom(nk, requireUserId(ctx), ctx.username || "Player", body as never);
+    const room = joinPrivateRoom(
+      nk,
+      requireUserId(ctx),
+      ctx.username || "Player",
+      body as never,
+    );
     return rpcOk(room);
   } catch (err) {
     return rpcErr(err);
   }
 };
 
-export const rpcRoomStatus: nkruntime.RpcFunction = (_ctx, _logger, nk, payload) => {
+export const rpcRoomStatus: nkruntime.RpcFunction = (
+  _ctx,
+  _logger,
+  nk,
+  payload,
+) => {
   try {
     const body = parseJsonPayload(payload);
     return rpcOk(getPrivateRoom(nk, String(body.roomCode ?? "")));
@@ -110,16 +140,28 @@ export const rpcRoomStatus: nkruntime.RpcFunction = (_ctx, _logger, nk, payload)
   }
 };
 
-export const rpcRoomRematch: nkruntime.RpcFunction = (ctx, _logger, nk, payload) => {
+export const rpcRoomRematch: nkruntime.RpcFunction = (
+  ctx,
+  _logger,
+  nk,
+  payload,
+) => {
   try {
     const body = parseJsonPayload(payload);
-    return rpcOk(rematchPrivateRoom(nk, requireUserId(ctx), String(body.roomCode ?? "")));
+    return rpcOk(
+      rematchPrivateRoom(nk, requireUserId(ctx), String(body.roomCode ?? "")),
+    );
   } catch (err) {
     return rpcErr(err);
   }
 };
 
-export const rpcSeriesCreate: nkruntime.RpcFunction = (ctx, _logger, nk, payload) => {
+export const rpcSeriesCreate: nkruntime.RpcFunction = (
+  ctx,
+  _logger,
+  nk,
+  payload,
+) => {
   try {
     const body = parseJsonPayload(payload);
     return rpcOk(createTeamSeries(nk, requireUserId(ctx), body as never));
@@ -128,7 +170,12 @@ export const rpcSeriesCreate: nkruntime.RpcFunction = (ctx, _logger, nk, payload
   }
 };
 
-export const rpcSeriesJoin: nkruntime.RpcFunction = (ctx, _logger, nk, payload) => {
+export const rpcSeriesJoin: nkruntime.RpcFunction = (
+  ctx,
+  _logger,
+  nk,
+  payload,
+) => {
   try {
     const body = parseJsonPayload(payload);
     return rpcOk(joinTeamSeries(nk, requireUserId(ctx), body as never));
@@ -137,7 +184,12 @@ export const rpcSeriesJoin: nkruntime.RpcFunction = (ctx, _logger, nk, payload) 
   }
 };
 
-export const rpcSeriesStatus: nkruntime.RpcFunction = (_ctx, _logger, nk, payload) => {
+export const rpcSeriesStatus: nkruntime.RpcFunction = (
+  _ctx,
+  _logger,
+  nk,
+  payload,
+) => {
   try {
     const body = parseJsonPayload(payload);
     return rpcOk(getTeamSeries(nk, String(body.seriesCode ?? "")));
@@ -146,7 +198,12 @@ export const rpcSeriesStatus: nkruntime.RpcFunction = (_ctx, _logger, nk, payloa
   }
 };
 
-export const rpcDeckSave: nkruntime.RpcFunction = (ctx, _logger, nk, payload) => {
+export const rpcDeckSave: nkruntime.RpcFunction = (
+  ctx,
+  _logger,
+  nk,
+  payload,
+) => {
   try {
     const body = parseJsonPayload(payload);
     return rpcOk(saveUserDeck(nk, requireUserId(ctx), body as never));
@@ -155,7 +212,12 @@ export const rpcDeckSave: nkruntime.RpcFunction = (ctx, _logger, nk, payload) =>
   }
 };
 
-export const rpcDeckList: nkruntime.RpcFunction = (ctx, _logger, nk, payload) => {
+export const rpcDeckList: nkruntime.RpcFunction = (
+  ctx,
+  _logger,
+  nk,
+  payload,
+) => {
   try {
     const body = parseJsonPayload(payload);
     const packId = typeof body.packId === "string" ? body.packId : undefined;
@@ -165,11 +227,21 @@ export const rpcDeckList: nkruntime.RpcFunction = (ctx, _logger, nk, payload) =>
   }
 };
 
-export const rpcDeckDelete: nkruntime.RpcFunction = (ctx, _logger, nk, payload) => {
+export const rpcDeckDelete: nkruntime.RpcFunction = (
+  ctx,
+  _logger,
+  nk,
+  payload,
+) => {
   try {
     const body = parseJsonPayload(payload);
     return rpcOk(
-      deleteUserDeck(nk, requireUserId(ctx), String(body.packId ?? ""), String(body.deckId ?? "")),
+      deleteUserDeck(
+        nk,
+        requireUserId(ctx),
+        String(body.packId ?? ""),
+        String(body.deckId ?? ""),
+      ),
     );
   } catch (err) {
     return rpcErr(err);
@@ -184,10 +256,19 @@ export const rpcReplayList: nkruntime.RpcFunction = (ctx, _logger, nk) => {
   }
 };
 
-export const rpcReplayGet: nkruntime.RpcFunction = (ctx, _logger, nk, payload) => {
+export const rpcReplayGet: nkruntime.RpcFunction = (
+  ctx,
+  _logger,
+  nk,
+  payload,
+) => {
   try {
     const body = parseJsonPayload(payload);
-    const replay = getMatchReplay(nk, requireUserId(ctx), String(body.replayId ?? ""));
+    const replay = getMatchReplay(
+      nk,
+      requireUserId(ctx),
+      String(body.replayId ?? ""),
+    );
     if (!replay) return rpcErr("REPLAY_NOT_FOUND");
     return rpcOk(replay);
   } catch (err) {
@@ -195,19 +276,28 @@ export const rpcReplayGet: nkruntime.RpcFunction = (ctx, _logger, nk, payload) =
   }
 };
 
-export const rpcReplayFrames: nkruntime.RpcFunction = (ctx, _logger, nk, payload) => {
+export const rpcReplayFrames: nkruntime.RpcFunction = (
+  ctx,
+  _logger,
+  nk,
+  payload,
+) => {
   try {
     const body = parseJsonPayload(payload);
     const replayId = String(body.replayId ?? "");
     const seatIdx =
-      typeof body.viewerSeat === "number" && Number.isInteger(body.viewerSeat) && body.viewerSeat >= 0
+      typeof body.viewerSeat === "number" &&
+      Number.isInteger(body.viewerSeat) &&
+      body.viewerSeat >= 0
         ? body.viewerSeat
         : -1;
     const viewer =
       seatIdx >= 0
         ? ({ kind: "seat", seatIndex: seatIdx } as const)
         : ({ kind: "spectator" } as const);
-    return rpcOk(buildMatchReplayFrames(nk, requireUserId(ctx), replayId, viewer));
+    return rpcOk(
+      buildMatchReplayFrames(nk, requireUserId(ctx), replayId, viewer),
+    );
   } catch (err) {
     return rpcErr(err);
   }
@@ -224,7 +314,8 @@ export const matchmakerMatched: nkruntime.MatchmakerMatchedFunction = (
   const formatId = String(firstProps.formatId ?? "demo-1v1");
   const seats = matches.map((m, idx) => {
     const props = m.properties ?? {};
-    const presetId = typeof props.presetId === "string" ? props.presetId : undefined;
+    const presetId =
+      typeof props.presetId === "string" ? props.presetId : undefined;
     const deckId = typeof props.deckId === "string" ? props.deckId : undefined;
     const deck = resolveDeckSelection(nk, m.presence.userId, packId, formatId, {
       ...(presetId ? { presetId } : {}),

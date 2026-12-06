@@ -1,0 +1,311 @@
+import { afterEach, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import type {
+  BoardTopologySpec,
+  CardCatalog,
+  PackManifest,
+} from "@tcg/platform-kernel";
+import {
+  clearPackCacheForTests,
+  getFormatOrThrow,
+  listInstalledPacksSummary,
+  loadPack,
+  readPackIndex,
+} from "../src/pack-registry.js";
+import { createMockNakama } from "./mock-nakama.js";
+
+function makeVirtualPackFixture(overrides: {
+  packId: string;
+  description?: { en: string };
+  formatOverrides?: PackManifest["formats"][number]["overrides"];
+  rulesSource?: string;
+}): {
+  manifest: PackManifest;
+  board: BoardTopologySpec;
+  catalog: CardCatalog;
+  rulesSource: string;
+} {
+  const catalog: CardCatalog = {
+    packId: overrides.packId,
+    packVersion: "1.2.3",
+    cards: {
+      "VP-001": {
+        cardId: "VP-001",
+        setId: "S1",
+        name: { en: "Prism Striker" },
+        cardType: "unit",
+        colors: ["blue"],
+        cost: 2,
+        stats: { attack: 3, health: 4 },
+        traits: ["construct"],
+        keywords: [],
+      },
+    },
+  };
+
+  const format: PackManifest["formats"][number] = {
+    formatId: "rebalanced-1v1",
+    name: { en: "Rebalanced 1v1" },
+    seatCount: 2,
+    turnSchedule: "alternating_seat",
+    roomKind: "single_table",
+    deckRules: {
+      sections: [
+        {
+          sectionId: "main",
+          label: { en: "Main" },
+          minCards: 1,
+          maxCards: 10,
+          maxCopiesPerCard: 4,
+          allowedCardTypes: ["unit"],
+        },
+      ],
+    },
+    banlist: {},
+    ...(overrides.formatOverrides
+      ? { overrides: overrides.formatOverrides }
+      : {}),
+  };
+
+  const manifest: PackManifest = {
+    schema: "tcg-pack-manifest-1",
+    packId: overrides.packId,
+    packVersion: "1.2.3",
+    engineCompat: {
+      protocolVersion: "tcg-platform-v1",
+      minSdkVersion: "1.0.0",
+    },
+    name: { en: "Virtual Test Pack" },
+    ...(overrides.description ? { description: overrides.description } : {}),
+    locales: ["en"],
+    defaultLocale: "en",
+    cardFiles: ["cards.json"],
+    boardFile: "board.json",
+    rulesEntry: "src/index.ts",
+    assetNamespace: overrides.packId,
+    formats: [format],
+    presets: [
+      {
+        id: "vp-default",
+        name: { en: "Default" },
+        colors: ["blue"],
+        formatIds: ["rebalanced-1v1"],
+        deck: { sections: { main: ["VP-001"] } },
+      },
+    ],
+  };
+
+  const board: BoardTopologySpec = {
+    layoutMode: "1v1",
+    cardZones: [],
+  };
+
+  const rulesSource =
+    overrides.rulesSource ??
+    `
+    exports.default = {
+      packId: ${JSON.stringify(overrides.packId)},
+      packVersion: "1.2.3",
+      boardTopology: { layoutMode: "1v1", cardZones: [] },
+      validateDeck: function(deck, format, cat) {
+        return sdk.kernel.validateDeckAgainstFormat(deck, format, cat);
+      },
+      createInitialState: function() {
+        return sdk.kernel.ok({
+          sdkApiVersion: sdk.sdkApiVersion,
+          hasSha256: typeof sdk.kernel.sha256 === "function"
+        });
+      },
+      dispatch: function(state) {
+        return sdk.kernel.ok({ state: state, events: [], gameOver: null });
+      },
+      projectForSeat: function() { return {}; },
+      queryLegalActions: function() { return null; },
+      extractClockFacts: function() {
+        return {
+          terminal: false,
+          turnNumber: 1,
+          turnOwnerSeats: [0],
+          decisionSeats: [],
+          turnClockRunning: true,
+          decisionClockRunning: false
+        };
+      }
+    };
+    `;
+
+  return { manifest, board, catalog, rulesSource };
+}
+
+describe("pack-registry", () => {
+  afterEach(() => {
+    clearPackCacheForTests();
+  });
+
+  it("readPackIndex returns installed pack entries and handles missing packs array", () => {
+    const harness = createMockNakama();
+    const entries = readPackIndex(harness.nk);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0]?.packId, "demo-elements");
+    assert.equal(entries[0]?.manifestPath, "packs/demo-elements/manifest.json");
+    assert.equal(entries[0]?.rulesPath, "packs/demo-elements/rules.es5.js");
+
+    harness.setFile(
+      "packs/index.json",
+      JSON.stringify({ schema: "tcg-packs-index-1" }),
+    );
+    assert.deepEqual(readPackIndex(harness.nk), []);
+  });
+
+  it("loadPack evaluates real built ES5 demo-elements pack, caches hits, and reloads after clearPackCacheForTests", () => {
+    const harness = createMockNakama();
+
+    const first = loadPack(harness.nk, "demo-elements");
+    assert.equal(first.manifest.packId, "demo-elements");
+    assert.equal(first.module.packId, "demo-elements");
+    assert.equal(typeof first.module.createInitialState, "function");
+    assert.equal(typeof first.module.validateDeck, "function");
+    assert.ok(Object.keys(first.catalog.cards).length >= 16);
+    assert.equal(
+      JSON.parse(first.clientPackJson).manifest.packId,
+      "demo-elements",
+    );
+
+    const readsAfterFirstLoad = harness.fileReadCalls.length;
+    assert.ok(readsAfterFirstLoad >= 6);
+
+    const second = loadPack(harness.nk, "demo-elements");
+    assert.strictEqual(second, first);
+    assert.equal(harness.fileReadCalls.length, readsAfterFirstLoad);
+
+    clearPackCacheForTests();
+    const third = loadPack(harness.nk, "demo-elements");
+    assert.notStrictEqual(third, first);
+    assert.ok(harness.fileReadCalls.length > readsAfterFirstLoad);
+  });
+
+  it("loadPack throws PACK_NOT_FOUND for unknown packId", () => {
+    const harness = createMockNakama();
+    assert.throws(
+      () => loadPack(harness.nk, "nonexistent-pack"),
+      /PACK_NOT_FOUND:nonexistent-pack/,
+    );
+  });
+
+  it("loadPack throws INVALID_PACK_MODULE when rules bundle lacks createInitialState", () => {
+    const harness = createMockNakama({ includeDemoElements: false });
+    const broken = makeVirtualPackFixture({
+      packId: "broken-pack",
+      rulesSource: "exports.default = { packId: 'broken-pack' };",
+    });
+    harness.registerVirtualPack(broken);
+
+    assert.throws(
+      () => loadPack(harness.nk, "broken-pack"),
+      /INVALID_PACK_MODULE:broken-pack/,
+    );
+  });
+
+  it("loadPack injects runtime sdk into evaluated ES5 module", () => {
+    const harness = createMockNakama({ includeDemoElements: false });
+    const fixture = makeVirtualPackFixture({ packId: "sdk-check-pack" });
+    harness.registerVirtualPack(fixture);
+
+    const loaded = loadPack(harness.nk, "sdk-check-pack");
+    const { format, effectiveCatalog } = getFormatOrThrow(
+      loaded,
+      "rebalanced-1v1",
+    );
+    const created = loaded.module.createInitialState(
+      {
+        matchId: "m-sdk",
+        packId: "sdk-check-pack",
+        packVersion: "1.2.3",
+        formatId: "rebalanced-1v1",
+        randomSeed: "seed",
+        seats: [],
+      },
+      format,
+      effectiveCatalog,
+    );
+    assert.equal(created.ok, true);
+    if (created.ok) {
+      assert.deepEqual(created.value, {
+        sdkApiVersion: "1.0.0",
+        hasSha256: true,
+      });
+    }
+  });
+
+  it("getFormatOrThrow throws FORMAT_NOT_FOUND for unknown format and applies format.overrides without mutating base catalog", () => {
+    const harness = createMockNakama({ includeDemoElements: false });
+    const fixture = makeVirtualPackFixture({
+      packId: "override-pack",
+      formatOverrides: {
+        "VP-001": {
+          cost: 5,
+          stats: { attack: 7 },
+        },
+      },
+    });
+    harness.registerVirtualPack(fixture);
+
+    const loaded = loadPack(harness.nk, "override-pack");
+    assert.throws(
+      () => getFormatOrThrow(loaded, "missing-format"),
+      /FORMAT_NOT_FOUND:override-pack:missing-format/,
+    );
+
+    const { format, effectiveCatalog } = getFormatOrThrow(
+      loaded,
+      "rebalanced-1v1",
+    );
+    assert.equal(format.formatId, "rebalanced-1v1");
+    assert.equal(effectiveCatalog.cards["VP-001"]?.cost, 5);
+    assert.equal(effectiveCatalog.cards["VP-001"]?.stats.attack, 7);
+    assert.equal(effectiveCatalog.cards["VP-001"]?.stats.health, 4);
+
+    // Original pack catalog remains untouched
+    assert.equal(loaded.catalog.cards["VP-001"]?.cost, 2);
+    assert.equal(loaded.catalog.cards["VP-001"]?.stats.attack, 3);
+  });
+
+  it("listInstalledPacksSummary normalizes format defaults and optional description", () => {
+    const harness = createMockNakama();
+    const minimal = makeVirtualPackFixture({ packId: "no-desc-pack" });
+    harness.registerVirtualPack(minimal);
+
+    const summaries = listInstalledPacksSummary(harness.nk);
+    assert.equal(summaries.length, 2);
+
+    const demo = summaries.find((s) => s.packId === "demo-elements");
+    assert.ok(demo);
+    assert.equal(demo.defaultLocale, "en");
+    assert.deepEqual(demo.locales, ["en", "ja", "zh"]);
+    assert.equal(demo.presets.length, 2);
+
+    const f1v1 = demo.formats.find((f) => f.formatId === "demo-1v1");
+    assert.ok(f1v1);
+    assert.equal(f1v1.seatCount, 2);
+    assert.equal(f1v1.minSeats, 2);
+    assert.equal(f1v1.parallelBoards, 1);
+    assert.deepEqual(f1v1.teams, []);
+
+    const fFfa = demo.formats.find((f) => f.formatId === "demo-ffa");
+    assert.ok(fFfa);
+    assert.equal(fFfa.seatCount, 4);
+    assert.equal(fFfa.minSeats, 3);
+
+    const f2v2 = demo.formats.find((f) => f.formatId === "demo-2v2");
+    assert.ok(f2v2);
+    assert.equal(f2v2.teams.length, 2);
+
+    const f3on3 = demo.formats.find((f) => f.formatId === "demo-3on3");
+    assert.ok(f3on3);
+    assert.equal(f3on3.parallelBoards, 3);
+
+    const noDesc = summaries.find((s) => s.packId === "no-desc-pack");
+    assert.ok(noDesc);
+    assert.equal(noDesc.description, null);
+  });
+});

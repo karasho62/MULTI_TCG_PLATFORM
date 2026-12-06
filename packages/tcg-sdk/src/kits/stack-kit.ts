@@ -1,4 +1,8 @@
-import { orderedPriorityRing, type SeatStatus, type TurnDirection } from "@tcg/platform-kernel";
+import {
+  orderedPriorityRing,
+  type SeatStatus,
+  type TurnDirection,
+} from "@tcg/platform-kernel";
 
 /**
  * Opt-in LIFO Chain/Stack & multi-seat Action Step priority tracker.
@@ -33,7 +37,9 @@ export function openPriorityWindow(params: {
   };
 }
 
-export function currentPrioritySeat(window: PriorityWindowState): number | null {
+export function currentPrioritySeat(
+  window: PriorityWindowState,
+): number | null {
   if (window.order.length === 0) return null;
   return window.order[window.currentIndex % window.order.length] ?? null;
 }

@@ -60,6 +60,7 @@ func _build_ui() -> void:
 	_prompt_overlay = PromptOverlay.new()
 	_prompt_overlay.option_chosen.connect(_on_prompt_option)
 	_prompt_overlay.entities_submitted.connect(_on_prompt_entities)
+	_prompt_overlay.candidate_hovered.connect(_on_entity_hovered)
 	left_col.add_child(_prompt_overlay)
 
 	_inspector = InspectorPanel.new()
@@ -71,6 +72,7 @@ func _build_ui() -> void:
 			session.request_sync(s)
 	)
 	_inspector.quick_action_triggered.connect(_submit_intent)
+	_inspector.action_target_selection_requested.connect(_surface.begin_action_target_selection)
 	_inspector.square_mode_toggled.connect(func(on: bool) -> void:
 		if cosmetics != null:
 			cosmetics.set_square_cards(on)
@@ -116,7 +118,7 @@ func apply_projection(projection: Dictionary) -> void:
 
 	var legal: Variant = projection.get("legalActions")
 	var prompt: Dictionary = legal.get("prompt", {}) if (legal is Dictionary and legal.get("prompt") is Dictionary) else {}
-	_prompt_overlay.show_prompt(prompt, i18n)
+	_prompt_overlay.show_prompt(prompt, i18n, [], _last_projection, assets)
 	_rerender()
 
 func _rerender() -> void:
@@ -131,6 +133,7 @@ func _rerender() -> void:
 		cosmetics,
 		_prompt_overlay.get_selected_refs(),
 		_prompt_overlay.get_candidate_id_map(),
+		_prompt_overlay.visible,
 	)
 	_inspector.update_match_state(_last_projection, is_hotseat, hotseat_seat)
 

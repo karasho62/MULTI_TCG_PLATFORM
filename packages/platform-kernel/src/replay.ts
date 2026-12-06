@@ -72,7 +72,10 @@ export function buildReplayTimeline<TState, TIntent>(params: {
     const act = replay.actions[i]!;
     const seat = replay.seed.seats[act.seatIndex];
     if (!seat) {
-      return fail("REPLAY_CORRUPT", `Missing seat ${act.seatIndex} at step ${i}`);
+      return fail(
+        "REPLAY_CORRUPT",
+        `Missing seat ${act.seatIndex} at step ${i}`,
+      );
     }
     const env: {
       protocolVersion: "tcg-platform-v1";

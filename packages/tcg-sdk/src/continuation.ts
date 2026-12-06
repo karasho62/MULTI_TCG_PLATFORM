@@ -1,4 +1,9 @@
-import type { EntityRef, LocalizedText, PromptSpec } from "@tcg/platform-kernel";
+import type {
+  EntityRef,
+  LocalizedText,
+  PromptCandidateMeta,
+  PromptSpec,
+} from "@tcg/platform-kernel";
 
 /**
  * Serializable Pause/Resume Continuation Stack for composable card effects.
@@ -26,7 +31,11 @@ export type EffectStep =
       bind: string;
       seatIndex: number;
       label: LocalizedText;
-      options: { id: string; label: LocalizedText; description?: LocalizedText }[];
+      options: {
+        id: string;
+        label: LocalizedText;
+        description?: LocalizedText;
+      }[];
       cancelable?: boolean;
     }
   | {
@@ -63,6 +72,11 @@ export type ContinuationRunnerContext<TState> = {
     frame: ContinuationFrame,
   ) => unknown;
   allocatePromptId: () => string;
+  describeCandidate?: (
+    state: TState,
+    ref: EntityRef,
+    seatIndex: number,
+  ) => PromptCandidateMeta | undefined;
 };
 
 export function createContinuationFrame(params: {
@@ -106,6 +120,21 @@ export function advanceContinuation<TState>(
         frame.bindings[next.bind] = [];
         continue;
       }
+      let candidateMeta: Record<string, PromptCandidateMeta> | undefined;
+      if (ctx.describeCandidate) {
+        const collected: Record<string, PromptCandidateMeta> = {};
+        let hasMeta = false;
+        for (const r of next.candidateRefs) {
+          const meta = ctx.describeCandidate(ctx.state, r, next.seatIndex);
+          if (meta !== undefined) {
+            collected[r.entityId] = meta;
+            hasMeta = true;
+          }
+        }
+        if (hasMeta) {
+          candidateMeta = collected;
+        }
+      }
       const prompt: PromptSpec = {
         kind: "select_entities",
         promptId: ctx.allocatePromptId(),
@@ -115,6 +144,7 @@ export function advanceContinuation<TState>(
         max: Math.min(next.max, next.candidateRefs.length),
         ordered: next.ordered === true,
         candidateRefs: next.candidateRefs.map((r) => ({ ...r })),
+        ...(candidateMeta !== undefined ? { candidateMeta } : {}),
         cancelable: next.cancelable === true,
       };
       frame.waitingPrompt = prompt;
@@ -199,11 +229,19 @@ export const fx = {
     bind: string,
     seatIndex: number,
     label: LocalizedText,
-    options: { id: string; label: LocalizedText; description?: LocalizedText }[],
+    options: {
+      id: string;
+      label: LocalizedText;
+      description?: LocalizedText;
+    }[],
   ): EffectStep {
     return { step: "choose_option", bind, seatIndex, label, options };
   },
-  op(op: string, params: Record<string, unknown> = {}, bind?: string): EffectStep {
+  op(
+    op: string,
+    params: Record<string, unknown> = {},
+    bind?: string,
+  ): EffectStep {
     return bind !== undefined
       ? { step: "action", op, params, bind }
       : { step: "action", op, params };

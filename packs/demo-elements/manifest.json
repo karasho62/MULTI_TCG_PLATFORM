@@ -2,6 +2,10 @@
   "schema": "tcg-pack-manifest-1",
   "packId": "demo-elements",
   "packVersion": "1.0.0",
+  "engineCompat": {
+    "protocolVersion": "tcg-platform-v1",
+    "minSdkVersion": "1.0.0"
+  },
   "name": {
     "en": "Elemental Vanguard (Demo)",
     "ja": "エレメンタル・ヴァンガード（デモ）",

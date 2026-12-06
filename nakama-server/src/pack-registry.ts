@@ -26,6 +26,13 @@ export type LoadedPack = {
 const packCache: Record<string, LoadedPack> = {};
 const runtimeSdk = createRuntimeSdk();
 
+export function clearPackCacheForTests(): void {
+  const keys = Object.keys(packCache);
+  for (let i = 0; i < keys.length; i++) {
+    delete packCache[keys[i]!];
+  }
+}
+
 export function readPackIndex(nk: nkruntime.Nakama): PackIndexEntry[] {
   const raw = nk.fileRead("packs/index.json");
   const parsed = JSON.parse(raw) as { packs?: PackIndexEntry[] };
@@ -59,7 +66,9 @@ export function loadPack(nk: nkruntime.Nakama, packId: string): LoadedPack {
   const loader = new Function("exports", "module", "sdk", rulesSource);
   loader(mod.exports, mod, runtimeSdk);
 
-  const exported = mod.exports as { default?: GameModule<unknown, unknown> } & GameModule<unknown, unknown>;
+  const exported = mod.exports as {
+    default?: GameModule<unknown, unknown>;
+  } & GameModule<unknown, unknown>;
   const gameModule = exported.default ?? exported;
   if (!gameModule || typeof gameModule.createInitialState !== "function") {
     throw new Error(`INVALID_PACK_MODULE:${packId}`);

@@ -8,6 +8,7 @@ import {
   applyFormatOverrides,
   buildNPatternOrder,
   buildReplayTimeline,
+  computeCardSourceDigest,
   nextActiveSeat,
   nextTurnSeats,
   ok,
@@ -19,6 +20,8 @@ import {
   type CardCatalog,
   type FormatPolicy,
   type GameModule,
+  type PromptCandidateMeta,
+  type PromptSpec,
   type SeatStatus,
   type TeamConfig,
 } from "../src/index.js";
@@ -28,6 +31,32 @@ test("pure-JS sha256 matches standard NIST test vector", () => {
     sha256("abc"),
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
   );
+});
+
+test("computeCardSourceDigest is deterministic and idempotent when extra.sourceDigest is stored", () => {
+  const baseCard = {
+    cardId: "T-1",
+    setId: "S1",
+    name: { en: "Spark" },
+    cardType: "unit",
+    colors: ["red"],
+    cost: 2,
+    level: 2,
+    stats: { ap: 2, hp: 2 },
+    traits: ["Mech"],
+    keywords: [],
+    text: { en: "Deal 1 damage." },
+    extra: { rarity: "C" },
+  };
+  const d1 = computeCardSourceDigest(baseCard);
+  const d2 = computeCardSourceDigest({
+    ...baseCard,
+    extra: { rarity: "C", sourceDigest: d1 },
+  });
+  assert.equal(d1, d2);
+  assert.equal(d1.length, 64);
+  const d3 = computeCardSourceDigest({ ...baseCard, cost: 3 });
+  assert.notEqual(d1, d3);
 });
 
 test("localization resolves EN primary -> JA secondary -> ZH tertiary with EN fallback", () => {
@@ -48,8 +77,14 @@ test("SeatRing supports CW/CCW direction, elimination skipping, neighbor adjacen
   ];
 
   // CW & CCW Battle Royale order
-  assert.deepEqual(orderedPriorityRing(seats, 0, "clockwise", true), [0, 1, 2, 3]);
-  assert.deepEqual(orderedPriorityRing(seats, 0, "counterclockwise", true), [0, 3, 2, 1]);
+  assert.deepEqual(
+    orderedPriorityRing(seats, 0, "clockwise", true),
+    [0, 1, 2, 3],
+  );
+  assert.deepEqual(
+    orderedPriorityRing(seats, 0, "counterclockwise", true),
+    [0, 3, 2, 1],
+  );
 
   // Immediate left/right neighbor adjacency (cannot target seat 2 across table!)
   assert.deepEqual(adjacentActiveSeats(seats, 0), [3, 1]);
@@ -183,7 +218,8 @@ test("AuthorityOwner enforces idempotency, stale revision, hotseat seat-switchin
     validateDeck: () => ok(true),
     createInitialState: () => ok({ turn: 1, active: 0, hp: [2, 2] }),
     dispatch(state, seatIndex, intent) {
-      if (seatIndex !== state.active) return fail("NOT_ACTIVE", "Not your turn");
+      if (seatIndex !== state.active)
+        return fail("NOT_ACTIVE", "Not your turn");
       const next: MiniState = {
         turn: state.turn,
         active: state.active,
@@ -198,7 +234,9 @@ test("AuthorityOwner enforces idempotency, stale revision, hotseat seat-switchin
             : null;
         return ok({
           state: next,
-          events: [{ seq: 0, kind: "hit", actorSeat: seatIndex, payload: { opp } }],
+          events: [
+            { seq: 0, kind: "hit", actorSeat: seatIndex, payload: { opp } },
+          ],
           gameOver,
         });
       }
@@ -206,7 +244,9 @@ test("AuthorityOwner enforces idempotency, stale revision, hotseat seat-switchin
       next.turn++;
       return ok({
         state: next,
-        events: [{ seq: 0, kind: "end_turn", actorSeat: seatIndex, payload: {} }],
+        events: [
+          { seq: 0, kind: "end_turn", actorSeat: seatIndex, payload: {} },
+        ],
         gameOver: null,
       });
     },
@@ -264,7 +304,11 @@ test("AuthorityOwner enforces idempotency, stale revision, hotseat seat-switchin
     deckRules: { sections: [] },
     banlist: {},
   };
-  const catalog: CardCatalog = { packId: "mini", packVersion: "0.1.0", cards: {} };
+  const catalog: CardCatalog = {
+    packId: "mini",
+    packVersion: "0.1.0",
+    cards: {},
+  };
   const seed = {
     matchId: "m1",
     packId: "mini",
@@ -385,4 +429,45 @@ test("LifecycleClockManager arbitrates earliest expiry across turn, decision, an
   assert.equal(exp.length, 1);
   assert.equal(exp[0]!.kind, "disconnect");
   assert.equal(exp[0]!.seatIndex, 1);
+});
+
+test("PromptSpec select_entities and pay_cost support optional candidateMeta", () => {
+  const meta: PromptCandidateMeta = {
+    cardId: "DM-01",
+    zoneId: "hand",
+    ownerSeat: 0,
+    orientation: "active",
+    stats: { ap: 3, hp: 4 },
+    label: { en: "Sparkling Sprite" },
+  };
+  const selectPrompt: PromptSpec = {
+    kind: "select_entities",
+    promptId: "p-1",
+    seatIndex: 0,
+    label: { en: "Select a unit" },
+    min: 1,
+    max: 1,
+    ordered: false,
+    candidateRefs: [{ entityId: "e-1", generation: 1 }],
+    candidateMeta: { "e-1": meta },
+    cancelable: false,
+  };
+  const payPrompt: PromptSpec = {
+    kind: "pay_cost",
+    promptId: "p-2",
+    seatIndex: 0,
+    label: { en: "Pay 1 resource" },
+    amount: 1,
+    poolRefs: [{ entityId: "r-1", generation: 0 }],
+    suggestedRefs: [{ entityId: "r-1", generation: 0 }],
+    allowManualOverride: true,
+    candidateMeta: {
+      "r-1": { zoneId: "resources", ownerSeat: 0, orientation: "active" },
+    },
+    cancelable: true,
+  };
+
+  assert.equal(selectPrompt.candidateMeta?.["e-1"]?.cardId, "DM-01");
+  assert.equal(selectPrompt.candidateMeta?.["e-1"]?.stats?.ap, 3);
+  assert.equal(payPrompt.candidateMeta?.["r-1"]?.zoneId, "resources");
 });

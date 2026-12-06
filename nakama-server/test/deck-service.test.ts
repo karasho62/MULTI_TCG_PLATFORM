@@ -1,0 +1,468 @@
+import { afterEach, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import type {
+  BoardTopologySpec,
+  CardCatalog,
+  DeckSubmission,
+  PackManifest,
+} from "@tcg/platform-kernel";
+import {
+  deleteUserDeck,
+  listUserDecks,
+  resolveDeckSelection,
+  saveUserDeck,
+} from "../src/deck-service.js";
+import { clearPackCacheForTests, loadPack } from "../src/pack-registry.js";
+import { createMockNakama, type MockNakamaHarness } from "./mock-nakama.js";
+
+function getPresetDecks(harness: MockNakamaHarness): {
+  ember: DeckSubmission;
+  tide: DeckSubmission;
+} {
+  const pack = loadPack(harness.nk, "demo-elements");
+  const ember = pack.manifest.presets.find(
+    (p) => p.id === "demo-ember-aegis",
+  )!.deck;
+  const tide = pack.manifest.presets.find(
+    (p) => p.id === "demo-tide-gale",
+  )!.deck;
+  return { ember, tide };
+}
+
+function registerSecondaryPack(
+  harness: MockNakamaHarness,
+  options: { packId: string; withPreset: boolean },
+): void {
+  const catalog: CardCatalog = {
+    packId: options.packId,
+    packVersion: "0.1.0",
+    cards: {
+      "ALT-1": {
+        cardId: "ALT-1",
+        setId: "A",
+        name: { en: "Spark" },
+        cardType: "unit",
+        colors: ["red"],
+        cost: 1,
+        stats: { ap: 1, hp: 1 },
+        traits: [],
+        keywords: [],
+      },
+    },
+  };
+  const manifest: PackManifest = {
+    schema: "tcg-pack-manifest-1",
+    packId: options.packId,
+    packVersion: "0.1.0",
+    engineCompat: {
+      protocolVersion: "tcg-platform-v1",
+      minSdkVersion: "1.0.0",
+    },
+    name: { en: "Secondary Pack" },
+    locales: ["en"],
+    defaultLocale: "en",
+    cardFiles: ["cards.json"],
+    boardFile: "board.json",
+    rulesEntry: "src/index.ts",
+    assetNamespace: options.packId,
+    formats: [
+      {
+        formatId: "alt-1v1",
+        name: { en: "Alt 1v1" },
+        seatCount: 2,
+        turnSchedule: "alternating_seat",
+        roomKind: "single_table",
+        deckRules: {
+          sections: [
+            {
+              sectionId: "main",
+              label: { en: "Main" },
+              minCards: 1,
+              maxCards: 10,
+              maxCopiesPerCard: 4,
+              allowedCardTypes: ["unit"],
+            },
+          ],
+        },
+        banlist: {},
+      },
+    ],
+    presets: options.withPreset
+      ? [
+          {
+            id: "alt-preset",
+            name: { en: "Alt Preset" },
+            colors: ["red"],
+            formatIds: ["alt-1v1"],
+            deck: { sections: { main: ["ALT-1"] } },
+          },
+        ]
+      : [],
+  };
+  const board: BoardTopologySpec = { layoutMode: "1v1", cardZones: [] };
+  const rulesSource = `
+    exports.default = {
+      packId: ${JSON.stringify(options.packId)},
+      packVersion: "0.1.0",
+      boardTopology: { layoutMode: "1v1", cardZones: [] },
+      validateDeck: function(deck, format, cat) {
+        return sdk.kernel.validateDeckAgainstFormat(deck, format, cat);
+      },
+      createInitialState: function() { return sdk.kernel.ok({}); },
+      dispatch: function(state) { return sdk.kernel.ok({ state: state, events: [], gameOver: null }); },
+      projectForSeat: function() { return {}; },
+      queryLegalActions: function() { return null; },
+      extractClockFacts: function() {
+        return { terminal: false, turnNumber: 1, turnOwnerSeats: [0], decisionSeats: [], turnClockRunning: true, decisionClockRunning: false };
+      }
+    };
+  `;
+  harness.registerVirtualPack({ manifest, board, catalog, rulesSource });
+}
+
+describe("deck-service", () => {
+  afterEach(() => {
+    clearPackCacheForTests();
+  });
+
+  it("saveUserDeck persists valid deck with custom deckId and illegal draft retaining validationErrors", () => {
+    const harness = createMockNakama();
+    const { ember } = getPresetDecks(harness);
+
+    const valid = saveUserDeck(harness.nk, "user-1", {
+      deckId: "my-ember-list",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "Ember Main",
+      deck: ember,
+    });
+    assert.equal(valid.deckId, "my-ember-list");
+    assert.equal(valid.packId, "demo-elements");
+    assert.equal(valid.formatId, "demo-1v1");
+    assert.equal(valid.name, "Ember Main");
+    assert.equal(valid.legal, true);
+    assert.deepEqual(valid.validationErrors, []);
+
+    const draft = saveUserDeck(harness.nk, "user-1", {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "",
+      deck: { sections: { main: ["EL-001", "EL-001"] } },
+    });
+    assert.match(draft.deckId, /^deck-[0-9a-f-]{12}$/);
+    assert.equal(draft.name, "Untitled Deck");
+    assert.equal(draft.legal, false);
+    assert.ok(draft.validationErrors.length > 0);
+    assert.equal(draft.validationErrors[0]?.code, "SECTION_SIZE_INVALID");
+
+    // Over-length deckId (>80 code points) falls back to auto-generated ID, and name truncates to 80 chars
+    const longId = "x".repeat(85);
+    const longName = "N".repeat(100);
+    const autoFallback = saveUserDeck(harness.nk, "user-1", {
+      deckId: longId,
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: longName,
+      deck: ember,
+    });
+    assert.notEqual(autoFallback.deckId, longId);
+    assert.match(autoFallback.deckId, /^deck-/);
+    assert.equal(autoFallback.name.length, 80);
+  });
+
+  it("listUserDecks filters by packId, isolates users, and sorts by updatedAtMs descending", () => {
+    const harness = createMockNakama();
+    registerSecondaryPack(harness, { packId: "alt-pack", withPreset: true });
+    const { ember, tide } = getPresetDecks(harness);
+
+    const originalNow = Date.now;
+    try {
+      Date.now = () => 1_000;
+      saveUserDeck(harness.nk, "user-a", {
+        deckId: "oldest",
+        packId: "demo-elements",
+        formatId: "demo-1v1",
+        name: "Oldest",
+        deck: ember,
+      });
+
+      Date.now = () => 3_000;
+      saveUserDeck(harness.nk, "user-a", {
+        deckId: "newest",
+        packId: "demo-elements",
+        formatId: "demo-1v1",
+        name: "Newest",
+        deck: tide,
+      });
+
+      Date.now = () => 2_000;
+      saveUserDeck(harness.nk, "user-a", {
+        deckId: "middle-alt",
+        packId: "alt-pack",
+        formatId: "alt-1v1",
+        name: "Middle Alt",
+        deck: { sections: { main: ["ALT-1"] } },
+      });
+
+      Date.now = () => 4_000;
+      saveUserDeck(harness.nk, "user-b", {
+        deckId: "other-user-deck",
+        packId: "demo-elements",
+        formatId: "demo-1v1",
+        name: "Other User",
+        deck: ember,
+      });
+    } finally {
+      Date.now = originalNow;
+    }
+
+    const allUserA = listUserDecks(harness.nk, "user-a");
+    assert.deepEqual(
+      allUserA.map((d) => d.deckId),
+      ["newest", "middle-alt", "oldest"],
+    );
+
+    const onlyDemoUserA = listUserDecks(harness.nk, "user-a", "demo-elements");
+    assert.deepEqual(
+      onlyDemoUserA.map((d) => d.deckId),
+      ["newest", "oldest"],
+    );
+
+    const onlyAltUserA = listUserDecks(harness.nk, "user-a", "alt-pack");
+    assert.deepEqual(
+      onlyAltUserA.map((d) => d.deckId),
+      ["middle-alt"],
+    );
+  });
+
+  it("deleteUserDeck removes only the targeted deck", () => {
+    const harness = createMockNakama();
+    const { ember, tide } = getPresetDecks(harness);
+
+    saveUserDeck(harness.nk, "user-1", {
+      deckId: "keep-me",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "Keep",
+      deck: ember,
+    });
+    saveUserDeck(harness.nk, "user-1", {
+      deckId: "drop-me",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "Drop",
+      deck: tide,
+    });
+
+    const del = deleteUserDeck(
+      harness.nk,
+      "user-1",
+      "demo-elements",
+      "drop-me",
+    );
+    assert.deepEqual(del, { deleted: true });
+
+    const remaining = listUserDecks(harness.nk, "user-1", "demo-elements");
+    assert.deepEqual(
+      remaining.map((d) => d.deckId),
+      ["keep-me"],
+    );
+  });
+
+  it("resolveDeckSelection obeys precedence: inline deck > stored deckId > presetId > fallback preset", () => {
+    const harness = createMockNakama();
+    const { ember, tide } = getPresetDecks(harness);
+
+    // Build a distinct legal inline deck (valid 20-card crimson/ivory deck with different copy counts)
+    const inlineDeck: DeckSubmission = {
+      name: "Inline Custom",
+      sections: {
+        main: [
+          "EL-001",
+          "EL-001",
+          "EL-001",
+          "EL-002",
+          "EL-002",
+          "EL-002",
+          "EL-002",
+          "EL-003",
+          "EL-003",
+          "EL-003",
+          "EL-004",
+          "EL-004",
+          "EL-004",
+          "EL-009",
+          "EL-009",
+          "EL-009",
+          "EL-010",
+          "EL-010",
+          "EL-013",
+          "EL-015",
+        ],
+      },
+    };
+
+    saveUserDeck(harness.nk, "user-1", {
+      deckId: "stored-tide",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "Stored Tide",
+      deck: tide,
+    });
+
+    // 1. Inline beats stored deckId and presetId
+    const fromInline = resolveDeckSelection(
+      harness.nk,
+      "user-1",
+      "demo-elements",
+      "demo-1v1",
+      {
+        deck: inlineDeck,
+        deckId: "stored-tide",
+        presetId: "demo-ember-aegis",
+      },
+    );
+    assert.deepEqual(fromInline, inlineDeck);
+
+    // 2. Stored deckId beats presetId
+    const fromStored = resolveDeckSelection(
+      harness.nk,
+      "user-1",
+      "demo-elements",
+      "demo-1v1",
+      {
+        deckId: "stored-tide",
+        presetId: "demo-ember-aegis",
+      },
+    );
+    assert.deepEqual(fromStored, tide);
+
+    // 3. Explicit presetId beats default fallback first preset
+    const fromPreset = resolveDeckSelection(
+      harness.nk,
+      "user-1",
+      "demo-elements",
+      "demo-1v1",
+      { presetId: "demo-tide-gale" },
+    );
+    assert.deepEqual(fromPreset, tide);
+
+    // 4. Empty selection falls back to first preset (demo-ember-aegis)
+    const fromFallback = resolveDeckSelection(
+      harness.nk,
+      "user-1",
+      "demo-elements",
+      "demo-1v1",
+      {},
+    );
+    assert.deepEqual(fromFallback, ember);
+  });
+
+  it("resolveDeckSelection rejects missing deckId, missing presetId, empty presets fallback, and illegal decks", () => {
+    const harness = createMockNakama();
+    registerSecondaryPack(harness, {
+      packId: "no-presets-pack",
+      withPreset: false,
+    });
+
+    assert.throws(
+      () =>
+        resolveDeckSelection(
+          harness.nk,
+          "user-1",
+          "demo-elements",
+          "demo-1v1",
+          {
+            deckId: "ghost-deck",
+          },
+        ),
+      /DECK_NOT_FOUND:ghost-deck/,
+    );
+
+    // Cross-user isolation: user-2 cannot resolve user-1's stored deckId
+    const { ember } = getPresetDecks(harness);
+    saveUserDeck(harness.nk, "user-1", {
+      deckId: "private-user1-deck",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "Private",
+      deck: ember,
+    });
+    assert.throws(
+      () =>
+        resolveDeckSelection(
+          harness.nk,
+          "user-2",
+          "demo-elements",
+          "demo-1v1",
+          {
+            deckId: "private-user1-deck",
+          },
+        ),
+      /DECK_NOT_FOUND:private-user1-deck/,
+    );
+
+    assert.throws(
+      () =>
+        resolveDeckSelection(
+          harness.nk,
+          "user-1",
+          "demo-elements",
+          "demo-1v1",
+          {
+            presetId: "unknown-preset",
+          },
+        ),
+      /PRESET_NOT_FOUND/,
+    );
+
+    assert.throws(
+      () =>
+        resolveDeckSelection(
+          harness.nk,
+          "user-1",
+          "no-presets-pack",
+          "alt-1v1",
+          {},
+        ),
+      /PRESET_NOT_FOUND/,
+    );
+
+    // Inline illegal deck rejected
+    assert.throws(
+      () =>
+        resolveDeckSelection(
+          harness.nk,
+          "user-1",
+          "demo-elements",
+          "demo-1v1",
+          {
+            deck: { sections: { main: ["EL-001"] } },
+          },
+        ),
+      /INVALID_DECK:SECTION_SIZE_INVALID/,
+    );
+
+    // Stored illegal draft deck also rejected on resolution
+    saveUserDeck(harness.nk, "user-1", {
+      deckId: "illegal-draft",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "Draft",
+      deck: { sections: { main: ["EL-001", "EL-001"] } },
+    });
+    assert.throws(
+      () =>
+        resolveDeckSelection(
+          harness.nk,
+          "user-1",
+          "demo-elements",
+          "demo-1v1",
+          {
+            deckId: "illegal-draft",
+          },
+        ),
+      /INVALID_DECK:SECTION_SIZE_INVALID/,
+    );
+  });
+});

@@ -1,11 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import type { EntityRef, PromptCandidateMeta } from "@tcg/platform-kernel";
 import {
   advanceContinuation,
   buildInterleavedTeamStack,
+  checkEngineCompat,
   chooseTriggerOrder,
+  compareSemver,
   completeRunningTrigger,
   createContinuationFrame,
+  createRuntimeSdk,
   createTriggerQueue,
   enqueueTriggerBatch,
   fx,
@@ -15,6 +19,7 @@ import {
   recordPriorityPass,
   resumeContinuation,
   rollDiceDeterministic,
+  SDK_API_VERSION,
   settleTriggerQueue,
   shuffleDeterministic,
   suggestResourcePayment,
@@ -76,14 +81,23 @@ test("ContinuationStack pauses on player choice, resumes with bindings, and bran
   const ctx = {
     state,
     allocatePromptId: () => `p-${pid++}`,
-    executeOp: (s: State, op: string, params: Record<string, unknown>, f: typeof frame) => {
+    executeOp: (
+      s: State,
+      op: string,
+      params: Record<string, unknown>,
+      f: typeof frame,
+    ) => {
       if (op === "rest_units") {
-        const refs = f.bindings[params.binding as string] as { entityId: string }[];
+        const refs = f.bindings[params.binding as string] as {
+          entityId: string;
+        }[];
         for (const r of refs) s.rested.push(r.entityId);
         return refs.length === 2;
       }
       if (op === "deal_damage") {
-        const refs = f.bindings[params.binding as string] as { entityId: string }[];
+        const refs = f.bindings[params.binding as string] as {
+          entityId: string;
+        }[];
         for (const r of refs) s.damaged.push(`${r.entityId}:${params.amount}`);
         return true;
       }
@@ -107,7 +121,9 @@ test("ContinuationStack pauses on player choice, resumes with bindings, and bran
   assert.equal(s2.done, false);
   assert.deepEqual(state.rested, ["u1", "u2"]);
   assert.ok(
-    resumeContinuation(frame, s2.prompt!.promptId, [{ entityId: "e1", generation: 1 }]),
+    resumeContinuation(frame, s2.prompt!.promptId, [
+      { entityId: "e1", generation: 1 },
+    ]),
   );
 
   // Step 3 deals 3 damage and completes
@@ -166,9 +182,21 @@ test("TriggerScheduler prioritizes burst over ordinary and pauses for controller
 
 test("ResourceShieldKit smart auto-pay prefers normal resources over consumable EX and interleaves team shields", () => {
   const pool = [
-    { ref: { entityId: "ex-1", generation: 0 }, active: true, consumable: true },
-    { ref: { entityId: "r-1", generation: 0 }, active: true, consumable: false },
-    { ref: { entityId: "r-2", generation: 0 }, active: true, consumable: false },
+    {
+      ref: { entityId: "ex-1", generation: 0 },
+      active: true,
+      consumable: true,
+    },
+    {
+      ref: { entityId: "r-1", generation: 0 },
+      active: true,
+      consumable: false,
+    },
+    {
+      ref: { entityId: "r-2", generation: 0 },
+      active: true,
+      consumable: false,
+    },
   ];
   const pay2 = suggestResourcePayment(pool, 2);
   assert.deepEqual(
@@ -221,6 +249,131 @@ test("StackKit priority window tracks multi-seat Action pass cycle and Continuou
       expiry: { kind: "turn", turnNumber: 1 },
     },
   ];
-  assert.equal(sumStatModifiers(mods, { entityId: "u1", generation: 1 }, "ap"), 3);
+  assert.equal(
+    sumStatModifiers(mods, { entityId: "u1", generation: 1 }, "ap"),
+    3,
+  );
   assert.equal(pruneModifiersByTurn(mods, 1).length, 0);
+});
+
+test("checkEngineCompat validates protocol and SDK version bounds", () => {
+  assert.equal(compareSemver("1.0.0", "1.0.0"), 0);
+  assert.equal(compareSemver("1.2.0", "1.1.9"), 1);
+  assert.equal(compareSemver("0.9.5", "1.0.0"), -1);
+
+  const okRes = checkEngineCompat({
+    protocolVersion: "tcg-platform-v1",
+    minSdkVersion: "1.0.0",
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.errors.length, 0);
+
+  const warnRes = checkEngineCompat(undefined);
+  assert.equal(warnRes.ok, true);
+  assert.equal(warnRes.warnings.length, 1);
+
+  const badRes = checkEngineCompat({
+    protocolVersion: "tcg-platform-v2",
+    minSdkVersion: "2.0.0",
+  });
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.errors.length, 2);
+
+  const malformedRes = checkEngineCompat({
+    protocolVersion: "tcg-platform-v1",
+    minSdkVersion: "v2.0.0",
+  });
+  assert.equal(malformedRes.ok, false);
+  assert.match(malformedRes.errors[0]!, /Invalid minSdkVersion/);
+
+  const sdk = createRuntimeSdk();
+  assert.equal(sdk.sdkApiVersion, SDK_API_VERSION);
+  assert.equal(sdk.SDK_API_VERSION, SDK_API_VERSION);
+});
+
+test("advanceContinuation attaches candidateMeta when describeCandidate returns entries and omits when empty", () => {
+  type State = { cards: Record<string, PromptCandidateMeta> };
+  const state: State = {
+    cards: {
+      "e-1": {
+        cardId: "DM-01",
+        zoneId: "deck",
+        ownerSeat: 0,
+        orientation: "face_down",
+        stats: { ap: 2, hp: 3 },
+      },
+    },
+  };
+
+  const frameWithMeta = createContinuationFrame({
+    frameId: "f-meta-1",
+    sourceRef: { entityId: "src-1", generation: 1 },
+    controllerSeat: 0,
+    cardId: "DM-02",
+    abilityId: "look",
+    steps: [
+      fx.chooseEntities(
+        "picked",
+        0,
+        { en: "Pick a card" },
+        [
+          { entityId: "e-1", generation: 1 },
+          { entityId: "e-missing", generation: 1 },
+        ],
+        1,
+        1,
+      ),
+    ],
+  });
+
+  const resWithMeta = advanceContinuation(frameWithMeta, {
+    state,
+    allocatePromptId: () => "p-meta-1",
+    executeOp: () => null,
+    describeCandidate: (s: State, ref: EntityRef, seatIndex: number) => {
+      assert.equal(seatIndex, 0);
+      return s.cards[ref.entityId];
+    },
+  });
+
+  assert.equal(resWithMeta.done, false);
+  assert.equal(resWithMeta.prompt?.kind, "select_entities");
+  if (resWithMeta.prompt?.kind === "select_entities") {
+    assert.deepEqual(resWithMeta.prompt.candidateMeta, {
+      "e-1": state.cards["e-1"],
+    });
+    assert.equal(
+      "e-missing" in (resWithMeta.prompt.candidateMeta ?? {}),
+      false,
+    );
+  }
+
+  const frameWithoutMeta = createContinuationFrame({
+    frameId: "f-meta-2",
+    sourceRef: { entityId: "src-2", generation: 1 },
+    controllerSeat: 0,
+    cardId: "DM-02",
+    abilityId: "look",
+    steps: [
+      fx.chooseEntities(
+        "picked",
+        0,
+        { en: "Pick a card" },
+        [{ entityId: "e-missing", generation: 1 }],
+        1,
+        1,
+      ),
+    ],
+  });
+
+  const resWithoutMeta = advanceContinuation(frameWithoutMeta, {
+    state,
+    allocatePromptId: () => "p-meta-2",
+    executeOp: () => null,
+    describeCandidate: (s: State, ref: EntityRef) => s.cards[ref.entityId],
+  });
+
+  assert.equal(resWithoutMeta.done, false);
+  assert.equal(resWithoutMeta.prompt?.kind, "select_entities");
+  assert.equal("candidateMeta" in resWithoutMeta.prompt!, false);
 });

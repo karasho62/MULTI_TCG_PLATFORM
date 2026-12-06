@@ -87,7 +87,13 @@ function broadcastProjections(
           p.userId,
           closure.roomMode === "hotseat" ? closure.hotseatViewSeat : undefined,
         );
-    dispatcher.broadcastMessage(OP_PROJECTION, JSON.stringify(proj), [p], null, true);
+    dispatcher.broadcastMessage(
+      OP_PROJECTION,
+      JSON.stringify(proj),
+      [p],
+      null,
+      true,
+    );
     dispatcher.broadcastMessage(OP_CLOCKS, clockJson, [p], null, true);
   }
 }
@@ -119,26 +125,41 @@ function finalizeMatchIfTerminal(
   saveMatchReplay(nk, replay, participants);
 
   if (closure.seriesCode && closure.boardIndex >= 0) {
-    reportTeamSeriesBoardResult(nk, closure.seriesCode, closure.boardIndex, gameOver);
+    reportTeamSeriesBoardResult(
+      nk,
+      closure.seriesCode,
+      closure.boardIndex,
+      gameOver,
+    );
   }
 
   dispatcher.broadcastMessage(
     OP_REPLAY_READY,
-    JSON.stringify({ replayId, gameOver, seriesCode: closure.seriesCode || null }),
+    JSON.stringify({
+      replayId,
+      gameOver,
+      seriesCode: closure.seriesCode || null,
+    }),
     null,
     null,
     true,
   );
 }
 
-export const matchInit: nkruntime.MatchInitFunction = (ctx, _logger, nk, params) => {
+export const matchInit: nkruntime.MatchInitFunction = (
+  ctx,
+  _logger,
+  nk,
+  params,
+) => {
   const packId = String(params.packId ?? "demo-elements");
   const formatId = String(params.formatId ?? "demo-1v1");
   const roomCode = String(params.roomCode ?? "");
   const roomMode = (params.roomMode as RoomMode) ?? "multiplayer";
   const hostUserId = String(params.hostUserId ?? "");
   const seriesCode = String(params.seriesCode ?? "");
-  const boardIndex = typeof params.boardIndex === "number" ? params.boardIndex : -1;
+  const boardIndex =
+    typeof params.boardIndex === "number" ? params.boardIndex : -1;
   const randomSeed = String(params.randomSeed ?? nk.uuidv4());
   const seatParams = (params.seats as InitSeatParam[]) ?? [];
 
@@ -269,7 +290,10 @@ export const matchJoin: nkruntime.MatchJoinFunction = (
   }
 
   // Transition to playing once all human seats are connected (or immediately in hotseat/bot)
-  const snap = closure.clocks.snapshot(closure.authority.getClockFacts(), nowMs);
+  const snap = closure.clocks.snapshot(
+    closure.authority.getClockFacts(),
+    nowMs,
+  );
   if (
     closure.clocks.getPhase() === "waiting_for_players" &&
     snap.seats.every((s: { connected: boolean }) => s.connected)
@@ -334,7 +358,9 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
 
     if (msg.opCode === OP_SYNC) {
       try {
-        const parsed = raw ? (JSON.parse(raw) as { hotseatViewSeat?: number }) : {};
+        const parsed = raw
+          ? (JSON.parse(raw) as { hotseatViewSeat?: number })
+          : {};
         if (
           closure.roomMode === "hotseat" &&
           sender.userId === closure.hostUserId &&
@@ -349,12 +375,22 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
         ? closure.authority.project({ kind: "spectator" })
         : closure.authority.projectForUser(
             sender.userId,
-            closure.roomMode === "hotseat" ? closure.hotseatViewSeat : undefined,
+            closure.roomMode === "hotseat"
+              ? closure.hotseatViewSeat
+              : undefined,
           );
-      dispatcher.broadcastMessage(OP_PROJECTION, JSON.stringify(proj), [sender], null, true);
+      dispatcher.broadcastMessage(
+        OP_PROJECTION,
+        JSON.stringify(proj),
+        [sender],
+        null,
+        true,
+      );
       dispatcher.broadcastMessage(
         OP_CLOCKS,
-        JSON.stringify(closure.clocks.snapshot(closure.authority.getClockFacts(), nowMs)),
+        JSON.stringify(
+          closure.clocks.snapshot(closure.authority.getClockFacts(), nowMs),
+        ),
         [sender],
         null,
         true,
@@ -406,9 +442,15 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
       closure.botCooldownTicks--;
     } else {
       for (const botSeat of closure.botSeats) {
-        const proj = closure.authority.project({ kind: "seat", seatIndex: botSeat });
+        const proj = closure.authority.project({
+          kind: "seat",
+          seatIndex: botSeat,
+        });
         if (!proj.legalActions) continue;
-        if (!proj.legalActions.prompt && proj.legalActions.actions.length === 0) {
+        if (
+          !proj.legalActions.prompt &&
+          proj.legalActions.actions.length === 0
+        ) {
           continue;
         }
         const decision = chooseDefaultBotAction(
@@ -441,11 +483,20 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
 
   // Advance clocks & check expiries (multiplayer mode)
   if (closure.roomMode === "multiplayer" && !closure.authority.getGameOver()) {
-    const expiries = closure.clocks.tick(closure.authority.getClockFacts(), nowMs);
+    const expiries = closure.clocks.tick(
+      closure.authority.getClockFacts(),
+      nowMs,
+    );
     if (expiries.length > 0) {
-      const losingSeats = expiries.map((e: { seatIndex: number }) => e.seatIndex);
-      const allSeats = closure.authority.seed.seats.map((s: { seatIndex: number }) => s.seatIndex);
-      const winningSeats = allSeats.filter((s: number) => losingSeats.indexOf(s) < 0);
+      const losingSeats = expiries.map(
+        (e: { seatIndex: number }) => e.seatIndex,
+      );
+      const allSeats = closure.authority.seed.seats.map(
+        (s: { seatIndex: number }) => s.seatIndex,
+      );
+      const winningSeats = allSeats.filter(
+        (s: number) => losingSeats.indexOf(s) < 0,
+      );
       closure.authority.forceTerminal(
         {
           reason: `clock_timeout:${expiries[0]!.kind}`,
@@ -473,7 +524,10 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
 
   if (closure.clocks.getPhase() === "closing") {
     closure.closingTicks++;
-    if (closure.closingTicks > 300 && Object.keys(closure.presences).length === 0) {
+    if (
+      closure.closingTicks > 300 &&
+      Object.keys(closure.presences).length === 0
+    ) {
       delete closures[matchIdOf(ctx)];
       return null;
     }

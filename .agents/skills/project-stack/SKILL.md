@@ -25,7 +25,8 @@ description: >-
 - `packages/platform-kernel` (`@tcg/platform-kernel`) — Core `GameModule` contract, `SeatRing` (1v1, 2v2, 3–4P FFA), `BoardTopologySpec`, `AuthorityOwner`, `LifecycleClock`, `ReplayStream`, `FormatPolicy`, `en`/`ja`/`zh` localization, `PracticeBot`.
 - `packages/tcg-sdk` (`@tcg/sdk`) — Composable Effect DSL (`ContinuationStack`, `ContinuousLayer`, `TriggerScheduler`, deterministic RNG, `EntityRef`), horizontal kits (`ResourceShieldKit`, `StackKit`), and `./pack-builder` for compiling external packs.
 - `packs/demo-elements` (`@tcg/pack-demo-elements`) — 16 original IP-free cards (`en`/`ja`/`zh`) validating the full stack end-to-end.
-- `nakama-server` (`@tcg/nakama-server`) — Slim ES5 host (`dist/index.js`, ~63 KB) dynamically loading packs via `nk.fileRead` (`pack-registry.ts`, `match-handler.ts`, `room-service.ts`, `deck-service.ts`, `replay-service.ts`).
+- `nakama-server` (`@tcg/nakama-server`) — Slim ES5 host (`dist/index.js`, ~63 KB) dynamically loading packs via `nk.fileRead` (`pack-registry.ts`, `match-handler.ts`, `room-service.ts`, `deck-service.ts`, `replay-service.ts`), with 29 unit tests in `nakama-server/test/`.
+- `tools/admin-portal` (`@tcg/admin-portal`) — 100% IP-free local Pack Studio & Ops Dashboard (`npm run studio`, `http://127.0.0.1:4173`) providing Upgrade Doctor, Pack/Format/Banlist/Preset management, Card Inbox & Dual-Entry Authoring Workbench, and Live Nakama Ops.
 - `godot-client/` — Thin server-driven Godot 4.3 UI (`core/`, `scenes/{lobby,tabletop,deck_lab,replay,cosmetics}/`, headless suite `tests/run_all.gd`).
 - `scripts/` — `stage-packs.mjs` (stages `.local-packs/` + `index.json`), `nakama-smoke.mjs` (live Docker E2E), `godot-test.mjs` (headless Godot runner).
 

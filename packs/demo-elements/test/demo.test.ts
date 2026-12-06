@@ -68,8 +68,13 @@ test("demo-elements 1v1 bot-vs-bot completes cleanly under AuthorityOwner with h
     for (const seat of [0, 1]) {
       const proj = auth.project({ kind: "seat", seatIndex: seat });
       if (!proj.legalActions) continue;
-      if (!proj.legalActions.prompt && proj.legalActions.actions.length === 0) continue;
-      const decision = chooseDefaultBotAction(proj, proj.legalActions, `s${seat}:${steps}`);
+      if (!proj.legalActions.prompt && proj.legalActions.actions.length === 0)
+        continue;
+      const decision = chooseDefaultBotAction(
+        proj,
+        proj.legalActions,
+        `s${seat}:${steps}`,
+      );
       if (!decision) continue;
       const res = auth.dispatch(`bot-${seat}`, {
         protocolVersion: PLATFORM_PROTOCOL_VERSION,
@@ -85,7 +90,10 @@ test("demo-elements 1v1 bot-vs-bot completes cleanly under AuthorityOwner with h
     assert.ok(acted, `Stuck at step ${steps}`);
     steps++;
   }
-  assert.ok(auth.getGameOver() !== null, "Expected demo match to reach terminal state");
+  assert.ok(
+    auth.getGameOver() !== null,
+    "Expected demo match to reach terminal state",
+  );
 });
 
 test("demo-elements 2v2 shares team shields/bastion and grants team-only hand visibility", () => {
@@ -121,12 +129,26 @@ test("demo-elements 2v2 shares team shields/bastion and grants team-only hand vi
   const auth = created.value;
 
   const p0View = auth.project({ kind: "seat", seatIndex: 0 });
-  const teammateHand = p0View.zones.find((z) => z.zoneId === "hand" && z.ownerSeat === 1)!;
-  const enemyHand = p0View.zones.find((z) => z.zoneId === "hand" && z.ownerSeat === 2)!;
-  assert.ok(teammateHand.entities.every((e) => !e.hidden && typeof e.cardId === "string"));
-  assert.ok(enemyHand.entities.every((e) => e.hidden === true && e.cardId === undefined));
+  const teammateHand = p0View.zones.find(
+    (z) => z.zoneId === "hand" && z.ownerSeat === 1,
+  )!;
+  const enemyHand = p0View.zones.find(
+    (z) => z.zoneId === "hand" && z.ownerSeat === 2,
+  )!;
+  assert.ok(
+    teammateHand.entities.every(
+      (e) => !e.hidden && typeof e.cardId === "string",
+    ),
+  );
+  assert.ok(
+    enemyHand.entities.every(
+      (e) => e.hidden === true && e.cardId === undefined,
+    ),
+  );
 
-  const alphaShields = p0View.zones.find((z) => z.zoneId === "shields" && z.teamId === "alpha")!;
+  const alphaShields = p0View.zones.find(
+    (z) => z.zoneId === "shields" && z.teamId === "alpha",
+  )!;
   assert.equal(alphaShields.count, 6); // 3 interleaved from each teammate
 });
 
@@ -165,5 +187,8 @@ test("demo-elements 3-4P FFA opens with clockwise/counterclockwise direction cho
     },
   });
   assert.equal(res.receipt.result, "accepted");
-  assert.equal(auth.project({ kind: "seat", seatIndex: 0 }).turn.turnDirection, "counterclockwise");
+  assert.equal(
+    auth.project({ kind: "seat", seatIndex: 0 }).turn.turnDirection,
+    "counterclockwise",
+  );
 });

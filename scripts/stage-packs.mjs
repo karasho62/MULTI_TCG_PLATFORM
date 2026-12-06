@@ -38,8 +38,11 @@ for (const raw of extraEnv.split(",")) {
   sources.push(resolved);
 }
 
-fs.rmSync(OUT, { recursive: true, force: true });
+// Preserve OUT directory inode so live Docker bind mounts stay valid across restaging
 fs.mkdirSync(OUT, { recursive: true });
+for (const entry of fs.readdirSync(OUT)) {
+  fs.rmSync(path.join(OUT, entry), { recursive: true, force: true });
+}
 
 const index = { schema: "tcg-packs-index-1", packs: [] };
 const seen = new Set();
