@@ -1,3 +1,5 @@
+import { fail, ok, type Outcome } from "./types.js";
+import { isSafeNonNegativeInt } from "./json.js";
 import type {
   SeatStatus,
   TeamConfig,
@@ -19,7 +21,7 @@ export function teamOfSeat(
   seatIndex: number,
 ): TeamConfig | undefined {
   if (!teams) return undefined;
-  return teams.find((t) => t.seats.indexOf(seatIndex) >= 0);
+  for (const team of teams) if (team.seats.indexOf(seatIndex) >= 0) return team;
 }
 
 export function teammatesOfSeat(
@@ -47,10 +49,11 @@ export function nextActiveSeat(
   direction: TurnDirection = "clockwise",
 ): number | null {
   const n = seats.length;
-  if (n === 0) return null;
+  const start = seatPosition(seats, currentSeat);
+  if (start < 0) return null;
   const step = direction === "clockwise" ? 1 : -1;
   for (let offset = 1; offset <= n; offset++) {
-    const candidateIdx = (currentSeat + offset * step + n * 2) % n;
+    const candidateIdx = (start + offset * step + n * 2) % n;
     const seat = seats[candidateIdx];
     if (seat && !seat.eliminated) return seat.seatIndex;
   }
@@ -67,7 +70,7 @@ export function adjacentActiveSeats(
 ): number[] {
   const active = seats.filter((s) => !s.eliminated);
   if (active.length <= 1) return [];
-  const pos = active.findIndex((s) => s.seatIndex === seatIndex);
+  const pos = seatPosition(active, seatIndex);
   if (pos < 0) return [];
   if (active.length === 2) {
     return [active[(pos + 1) % 2]!.seatIndex];
@@ -88,13 +91,14 @@ export function orderedPriorityRing(
   includeStart = true,
 ): number[] {
   const n = seats.length;
-  if (n === 0) return [];
+  const start = seatPosition(seats, startSeat);
+  if (start < 0) return [];
   const step = direction === "clockwise" ? 1 : -1;
   const out: number[] = [];
   const firstOffset = includeStart ? 0 : 1;
   for (let i = firstOffset; i < n + firstOffset; i++) {
     if (out.length >= n) break;
-    const idx = (startSeat + i * step + n * 2) % n;
+    const idx = (start + i * step + n * 2) % n;
     const seat = seats[idx];
     if (seat && !seat.eliminated && out.indexOf(seat.seatIndex) < 0) {
       out.push(seat.seatIndex);
@@ -129,9 +133,13 @@ export function nextTurnSeats(params: {
   const { seats, teams, schedule, currentActiveSeats, direction } = params;
 
   if (schedule === "simultaneous_team" && teams && teams.length > 0) {
-    const currentTeamIdx = teams.findIndex((t) =>
-      currentActiveSeats.some((s) => t.seats.indexOf(s) >= 0),
-    );
+    let currentTeamIdx = -1;
+    for (let i = 0; i < teams.length; i++) {
+      if (currentActiveSeats.some((s) => teams[i]!.seats.indexOf(s) >= 0)) {
+        currentTeamIdx = i;
+        break;
+      }
+    }
     const step = direction === "clockwise" ? 1 : -1;
     for (let offset = 1; offset <= teams.length; offset++) {
       const nextIdx =
@@ -139,7 +147,7 @@ export function nextTurnSeats(params: {
         teams.length;
       const team = teams[nextIdx]!;
       const alive = team.seats.filter((s) => {
-        const st = seats[s];
+        const st = findSeatByIndex(seats, s);
         return st !== undefined && !st.eliminated;
       });
       if (alive.length > 0) {
@@ -149,13 +157,18 @@ export function nextTurnSeats(params: {
     return { activeSeats: [] };
   }
 
-  if (schedule === "n_pattern_team" && teams && teams.length > 0) {
-    const order = buildNPatternOrder(teams);
+  if (schedule === "n_pattern_team") {
+    const order = buildNPatternOrder(teams ?? []);
+    if (!order.length) return { activeSeats: [] };
+    const step = direction === "clockwise" ? 1 : -1;
     const curr = currentActiveSeats[0] ?? order[0] ?? 0;
     const pos = order.indexOf(curr);
     for (let offset = 1; offset <= order.length; offset++) {
-      const candidate = order[(Math.max(0, pos) + offset) % order.length]!;
-      const st = seats[candidate];
+      const candidate =
+        order[
+          (Math.max(0, pos) + offset * step + order.length * 2) % order.length
+        ]!;
+      const st = findSeatByIndex(seats, candidate);
       if (st && !st.eliminated) {
         const team = teamOfSeat(teams, candidate);
         return team
@@ -167,11 +180,43 @@ export function nextTurnSeats(params: {
   }
 
   // alternating_seat (1v1, 3-4P FFA, Battle Royale)
-  const curr = currentActiveSeats[0] ?? 0;
+  const curr = currentActiveSeats[0] ?? seats[0]?.seatIndex ?? 0;
   const next = nextActiveSeat(seats, curr, direction);
   if (next === null) return { activeSeats: [] };
   const team = teamOfSeat(teams, next);
   return team
     ? { activeSeats: [next], activeTeamId: team.teamId }
     : { activeSeats: [next] };
+}
+
+function seatPosition(seats: readonly SeatStatus[], index: number): number {
+  for (let i = 0; i < seats.length; i++)
+    if (seats[i]!.seatIndex === index) return i;
+  return -1;
+}
+function findSeatByIndex(seats: readonly SeatStatus[], index: number) {
+  return seats[seatPosition(seats, index)];
+}
+export function validateSeatRing(
+  seats: readonly { seatIndex: number }[],
+  teams?: readonly TeamConfig[],
+): Outcome<true> {
+  if (!seats.length) return fail("INVALID_SEAT_RING", "Empty ring");
+  const assigned: Record<number, boolean> = Object.create(null);
+  for (const seat of seats) {
+    const id = seat.seatIndex;
+    if (!isSafeNonNegativeInt(id) || assigned[id] !== undefined)
+      return fail("INVALID_SEAT_RING", "Invalid or duplicate seat");
+    assigned[id] = false;
+  }
+  for (const team of teams ?? []) {
+    if (team.seats.indexOf(team.leaderSeat) < 0)
+      return fail("INVALID_SEAT_RING", "Team must include its leader");
+    for (const id of team.seats) {
+      if (!isSafeNonNegativeInt(id) || assigned[id] !== false)
+        return fail("INVALID_SEAT_RING", "Unknown or repeated team seat");
+      assigned[id] = true;
+    }
+  }
+  return ok(true);
 }

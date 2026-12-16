@@ -62,22 +62,58 @@ export function decodeBoundedJson(
   } catch {
     return { ok: false, code: "INVALID_JSON" };
   }
-  const stack: { value: unknown; depth: number }[] = [
-    { value: parsed, depth: 0 },
-  ];
+  return validateBoundedJsonValue(parsed);
+}
+
+export function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+export function validateBoundedJsonValue(
+  value: unknown,
+  maxDepth = MAX_INPUT_DEPTH,
+  maxValues = MAX_INPUT_VALUES,
+):
+  | { ok: true; value: unknown }
+  | { ok: false; code: "INPUT_LIMIT" | "INVALID_JSON" } {
+  const ancestors: object[] = [];
   let count = 0;
-  while (stack.length > 0) {
-    const item = stack.pop()!;
-    if (++count > MAX_INPUT_VALUES || item.depth > MAX_INPUT_DEPTH) {
-      return { ok: false, code: "INPUT_LIMIT" };
+  function visit(
+    item: unknown,
+    depth: number,
+  ): "INPUT_LIMIT" | "INVALID_JSON" | null {
+    if (++count > maxValues || depth > maxDepth) return "INPUT_LIMIT";
+    if (
+      item === null ||
+      typeof item === "string" ||
+      typeof item === "boolean" ||
+      (typeof item === "number" && isFinite(item))
+    )
+      return null;
+    if (!Array.isArray(item) && !isPlainObject(item)) return "INVALID_JSON";
+    if (ancestors.indexOf(item) >= 0) return "INVALID_JSON";
+    ancestors.push(item);
+    const keys = Object.keys(item);
+    // Hidden fields must not bypass the byte limit or supply unchecked envelope fields.
+    if (
+      Object.getOwnPropertyNames(item).length !==
+      keys.length + (Array.isArray(item) ? 1 : 0)
+    )
+      return "INVALID_JSON";
+    if (Array.isArray(item) && keys.length !== item.length)
+      return "INVALID_JSON";
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      if (Array.isArray(item) && key !== String(i)) return "INVALID_JSON";
+      const descriptor = Object.getOwnPropertyDescriptor(item, key);
+      if (!descriptor || !hasOwn(descriptor, "value")) return "INVALID_JSON";
+      if (!Array.isArray(item) && descriptor.value === undefined) continue;
+      const error = visit(descriptor.value, depth + 1);
+      if (error) return error;
     }
-    if (item.value !== null && typeof item.value === "object") {
-      const obj = item.value as Record<string, unknown>;
-      const keys = Object.keys(obj);
-      for (let i = 0; i < keys.length; i++) {
-        stack.push({ value: obj[keys[i]!], depth: item.depth + 1 });
-      }
-    }
+    ancestors.pop();
+    return null;
   }
-  return { ok: true, value: parsed };
+  const code = visit(value, 0);
+  return code ? { ok: false, code } : { ok: true, value };
 }

@@ -167,7 +167,15 @@ export function clone<T>(value: T): T {
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i]!;
     const v = src[k];
-    if (v !== undefined) dst[k] = clone(v);
+    if (v === undefined) continue;
+    if (k === "__proto__")
+      Object.defineProperty(dst, k, {
+        value: clone(v),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    else dst[k] = clone(v);
   }
   return dst as T;
 }
@@ -203,19 +211,29 @@ export function isDeepStrictEqual(a: unknown, b: unknown): boolean {
 }
 
 export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) {
-    return "[" + value.map(canonicalJson).join(",") + "]";
+  const seen: unknown[] = [];
+  function encode(item: unknown): string {
+    if (item === null || typeof item !== "object") return JSON.stringify(item);
+    if (seen.indexOf(item) >= 0)
+      throw new TypeError("Circular reference in canonical JSON");
+    seen.push(item);
+    const parts: string[] = [];
+    const array = Array.isArray(item);
+    if (array) {
+      for (let i = 0; i < item.length; i++)
+        parts.push(encode(item[i]) ?? "null");
+    } else {
+      const obj = item as Record<string, unknown>;
+      for (const key of Object.keys(obj).sort()) {
+        const encoded = encode(obj[key]);
+        if (encoded !== undefined)
+          parts.push(JSON.stringify(key) + ":" + encoded);
+      }
+    }
+    seen.pop();
+    return array ? "[" + parts.join(",") + "]" : "{" + parts.join(",") + "}";
   }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj)
-    .filter((k) => obj[k] !== undefined)
-    .sort();
-  return (
-    "{" +
-    keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(obj[k])).join(",") +
-    "}"
-  );
+  return encode(value);
 }
 
 export function contentDigest(value: unknown): string {

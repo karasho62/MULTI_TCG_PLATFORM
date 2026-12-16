@@ -19,7 +19,8 @@ export interface PracticeBotPolicy {
   ): BotDecision | null;
 }
 
-function deterministicPick<T>(items: readonly T[], seed: string): T {
+function deterministicPick<T>(items: readonly T[], seed: string): T | null {
+  if (!items.length) return null;
   const hash = parseInt(sha256(seed).slice(0, 8), 16);
   return items[hash % items.length]!;
 }
@@ -53,6 +54,7 @@ export function chooseDefaultBotAction(
   const tied = scored.filter((s) => s.score === topScore).map((s) => s.action);
   const chosen = deterministicPick(tied, `${seed}:a:${legal.revision}`);
 
+  if (!chosen) return null;
   return {
     intent: buildIntentFromAction(chosen),
     reason: `heuristic:${chosen.kind}:${chosen.intentKind}`,
@@ -92,9 +94,10 @@ function buildIntentFromAction(action: LegalAction): Record<string, unknown> {
   return intent;
 }
 
-function answerPrompt(prompt: PromptSpec, seed: string): BotDecision {
+function answerPrompt(prompt: PromptSpec, seed: string): BotDecision | null {
   if (prompt.kind === "choose_option") {
     const opt = deterministicPick(prompt.options, seed);
+    if (!opt) return null;
     return {
       intent: {
         kind: "prompt_response",

@@ -1,3 +1,4 @@
+import { validateSeatRing } from "./seat-ring.js";
 import { canonicalJson, clone, utf8ByteLength } from "./facilities.js";
 import {
   PLATFORM_PROTOCOL_VERSION,
@@ -25,6 +26,8 @@ import {
 export const MAX_LEDGER_RECORDS = 4096;
 export const MAX_LEDGER_BYTES = 4 * 1024 * 1024;
 
+export const MAX_REJECTED_LEDGER_RECORDS = 512;
+export const MAX_REJECTED_LEDGER_BYTES = 512 * 1024;
 export type AuthorityErrorCode =
   | "INVALID_JSON"
   | "INPUT_LIMIT"
@@ -68,6 +71,8 @@ export type AuthorityConfig<TState, TIntent> = {
   catalog: CardCatalog;
   membership: SeatMembership[];
   /** Hotseat mode lets a single user act for any seat via envelope.actingSeat. */
+  maxLedgerRecords?: number;
+  maxLedgerBytes?: number;
   hotseatOwnerUserId?: string;
 };
 
@@ -77,9 +82,19 @@ type LedgerEntry = {
   bytes: number;
 };
 
+type Ledger = {
+  entries: Record<string, LedgerEntry>;
+  ids: string[];
+  bytes: number;
+};
+function emptyLedger(): Ledger {
+  return { entries: Object.create(null), ids: [], bytes: 0 };
+}
+
 export type ReplayActionRecord = {
   revision: number;
   seatIndex: number;
+  terminate?: GameOverSummary;
   concede?: boolean;
   intent?: Record<string, unknown>;
   events: MatchEvent[];
@@ -110,16 +125,20 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
   private gameOver: GameOverSummary | null = null;
   private readonly allEvents: MatchEvent[] = [];
   private readonly actionLog: ReplayActionRecord[] = [];
-  private readonly ledgers = new Map<
+  private readonly ledgers: Record<
     string,
-    { bytes: number; entries: Map<string, LedgerEntry> }
-  >();
+    { accepted: Ledger; rejected: Ledger }
+  > = Object.create(null);
+  private readonly maxRecords: number;
+  private readonly maxBytes: number;
 
   private constructor(
     config: AuthorityConfig<TState, TIntent>,
     effectiveCatalog: CardCatalog,
     initialState: TState,
   ) {
+    this.maxRecords = config.maxLedgerRecords ?? MAX_LEDGER_RECORDS;
+    this.maxBytes = config.maxLedgerBytes ?? MAX_LEDGER_BYTES;
     this.matchId = config.seed.matchId;
     this.packId = config.module.packId;
     this.packVersion = config.module.packVersion;
@@ -135,6 +154,8 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
   static create<TState, TIntent>(
     config: AuthorityConfig<TState, TIntent>,
   ): Outcome<AuthorityOwner<TState, TIntent>> {
+    const ring = validateSeatRing(config.seed.seats, config.format.teams);
+    if (!ring.ok) return ring;
     const effectiveCatalog = applyFormatOverrides(
       config.catalog,
       config.format.overrides,
@@ -166,12 +187,22 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
   }
 
   getClockFacts(): ClockFacts {
-    return this.module.extractClockFacts(this.state);
+    const facts = clone(this.module.extractClockFacts(this.state));
+    return this.gameOver
+      ? {
+          ...facts,
+          terminal: true,
+          turnClockRunning: false,
+          decisionClockRunning: false,
+          decisionSeats: [],
+        }
+      : facts;
   }
 
   getSeatForUser(userId: string): number | null {
-    const member = this.membership.find((m) => m.userId === userId);
-    return member ? member.seatIndex : null;
+    for (const m of this.membership)
+      if (m.userId === userId) return m.seatIndex;
+    return null;
   }
 
   getAllMembers(): SeatMembership[] {
@@ -187,7 +218,14 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
   }
 
   project(viewer: SeatViewer): RecipientProjection {
-    const proj = this.module.projectForSeat(this.state, viewer, this.ctx());
+    const proj = clone(
+      this.module.projectForSeat(this.state, viewer, this.ctx()),
+    );
+    if (this.gameOver) {
+      if (!proj.gameOver) proj.phase = "terminal";
+      proj.gameOver = this.getGameOver();
+      proj.legalActions = null;
+    } else if (proj.legalActions) proj.legalActions.revision = this.revision;
     return {
       ...proj,
       protocolVersion: PLATFORM_PROTOCOL_VERSION,
@@ -207,8 +245,7 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       this.hotseatOwnerUserId &&
       userId === this.hotseatOwnerUserId &&
       hotseatViewSeat !== undefined &&
-      hotseatViewSeat >= 0 &&
-      hotseatViewSeat < this.seed.seats.length
+      this.seed.seats.some((s) => s.seatIndex === hotseatViewSeat)
     ) {
       return this.project({ kind: "seat", seatIndex: hotseatViewSeat });
     }
@@ -219,49 +256,69 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
 
   /** Force a terminal outcome from server lifecycle clocks (e.g. timeout forfeit). */
   forceTerminal(summary: GameOverSummary, nowMs = Date.now()): MatchEvent {
+    if (this.gameOver) {
+      const last = this.actionLog[this.actionLog.length - 1];
+      if (last?.terminate) return clone(last.events[0]!);
+      return {
+        seq: this.allEvents.length,
+        kind: "match_terminated",
+        payload: {
+          ...clone(this.gameOver),
+          timestampMs: last?.timestampMs ?? nowMs,
+        },
+        visibility: { kind: "public" },
+      };
+    }
     this.gameOver = clone(summary);
     this.revision++;
     const ev: MatchEvent = {
       seq: this.allEvents.length + 1,
       kind: "match_terminated",
-      payload: { ...summary, timestampMs: nowMs },
+      payload: { ...clone(summary), timestampMs: nowMs },
       visibility: { kind: "public" },
     };
     this.allEvents.push(ev);
-    return ev;
+    this.actionLog.push({
+      revision: this.revision,
+      seatIndex: -1,
+      terminate: clone(summary),
+      events: [clone(ev)],
+      timestampMs: nowMs,
+    });
+    return clone(ev);
   }
 
-  private recordLedger(
-    userId: string,
-    requestId: string,
+  private record(
+    ledger: Ledger,
+    id: string,
     canonicalRequest: string,
     receipt: AuthorityReceipt,
-  ): Outcome<true> {
-    let userLedger = this.ledgers.get(userId);
-    if (!userLedger) {
-      userLedger = { bytes: 0, entries: new Map() };
-      this.ledgers.set(userId, userLedger);
-    }
-    const entryBytes =
-      utf8ByteLength(requestId) +
+  ): boolean {
+    const bytes =
+      utf8ByteLength(id) +
       utf8ByteLength(canonicalRequest) +
       utf8ByteLength(JSON.stringify(receipt));
-    if (
-      userLedger.entries.size >= MAX_LEDGER_RECORDS ||
-      userLedger.bytes + entryBytes > MAX_LEDGER_BYTES
-    ) {
-      return fail(
-        "ADMISSION_CAPACITY_REACHED",
-        "Idempotency ledger capacity exceeded",
-      );
+    if (receipt.result === "accepted") {
+      if (
+        ledger.ids.length >= this.maxRecords ||
+        ledger.bytes + bytes > this.maxBytes
+      )
+        return false;
+    } else {
+      if (bytes > MAX_REJECTED_LEDGER_BYTES) return false;
+      while (
+        ledger.ids.length >= MAX_REJECTED_LEDGER_RECORDS ||
+        ledger.bytes + bytes > MAX_REJECTED_LEDGER_BYTES
+      ) {
+        const oldest = ledger.ids.shift()!;
+        ledger.bytes -= ledger.entries[oldest]!.bytes;
+        delete ledger.entries[oldest];
+      }
     }
-    userLedger.bytes += entryBytes;
-    userLedger.entries.set(requestId, {
-      canonicalRequest,
-      receipt,
-      bytes: entryBytes,
-    });
-    return ok(true);
+    ledger.ids.push(id);
+    ledger.entries[id] = { bytes, canonicalRequest, receipt: clone(receipt) };
+    ledger.bytes += bytes;
+    return true;
   }
 
   dispatch(
@@ -269,232 +326,138 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     rawEnvelope: string | WireIntentEnvelope,
     nowMs = Date.now(),
   ): AuthorityDispatchOutput {
-    if (this.busy) {
-      return {
-        receipt: {
-          protocolVersion: PLATFORM_PROTOCOL_VERSION,
-          result: "rejected",
-          code: "BUSY",
-        },
-        replayed: false,
-        changed: false,
-        events: [],
-        gameOver: this.gameOver,
-      };
-    }
-
+    const unchanged = (
+      receipt: AuthorityReceipt,
+      replayed = false,
+    ): AuthorityDispatchOutput => ({
+      receipt: clone(receipt),
+      replayed,
+      changed: false,
+      events: [],
+      gameOver: this.getGameOver(),
+    });
+    const protocolVersion = PLATFORM_PROTOCOL_VERSION;
+    if (this.busy)
+      return unchanged({ protocolVersion, result: "rejected", code: "BUSY" });
     const parsed = parseWireIntentEnvelope(rawEnvelope);
-    if (!parsed.ok) {
-      return {
-        receipt: {
-          protocolVersion: PLATFORM_PROTOCOL_VERSION,
-          result: "rejected",
-          code: parsed.code,
-          message: parsed.message,
-        },
-        replayed: false,
-        changed: false,
-        events: [],
-        gameOver: this.gameOver,
-      };
-    }
-
+    if (!parsed.ok)
+      return unchanged({
+        protocolVersion,
+        result: "rejected",
+        code: parsed.code,
+        message: parsed.message,
+      });
     const env = parsed.value;
-    if (env.matchId !== this.matchId) {
-      return {
-        receipt: {
-          protocolVersion: PLATFORM_PROTOCOL_VERSION,
-          matchId: env.matchId,
-          requestId: env.requestId,
-          result: "rejected",
-          code: "WRONG_MATCH",
-        },
-        replayed: false,
-        changed: false,
-        events: [],
-        gameOver: this.gameOver,
-      };
-    }
-
-    let seatIndex: number | null = this.getSeatForUser(userId);
+    const { requestId, matchId } = env;
+    const reject = (
+      code: AuthorityErrorCode,
+      message?: string,
+    ): AuthorityReceipt => ({
+      protocolVersion,
+      requestId,
+      matchId,
+      result: "rejected",
+      code,
+      ...(message === undefined ? {} : { message }),
+    });
+    if (matchId !== this.matchId) return unchanged(reject("WRONG_MATCH"));
+    let seatIndex = this.getSeatForUser(userId);
     if (this.hotseatOwnerUserId && userId === this.hotseatOwnerUserId) {
-      const requested = env.actingSeat ?? 0;
-      if (requested >= 0 && requested < this.seed.seats.length) {
-        seatIndex = requested;
-      }
+      seatIndex = env.actingSeat ?? this.seed.seats[0]?.seatIndex ?? 0;
+      if (!this.seed.seats.some((s) => s.seatIndex === seatIndex))
+        return unchanged(reject("INVALID_REQUEST"));
     }
-    if (seatIndex === null) {
-      return {
-        receipt: {
-          protocolVersion: PLATFORM_PROTOCOL_VERSION,
-          matchId: this.matchId,
-          requestId: env.requestId,
-          result: "rejected",
-          code: "NOT_MEMBER",
-        },
-        replayed: false,
-        changed: false,
-        events: [],
-        gameOver: this.gameOver,
-      };
-    }
-
-    const canonicalReq = canonicalJson(env);
-    const existing = this.ledgers.get(userId)?.entries.get(env.requestId);
-    if (existing) {
-      if (existing.canonicalRequest === canonicalReq) {
-        return {
-          receipt: clone(existing.receipt),
-          replayed: true,
-          changed: false,
-          events: [],
-          gameOver: this.gameOver,
-        };
-      }
-      return {
-        receipt: {
-          protocolVersion: PLATFORM_PROTOCOL_VERSION,
-          matchId: this.matchId,
-          requestId: env.requestId,
-          result: "rejected",
-          code: "REQUEST_ID_REUSE",
-          message: "requestId already used with a different payload",
-        },
-        replayed: false,
-        changed: false,
-        events: [],
-        gameOver: this.gameOver,
-      };
-    }
-
-    if (this.gameOver !== null) {
-      const receipt: AuthorityReceipt = {
-        protocolVersion: PLATFORM_PROTOCOL_VERSION,
-        matchId: this.matchId,
-        requestId: env.requestId,
-        result: "rejected",
-        code: "TERMINAL_STATE",
-      };
-      this.recordLedger(userId, env.requestId, canonicalReq, receipt);
-      return {
-        receipt,
-        replayed: false,
-        changed: false,
-        events: [],
-        gameOver: this.gameOver,
-      };
-    }
-
-    if (env.expectedRevision !== this.revision) {
-      const receipt: AuthorityReceipt = {
-        protocolVersion: PLATFORM_PROTOCOL_VERSION,
-        matchId: this.matchId,
-        requestId: env.requestId,
-        result: "rejected",
-        code: "STALE_REVISION",
-        message: `Expected revision ${this.revision}, got ${env.expectedRevision}`,
-      };
-      this.recordLedger(userId, env.requestId, canonicalReq, receipt);
-      return {
-        receipt,
-        replayed: false,
-        changed: false,
-        events: [],
-        gameOver: this.gameOver,
-      };
-    }
+    if (seatIndex === null) return unchanged(reject("NOT_MEMBER"));
+    const canonical = canonicalJson(env);
+    const ledgers = this.ledgers[userId] ?? {
+      accepted: emptyLedger(),
+      rejected: emptyLedger(),
+    };
+    const existing =
+      ledgers.accepted.entries[requestId] ??
+      ledgers.rejected.entries[requestId];
+    if (existing)
+      return existing.canonicalRequest === canonical
+        ? unchanged(existing.receipt, true)
+        : unchanged(
+            reject(
+              "REQUEST_ID_REUSE",
+              "requestId already used with a different payload",
+            ),
+          );
+    const cacheRejection = (code: AuthorityErrorCode, message?: string) => {
+      const receipt = reject(code, message);
+      this.record(ledgers.rejected, requestId, canonical, receipt);
+      this.ledgers[userId] = ledgers;
+      return unchanged(receipt);
+    };
+    if (this.gameOver) return cacheRejection("TERMINAL_STATE");
+    if (env.expectedRevision !== this.revision)
+      return cacheRejection(
+        "STALE_REVISION",
+        `Expected revision ${this.revision}, got ${env.expectedRevision}`,
+      );
 
     this.busy = true;
     try {
+      // Isolate even a module that mutates its input before rejection or failure.
+      const state = clone(this.state);
       const result =
-        env.concede === true && this.module.concede
-          ? this.module.concede(this.state, seatIndex, this.ctx(nowMs))
+        env.concede && this.module.concede
+          ? this.module.concede(state, seatIndex, this.ctx(nowMs))
           : this.module.dispatch(
-              this.state,
+              state,
               seatIndex,
-              (env.intent ?? { kind: "concede" }) as TIntent,
+              clone(env.intent ?? { kind: "concede" }) as TIntent,
               this.ctx(nowMs),
             );
+      if (!result.ok)
+        return cacheRejection(
+          "RULE_REJECTED",
+          result.errors.map((e) => `${e.code}: ${e.message}`).join("; "),
+        );
 
-      if (!result.ok) {
-        const msg = result.errors
-          .map((e) => `${e.code}: ${e.message}`)
-          .join("; ");
-        const receipt: AuthorityReceipt = {
-          protocolVersion: PLATFORM_PROTOCOL_VERSION,
-          matchId: this.matchId,
-          requestId: env.requestId,
-          result: "rejected",
-          code: "RULE_REJECTED",
-          message: msg,
-        };
-        this.recordLedger(userId, env.requestId, canonicalReq, receipt);
-        return {
-          receipt,
-          replayed: false,
-          changed: false,
-          events: [],
-          gameOver: this.gameOver,
-        };
-      }
-
-      const nextEvents = result.value.events.map((ev, idx) => ({
+      const revision = this.revision + 1;
+      const receipt: AuthorityReceipt = {
+        protocolVersion,
+        matchId,
+        requestId,
+        result: "accepted",
+        revision,
+      };
+      const events = clone(result.value.events).map((ev, i) => ({
         ...ev,
-        seq: this.allEvents.length + idx + 1,
+        seq: this.allEvents.length + i + 1,
       }));
-      this.state = result.value.state;
-      this.revision++;
-      for (let i = 0; i < nextEvents.length; i++) {
-        this.allEvents.push(nextEvents[i]!);
-      }
-      if (result.value.gameOver) {
-        this.gameOver = clone(result.value.gameOver);
-      }
-      const actionRec: ReplayActionRecord = {
-        revision: this.revision,
+      const gameOver = clone(result.value.gameOver ?? null);
+      const action: ReplayActionRecord = {
+        revision,
         seatIndex,
-        events: nextEvents,
+        events,
         timestampMs: nowMs,
       };
-      if (env.concede === true) actionRec.concede = true;
-      if (env.intent) actionRec.intent = clone(env.intent);
-      this.actionLog.push(actionRec);
-
-      const receipt: AuthorityReceipt = {
-        protocolVersion: PLATFORM_PROTOCOL_VERSION,
-        matchId: this.matchId,
-        requestId: env.requestId,
-        result: "accepted",
-        revision: this.revision,
-      };
-      const recorded = this.recordLedger(
-        userId,
-        env.requestId,
-        canonicalReq,
-        receipt,
-      );
-      if (!recorded.ok) {
-        return {
-          receipt: {
-            protocolVersion: PLATFORM_PROTOCOL_VERSION,
-            matchId: this.matchId,
-            requestId: env.requestId,
-            result: "rejected",
-            code: "ADMISSION_CAPACITY_REACHED",
-          },
-          replayed: false,
-          changed: true,
-          events: nextEvents,
-          gameOver: this.gameOver,
-        };
-      }
+      if (env.concede) action.concede = true;
+      if (env.intent) action.intent = clone(env.intent);
+      if (!this.record(ledgers.accepted, requestId, canonical, receipt))
+        return unchanged(reject("ADMISSION_CAPACITY_REACHED"));
+      this.ledgers[userId] = ledgers;
+      this.state = result.value.state;
+      this.revision = revision;
+      this.gameOver = gameOver;
+      for (const ev of events) this.allEvents.push(ev);
+      this.actionLog.push(action);
       return {
         receipt,
         replayed: false,
         changed: true,
-        events: nextEvents,
-        gameOver: this.gameOver,
+        events: clone(events),
+        gameOver: this.getGameOver(),
       };
+    } catch {
+      return cacheRejection(
+        "RULE_REJECTED",
+        "Game module failed to process the request",
+      );
     } finally {
       this.busy = false;
     }

@@ -1,3 +1,9 @@
+import {
+  hasOwn,
+  isPlainObject,
+  isIdentifier,
+  isSafeNonNegativeInt,
+} from "./json.js";
 import { clone, contentDigest } from "./facilities.js";
 
 export type DiagnosticError = {
@@ -50,6 +56,14 @@ export type EntityRef = {
   entityId: string;
   generation: number;
 };
+
+export function isEntityRef(value: unknown): value is EntityRef {
+  return (
+    isPlainObject(value) &&
+    isIdentifier(value.entityId) &&
+    isSafeNonNegativeInt(value.generation)
+  );
+}
 
 export function sameEntityRef(a: EntityRef, b: EntityRef): boolean {
   return a.entityId === b.entityId && a.generation === b.generation;
@@ -128,6 +142,7 @@ export function applyFormatOverrides(
   if (!overrides || Object.keys(overrides).length === 0) return catalog;
   const next = clone(catalog);
   for (const cardId of Object.keys(overrides)) {
+    if (!hasOwn(next.cards, cardId) || !hasOwn(overrides, cardId)) continue;
     const base = next.cards[cardId];
     const patch = overrides[cardId];
     if (!base || !patch) continue;
@@ -141,7 +156,9 @@ export function applyFormatOverrides(
       base.stats = { ...base.stats, ...clone(patch.stats) };
     }
     if (patch.extra !== undefined) {
-      base.extra = { ...(base.extra ?? {}), ...clone(patch.extra) };
+      const extra = clone(patch.extra);
+      delete extra.sourceDigest;
+      base.extra = { ...base.extra, ...extra };
     }
   }
   return next;
