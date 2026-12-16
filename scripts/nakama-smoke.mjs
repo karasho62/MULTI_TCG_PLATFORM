@@ -11,15 +11,23 @@ const BASE = process.env.NAKAMA_HTTP_URL || "http://127.0.0.1:7350";
 const WS_BASE = BASE.replace(/^http/, "ws");
 const SERVER_KEY = process.env.NAKAMA_SERVER_KEY || "defaultkey";
 
+const HTTP_TIMEOUT_MS = 10_000;
+const activeSockets = new Set();
+
 async function authDevice(deviceId) {
-  const res = await fetch(`${BASE}/v2/account/authenticate/device?create=true`, {
-    method: "POST",
-    headers: {
-      Authorization: "Basic " + Buffer.from(`${SERVER_KEY}:`).toString("base64"),
-      "Content-Type": "application/json",
+  const res = await fetch(
+    `${BASE}/v2/account/authenticate/device?create=true`,
+    {
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      method: "POST",
+      headers: {
+        Authorization:
+          "Basic " + Buffer.from(`${SERVER_KEY}:`).toString("base64"),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ id: deviceId }),
     },
-    body: JSON.stringify({ id: deviceId }),
-  });
+  );
   const rawText = await res.text();
   assert.equal(res.status, 200, `Auth failed: ${rawText}`);
   const data = JSON.parse(rawText);
@@ -28,6 +36,7 @@ async function authDevice(deviceId) {
 
 async function rpc(token, id, body = {}) {
   const res = await fetch(`${BASE}/v2/rpc/${id}`, {
+    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -42,37 +51,66 @@ async function rpc(token, id, body = {}) {
   return parsed;
 }
 
-function connectSocket(token) {
+function connectSocket(token, connectTimeoutMs = 10_000) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`${WS_BASE}/ws?lang=en&status=false&token=${encodeURIComponent(token)}`);
+    const ws = new WebSocket(
+      `${WS_BASE}/ws?lang=en&status=false&token=${encodeURIComponent(token)}`,
+    );
+    activeSockets.add(ws);
     const inbox = [];
     const waiters = [];
-    ws.onmessage = (ev) => {
-      const msg = JSON.parse(String(ev.data));
-      if (waiters.length > 0) {
-        for (let i = 0; i < waiters.length; i++) {
-          if (waiters[i].pred(msg)) {
-            const w = waiters.splice(i, 1)[0];
-            clearTimeout(w.timer);
-            w.resolve(msg);
-            return;
-          }
-        }
+    const deadline = setTimeout(
+      () => fail(new Error("WebSocket connect timeout")),
+      connectTimeoutMs,
+    );
+    function fail(error) {
+      clearTimeout(deadline);
+      reject(error);
+      for (const waiter of waiters.splice(0)) {
+        clearTimeout(waiter.timer);
+        waiter.reject(error);
       }
-      inbox.push(msg);
+      if (ws.readyState < WebSocket.CLOSING) ws.close();
+    }
+    ws.onerror = () => fail(new Error("WebSocket error"));
+    ws.onclose = (event) => {
+      activeSockets.delete(ws);
+      fail(new Error(`WebSocket closed (${event.code})`));
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        const i = waiters.findIndex((w) => w.pred(msg));
+        if (i < 0) inbox.push(msg);
+        else {
+          const [w] = waiters.splice(i, 1);
+          clearTimeout(w.timer);
+          w.resolve(msg);
+        }
+      } catch (err) {
+        fail(err);
+      }
     };
     ws.onopen = () => {
+      clearTimeout(deadline);
       resolve({
         ws,
         send(obj) {
           ws.send(JSON.stringify(obj));
         },
         waitFor(pred, timeoutMs = 8000) {
+          if (ws.readyState !== WebSocket.OPEN)
+            return Promise.reject(new Error("WebSocket closed"));
           const idx = inbox.findIndex(pred);
           if (idx >= 0) return Promise.resolve(inbox.splice(idx, 1)[0]);
           return new Promise((res, rej) => {
-            const timer = setTimeout(() => rej(new Error("WebSocket wait timeout")), timeoutMs);
-            waiters.push({ pred, resolve: res, timer });
+            const entry = { pred, resolve: res, reject: rej };
+            entry.timer = setTimeout(() => {
+              const i = waiters.indexOf(entry);
+              if (i >= 0) waiters.splice(i, 1);
+              rej(new Error("WebSocket wait timeout"));
+            }, timeoutMs);
+            waiters.push(entry);
           });
         },
         close() {
@@ -80,12 +118,13 @@ function connectSocket(token) {
         },
       });
     };
-    ws.onerror = (err) => reject(err);
   });
 }
 
 function decodeMatchData(msg) {
-  return JSON.parse(Buffer.from(msg.match_data.data, "base64").toString("utf8"));
+  return JSON.parse(
+    Buffer.from(msg.match_data.data, "base64").toString("utf8"),
+  );
 }
 
 async function main() {
@@ -103,7 +142,9 @@ async function main() {
   const demoPack = list.value.packs.find((p) => p.packId === "demo-elements");
   assert.ok(demoPack, "demo-elements pack must be mounted");
 
-  const clientPack = await rpc(tokA, "tcg_get_pack", { packId: "demo-elements" });
+  const clientPack = await rpc(tokA, "tcg_get_pack", {
+    packId: "demo-elements",
+  });
   assert.equal(clientPack.ok, true);
   assert.equal(Object.keys(clientPack.value.catalog.cards).length, 16);
   console.log("✔ tcg_get_pack loaded 16 cards + client presentation schema");
@@ -129,37 +170,74 @@ async function main() {
   console.log("✔ Deck Lab draft + authoritative server validation passed");
 
   // 3. Practice Bot live WebSocket match + Spectator masking + Replay persistence
-  const botRoom = await rpc(tokA, "tcg_room_create", {
+  const botOptions = {
     packId: "demo-elements",
     formatId: "demo-1v1",
     roomMode: "bot",
     deckId: legalDeck.value.deckId,
+  };
+  const privateBot = await rpc(tokA, "tcg_room_create", botOptions);
+  assert.equal(privateBot.ok, true);
+  assert.ok(privateBot.value.matchId);
+  const outsider = await rpc(tokB, "tcg_room_status", {
+    roomCode: privateBot.value.roomCode,
+  });
+  assert.equal(outsider.ok, false);
+  assert.equal(outsider.error, "NOT_ROOM_MEMBER");
+  const sockSpec = await connectSocket(tokB);
+  sockSpec.send({
+    cid: "private",
+    match_join: {
+      match_id: privateBot.value.matchId,
+      metadata: { spectator: "true" },
+    },
+  });
+  const denied = await sockSpec.waitFor((m) => m.cid === "private");
+  assert.match(denied.error?.message, /SPECTATORS_NOT_ALLOWED/);
+
+  const botRoom = await rpc(tokA, "tcg_room_create", {
+    ...botOptions,
+    allowSpectators: true,
   });
   assert.equal(botRoom.ok, true);
   const matchId = botRoom.value.matchId;
   assert.ok(matchId);
 
   const sockA = await connectSocket(tokA);
-  const sockSpec = await connectSocket(tokB);
 
   sockA.send({ cid: "1", match_join: { match_id: matchId } });
-  const projMsg = await sockA.waitFor((m) => m.match_data && Number(m.match_data.op_code) === 3);
+  const projMsg = await sockA.waitFor(
+    (m) => m.match_data && Number(m.match_data.op_code) === 3,
+  );
   const proj0 = decodeMatchData(projMsg);
   assert.equal(proj0.packId, "demo-elements");
   assert.equal(proj0.viewer.kind, "seat");
   assert.equal(proj0.viewer.seatIndex, 0);
 
   // Spectator joins the exact same match and MUST see all hands hidden
-  sockSpec.send({ cid: "2", match_join: { match_id: matchId, metadata: { spectator: "true" } } });
-  const specProjMsg = await sockSpec.waitFor((m) => m.match_data && Number(m.match_data.op_code) === 3);
+  sockSpec.send({
+    cid: "2",
+    match_join: { match_id: matchId, metadata: { spectator: "true" } },
+  });
+  const specProjMsg = await sockSpec.waitFor(
+    (m) => m.match_data && Number(m.match_data.op_code) === 3,
+  );
   const specProj = decodeMatchData(specProjMsg);
   assert.equal(specProj.viewer.kind, "spectator");
-  for (const z of specProj.zones) {
-    if (z.zoneId === "hand") {
-      assert.ok(z.entities.every((e) => e.hidden === true), "Spectator must not see hidden hands");
-    }
+  const hands = specProj.zones.filter((zone) => zone.zoneId === "hand");
+  assert.equal(hands.length, 2);
+  for (const hand of hands) {
+    assert.ok(hand.entities.length > 0);
+    assert.ok(
+      hand.entities.every(
+        (e) => e.hidden === true && !Object.hasOwn(e, "cardId"),
+      ),
+      "Spectator must not see hidden hands",
+    );
   }
-  console.log("✔ Live WebSocket match + spectator hidden-info masking verified");
+  console.log(
+    "✔ Live WebSocket match + spectator hidden-info masking verified",
+  );
 
   // Player A ends turn -> Bot automatically takes turn -> Player A concedes -> Replay saved!
   const endIntent = {
@@ -177,7 +255,9 @@ async function main() {
     },
   });
   const receipt1 = decodeMatchData(
-    await sockA.waitFor((m) => m.match_data && Number(m.match_data.op_code) === 2),
+    await sockA.waitFor(
+      (m) => m.match_data && Number(m.match_data.op_code) === 2,
+    ),
   );
   assert.equal(receipt1.result, "accepted");
 
@@ -192,7 +272,9 @@ async function main() {
     ),
   );
   assert.ok(afterBot.turnNumber >= 3);
-  console.log(`✔ Practice Bot automatically played turn (advanced to turn ${afterBot.turnNumber})`);
+  console.log(
+    `✔ Practice Bot automatically played turn (advanced to turn ${afterBot.turnNumber})`,
+  );
 
   // Concede to verify replay persistence
   const concedeEnv = {
@@ -210,12 +292,17 @@ async function main() {
     },
   });
   const repNotif = decodeMatchData(
-    await sockA.waitFor((m) => m.match_data && Number(m.match_data.op_code) === 6),
+    await sockA.waitFor(
+      (m) => m.match_data && Number(m.match_data.op_code) === 6,
+    ),
   );
   assert.ok(repNotif.replayId);
 
-  const fetchedReplay = await rpc(tokA, "tcg_replay_get", { replayId: repNotif.replayId });
+  const fetchedReplay = await rpc(tokA, "tcg_replay_get", {
+    replayId: repNotif.replayId,
+  });
   assert.equal(fetchedReplay.ok, true);
+  assert.equal(fetchedReplay.value.seed.randomSeed, "[REDACTED]");
   assert.ok(fetchedReplay.value.actions.length >= 2);
 
   const replayFramesSpec = await rpc(tokA, "tcg_replay_frames", {
@@ -232,7 +319,10 @@ async function main() {
     viewerSeat: 0,
   });
   assert.equal(replayFramesSeat0.ok, true);
-  assert.equal(replayFramesSeat0.value.frames[0].projection.viewer.kind, "seat");
+  assert.equal(
+    replayFramesSeat0.value.frames[0].projection.viewer.kind,
+    "seat",
+  );
   console.log(
     `✔ Replay saved, retrieved & reconstructed (${replayFramesSpec.value.frames.length} visual frames)`,
   );
@@ -244,6 +334,32 @@ async function main() {
   });
   assert.equal(delRes.ok, true);
 
+  // Both seated players should see readiness without receiving the opponent's deck.
+  const multiplayer = await rpc(tokA, "tcg_room_create", {
+    ...botOptions,
+    roomMode: "multiplayer",
+  });
+  assert.equal(multiplayer.ok, true);
+  const roomCode = multiplayer.value.roomCode;
+  const joined = await rpc(tokB, "tcg_room_join", {
+    roomCode,
+    seatIndex: 1,
+    presetId: "demo-ember-aegis",
+  });
+  assert.equal(joined.ok, true);
+  assert.ok(joined.value.matchId);
+  for (const [token, opponent] of [
+    [tokA, 1],
+    [tokB, 0],
+  ]) {
+    const status = await rpc(token, "tcg_room_status", { roomCode });
+    assert.equal(status.ok, true);
+    assert.equal(status.value.seats.length, 2);
+    const seat = status.value.seats[opponent];
+    assert.equal(seat.deckReady, true);
+    assert.ok(!Object.hasOwn(seat, "deck"));
+  }
+
   // 4. Verify 2on2 Parallel Team Series room creation
   const series = await rpc(tokA, "tcg_series_create", {
     packId: "demo-elements",
@@ -253,17 +369,41 @@ async function main() {
   });
   assert.equal(series.ok, true);
   assert.equal(series.value.boards.length, 2);
+  const seriesCode = series.value.seriesCode;
+  const teamB = await rpc(tokB, "tcg_series_join", {
+    seriesCode,
+    team: "B",
+    boardIndex: 0,
+    presetId: "demo-ember-aegis",
+  });
+  const teamA = await rpc(tokA, "tcg_series_status", { seriesCode });
+  for (const [view, opponent] of [
+    [teamA, "teamBDeck"],
+    [teamB, "teamADeck"],
+  ]) {
+    assert.equal(view.ok, true);
+    const board = view.value.boards[0];
+    assert.equal(board[opponent + "Ready"], true);
+    assert.ok(!Object.hasOwn(board, opponent));
+  }
   console.log(`✔ Multi-table Team Series created (${series.value.seriesCode})`);
 
   // 5. Dynamically test any mounted external pack (e.g. via TCG_PACKS=... npm run stage:packs)
-  const externalPacks = list.value.packs.filter((p) => p.packId !== "demo-elements");
+  const externalPacks = list.value.packs.filter(
+    (p) => p.packId !== "demo-elements",
+  );
   for (const ext of externalPacks) {
     const extClient = await rpc(tokA, "tcg_get_pack", { packId: ext.packId });
     assert.equal(extClient.ok, true);
     const cardCount = Object.keys(extClient.value.catalog.cards).length;
-    assert.ok(cardCount > 0, `External pack ${ext.packId} must expose catalog cards`);
+    assert.ok(
+      cardCount > 0,
+      `External pack ${ext.packId} must expose catalog cards`,
+    );
 
-    const teamFmt = ext.formats.find((f) => f.turnSchedule === "simultaneous_team");
+    const teamFmt = ext.formats.find(
+      (f) => f.turnSchedule === "simultaneous_team",
+    );
     if (teamFmt) {
       const extRoom = await rpc(tokA, "tcg_room_create", {
         packId: ext.packId,
@@ -272,9 +412,14 @@ async function main() {
       });
       assert.equal(extRoom.ok, true, JSON.stringify(extRoom));
       const extSock = await connectSocket(tokA);
-      extSock.send({ cid: "ext-1", match_join: { match_id: extRoom.value.matchId } });
+      extSock.send({
+        cid: "ext-1",
+        match_join: { match_id: extRoom.value.matchId },
+      });
       const extProj = decodeMatchData(
-        await extSock.waitFor((m) => m.match_data && Number(m.match_data.op_code) === 3),
+        await extSock.waitFor(
+          (m) => m.match_data && Number(m.match_data.op_code) === 3,
+        ),
       );
       assert.equal(extProj.packId, ext.packId);
       assert.equal(extProj.seats.length, 4);
@@ -285,7 +430,9 @@ async function main() {
       );
     }
 
-    const soloFmt = ext.formats.find((f) => f.seatCount === 2 && f.roomKind === "single_table");
+    const soloFmt = ext.formats.find(
+      (f) => f.seatCount === 2 && f.roomKind === "single_table",
+    );
     if (soloFmt) {
       const extBot = await rpc(tokA, "tcg_room_create", {
         packId: ext.packId,
@@ -294,12 +441,20 @@ async function main() {
       });
       assert.equal(extBot.ok, true, JSON.stringify(extBot));
       const botSock = await connectSocket(tokA);
-      botSock.send({ cid: "ext-bot-1", match_join: { match_id: extBot.value.matchId } });
+      botSock.send({
+        cid: "ext-bot-1",
+        match_join: { match_id: extBot.value.matchId },
+      });
       const botProj = decodeMatchData(
-        await botSock.waitFor((m) => m.match_data && Number(m.match_data.op_code) === 3),
+        await botSock.waitFor(
+          (m) => m.match_data && Number(m.match_data.op_code) === 3,
+        ),
       );
       assert.equal(botProj.packId, ext.packId);
-      assert.ok(botProj.legalActions?.prompt, "Setup prompt delivered for external pack solo bot");
+      assert.ok(
+        botProj.legalActions?.prompt,
+        "Setup prompt delivered for external pack solo bot",
+      );
       botSock.close();
       console.log(
         `✔ External pack ${ext.packId} Practice Bot match booted live (${extBot.value.matchId})`,
@@ -307,12 +462,14 @@ async function main() {
     }
   }
 
-  sockA.close();
-  sockSpec.close();
   console.log("ALL_NAKAMA_SMOKE_TESTS_PASSED");
 }
 
-main().catch((err) => {
+try {
+  await main();
+} catch (err) {
   console.error("SMOKE_TEST_FAILED:", err);
-  process.exit(1);
-});
+  process.exitCode = 1;
+} finally {
+  for (const ws of activeSockets) ws.close();
+}

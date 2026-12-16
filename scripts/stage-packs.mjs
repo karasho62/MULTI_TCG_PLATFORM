@@ -3,6 +3,7 @@
  * Stages built packs (built-in demo-elements + optional external TCG_PACKS dirs)
  * into ./.local-packs/ with a generated index.json for Nakama nk.fileRead mounting.
  */
+import * as acorn from "acorn";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,65 +11,220 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT = path.join(ROOT, ".local-packs");
 
-function copyDir(src, dst) {
-  fs.mkdirSync(dst, { recursive: true });
-  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (entry.name === ".DS_Store") continue;
-    const s = path.join(src, entry.name);
-    const d = path.join(dst, entry.name);
-    if (entry.isDirectory()) copyDir(s, d);
-    else fs.copyFileSync(s, d);
+const SAFE_PACK_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const REQUIRED_FILES = [
+  "manifest.json",
+  "board.json",
+  "catalog.json",
+  "client-pack.json",
+  "rules.es5.js",
+];
+
+// Mirror packages/tcg-sdk/src/index.ts so Node can stage without a TypeScript loader.
+const PLATFORM_PROTOCOL_VERSION = "tcg-platform-v1";
+const SDK_API_VERSION = "1.0.0";
+const SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+function parseSemver(version) {
+  if (typeof version !== "string") return null;
+  const match = SEMVER_RE.exec(version);
+  if (!match) return null;
+  const pre = match[4];
+  // Pack versions also exclude a standalone hyphen prerelease.
+  if (pre === "-" || pre?.split(".").some((id) => /^0\d+$/.test(id)))
+    return null;
+  return match;
+}
+function isValidSemver(version) {
+  return parseSemver(version) !== null;
+}
+
+function compareIdentifier(a, b) {
+  if (a === b) return 0;
+  const numericA = /^\d+$/.test(a),
+    numericB = /^\d+$/.test(b);
+  if (numericA !== numericB) return numericA ? -1 : 1;
+  if (numericA) {
+    // Equal-length large integers sort exactly as decimal strings.
+    if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+    if (a.length < 16) return parseInt(a, 10) < parseInt(b, 10) ? -1 : 1;
   }
+  return a < b ? -1 : 1;
+}
+
+function compareSemver(a, b) {
+  const left = parseSemver(a),
+    right = parseSemver(b);
+  if (!left || !right) throw new RangeError("Malformed version");
+  for (let i = 1; i <= 3; i++) {
+    const diff = compareIdentifier(left[i], right[i]);
+    if (diff) return diff;
+  }
+  if (left[4] === right[4]) return 0;
+  if (!left[4]) return 1;
+  if (!right[4]) return -1;
+  const x = left[4].split("."),
+    y = right[4].split(".");
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const diff = compareIdentifier(x[i], y[i]);
+    if (diff) return diff;
+  }
+  return x.length < y.length ? -1 : 1;
+}
+
+function checkEngineCompat(
+  compat,
+  currentProtocol = PLATFORM_PROTOCOL_VERSION,
+  currentSdk = SDK_API_VERSION,
+) {
+  const errors = [];
+  const warnings = [];
+  if (!compat) {
+    errors.push("Missing engineCompat");
+  } else {
+    if (
+      typeof compat.protocolVersion !== "string" ||
+      !compat.protocolVersion.trim()
+    )
+      errors.push("Missing engineCompat.protocolVersion");
+    else if (compat.protocolVersion !== currentProtocol) {
+      errors.push(
+        `Protocol mismatch: pack requires ${compat.protocolVersion}, host provides ${currentProtocol}.`,
+      );
+    }
+    if (
+      typeof compat.minSdkVersion !== "string" ||
+      !compat.minSdkVersion.trim()
+    )
+      errors.push("Missing engineCompat.minSdkVersion");
+    else {
+      if (!isValidSemver(compat.minSdkVersion)) {
+        errors.push(
+          `Invalid minSdkVersion "${compat.minSdkVersion}": expected strict semver (e.g. "1.0.0").`,
+        );
+      } else if (!isValidSemver(currentSdk)) {
+        errors.push("Invalid host SDK version");
+      } else if (compareSemver(currentSdk, compat.minSdkVersion) < 0) {
+        errors.push(
+          `SDK version too old: pack requires >= ${compat.minSdkVersion}, host provides ${currentSdk}.`,
+        );
+      }
+    }
+  }
+  return {
+    ok: errors.length === 0,
+    protocolVersion: currentProtocol,
+    sdkApiVersion: currentSdk,
+    errors,
+    warnings,
+  };
+}
+
+// Apply identical checks during preflight and copy, including the source root.
+function walkDir(dir, dst) {
+  const stat = fs.lstatSync(dir);
+  if (stat.isSymbolicLink())
+    throw new Error(`Symlink not allowed in pack: ${dir}`);
+  if (!stat.isDirectory()) throw new Error(`Expected pack directory: ${dir}`);
+  if (dst) fs.mkdirSync(dst);
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink())
+      throw new Error(`Symlink not allowed in pack: ${full}`);
+    if (!entry.isDirectory() && !entry.isFile())
+      throw new Error(`Unsupported file type in pack: ${full}`);
+    if (entry.name === ".DS_Store") continue;
+    const target = dst && path.join(dst, entry.name);
+    if (entry.isDirectory()) walkDir(full, target);
+    else if (target) fs.copyFileSync(full, target, fs.constants.COPYFILE_EXCL);
+  }
+}
+
+function preflightDir(src) {
+  walkDir(src);
+  let manifest;
+  for (const name of REQUIRED_FILES) {
+    const file = path.join(src, name);
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile())
+      throw new Error(`Missing regular file: ${file}`);
+    const data = fs.readFileSync(file, "utf8");
+    try {
+      if (name === "rules.es5.js")
+        acorn.parse(data, { ecmaVersion: 5, sourceType: "script" });
+      else {
+        const parsed = JSON.parse(data);
+        if (name === "manifest.json") manifest = parsed;
+      }
+    } catch (err) {
+      throw new Error(`Invalid ${file}: ${err.message}`, { cause: err });
+    }
+  }
+  return manifest;
 }
 
 const sources = [];
 const builtinDemo = path.join(ROOT, "packs", "demo-elements", "dist");
-if (fs.existsSync(path.join(builtinDemo, "manifest.json"))) {
+if (fs.lstatSync(builtinDemo, { throwIfNoEntry: false }))
   sources.push(builtinDemo);
+for (const raw of (process.env.TCG_PACKS || "").split(",")) {
+  if (raw.trim()) sources.push(path.resolve(ROOT, raw.trim()));
 }
+if (!sources.length)
+  throw new Error(
+    "No built packs found to stage. Run 'npm run build:packs' first.",
+  );
 
-const extraEnv = process.env.TCG_PACKS || "";
-for (const raw of extraEnv.split(",")) {
-  const trimmed = raw.trim();
-  if (!trimmed) continue;
-  const resolved = path.resolve(ROOT, trimmed);
-  if (!fs.existsSync(path.join(resolved, "manifest.json"))) {
-    throw new Error(`External pack missing manifest.json: ${resolved}`);
-  }
-  sources.push(resolved);
-}
+if (fs.lstatSync(OUT, { throwIfNoEntry: false })?.isSymbolicLink())
+  throw new Error(`Symlink not allowed: ${OUT}`);
+const seen = new Set();
+const packs = sources.map((src) => {
+  const real = fs.realpathSync(src);
+  if (
+    real === OUT ||
+    real.startsWith(OUT + path.sep) ||
+    OUT.startsWith(real + path.sep)
+  )
+    throw new Error(`Pack source overlaps staging directory: ${src}`);
+  const manifest = preflightDir(src);
+  const { packId, packVersion, engineCompat } = manifest ?? {};
+  if (
+    typeof packId !== "string" ||
+    !SAFE_PACK_ID.test(packId) ||
+    seen.has(packId)
+  )
+    throw new Error(`Invalid or duplicate packId in ${src}`);
+  seen.add(packId);
+  if (typeof packVersion !== "string" || !packVersion.trim())
+    throw new Error(`Invalid packVersion in ${src}`);
+  const dst = path.resolve(OUT, packId);
+  if (!dst.startsWith(OUT + path.sep))
+    throw new Error(`Unsafe pack destination: ${dst}`);
+  const compat = checkEngineCompat(engineCompat);
+  if (!compat.ok) throw new Error(`${src}: ${compat.errors.join("; ")}`);
+  return { src, dst, packId, packVersion };
+});
 
-// Preserve OUT directory inode so live Docker bind mounts stay valid across restaging
+// Preserve the bind-mounted directory inode and publish the index last.
 fs.mkdirSync(OUT, { recursive: true });
+if (fs.lstatSync(OUT).isSymbolicLink())
+  throw new Error(`Symlink not allowed: ${OUT}`);
 for (const entry of fs.readdirSync(OUT)) {
   fs.rmSync(path.join(OUT, entry), { recursive: true, force: true });
 }
-
 const index = { schema: "tcg-packs-index-1", packs: [] };
-const seen = new Set();
-
-for (const src of sources) {
-  const manifest = JSON.parse(
-    fs.readFileSync(path.join(src, "manifest.json"), "utf8"),
-  );
-  if (!manifest.packId || seen.has(manifest.packId)) {
-    throw new Error(`Invalid or duplicate packId in ${src}`);
-  }
-  seen.add(manifest.packId);
-  const dst = path.join(OUT, manifest.packId);
-  copyDir(src, dst);
+for (const { src, dst, packId, packVersion } of packs) {
+  walkDir(src, dst);
   index.packs.push({
-    packId: manifest.packId,
-    packVersion: manifest.packVersion,
-    manifestPath: `packs/${manifest.packId}/manifest.json`,
-    rulesPath: `packs/${manifest.packId}/rules.es5.js`,
+    packId,
+    packVersion,
+    manifestPath: `packs/${packId}/manifest.json`,
+    rulesPath: `packs/${packId}/rules.es5.js`,
   });
 }
-
-fs.writeFileSync(
-  path.join(OUT, "index.json"),
-  JSON.stringify(index, null, 2) + "\n",
-);
+const tmp = path.join(OUT, ".index.json.tmp");
+fs.writeFileSync(tmp, JSON.stringify(index, null, 2) + "\n", { flag: "wx" });
+fs.renameSync(tmp, path.join(OUT, "index.json"));
 console.log(
-  `Staged ${index.packs.length} pack(s) into .local-packs/: ${index.packs.map((p) => p.packId).join(", ")}`,
+  `Staged ${packs.length} pack(s) into .local-packs/: ${packs.map((p) => p.packId).join(", ")}`,
 );

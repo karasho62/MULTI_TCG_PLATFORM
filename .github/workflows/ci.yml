@@ -33,11 +33,21 @@ jobs:
         run: |
           docker compose up -d --wait
           npm run test:nakama-smoke
+      - name: Install Godot 4.3 headless & run client tests + live E2E
+        shell: bash
+        run: |
+          release=https://github.com/godotengine/godot-builds/releases/download/4.3-stable
+          zip=Godot_v4.3-stable_linux.x86_64.zip
+          (
+            cd /tmp
+            curl -fsSL -o "$zip" "$release/$zip"
+            curl -fsSL -o SHA512-SUMS.txt "$release/SHA512-SUMS.txt"
+            awk -v zip="$zip" '$2 == zip || $2 == "*" zip {print}' SHA512-SUMS.txt | sha512sum -c -
+            unzip -qo "$zip" -d godot
+          )
+          export GODOT_BIN=/tmp/godot/Godot_v4.3-stable_linux.x86_64
+          npm run test:godot
+          npm run test:godot-live
       - name: Tear down Docker stack
         if: always()
         run: docker compose down -v
-      - name: Install Godot 4.3 headless & run client tests
-        run: |
-          curl -fL -o /tmp/godot.zip https://github.com/godotengine/godot-builds/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip
-          unzip -qo /tmp/godot.zip -d /tmp/godot
-          GODOT_BIN=/tmp/godot/Godot_v4.3-stable_linux.x86_64 npm run test:godot
