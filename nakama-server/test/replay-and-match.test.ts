@@ -28,6 +28,7 @@ import {
   rpcSeriesStatus,
 } from "../src/index.js";
 import {
+  MAX_MATCH_MESSAGE_BYTES,
   OP_CLOCKS,
   OP_INTENT,
   OP_PROJECTION,
@@ -58,6 +59,8 @@ import {
   getTeamSeries,
   joinTeamSeries,
   type RoomMode,
+  type PrivateRoomView,
+  type TeamSeriesView,
 } from "../src/room-service.js";
 import {
   createMatchMessage,
@@ -355,19 +358,15 @@ describe("match-handler lifecycle", () => {
       /MISSING_MATCH_ID/,
     );
 
-    const initRes = matchInit(
-      ctx,
-      logger,
-      harness.nk,
-      makeMatchInitParams(harness, { roomMode: "multiplayer" }),
-    );
+    const initRes = matchInit(ctx, logger, harness.nk, {
+      ...makeMatchInitParams(harness, { roomMode: "multiplayer" }),
+      allowSpectators: true,
+    });
     assert.equal(initRes.tickRate, 10);
     assert.deepEqual(JSON.parse(initRes.label), {
       packId: "demo-elements",
       formatId: "demo-1v1",
-      roomCode: "ABC234",
       roomMode: "multiplayer",
-      seriesCode: "",
     });
 
     const p0 = createMockPresence("u0", { sessionId: "s0" });
@@ -699,7 +698,8 @@ describe("match-handler lifecycle", () => {
       boardIndex: 1,
     });
 
-    const matchId = "match-timeout-1.test-node";
+    const matchId = getTeamSeries(harness.nk, series.seriesCode).boards[0]!
+      .matchId!;
     const ctx = createMockContext({ matchId, executionMode: "match" });
 
     const originalNow = Date.now;
@@ -731,6 +731,17 @@ describe("match-handler lifecycle", () => {
       fakeNow = 1_001_000;
       matchLeave(ctx, logger, harness.nk, dispatcher, 2, initRes.state, [p1]);
 
+      // Start seat 1's turn after disconnect so the reconnect deadline wins.
+      fakeNow = 1_002_000;
+      matchLoop(ctx, logger, harness.nk, dispatcher, 2, initRes.state, [
+        createMatchMessage(p0, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId,
+          requestId: "pass",
+          expectedRevision: 0,
+          intent: { kind: "end_turn" },
+        }),
+      ]);
       // Before deadline (t = 1_050_000): periodic OP_CLOCKS broadcast, no terminal
       dispatcher.clear();
       fakeNow = 1_050_000;
@@ -741,8 +752,19 @@ describe("match-handler lifecycle", () => {
       // Past disconnect deadline (t = 1_125_000): forceTerminal + saveMatchReplay + OP_REPLAY_READY
       dispatcher.clear();
       fakeNow = 1_125_000;
+      let attempts = 0;
+      harness.beforeStorageWrite = (writes) => {
+        if (writes[0]?.collection === "tcg_replays" && ++attempts === 1)
+          throw new Error("transient");
+      };
       matchLoop(ctx, logger, harness.nk, dispatcher, 4, initRes.state, []);
 
+      assert.equal(getTeamSeries(harness.nk, series.seriesCode).scoreA, 1);
+      assert.equal(dispatcher.byOpCode(OP_PROJECTION).length, 1);
+      assert.equal(dispatcher.byOpCode(OP_REPLAY_READY).length, 0);
+      fakeNow += 100;
+      matchLoop(ctx, logger, harness.nk, dispatcher, 5, initRes.state, []);
+      assert.equal(attempts, 2);
       const readyMsgs = dispatcher.byOpCode(OP_REPLAY_READY);
       assert.equal(readyMsgs.length, 1);
       const readyPayload = dispatcher.parseJson<{
@@ -864,6 +886,8 @@ describe("index RPC wrappers and matchmakerMatched", () => {
     const anonCtx = createMockContext(); // userId omitted
 
     const authRpcs: Array<[string, nkruntime.RpcFunction, string]> = [
+      ["rpcRoomStatus", rpcRoomStatus, "{}"],
+      ["rpcSeriesStatus", rpcSeriesStatus, "{}"],
       [
         "rpcRoomCreate",
         rpcRoomCreate,
@@ -982,7 +1006,7 @@ describe("index RPC wrappers and matchmakerMatched", () => {
     assert.equal(deletedDeck.ok, true);
 
     // Room RPCs
-    const roomCreated = parseRpc<{ roomCode: string; matchId: string | null }>(
+    const roomCreated = parseRpc<PrivateRoomView>(
       rpcRoomCreate(
         ctx0,
         logger,
@@ -993,30 +1017,41 @@ describe("index RPC wrappers and matchmakerMatched", () => {
     assert.equal(roomCreated.ok, true);
     if (!roomCreated.ok) return;
     const roomCode = roomCreated.value.roomCode;
+    assert.equal(roomCreated.value.seats[0]?.deckReady, true);
+    assert.equal(roomCreated.value.seats[1]?.deck, undefined);
 
     const roomStatus = parseRpc<{ roomCode: string }>(
       rpcRoomStatus(ctx1, logger, harness.nk, JSON.stringify({ roomCode })),
     );
-    assert.equal(roomStatus.ok, true);
+    assert.deepEqual(roomStatus, { ok: false, error: "NOT_ROOM_MEMBER" });
 
-    const roomJoined = parseRpc<{ matchId: string | null }>(
+    const roomJoined = parseRpc<PrivateRoomView>(
       rpcRoomJoin(ctx1, logger, harness.nk, JSON.stringify({ roomCode })),
     );
     assert.equal(roomJoined.ok, true);
     if (roomJoined.ok) {
       assert.ok(roomJoined.value.matchId !== null);
+      assert.equal(roomJoined.value.seats[0]?.deckReady, true);
+      assert.equal(roomJoined.value.seats[0]?.deck, undefined);
+      const status = parseRpc<PrivateRoomView>(
+        rpcRoomStatus(ctx0, logger, harness.nk, JSON.stringify({ roomCode })),
+      );
+      assert.ok(status.ok);
+      assert.equal(status.value.seats[1]?.deckReady, true);
+      assert.equal(status.value.seats[1]?.deck, undefined);
     }
 
-    const rematched = parseRpc<{ matchId: string | null }>(
+    const rematched = parseRpc<PrivateRoomView>(
       rpcRoomRematch(ctx0, logger, harness.nk, JSON.stringify({ roomCode })),
     );
     assert.equal(rematched.ok, true);
     if (rematched.ok && roomJoined.ok) {
+      assert.equal(rematched.value.seats[1]?.deck, undefined);
       assert.notEqual(rematched.value.matchId, roomJoined.value.matchId);
     }
 
     // Series RPCs
-    const seriesCreated = parseRpc<{ seriesCode: string; status: string }>(
+    const seriesCreated = parseRpc<TeamSeriesView>(
       rpcSeriesCreate(
         ctx0,
         logger,
@@ -1032,9 +1067,20 @@ describe("index RPC wrappers and matchmakerMatched", () => {
     if (!seriesCreated.ok) return;
     const seriesCode = seriesCreated.value.seriesCode;
 
-    const seriesJoined = parseRpc<{
-      boards: Array<{ teamBUserId: string | null }>;
-    }>(
+    assert.equal(seriesCreated.value.boards[0]?.teamADeckReady, true);
+    assert.equal(seriesCreated.value.boards[0]?.teamBDeck, undefined);
+    assert.deepEqual(
+      parseRpc(
+        rpcSeriesStatus(
+          ctx1,
+          logger,
+          harness.nk,
+          JSON.stringify({ seriesCode }),
+        ),
+      ),
+      { ok: false, error: "NOT_SERIES_MEMBER" },
+    );
+    const seriesJoined = parseRpc<TeamSeriesView>(
       rpcSeriesJoin(
         ctx1,
         logger,
@@ -1044,13 +1090,17 @@ describe("index RPC wrappers and matchmakerMatched", () => {
     );
     assert.equal(seriesJoined.ok, true);
     if (seriesJoined.ok) {
+      assert.equal(seriesJoined.value.boards[0]?.teamADeckReady, true);
+      assert.equal(seriesJoined.value.boards[0]?.teamADeck, undefined);
       assert.equal(seriesJoined.value.boards[0]?.teamBUserId, "u1");
     }
 
-    const seriesStatus = parseRpc<{ seriesCode: string }>(
+    const seriesStatus = parseRpc<TeamSeriesView>(
       rpcSeriesStatus(ctx0, logger, harness.nk, JSON.stringify({ seriesCode })),
     );
-    assert.equal(seriesStatus.ok, true);
+    assert.ok(seriesStatus.ok);
+    assert.equal(seriesStatus.value.boards[0]?.teamBDeckReady, true);
+    assert.equal(seriesStatus.value.boards[0]?.teamBDeck, undefined);
 
     // Replay RPCs
     const replay = buildRealDemoReplay(harness, {
@@ -1079,7 +1129,8 @@ describe("index RPC wrappers and matchmakerMatched", () => {
         JSON.stringify({ replayId: "rep-rpc-1" }),
       ),
     );
-    assert.equal(repGet.ok, true);
+    assert.ok(repGet.ok);
+    assert.equal(repGet.value.seed.randomSeed, "[REDACTED]");
 
     const repMissing = parseRpc(
       rpcReplayGet(
@@ -1189,5 +1240,590 @@ describe("index RPC wrappers and matchmakerMatched", () => {
     assert.equal(seats[0]?.displayName, "Alpha");
     assert.equal(seats[1]?.userId, "mm-1");
     assert.deepEqual(seats[1]?.deck, tide);
+  });
+});
+
+describe("authoritative match boundaries", () => {
+  afterEach(() => clearPackCacheForTests());
+  function setup(
+    t: import("node:test").TestContext,
+    roomMode: RoomMode = "multiplayer",
+    extras: Record<string, unknown> = {},
+  ) {
+    let now = 1_000_000;
+    t.mock.method(Date, "now", () => now);
+    const h = createMockNakama(),
+      logger = createMockLogger(),
+      d = createMockDispatcher();
+    const matchId = "__proto__",
+      ctx = createMockContext({ matchId, executionMode: "match" });
+    const params = makeMatchInitParams(h, {
+      roomMode,
+      ...(roomMode === "hotseat" ? { seat1UserId: "hotseat-seat-1" } : {}),
+    });
+    const { state } = matchInit(ctx, logger, h.nk, { ...params, ...extras });
+    const args = [ctx, logger, h.nk, d, 1, state] as const;
+    t.after(() => {
+      matchTerminate(...args, 0);
+    });
+    const p0 = createMockPresence("u0"),
+      p1 = createMockPresence("u1");
+    const intent = (
+      sender: nkruntime.Presence,
+      expectedRevision = 0,
+      fields: Record<string, unknown> = { intent: { kind: "end_turn" } },
+    ) =>
+      createMatchMessage(sender, OP_INTENT, {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId,
+        expectedRevision,
+        requestId: "req-" + expectedRevision,
+        ...fields,
+      });
+    return {
+      h,
+      logger,
+      d,
+      p0,
+      p1,
+      intent,
+      advance: (ms: number) => {
+        now += ms;
+      },
+      attempt: (p: nkruntime.Presence, spectate = true) =>
+        matchJoinAttempt(...args, p, spectate ? { spectator: "true" } : {}),
+      join: (...players: nkruntime.Presence[]) => matchJoin(...args, players),
+      leave: (...players: nkruntime.Presence[]) => matchLeave(...args, players),
+      loop: (...msgs: nkruntime.MatchMessage[]) => matchLoop(...args, msgs),
+      read: <T>(op: number) => d.byOpCode(op).map((m) => d.parseJson<T>(m)),
+      signal: () =>
+        JSON.parse(matchSignal(...args, "")!.data!) as {
+          revision: number;
+          gameOver: ReplayRecord["gameOver"];
+        },
+    };
+  }
+
+  it("checks phase, opcode and size before decoding, recovers from malformed packets", (t) => {
+    const { h, d, p0, p1, join, loop, intent, read, signal } = setup(t);
+    const decode = t.mock.method(h.nk, "binaryToString");
+    join(p0);
+    loop(intent(p0));
+    assert.equal(
+      read<{ code: string }>(OP_RECEIPT)[0]?.code,
+      "INVALID_REQUEST",
+    );
+    join(p1);
+    d.clear();
+    const packet = (op: number, data: ArrayBuffer | null) => ({
+      ...createMatchMessage(p0, op, ""),
+      data: data as ArrayBuffer,
+    });
+    const bad = new Uint8Array([255]).buffer,
+      large = new ArrayBuffer(MAX_MATCH_MESSAGE_BYTES + 1);
+    loop(packet(99, bad), packet(OP_SYNC, large), packet(OP_INTENT, large));
+    assert.equal(decode.mock.callCount(), 0);
+    loop(
+      packet(OP_SYNC, bad),
+      packet(OP_SYNC, null),
+      packet(OP_SYNC, new ArrayBuffer(0)),
+      packet(OP_INTENT, bad),
+      packet(OP_INTENT, null),
+      intent(p0),
+    );
+    assert.deepEqual(
+      read<{ code?: string; result: string }>(OP_RECEIPT).map(
+        (r) => r.code ?? r.result,
+      ),
+      ["INPUT_LIMIT", "INVALID_JSON", "INVALID_JSON", "accepted"],
+    );
+    assert.equal(read(OP_PROJECTION).length, 5);
+    assert.equal(signal().revision, 1);
+  });
+
+  it("isolates seated spectators and other board members without room-wide fanout", (t) => {
+    const { p0, p1, d, attempt, join, leave, loop, intent, read } = setup(
+      t,
+      "multiplayer",
+      { allowSpectators: false, authorizedSpectatorUserIds: ["other-board"] },
+    );
+    const watch = createMockPresence("u0", { sessionId: "watch" }),
+      other = createMockPresence("other-board");
+    assert.equal(
+      attempt(createMockPresence("__proto__"))?.rejectMessage,
+      "SPECTATORS_NOT_ALLOWED",
+    );
+    assert.equal(attempt(other, false)?.rejectMessage, "NOT_MEMBER");
+    assert.ok(attempt(other)?.accept);
+    assert.ok(attempt(watch)?.accept);
+    join(p1);
+    d.clear();
+    join(watch, other);
+    assert.deepEqual(
+      d.byOpCode(OP_PROJECTION).map((m) => m.targetSessionIds),
+      [["watch"], [other.sessionId]],
+    );
+    assert.equal(
+      read<ClockSnapshot>(OP_CLOCKS)[0]?.phase,
+      "waiting_for_players",
+    );
+    assert.deepEqual(read<RecipientProjection>(OP_PROJECTION)[0]?.viewer, {
+      kind: "spectator",
+    });
+    d.clear();
+    leave(other);
+    assert.equal(d.messages.length, 0);
+    join(p0);
+    d.clear();
+    loop(intent(watch));
+    assert.equal(read<{ code: string }>(OP_RECEIPT)[0]?.code, "NOT_MEMBER");
+    const second = createMockPresence("u0", { sessionId: "second" });
+    join(second);
+    d.clear();
+    leave(p0);
+    assert.equal(read<ClockSnapshot>(OP_CLOCKS)[0]?.seats[0]?.connected, true);
+    d.clear();
+    leave(second);
+    assert.equal(read<ClockSnapshot>(OP_CLOCKS)[0]?.seats[0]?.connected, false);
+    d.clear();
+    leave(watch);
+    assert.equal(d.messages.length, 0);
+  });
+
+  it("bounds owner view switches and reconstructs both hotseat turns and concession", (t) => {
+    const { h, d, p0, join, attempt, loop, intent, read } = setup(t, "hotseat");
+    const watch = createMockPresence("u0", { sessionId: "watch" });
+    assert.ok(attempt(watch)?.accept);
+    join(p0, watch);
+    d.clear();
+    loop(
+      createMatchMessage(watch, OP_SYNC, { hotseatViewSeat: 1 }),
+      ...[1.5, -1, 2].map((hotseatViewSeat) =>
+        createMatchMessage(p0, OP_SYNC, { hotseatViewSeat }),
+      ),
+    );
+    assert.deepEqual(
+      read<RecipientProjection>(OP_PROJECTION).map((p) => p.viewer),
+      [{ kind: "spectator" }, ...Array(3).fill({ kind: "seat", seatIndex: 0 })],
+    );
+    loop(
+      intent(p0),
+      intent(p0, 1, { actingSeat: 1, intent: { kind: "end_turn" } }),
+      intent(p0, 2, { actingSeat: 0, concede: true }),
+    );
+    const replayId = read<{ replayId: string }>(OP_REPLAY_READY)[0]!.replayId;
+    assert.equal(listUserReplays(h.nk, "hotseat-seat-1").length, 0);
+    const replay = getMatchReplay(h.nk, "u0", replayId)!;
+    assert.deepEqual(
+      replay.actions.map((a) => a.seatIndex),
+      [0, 1, 0],
+    );
+    assert.equal(
+      buildMatchReplayFrames(h.nk, "u0", replayId, {
+        kind: "seat",
+        seatIndex: 1,
+      }).frames.length,
+      4,
+    );
+  });
+
+  it("kicks a waiting seat and releases its closure", (t) => {
+    const { p0, join, advance, loop, d, attempt } = setup(t, "multiplayer", {
+      waitingTimeoutMs: 10,
+    });
+    join(p0);
+    advance(10);
+    assert.equal(loop(), null);
+    assert.deepEqual(d.kicked, [[p0]]);
+    assert.equal(attempt(p0)?.rejectMessage, "MATCH_GONE");
+  });
+  for (const mode of ["bot", "hotseat"] as const)
+    it("abandons empty " + mode, (t) => {
+      const { p0, join, leave, advance, loop } = setup(t, mode, {
+        emptyAbandonTimeoutMs: 10,
+      });
+      join(p0);
+      advance(20);
+      assert.ok(loop());
+      leave(p0);
+      advance(9);
+      assert.ok(loop());
+      advance(1);
+      assert.equal(loop(), null);
+    });
+  it("bounds replay retries and kicks lingering spectators after closing", (t) => {
+    const { h, d, p0, p1, join, attempt, leave, loop, intent, read } = setup(
+      t,
+      "multiplayer",
+      { closingMaxTicks: 4, allowSpectators: true },
+    );
+    const watch = createMockPresence("watch");
+    assert.ok(attempt(watch)?.accept);
+    join(p0, p1, watch);
+    let attempts = 0;
+    h.beforeStorageWrite = () => {
+      attempts++;
+      throw new Error("offline");
+    };
+    loop(intent(p0, 0, { concede: true }));
+    assert.equal(attempt(p1)?.rejectMessage, "MATCH_CLOSING");
+    leave(p0, p1);
+    loop();
+    loop();
+    loop();
+    assert.equal(loop(), null);
+    assert.equal(attempts, 3);
+    assert.deepEqual(
+      read<{ replayId: null }>(OP_REPLAY_READY).map((r) => r.replayId),
+      [null],
+    );
+    assert.deepEqual(d.kicked, [[watch]]);
+  });
+  it("immediately reports a null replay ID on permanent size failure", (t) => {
+    const { h, p0, p1, join, loop, intent, read } = setup(t);
+    join(p0, p1);
+    let attempts = 0;
+    h.beforeStorageWrite = () => {
+      attempts++;
+      throw new Error("REPLAY_TOO_LARGE");
+    };
+    loop(intent(p0, 0, { concede: true }));
+    assert.equal(read<{ replayId: null }>(OP_REPLAY_READY)[0]?.replayId, null);
+    loop();
+    assert.equal(attempts, 1);
+    assert.equal(read(OP_REPLAY_READY).length, 1);
+  });
+
+  it("retries series reads independently after replay success", (t) => {
+    const { h, join, p0, p1, intent, loop, read } = setup(t, "multiplayer", {
+      seriesCode: "series",
+      boardIndex: 0,
+    });
+    join(p0, p1);
+    let reads = 0;
+    const original = h.nk.storageRead;
+    t.mock.method(
+      h.nk,
+      "storageRead",
+      (requests: nkruntime.StorageReadRequest[]) => {
+        if (requests[0]?.collection === "tcg_team_series" && ++reads === 1)
+          throw new Error("temporary");
+        return original(requests);
+      },
+    );
+    let writes = 0;
+    h.beforeStorageWrite = () => {
+      writes++;
+    };
+    loop(intent(p0, 0, { concede: true }));
+    assert.equal(read(OP_REPLAY_READY).length, 1);
+    loop();
+    loop();
+    assert.equal(reads, 2);
+    assert.equal(writes, 1);
+    assert.equal(read(OP_REPLAY_READY).length, 1);
+  });
+  it("contains pack projection, bot, clock and dispatch exceptions", (t) => {
+    const { logger, p0, join, d, loop, intent, read, signal } = setup(t, "bot");
+    join(p0);
+    d.clear();
+    const fail = () => {
+      throw new Error("pack failure");
+    };
+    const project = t.mock.method(AuthorityOwner.prototype, "project", fail);
+    loop(createMatchMessage(p0, OP_SYNC, {}));
+    project.mock.restore();
+    const facts = t.mock.method(
+      AuthorityOwner.prototype,
+      "getClockFacts",
+      fail,
+    );
+    loop(createMatchMessage(p0, OP_SYNC, {}));
+    facts.mock.restore();
+    const dispatch = t.mock.method(AuthorityOwner.prototype, "dispatch", fail);
+    loop(intent(p0));
+    dispatch.mock.restore();
+    assert.equal(read<{ code: string }>(OP_RECEIPT)[0]?.code, "RULE_REJECTED");
+    assert.ok(logger.entries.filter((e) => e.level === "error").length >= 4);
+    loop(intent(p0));
+    assert.equal(signal().revision, 1);
+  });
+
+  for (const [formatId, count] of [
+    ["demo-ffa", 3],
+    ["demo-ffa", 4],
+    ["demo-2v2", 4],
+  ] as const)
+    it(
+      formatId === "demo-2v2"
+        ? "resolves 2v2 timeouts by team"
+        : "eliminates one expired FFA seat among " + count,
+      (t) => {
+        const h = createMockNakama(),
+          logger = createMockLogger(),
+          ctx = createMockContext();
+
+        const players = Array.from({ length: count }, (_, i) => ({
+          presence: createMockPresence("u" + i),
+          properties: { packId: "demo-elements", formatId },
+        }));
+        const match = (entries: nkruntime.MatchmakerResult[]) =>
+          matchmakerMatched(ctx, logger, h.nk, entries);
+        assert.throws(() => match([]), /INVALID_SEAT_COUNT/);
+        assert.throws(() => match(players.slice(0, 2)), /INVALID_SEAT_COUNT/);
+        assert.throws(
+          () => match([...players, ...players]),
+          /INVALID_SEAT_COUNT/,
+        );
+        for (const mismatch of [
+          { formatId: "demo-1v1" },
+          { packId: "different" },
+        ])
+          assert.throws(
+            () =>
+              match(
+                players.map((m, i) =>
+                  i === 1
+                    ? { ...m, properties: { ...m.properties, ...mismatch } }
+                    : m,
+                ),
+              ),
+            /INVALID_/,
+          );
+        match(players);
+        const params = h.createdMatches[0]!.params;
+        assert.equal(params.allowSpectators, false);
+        if (formatId === "demo-2v2")
+          assert.deepEqual(
+            (params.seats as { teamId: string }[]).map((s) => s.teamId),
+            ["alpha", "alpha", "beta", "beta"],
+          );
+        const { join, leave, advance, loop, signal, intent, read, d } = setup(
+          t,
+          "multiplayer",
+          params,
+        );
+        join(...players.map((p) => p.presence));
+        advance(120_001);
+        loop();
+        loop();
+        const { gameOver, revision } = signal();
+        if (formatId === "demo-2v2") {
+          assert.equal(gameOver?.winningTeamId, "beta");
+          assert.deepEqual(gameOver?.losingSeats, [0, 1]);
+          assert.deepEqual(gameOver?.winningSeats, [2, 3]);
+        } else {
+          assert.equal(revision, 1);
+          assert.equal(gameOver, null);
+          d.clear();
+          leave(players[0]!.presence);
+          assert.equal(
+            read<ClockSnapshot>(OP_CLOCKS)[0]?.seats[0]?.reconnectDeadlineMs,
+            null,
+          );
+          const prompt =
+            read<RecipientProjection>(OP_PROJECTION)[0]?.legalActions?.prompt;
+          assert.ok(prompt);
+          loop(
+            intent(players[1]!.presence, 1, {
+              intent: {
+                kind: "prompt_response",
+                promptId: prompt.promptId,
+                optionId: "clockwise",
+              },
+            }),
+          );
+          loop(intent(players[1]!.presence, 2));
+          assert.equal(signal().revision, 3);
+          if (count === 4) {
+            // A pack that cannot concede the next timeout must not award a win to seat 0.
+            t.mock.method(AuthorityOwner.prototype, "dispatch", () => {
+              throw new Error("unsupported");
+            });
+            advance(120_001);
+            loop();
+            assert.deepEqual(signal().gameOver?.winningSeats, [1, 3]);
+          }
+        }
+      },
+    );
+});
+
+describe("RPC validation and storage contracts", () => {
+  afterEach(() => clearPackCacheForTests());
+  function setup() {
+    const h = createMockNakama(),
+      logger = createMockLogger();
+    function call<T>(fn: nkruntime.RpcFunction, body: unknown, userId = "u0") {
+      return parseRpc<T>(
+        fn(createMockContext({ userId }), logger, h.nk, JSON.stringify(body)),
+      );
+    }
+    function value<T>(fn: nkruntime.RpcFunction, body: unknown, userId = "u0") {
+      const result = call<T>(fn, body, userId);
+      assert.ok(result.ok, JSON.stringify(result));
+      return result.value;
+    }
+    return { call, value, h, logger };
+  }
+  const format = { packId: "demo-elements", formatId: "demo-1v1" };
+  it("rejects invalid envelopes and fields, logging private errors only on the server", () => {
+    const { h, call, logger } = setup();
+    for (const body of [null, [], true, 1, "text"])
+      assert.deepEqual(call(rpcReplayList, body), {
+        ok: false,
+        error: "INVALID_PAYLOAD",
+      });
+    assert.deepEqual(
+      parseRpc(rpcGetPack(createMockContext(), logger, h.nk, "{")),
+      { ok: false, error: "INVALID_JSON" },
+    );
+    const cases: [nkruntime.RpcFunction, unknown, string][] = [
+      [rpcGetPack, { packId: " " }, "INVALID_PACK_ID"],
+      [
+        rpcRoomCreate,
+        { ...format, allowSpectators: "true" },
+        "INVALID_ALLOW_SPECTATORS",
+      ],
+      [rpcRoomJoin, { roomCode: "room", seatIndex: 0.1 }, "INVALID_SEAT_INDEX"],
+      [rpcSeriesJoin, { team: "C", boardIndex: 0 }, "INVALID_TEAM"],
+      [rpcSeriesJoin, { team: "A" }, "INVALID_BOARD_INDEX"],
+      [
+        rpcDeckSave,
+        { ...format, deck: { sections: { main: [1] } } },
+        "INVALID_DECK",
+      ],
+      [rpcDeckList, { cursor: 1 }, "INVALID_CURSOR"],
+      [rpcReplayList, { limit: 0 }, "INVALID_LIMIT"],
+    ];
+    for (const [fn, body, error] of cases)
+      assert.deepEqual(call(fn, body), { ok: false, error });
+    h.beforeStorageWrite = () => {
+      throw new Error("secret backend detail");
+    };
+    assert.deepEqual(call(rpcRoomCreate, format), {
+      ok: false,
+      error: "INTERNAL_ERROR",
+    });
+    assert.ok(
+      logger.entries.some(
+        (entry) =>
+          entry.level === "error" &&
+          entry.args.includes("secret backend detail"),
+      ),
+    );
+  });
+  it("shows authenticated spectators only redacted opt-in rooms and series", () => {
+    const { value } = setup();
+    const { roomCode } = value<PrivateRoomView>(rpcRoomCreate, {
+      ...format,
+      allowSpectators: true,
+    });
+    const room = value<PrivateRoomView>(rpcRoomStatus, { roomCode }, "viewer");
+    assert.equal(room.seats[0]?.deckReady, true);
+    assert.equal(room.seats[0]?.deck, undefined);
+    const { seriesCode } = value<TeamSeriesView>(rpcSeriesCreate, {
+      ...format,
+      formatId: "demo-3on3",
+      allowSpectators: true,
+    });
+    const series = value<TeamSeriesView>(
+      rpcSeriesStatus,
+      { seriesCode },
+      "viewer",
+    );
+    assert.equal(series.boards[0]?.teamADeckReady, true);
+    assert.equal(series.boards[0]?.teamADeck, undefined);
+  });
+  it("saves unnamed Deck Lab drafts with empty optional metadata", () => {
+    const { h, value } = setup();
+    const saved = value<{ name: string }>(rpcDeckSave, {
+      ...format,
+      name: "",
+      deck: {
+        name: "",
+        deckId: "",
+        sections: demoDecks(h).ember.sections,
+        cosmetics: { sleeveId: "", playmatId: "", resourceSkinId: "" },
+      },
+    });
+    assert.equal(saved.name, "Untitled Deck");
+  });
+
+  it("reports a version conflict when a deck changes between read and delete", (t) => {
+    const { h, call, value } = setup();
+    const input = { ...format, deckId: "draft", deck: demoDecks(h).ember };
+    const saved = value<{ version: string }>(rpcDeckSave, input);
+    const remove = h.nk.storageDelete;
+    t.mock.method(
+      h.nk,
+      "storageDelete",
+      (requests: nkruntime.StorageDeleteRequest[]) => {
+        value(rpcDeckSave, { ...input, name: "Updated draft" });
+        remove(requests);
+      },
+    );
+    assert.deepEqual(
+      call(rpcDeckDelete, { ...input, expectedVersion: saved.version }),
+      {
+        ok: false,
+        error: "VERSION_CONFLICT",
+      },
+    );
+  });
+
+  it("paginates decks and protects saves and deletes from stale versions", () => {
+    const { h, call, value } = setup();
+    const input = { ...format, deckId: "first", deck: demoDecks(h).ember };
+    const saved = value<{ version: string }>(rpcDeckSave, input);
+    assert.ok(saved.version);
+    value(rpcDeckSave, { ...input, deckId: "second" });
+    type Page = { decks: { deckId: string }[]; cursor?: string };
+    const first = value<Page>(rpcDeckList, { limit: 1 });
+    assert.ok(first.cursor);
+    assert.equal(first.decks[0]?.deckId, "first");
+    const second = value<Page>(rpcDeckList, { cursor: first.cursor });
+    assert.equal(second.decks[0]?.deckId, "second");
+    assert.equal(second.cursor, undefined);
+    for (const fn of [rpcDeckSave, rpcDeckDelete])
+      assert.deepEqual(call(fn, { ...input, expectedVersion: "stale" }), {
+        ok: false,
+        error: "VERSION_CONFLICT",
+      });
+    value(rpcDeckDelete, { ...input, expectedVersion: saved.version });
+  });
+  it("pages newest replays first, validates viewer seats and fails closed on missing participants", () => {
+    const { h, call, value } = setup();
+    const replay = buildRealDemoReplay(h, {
+      matchId: "page",
+      replayId: "old",
+      recordedAtMs: 100,
+    });
+    saveMatchReplay(h.nk, replay, ["u0"]);
+    saveMatchReplay(h.nk, { ...replay, replayId: "new", recordedAtMs: 200 }, [
+      "u0",
+    ]);
+    type Page = { replays: { replayId: string }[]; cursor?: string };
+    const first = value<Page>(rpcReplayList, { limit: 1 });
+    assert.ok(first.cursor);
+    assert.equal(first.replays[0]?.replayId, "new");
+    const second = value<Page>(rpcReplayList, {
+      cursor: first.cursor,
+      limit: 1,
+    });
+    assert.equal(second.replays[0]?.replayId, "old");
+    assert.equal(second.cursor, undefined);
+    for (const viewerSeat of [-2, 0.5, 2, "1", null])
+      assert.deepEqual(call(rpcReplayFrames, { replayId: "old", viewerSeat }), {
+        ok: false,
+        error: "INVALID_VIEWER_SEAT",
+      });
+    value(rpcReplayFrames, { replayId: "old", viewerSeat: -1 });
+    saveMatchReplay(h.nk, replay, []);
+    for (const fn of [rpcReplayFrames, rpcReplayGet])
+      assert.deepEqual(call(fn, { replayId: "old" }), {
+        ok: false,
+        error: "REPLAY_NOT_FOUND",
+      });
   });
 });

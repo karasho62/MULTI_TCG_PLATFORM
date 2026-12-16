@@ -5,3 +5,4 @@ socket:
   outgoing_queue_size: 128
 match:
   input_queue_size: 128
+  max_empty_sec: 600
