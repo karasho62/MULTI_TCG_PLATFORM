@@ -1,3 +1,28 @@
+import { WorkspaceRegistry } from "../server/workspace-registry.js";
+import {
+  batchVerifyDrafts,
+  compilePackCards,
+  emitPackCode,
+  exportAgentBatch,
+  getDraftCardViews,
+  importAgentBatch,
+  loadAuthoringStore,
+  upsertCardDraft,
+} from "../server/authoring-service.js";
+import {
+  updatePackCard,
+  computeDistFreshness,
+  readPackManifest,
+} from "../server/pack-service.js";
+import type { TestContext } from "node:test";
+import {
+  resolveInsideDir,
+  resolveInsideDirForWrite,
+  JobManager,
+  runSubprocess,
+  readBoundedResponseText,
+  parseUpstreamJson,
+} from "../server/command-utils.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -212,6 +237,335 @@ async function fetchJson<T>(
   return { status: res.status, data };
 }
 
+test("rejects escaping dangling links and symlink write components", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-path-"));
+  try {
+    assert.equal(
+      resolveInsideDir(root, "..allowed"),
+      path.join(root, "..allowed"),
+    );
+    fs.mkdirSync(path.join(root, "nested"));
+    fs.symlinkSync("nested", path.join(root, "alias"));
+    fs.symlinkSync("../missing", path.join(root, "escape"));
+    fs.symlinkSync("escape", path.join(root, "chain"));
+    assert.throws(() => resolveInsideDir(root, "chain", "file"), {
+      code: "PATH_TRAVERSAL",
+    });
+    assert.throws(() => resolveInsideDirForWrite(root, "alias", "file"), {
+      code: "PATH_TRAVERSAL",
+    });
+    assert.equal(
+      resolveInsideDir(root, "alias", "file"),
+      path.join(root, "alias", "file"),
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("bounds child output and settles cancelled jobs once", async () => {
+  const cwd = process.cwd();
+  const result = await runSubprocess(
+    process.execPath,
+    ["-e", "console.log('abcdef');console.error('uvwxyz')"],
+    { cwd, maxOutputBytes: 3, timeoutMs: 5000 },
+  );
+  assert.equal(result.stdout, "abc\n[output truncated]");
+  assert.equal(result.stderr, "uvw\n[output truncated]");
+  assert.equal(result.timedOut, false);
+  const jobs = new JobManager();
+  const params = {
+    cwd,
+    task: "wait",
+    label: "wait",
+    executable: process.execPath,
+    args: ["-e", "setTimeout(()=>{},30000)"],
+  };
+  const first = jobs.startJob(params);
+  const second = jobs.startJob(params);
+  const statuses: string[] = [];
+  for (const job of [first, second])
+    jobs.subscribe(job.jobId, (event) => {
+      if (event.type === "done") statuses.push(event.status);
+    });
+  jobs.cancelJob(first.jobId);
+  jobs.shutdown();
+  assert.deepEqual(statuses, ["failed", "failed"]);
+});
+
+test("bounds response streams and maps malformed upstream JSON", async () => {
+  await assert.rejects(readBoundedResponseText(new Response("abcdef"), 5), {
+    statusCode: 502,
+  });
+  assert.throws(() => parseUpstreamJson("{", "LLM_INVALID_JSON"), {
+    code: "LLM_INVALID_JSON",
+    statusCode: 502,
+  });
+});
+
+function isolatedPack(t: TestContext, hook = false) {
+  const platformRoot = fs.mkdtempSync(path.join(os.tmpdir(), "studio-pack-"));
+  t.after(() => fs.rmSync(platformRoot, { recursive: true, force: true }));
+  const packId = "fixture-unit";
+  const dir = path.join(platformRoot, "packs", packId);
+  createFixturePack(dir, { packId });
+  if (hook)
+    fs.writeFileSync(
+      path.join(dir, "studio.config.json"),
+      JSON.stringify({
+        schema: "tcg-pack-studio-1",
+        packId,
+        hooks: { compile: { command: "node compile.mjs" } },
+      }),
+    );
+  const registry = new WorkspaceRegistry({
+    platformRoot,
+    externalPacksRoot: null,
+    settingsFile: path.join(platformRoot, "settings.json"),
+  });
+  const pack = registry.getDiscoveredPack(packId);
+  if (hook) registry.setPackTrust(pack, true);
+  return {
+    pack,
+    registry,
+    dir,
+    file: path.join(dir, "authoring", "drafts.json"),
+  };
+}
+
+test("serializes competing revisions and rejects malformed stores without writing", async (t) => {
+  const { pack, file } = isolatedPack(t);
+  const writes = await Promise.allSettled(
+    ["FX-001", "FX-002"].map((id) =>
+      upsertCardDraft(pack, id, { expectedRevision: 0, status: "draft" }),
+    ),
+  );
+  assert.deepEqual(
+    writes.map((w) => w.status),
+    ["fulfilled", "rejected"],
+  );
+  assert.equal(loadAuthoringStore(pack).revision, 1);
+  for (const raw of [
+    "{",
+    "[]",
+    "null",
+    JSON.stringify({ schema: "tcg-authoring-drafts-1", drafts: [] }),
+    JSON.stringify({ schema: "tcg-authoring-drafts-1", drafts: null }),
+  ]) {
+    fs.writeFileSync(file, raw);
+    await assert.rejects(upsertCardDraft(pack, "FX-001", {}), {
+      code: "INVALID_AUTHORING_STORE",
+    });
+    assert.equal(fs.readFileSync(file, "utf8"), raw);
+  }
+});
+
+test("fallback records every uncompiled clause and retains inspectable triggers", async (t) => {
+  for (const [en, expected] of [
+    [
+      "Before [Start] One [End] Two\nAfter",
+      ["Before", "[Start] One", "[End] Two", "After"],
+    ],
+    ["Plain prose", ["Plain prose"]],
+    ["<Keyword> Action", ["<Keyword> Action"]],
+  ] as const) {
+    const { pack, registry } = isolatedPack(t);
+    await updatePackCard(pack, "FX-001", { text: { en } });
+    await compilePackCards(pack, registry, { cardIds: ["FX-001"] });
+    const draft = loadAuthoringStore(pack).drafts["FX-001"]!;
+    assert.equal(draft.status, "needs_review");
+    assert.deepEqual(draft.unparsedClauses, expected);
+    if (en.startsWith("Before"))
+      assert.deepEqual(draft.declarativeSpec?.triggers, [
+        { timing: "Start", rawText: "One" },
+        { timing: "End", rawText: "Two" },
+      ]);
+  }
+});
+
+test("agent batch digest fallback protects drift through dismissal, locks and human edits", async (t) => {
+  const { pack } = isolatedPack(t);
+  const id = "FX-001";
+  const initial = await upsertCardDraft(pack, id, {
+    reviewNotes: "human",
+    scriptSnippet: "manual",
+    lockedFields: [],
+  });
+  const { batchId, markdownPath } = exportAgentBatch(pack, { cardIds: [id] });
+  assert.match(fs.readFileSync(markdownPath, "utf8"), /"sourceDigest":/);
+  await updatePackCard(pack, id, { text: { en: "Changed" } });
+  const item = {
+    cardId: id,
+    scriptSnippet: "generated",
+    notes: "automatic",
+    status: "draft" as const,
+    engineMode: "script" as const,
+    unparsedClauses: [],
+  };
+  assert.deepEqual(
+    (await importAgentBatch(pack, { batchId, items: [item] })).proposed,
+    [id],
+  );
+  assert.equal(
+    loadAuthoringStore(pack).drafts[id]?.pendingProposals?.[0]?.sourceDigest,
+    initial.sourceDigest,
+  );
+  for (const change of [
+    { dismissProposalIndex: 0 },
+    { reviewNotes: "edited" },
+    { lockedFields: ["scriptSnippet"] },
+    { status: "draft" as const },
+  ]) {
+    assert.equal(
+      (await upsertCardDraft(pack, id, change)).sourceDigest,
+      initial.sourceDigest,
+    );
+    assert.equal(
+      getDraftCardViews(pack).cards.find((v) => v.card.cardId === id)
+        ?.staleDigest,
+      true,
+    );
+  }
+  assert.deepEqual((await importAgentBatch(pack, { batchId })).proposed, [id]);
+  await upsertCardDraft(pack, id, { dismissProposalIndex: 0 });
+  const current = getDraftCardViews(pack).cards.find(
+    (v) => v.card.cardId === id,
+  )!.currentDigest;
+  await importAgentBatch(pack, { items: [{ ...item, sourceDigest: current }] });
+  const accepted = await upsertCardDraft(pack, id, { acceptProposalIndex: 0 });
+  assert.equal(accepted.reviewNotes, "edited");
+  assert.equal(accepted.sourceDigest, current);
+  assert.equal(accepted.engineMode, "script");
+  assert.equal(accepted.scriptSnippet, "generated");
+  assert.deepEqual(accepted.unparsedClauses, []);
+  await importAgentBatch(pack, {
+    items: [{ ...item, cardId: "FX-002", sourceDigest: "old" }],
+  });
+  const other = loadAuthoringStore(pack).drafts["FX-002"]!;
+  assert.equal(other.status, "needs_review");
+  assert.equal(other.sourceDigest, "old");
+});
+
+test("explicit emit and batch verification enforce review, clauses, provenance and rule presence", async (t) => {
+  const { pack } = isolatedPack(t);
+  const id = "FX-001",
+    cardIds = [id];
+  const verify = () => batchVerifyDrafts(pack, { cardIds });
+  assert.equal((await verify()).revision, 0);
+  await upsertCardDraft(pack, id, { declarativeSpec: {}, scriptSnippet: " " });
+  assert.equal((await verify()).rejected.length, 1);
+  for (const status of [
+    "blocked",
+    "unparsed",
+    "needs_review",
+    "verified",
+  ] as const) {
+    await upsertCardDraft(pack, id, {
+      status,
+      declarativeSpec: { ok: true },
+      unparsedClauses: status === "verified" ? ["unknown"] : [],
+    });
+    await assert.rejects(
+      emitPackCode(pack, { cardIds, includeDrafts: status !== "needs_review" }),
+      { code: "NO_EMITTABLE_DRAFTS" },
+    );
+    assert.deepEqual(
+      (await emitPackCode(pack, { cardIds, force: true })).emittedCardIds,
+      cardIds,
+    );
+    if (status === "needs_review")
+      assert.deepEqual(
+        (await emitPackCode(pack, { cardIds, includeDrafts: true }))
+          .emittedCardIds,
+        cardIds,
+      );
+    if (status === "blocked" || status === "verified")
+      assert.equal((await verify()).rejected.length, 1);
+  }
+  await upsertCardDraft(pack, id, { unparsedClauses: [], lockedFields: [] });
+  await updatePackCard(pack, id, { text: { en: "New text" } });
+  await assert.rejects(emitPackCode(pack, { cardIds }), {
+    code: "NO_EMITTABLE_DRAFTS",
+  });
+  assert.equal((await verify()).rejected.length, 1);
+  const before = loadAuthoringStore(pack).revision!;
+  const result = await batchVerifyDrafts(pack, {
+    cardIds: [id, "FX-002", "unknown"],
+    acknowledgeSourceChange: true,
+  });
+  assert.deepEqual(result.verified, cardIds);
+  assert.equal(result.rejected.length, 2);
+  assert.equal(result.revision, before + 1);
+  assert.deepEqual(
+    loadAuthoringStore(pack).drafts[id]?.manualOverrides.lockedFields,
+    ["status"],
+  );
+  assert.deepEqual((await emitPackCode(pack, {})).emittedCardIds, cardIds);
+});
+
+test("compile rolls back partial writes and serializes queued human changes", async (t) => {
+  const { pack, registry, dir, file } = isolatedPack(t, true);
+  const hook = path.join(dir, "compile.mjs");
+  const prelude = 'import fs from "node:fs"; const p="authoring/drafts.json";';
+  const run = () => compilePackCards(pack, registry, {});
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(
+    hook,
+    prelude + 'fs.writeFileSync(p,"{");process.exitCode=7;',
+  );
+  assert.equal((await run()).exitCode, 7);
+  assert.equal(fs.existsSync(file), false);
+  await upsertCardDraft(pack, "FX-001", { status: "verified" });
+  const original = fs.readFileSync(file);
+  assert.equal((await run()).updatedCount, 0);
+  assert.deepEqual(fs.readFileSync(file), original);
+  fs.writeFileSync(hook, prelude + 'fs.writeFileSync(p,"{");');
+  await assert.rejects(run(), { code: "INVALID_COMPILER_OUTPUT" });
+  assert.deepEqual(fs.readFileSync(file), original);
+  fs.writeFileSync(
+    hook,
+    prelude +
+      'const store=JSON.parse(fs.readFileSync(p)); store.revision=999; store.drafts["FX-001"].status="draft";fs.writeFileSync(p,JSON.stringify(store));',
+  );
+  await Promise.all([
+    run(),
+    upsertCardDraft(pack, "FX-002", { reviewNotes: "queued" }),
+  ]);
+  const live = loadAuthoringStore(pack);
+  assert.equal(live.revision, 3);
+  assert.equal(live.drafts["FX-001"]?.pendingProposals?.[0]?.status, "draft");
+  assert.equal(live.drafts["FX-002"]?.reviewNotes, "queued");
+});
+
+test("emitted headers escape comment terminators and line breaks", async (t) => {
+  const { pack } = isolatedPack(t);
+  const manifest = readPackManifest(pack);
+  manifest.packVersion = "1.0*/\r\nunsafe";
+  fs.writeFileSync(pack.manifestPath, JSON.stringify(manifest));
+  await upsertCardDraft(pack, "FX-001", {
+    status: "verified",
+    scriptSnippet: "manual",
+  });
+  const result = await emitPackCode(pack);
+  const header = fs.readFileSync(result.outputPath, "utf8").split("\n")[1];
+  assert.ok(header?.includes("fixture-unit@1.0* / unsafe"));
+});
+
+test("nested source changes invalidate fresh distributions", (t) => {
+  const { pack, dir } = isolatedPack(t);
+  const manifest = readPackManifest(pack);
+  fs.mkdirSync(path.join(dir, "dist"));
+  for (const name of ["manifest.json", "rules.es5.js"])
+    fs.writeFileSync(path.join(dir, "dist", name), "");
+  assert.equal(computeDistFreshness(pack, manifest).distFreshness, "fresh");
+  const nested = path.join(dir, "src", "rules", "effect.ts");
+  fs.mkdirSync(path.dirname(nested));
+  fs.writeFileSync(nested, "");
+  const future = new Date(Date.now() + 5000);
+  fs.utimesSync(nested, future, future);
+  assert.equal(computeDistFreshness(pack, manifest).distFreshness, "stale");
+});
+
 describe("Multi-TCG Pack Studio API Integration Suite", () => {
   let tmpRoot: string;
   let platformRoot: string;
@@ -279,6 +633,61 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     });
   });
 
+  test("rejects foreign hosts and incorrect ports before routing", async () => {
+    for (const route of ["/", "/api/settings", "/api/jobs/x/stream"]) {
+      for (const host of [
+        "foreign.invalid:" + new URL(baseUrl).port,
+        "localhost:1",
+      ]) {
+        const status = await new Promise<number | undefined>(
+          (resolve, reject) => {
+            http
+              .get(baseUrl + route, { headers: { Host: host } }, (res) => {
+                res.resume();
+                resolve(res.statusCode);
+              })
+              .on("error", reject);
+          },
+        );
+        assert.equal(status, 403);
+      }
+    }
+  });
+  test("keeps the Nakama key write-only and validates outbound settings", async () => {
+    for (const serverKey of ["private-test-value", ""]) {
+      const result = await fetchJson<PublicStudioSettings>(
+        baseUrl,
+        "/api/settings",
+        { method: "PUT", body: JSON.stringify({ nakama: { serverKey } }) },
+      );
+      assert.equal(result.data.nakama.hasServerKey, true);
+      assert.equal("serverKey" in result.data.nakama, false);
+      assert.equal(
+        app.registry.getSettings().nakama.serverKey,
+        "private-test-value",
+      );
+    }
+    assert.equal(fs.statSync(app.registry.settingsFile).mode & 0o777, 0o600);
+    const settings = await fetchJson<PublicStudioSettings>(
+      baseUrl,
+      "/api/settings",
+    );
+    assert.equal("serverKey" in settings.data.nakama, false);
+    for (const patch of [
+      { llm: { apiKeyEnv: "PATH" } },
+      { nakama: { httpUrl: "file:///tmp" } },
+    ]) {
+      assert.equal(
+        (
+          await fetchJson(baseUrl, "/api/settings", {
+            method: "PUT",
+            body: JSON.stringify(patch),
+          })
+        ).status,
+        422,
+      );
+    }
+  });
   after(async () => {
     await app.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -384,6 +793,10 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     assert.equal(artOk.status, 200);
     assert.equal(artOk.headers.get("content-type"), "image/png");
 
+    fs.symlinkSync(
+      app.registry.settingsFile,
+      path.join(godotAssetDir, "fixture-core", "FX-002.png"),
+    );
     const artMissing = await fetch(
       `${baseUrl}/api/packs/fixture-core/art/FX-002`,
     );
@@ -467,6 +880,7 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
         body: JSON.stringify({
           status: "verified",
           declarativeSpec: manualSpec,
+          unparsedClauses: [],
           reviewNotes: "Human verified hand-authored spec",
         }),
       },
@@ -594,7 +1008,7 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
           provider: "openai-compatible",
           baseUrl: "http://127.0.0.1:1/v1",
           model: "mock-model",
-          apiKeyEnv: "UNSET_STUDIO_TEST_API_KEY_999",
+          apiKeyEnv: "TCG_LLM_UNSET_TEST_KEY_999",
           clearLocalApiKey: true,
         },
       }),
@@ -1009,6 +1423,7 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
         {
           schema: "tcg-pack-studio-1",
           packId: "fixture-hook",
+          commands: { audit: "node audit.mjs" },
           hooks: { compile: { command: "node bad-compile.mjs" } },
         },
         null,
@@ -1037,6 +1452,43 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
       }),
     });
 
+    const root = "/api/packs/fixture-hook";
+    const post = { method: "POST", body: "{}" };
+    assert.equal(
+      (await fetchJson(baseUrl, root + "/authoring/compile", post)).status,
+      403,
+    );
+    assert.equal((await fetchJson(baseUrl, root + "/audit", post)).status, 403);
+    assert.equal((await fetchJson(baseUrl, root + "/trust", post)).status, 200);
+    fs.writeFileSync(
+      path.join(hookPackDir, "audit.mjs"),
+      "import fs from 'node:fs';fs.writeFileSync('ran','1');console.log('{}')",
+    );
+    const preview = await fetchJson<PackAuditReport>(baseUrl, root + "/audit");
+    assert.equal(preview.data.hasCustomAuditCommand, true);
+    assert.equal(fs.existsSync(path.join(hookPackDir, "ran")), false);
+    const audit = await fetchJson<PackAuditReport>(
+      baseUrl,
+      root + "/audit",
+      post,
+    );
+    assert.equal(audit.data.customAudit?.ok, true);
+    fs.writeFileSync(
+      path.join(hookPackDir, "audit.mjs"),
+      "console.log(JSON.stringify({ok:true}));process.exitCode=8;",
+    );
+    const failed = await fetchJson<PackAuditReport>(
+      baseUrl,
+      root + "/audit",
+      post,
+    );
+    assert.equal(failed.data.customAudit?.ok, false);
+    assert.equal(failed.data.customAudit?.exitCode, 8);
+    assert.deepEqual(failed.data.customAudit?.parsed, { ok: true });
+    assert.ok(fs.existsSync(path.join(hookPackDir, "ran")));
+    fs.appendFileSync(path.join(hookPackDir, "studio.config.json"), " ");
+    assert.equal((await fetchJson(baseUrl, root + "/audit", post)).status, 403);
+    assert.equal((await fetchJson(baseUrl, root + "/trust", post)).status, 200);
     // Compile ONLY FX-002 while bad hook deletes FX-001 and mutates FX-002
     const hookCompile = await fetchJson<CompileResult>(
       baseUrl,
@@ -1066,6 +1518,21 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
       hookFx002?.draft?.manualOverrides.lockedFields.includes("engineMode"),
     );
     assert.equal(hookFx002?.draft?.pendingProposals?.length, 1);
+    const draftsFile = path.join(hookPackDir, "authoring", "drafts.json");
+    const original = fs.readFileSync(draftsFile);
+    for (const exitCode of [9, 0]) {
+      fs.writeFileSync(
+        path.join(hookPackDir, "bad-compile.mjs"),
+        `import fs from "node:fs";fs.writeFileSync("authoring/drafts.json","{");process.exitCode=${exitCode};`,
+      );
+      const response = await fetchJson<
+        CompileResult & { error: { code: string } }
+      >(baseUrl, root + "/authoring/compile", post);
+      assert.equal(response.status, exitCode ? 200 : 502);
+      if (exitCode) assert.equal(response.data.exitCode, exitCode);
+      else assert.equal(response.data.error.code, "INVALID_COMPILER_OUTPUT");
+      assert.deepEqual(fs.readFileSync(draftsFile), original);
+    }
   });
 
   test("enforces localhost CSRF Origin and Content-Type checks while allowing '..' in query strings", async () => {
@@ -1289,5 +1756,268 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
       "utf8",
     );
     assert.equal(srcAfter, srcBefore);
+  });
+  function request<T = { error: { code: string } }>(
+    route: string,
+    body: unknown,
+    method = "POST",
+  ) {
+    return fetchJson<T>(baseUrl, route, { method, body: JSON.stringify(body) });
+  }
+
+  test("validates revisions, source acknowledgement, batch verification, force and write boundaries", async () => {
+    const dir = path.join(platformRoot, "packs", "fixture-guards");
+    createFixturePack(dir, {
+      packId: "fixture-guards",
+      withStudioConfig: true,
+    });
+    const configPath = path.join(dir, "studio.config.json");
+    const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    config.hooks.fetch.supportsWithArt = false;
+    config.hooks.fetch.supportsCheckUpdates = false;
+    fs.writeFileSync(configPath, JSON.stringify(config));
+    const root = "/api/packs/fixture-guards";
+    assert.equal((await request(root + "/trust", {})).status, 200);
+    for (const [url, body, code] of [
+      ["/hooks/fetch", { sets: ["-bad"] }, "INVALID_SET_ID"],
+      ["/hooks/fetch", { sets: ["OTHER"] }, "UNSUPPORTED_SET"],
+      ["/hooks/fetch", { withArt: true }, "HOOK_OPTION_UNSUPPORTED"],
+      ["/hooks/fetch", { checkUpdates: true }, "HOOK_OPTION_UNSUPPORTED"],
+      ["/authoring/compile", { setId: ".." }, "INVALID_SET_ID"],
+      ["/authoring/compile", { cardIds: ["FX-001", 42] }, "INVALID_CARD_ID"],
+      ["/authoring/compile", { cardIds: ["--bad"] }, "INVALID_CARD_ID"],
+      [
+        "/inbox/upload",
+        { filename: "escape.txt", contentText: "hello" },
+        "PATH_TRAVERSAL",
+      ],
+    ] as const) {
+      if (url === "/inbox/upload") {
+        fs.mkdirSync(path.join(dir, "inbox"), { recursive: true });
+        fs.symlinkSync("../outside.txt", path.join(dir, "inbox", "escape.txt"));
+      }
+      const result = await request(root + url, body);
+      assert.equal(result.status, 400);
+      assert.equal(result.data.error.code, code);
+    }
+    assert.equal(fs.existsSync(path.join(dir, "outside.txt")), false);
+    const draft = root + "/drafts/FX-001",
+      cardIds = ["FX-001"];
+    const edit = { expectedRevision: 0, declarativeSpec: { ok: true } };
+    assert.equal((await request(draft, edit, "PUT")).status, 200);
+    const conflict = await request(draft, edit, "PUT");
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.data.error.code, "REVISION_CONFLICT");
+    assert.equal(
+      (
+        await request(
+          root + "/cards/FX-001",
+          { text: { en: "Revised" } },
+          "PUT",
+        )
+      ).status,
+      200,
+    );
+    const verify = root + "/drafts/batch-verify",
+      emit = root + "/authoring/emit";
+    assert.equal(
+      (await request<{ rejected: unknown[] }>(verify, { cardIds })).data
+        .rejected.length,
+      1,
+    );
+    assert.equal(
+      (await request(emit, { cardIds, includeDrafts: true })).status,
+      400,
+    );
+    assert.equal((await request(emit, { cardIds, force: true })).status, 200);
+    assert.equal(
+      (
+        await request(
+          draft,
+          { acknowledgeSourceChange: true, expectedRevision: 1 },
+          "PUT",
+        )
+      ).status,
+      200,
+    );
+    assert.deepEqual((await request(verify, { cardIds })).data, {
+      packId: "fixture-guards",
+      verified: cardIds,
+      rejected: [],
+      revision: 3,
+    });
+    assert.equal((await request(emit, { cardIds })).status, 200);
+    const file = path.join(dir, "authoring", "drafts.json");
+    const future = '{"schema":"future"}';
+    fs.writeFileSync(file, future);
+    const response = await request(draft, {}, "PUT");
+    assert.equal(response.status, 422);
+    assert.equal(response.data.error.code, "UNSUPPORTED_AUTHORING_SCHEMA");
+    assert.equal(fs.readFileSync(file, "utf8"), future);
+  });
+
+  test(
+    "in-flight generation preserves live locks and unrelated edits and proposes outdated prompts",
+    { timeout: 15000 },
+    async () => {
+      const packId = "fixture-race";
+      createFixturePack(path.join(platformRoot, "packs", packId), { packId });
+      const root = "/api/packs/" + packId;
+      let respond!: (res: http.ServerResponse) => void;
+      const waiting = new Promise<http.ServerResponse>((resolve) => {
+        respond = resolve;
+      });
+      const mock = http.createServer((req, res) => {
+        req.resume();
+        respond(res);
+      });
+      await new Promise<void>((resolve) =>
+        mock.listen(0, "127.0.0.1", resolve),
+      );
+      const reply = (res: http.ServerResponse, content: unknown) =>
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify(content) } }],
+          }),
+        );
+      try {
+        const settings = await request(
+          "/api/settings",
+          {
+            llm: {
+              provider: "openai-compatible",
+              baseUrl:
+                "http://127.0.0.1:" +
+                (mock.address() as AddressInfo).port +
+                "/v1",
+              model: "fixture",
+              apiKey: "fixture-secret",
+            },
+          },
+          "PUT",
+        );
+        assert.equal(settings.status, 200);
+        const generate = (id: string) =>
+          request<LlmGenerateResult>(root + "/authoring/llm-generate", {
+            cardIds: [id],
+          });
+        const pending = generate("FX-001");
+        const response = await waiting;
+        assert.equal(
+          (
+            await request(
+              root + "/drafts/FX-001",
+              { declarativeSpec: { manual: true } },
+              "PUT",
+            )
+          ).status,
+          200,
+        );
+        assert.equal(
+          (
+            await request(
+              root + "/drafts/FX-002",
+              { reviewNotes: "unrelated" },
+              "PUT",
+            )
+          ).status,
+          200,
+        );
+        reply(response, { declarativeSpec: { generated: true } });
+        assert.equal((await pending).data.outcomes[0]?.action, "proposed");
+        const read = async () =>
+          (
+            await fetchJson<{ cards: DraftCardView[] }>(
+              baseUrl,
+              root + "/drafts",
+            )
+          ).data.cards;
+        const cards = await read();
+        const target = cards.find((c) => c.card.cardId === "FX-001")?.draft;
+        assert.deepEqual(target?.declarativeSpec, { manual: true });
+        assert.deepEqual(target?.manualOverrides.lockedFields, [
+          "declarativeSpec",
+        ]);
+        assert.equal(target?.pendingProposals?.length, 1);
+        const other = cards.find((c) => c.card.cardId === "FX-002")!;
+        assert.equal(other.draft?.reviewNotes, "unrelated");
+        const next = new Promise<http.ServerResponse>((resolve) => {
+          respond = resolve;
+        });
+        const drift = generate("FX-002");
+        const second = await next;
+        assert.equal(
+          (
+            await request(
+              root + "/cards/FX-002",
+              { text: { en: "Changed during prompt" } },
+              "PUT",
+            )
+          ).status,
+          200,
+        );
+        reply(second, { declarativeSpec: { old: true } });
+        assert.equal((await drift).data.outcomes[0]?.action, "proposed");
+        const stale = (await read()).find((c) => c.card.cardId === "FX-002")!;
+        assert.equal(stale.staleDigest, true);
+        assert.equal(
+          stale.draft?.pendingProposals?.[0]?.sourceDigest,
+          other.currentDigest,
+        );
+        respond = (res) => reply(res, { declarativeSpec: null });
+        const preview = await request<LlmGenerateResult>(
+          root + "/authoring/llm-generate",
+          { cardIds: ["FX-002"], dryRun: true },
+        );
+        assert.equal(preview.data.outcomes[0]?.action, "preview");
+        assert.deepEqual(
+          (await read()).find((c) => c.card.cardId === "FX-002"),
+          stale,
+        );
+        assert.equal(
+          (await generate("FX-002")).data.outcomes[0]?.action,
+          "updated",
+        );
+        const incomplete = (await read()).find(
+          (c) => c.card.cardId === "FX-002",
+        )!.draft;
+        assert.equal(incomplete?.status, "needs_review");
+        assert.deepEqual(incomplete?.unparsedClauses, [
+          "LLM returned neither declarativeSpec nor scriptSnippet",
+        ]);
+        assert.equal(incomplete?.reviewNotes, "unrelated");
+      } finally {
+        mock.closeAllConnections();
+        mock.close();
+      }
+    },
+  );
+
+  test("Doctor reports invalid config and missing staged rules while pack listing isolates broken catalogs", async () => {
+    const packId = "fixture-diagnostics";
+    const dir = path.join(platformRoot, "packs", packId);
+    createFixturePack(dir, { packId });
+    fs.writeFileSync(path.join(dir, "studio.config.json"), "{");
+    const staged = path.join(platformRoot, ".local-packs", packId);
+    fs.mkdirSync(staged, { recursive: true });
+    fs.copyFileSync(
+      path.join(dir, "manifest.json"),
+      path.join(staged, "manifest.json"),
+    );
+    const report = await fetchJson<DoctorReport>(baseUrl, "/api/doctor");
+    const check = report.data.packs.find((p) => p.packId === packId);
+    assert.ok(check?.studioConfigError);
+    assert.equal(check.stagingStatus, "stale");
+    assert.match(check.stagingDetails ?? "", /rules\.es5\.js/);
+    fs.writeFileSync(path.join(dir, "cards", "set-a.json"), "{");
+    const listing = await fetchJson<{ packs: PackSummary[] }>(
+      baseUrl,
+      "/api/packs",
+    );
+    assert.equal(listing.status, 200);
+    assert.ok(listing.data.packs.find((p) => p.packId === packId)?.loadError);
+    assert.ok(
+      listing.data.packs.find((p) => p.packId === "fixture-core")?.cardCount,
+    );
   });
 });

@@ -3,7 +3,12 @@ import type {
   CardMetadata,
   PackManifest,
 } from "@tcg/platform-kernel";
-import { StudioError } from "./command-utils.js";
+import {
+  StudioError,
+  validateHttpUrl,
+  parseUpstreamJson,
+  readBoundedResponseText,
+} from "./command-utils.js";
 import type { LlmProviderConfig } from "./studio-types.js";
 import { resolveEffectiveLlmApiKey } from "./workspace-registry.js";
 
@@ -117,6 +122,14 @@ function normalizeLlmOutput(
   if (typeof obj.notes === "string" && obj.notes.trim() !== "") {
     result.notes = obj.notes;
   }
+  if (
+    result.declarativeSpec === null &&
+    !result.scriptSnippet &&
+    !result.unparsedClauses.length
+  )
+    result.unparsedClauses.push(
+      "LLM returned neither declarativeSpec nor scriptSnippet",
+    );
   return result;
 }
 
@@ -151,6 +164,7 @@ async function fetchWithLlmTimeout(
 export async function generateCardRulesWithLlm(
   req: LlmGenerateRequest,
 ): Promise<LlmRuleGenerationOutput> {
+  const baseUrl = validateHttpUrl(req.config.baseUrl, "llm.baseUrl");
   const apiKey = resolveEffectiveLlmApiKey(req.config);
   if (!apiKey) {
     const envHint =
@@ -169,7 +183,6 @@ export async function generateCardRulesWithLlm(
 
   const systemPrompt = buildSystemPrompt();
   const userPrompt = buildUserPrompt(req);
-  const baseUrl = req.config.baseUrl.replace(/\/+$/, "");
 
   if (req.config.provider === "openai-compatible") {
     const endpoint = baseUrl.endsWith("/chat/completions")
@@ -191,7 +204,7 @@ export async function generateCardRulesWithLlm(
         ],
       }),
     });
-    const text = await res.text();
+    const text = await readBoundedResponseText(res, 4 * 1024 * 1024);
     if (!res.ok) {
       throw new StudioError(
         502,
@@ -199,7 +212,7 @@ export async function generateCardRulesWithLlm(
         `OpenAI-compatible API error (HTTP ${res.status}): ${text.slice(0, 400)}`,
       );
     }
-    const payload = JSON.parse(text) as {
+    const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {
       choices?: Array<{ message?: { content?: string } }>;
     };
     const content = payload.choices?.[0]?.message?.content;
@@ -231,7 +244,7 @@ export async function generateCardRulesWithLlm(
         },
       }),
     });
-    const text = await res.text();
+    const text = await readBoundedResponseText(res, 4 * 1024 * 1024);
     if (!res.ok) {
       throw new StudioError(
         502,
@@ -239,7 +252,7 @@ export async function generateCardRulesWithLlm(
         `Gemini API error (HTTP ${res.status}): ${text.slice(0, 400)}`,
       );
     }
-    const payload = JSON.parse(text) as {
+    const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {
       candidates?: Array<{
         content?: { parts?: Array<{ text?: string }> };
       }>;
@@ -274,7 +287,7 @@ export async function generateCardRulesWithLlm(
       messages: [{ role: "user", content: userPrompt }],
     }),
   });
-  const text = await res.text();
+  const text = await readBoundedResponseText(res, 4 * 1024 * 1024);
   if (!res.ok) {
     throw new StudioError(
       502,
@@ -282,7 +295,7 @@ export async function generateCardRulesWithLlm(
       `Anthropic API error (HTTP ${res.status}): ${text.slice(0, 400)}`,
     );
   }
-  const payload = JSON.parse(text) as {
+  const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {
     content?: Array<{ type?: string; text?: string }>;
   };
   const textBlock = payload.content?.find((b) => b.type === "text")?.text;

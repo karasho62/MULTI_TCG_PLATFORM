@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { NakamaStatusReport } from "../../../server/studio-types.js";
-import { studioApi } from "../api.js";
+import { isSafeHttpUrl, studioApi } from "../api.js";
 
 type Props = {
   onStatusUpdated: (status: NakamaStatusReport) => void;
@@ -17,9 +17,10 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
   const [roomMode, setRoomMode] = useState<"hotseat" | "bot" | "multiplayer">(
     "hotseat",
   );
-  const [createdRoom, setCreatedRoom] = useState<Record<string, unknown> | null>(
-    null,
-  );
+  const [createdRoom, setCreatedRoom] = useState<Record<
+    string,
+    unknown
+  > | null>(null);
   const [copiedText, setCopiedText] = useState<string | null>(null);
 
   const [lookupRoomCode, setLookupRoomCode] = useState("");
@@ -28,9 +29,10 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
   );
 
   const [lookupSeriesCode, setLookupSeriesCode] = useState("");
-  const [seriesResult, setSeriesResult] = useState<Record<string, unknown> | null>(
-    null,
-  );
+  const [seriesResult, setSeriesResult] = useState<Record<
+    string,
+    unknown
+  > | null>(null);
 
   const [replays, setReplays] = useState<Array<Record<string, unknown>>>([]);
   const [selectedReplay, setSelectedReplay] = useState<Record<
@@ -43,11 +45,27 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
     unknown
   > | null>(null);
 
+  const copyTimerRef = useRef<number | null>(null);
+  const loadRef = useRef<AbortController | null>(null);
+  const reloadReplays = async () => {
+    const signal = loadRef.current?.signal;
+    try {
+      const result = await studioApi.listNakamaReplays(signal);
+      if (!signal?.aborted) setReplays(result.replays);
+    } catch (err) {
+      if (!signal?.aborted) setError(String(err));
+    }
+  };
   const refreshStatus = async () => {
+    loadRef.current?.abort();
+    const controller = new AbortController();
+    loadRef.current = controller;
+    const { signal } = controller;
     setLoading(true);
     setError(null);
     try {
-      const s = await studioApi.getNakamaStatus();
+      const s = await studioApi.getNakamaStatus(signal);
+      if (signal.aborted) return;
       setStatus(s);
       onStatusUpdated(s);
       if (s.online && s.packs.length > 0) {
@@ -61,22 +79,21 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
         setPresetId((prev) =>
           chosen.presets?.some((p) => p.id === prev) ? prev : pre,
         );
-        try {
-          const r = await studioApi.listNakamaReplays();
-          setReplays(r.replays);
-        } catch {
-          // ignore if user has no replays yet
-        }
+        await reloadReplays();
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!signal.aborted) setError(String(err));
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   };
-
   useEffect(() => {
     void refreshStatus();
+    return () => {
+      loadRef.current?.abort();
+      if (copyTimerRef.current !== null)
+        window.clearTimeout(copyTimerRef.current);
+    };
   }, []);
 
   const selectedPack = status?.packs.find((p) => p.packId === packId) ?? null;
@@ -153,8 +170,11 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
   const copyValue = async (val: string) => {
     try {
       await navigator.clipboard.writeText(val);
+      if (loadRef.current?.signal.aborted) return;
       setCopiedText(val);
-      setTimeout(() => setCopiedText(null), 1500);
+      if (copyTimerRef.current !== null)
+        window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedText(null), 1500);
     } catch {
       // clipboard unavailable
     }
@@ -174,16 +194,19 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
             </span>
           </div>
           <div className="row">
-            {status && (
-              <a
-                href={status.consoleUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="pill info"
-              >
-                Open Nakama Console ({status.consoleUrl}) ↗
-              </a>
-            )}
+            {status &&
+              (isSafeHttpUrl(status.consoleUrl) ? (
+                <a
+                  href={status.consoleUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="pill info"
+                >
+                  Open Nakama Console ({status.consoleUrl}) ↗
+                </a>
+              ) : (
+                <span>{status.consoleUrl}</span>
+              ))}
             <button onClick={() => void refreshStatus()} disabled={loading}>
               {loading ? "Checking..." : "Refresh"}
             </button>
@@ -311,31 +334,40 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               <div className="row-between">
                 <div>
                   <strong>Room Code:</strong>{" "}
-                  <span className="mono">{String(createdRoom.roomCode ?? "")}</span>
+                  <span className="mono">
+                    {String(createdRoom.roomCode ?? "")}
+                  </span>
                 </div>
                 {typeof createdRoom.roomCode === "string" && (
                   <button
                     className="sm"
                     onClick={() => void copyValue(String(createdRoom.roomCode))}
                   >
-                    {copiedText === createdRoom.roomCode ? "Copied" : "Copy Code"}
+                    {copiedText === createdRoom.roomCode
+                      ? "Copied"
+                      : "Copy Code"}
                   </button>
                 )}
               </div>
-              {typeof createdRoom.matchId === "string" && createdRoom.matchId && (
-                <div className="row-between">
-                  <div>
-                    <strong>Match ID:</strong>{" "}
-                    <span className="mono">{createdRoom.matchId}</span>
+              {typeof createdRoom.matchId === "string" &&
+                createdRoom.matchId && (
+                  <div className="row-between">
+                    <div>
+                      <strong>Match ID:</strong>{" "}
+                      <span className="mono">{createdRoom.matchId}</span>
+                    </div>
+                    <button
+                      className="sm"
+                      onClick={() =>
+                        void copyValue(String(createdRoom.matchId))
+                      }
+                    >
+                      {copiedText === createdRoom.matchId
+                        ? "Copied"
+                        : "Copy Match ID"}
+                    </button>
                   </div>
-                  <button
-                    className="sm"
-                    onClick={() => void copyValue(String(createdRoom.matchId))}
-                  >
-                    {copiedText === createdRoom.matchId ? "Copied" : "Copy Match ID"}
-                  </button>
-                </div>
-              )}
+                )}
             </div>
           )}
         </div>
@@ -377,7 +409,9 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
             </button>
           </div>
           {seriesResult && (
-            <div className="console">{JSON.stringify(seriesResult, null, 2)}</div>
+            <div className="console">
+              {JSON.stringify(seriesResult, null, 2)}
+            </div>
           )}
         </div>
       </div>
@@ -386,7 +420,8 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
         <div className="panel-header" style={{ marginBottom: 0 }}>
           <div>
             <h3 className="panel-title">
-              Mounted Pack Inspector (<span className="mono">tcg_get_pack</span>)
+              Mounted Pack Inspector (<span className="mono">tcg_get_pack</span>
+              )
             </h3>
             <div className="muted">
               Inspect the live client-pack JSON served by Nakama for any mounted
@@ -415,13 +450,13 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
 
       <div className="panel stack">
         <div className="panel-header" style={{ marginBottom: 0 }}>
-          <h3 className="panel-title">Studio Device Replays ({replays.length})</h3>
+          <h3 className="panel-title">
+            Studio Device Replays ({replays.length})
+          </h3>
           <button
             className="sm"
             disabled={!status?.online}
-            onClick={() =>
-              void studioApi.listNakamaReplays().then((r) => setReplays(r.replays))
-            }
+            onClick={() => void reloadReplays()}
           >
             Reload Replays
           </button>
@@ -445,7 +480,8 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
                     <tr key={id}>
                       <td className="mono">{id}</td>
                       <td>
-                        {String(rep.packId ?? "")} / {String(rep.formatId ?? "")}
+                        {String(rep.packId ?? "")} /{" "}
+                        {String(rep.formatId ?? "")}
                       </td>
                       <td>{String(rep.actionCount ?? 0)}</td>
                       <td>

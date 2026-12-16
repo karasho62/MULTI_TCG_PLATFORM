@@ -20,10 +20,39 @@ import type {
   PackAuditReport,
   PackDetail,
   PackSummary,
+  PackTrustInfo,
   PublicStudioSettings,
   ReviewStatus,
 } from "../../server/studio-types.js";
 
+export function isSafeHttpUrl(raw: string) {
+  try {
+    const url = new URL(raw);
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      Boolean(url.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+export function isAbortError(err: unknown) {
+  return (
+    (err instanceof DOMException || err instanceof Error) &&
+    err.name === "AbortError"
+  );
+}
+export function appendBoundedLog(
+  prev: string,
+  chunk: string,
+  maxChars = 250_000,
+) {
+  const marker = "\n[output truncated]\n";
+  const output = prev + chunk;
+  if (output.length <= maxChars) return output;
+  if (maxChars <= marker.length) return marker.slice(0, Math.max(0, maxChars));
+  return marker + output.slice(marker.length - maxChars);
+}
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const method = (init?.method ?? "GET").toUpperCase();
   const isMutating =
@@ -40,11 +69,20 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     ...(isMutating && init?.body === undefined ? { body: "{}" } : {}),
   });
   const text = await res.text();
-  const data = text ? (JSON.parse(text) as unknown) : {};
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(
+      res.ok
+        ? "Received invalid JSON response from studio server"
+        : `Request failed with HTTP ${res.status}`,
+    );
+  }
   if (!res.ok) {
     const errBody = data as Partial<ApiErrorBody>;
     const msg =
-      errBody.error?.message || `Request failed with HTTP ${res.status}`;
+      errBody?.error?.message || `Request failed with HTTP ${res.status}`;
     throw new Error(msg);
   }
   return data as T;
@@ -52,17 +90,19 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const studioApi = {
   // Settings & Packs Mounting
-  getSettings(): Promise<PublicStudioSettings> {
-    return requestJson("/api/settings");
+  getSettings(signal?: AbortSignal): Promise<PublicStudioSettings> {
+    return requestJson("/api/settings", signal ? { signal } : undefined);
   },
-  updateSettings(patch: Record<string, unknown>): Promise<PublicStudioSettings> {
+  updateSettings(
+    patch: Record<string, unknown>,
+  ): Promise<PublicStudioSettings> {
     return requestJson("/api/settings", {
       method: "PUT",
       body: JSON.stringify(patch),
     });
   },
-  listPacks(): Promise<{ packs: PackSummary[] }> {
-    return requestJson("/api/packs");
+  listPacks(signal?: AbortSignal): Promise<{ packs: PackSummary[] }> {
+    return requestJson("/api/packs", signal ? { signal } : undefined);
   },
   mountPack(packPath: string): Promise<PackDetail> {
     return requestJson("/api/packs/mount", {
@@ -70,7 +110,9 @@ export const studioApi = {
       body: JSON.stringify({ path: packPath }),
     });
   },
-  unmountPack(packPath: string): Promise<{ removed: boolean; packs: PackSummary[] }> {
+  unmountPack(
+    packPath: string,
+  ): Promise<{ removed: boolean; packs: PackSummary[] }> {
     return requestJson("/api/packs/unmount", {
       method: "POST",
       body: JSON.stringify({ path: packPath }),
@@ -78,8 +120,8 @@ export const studioApi = {
   },
 
   // Module 1: Upgrade Doctor & Jobs
-  getDoctor(): Promise<DoctorReport> {
-    return requestJson("/api/doctor");
+  getDoctor(signal?: AbortSignal): Promise<DoctorReport> {
+    return requestJson("/api/doctor", signal ? { signal } : undefined);
   },
   runDoctorTask(task: string, packId?: string): Promise<JobRecord> {
     return requestJson("/api/doctor/run", {
@@ -87,16 +129,22 @@ export const studioApi = {
       body: JSON.stringify(packId ? { task, packId } : { task }),
     });
   },
-  listJobs(): Promise<{ jobs: JobRecord[] }> {
-    return requestJson("/api/jobs");
+  listJobs(signal?: AbortSignal): Promise<{ jobs: JobRecord[] }> {
+    return requestJson("/api/jobs", signal ? { signal } : undefined);
   },
-  getJob(jobId: string): Promise<JobRecord> {
-    return requestJson(`/api/jobs/${encodeURIComponent(jobId)}`);
+  getJob(jobId: string, signal?: AbortSignal): Promise<JobRecord> {
+    return requestJson(
+      `/api/jobs/${encodeURIComponent(jobId)}`,
+      signal ? { signal } : undefined,
+    );
   },
 
   // Module 2: Packs, Manifest, Deck Validator & Cards
-  getPackDetail(packId: string): Promise<PackDetail> {
-    return requestJson(`/api/packs/${encodeURIComponent(packId)}`);
+  getPackDetail(packId: string, signal?: AbortSignal): Promise<PackDetail> {
+    return requestJson(
+      `/api/packs/${encodeURIComponent(packId)}`,
+      signal ? { signal } : undefined,
+    );
   },
   updateManifest(
     packId: string,
@@ -120,11 +168,17 @@ export const studioApi = {
     packId: string,
     formatId: string,
     deck: DeckSubmission,
-  ): Promise<{ legal: boolean; errors: Array<{ code: string; message: string; path?: string }> }> {
-    return requestJson(`/api/packs/${encodeURIComponent(packId)}/validate-deck`, {
-      method: "POST",
-      body: JSON.stringify({ formatId, deck }),
-    });
+  ): Promise<{
+    legal: boolean;
+    errors: Array<{ code: string; message: string; path?: string }>;
+  }> {
+    return requestJson(
+      `/api/packs/${encodeURIComponent(packId)}/validate-deck`,
+      {
+        method: "POST",
+        body: JSON.stringify({ formatId, deck }),
+      },
+    );
   },
   updateCard(
     packId: string,
@@ -141,17 +195,23 @@ export const studioApi = {
   },
 
   // Module 3: Inbox, Hooks, Drafts, Dual-Entry Authoring, Audit
-  scanInbox(packId: string): Promise<InboxScanResult> {
-    return requestJson(`/api/packs/${encodeURIComponent(packId)}/inbox`);
+  scanInbox(packId: string, signal?: AbortSignal): Promise<InboxScanResult> {
+    return requestJson(
+      `/api/packs/${encodeURIComponent(packId)}/inbox`,
+      signal ? { signal } : undefined,
+    );
   },
   uploadInboxFile(
     packId: string,
     payload: { filename: string; contentText?: string; contentBase64?: string },
   ): Promise<{ scan: InboxScanResult }> {
-    return requestJson(`/api/packs/${encodeURIComponent(packId)}/inbox/upload`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
+    return requestJson(
+      `/api/packs/${encodeURIComponent(packId)}/inbox/upload`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
   },
   runFetchHook(
     packId: string,
@@ -181,8 +241,12 @@ export const studioApi = {
   },
   getDrafts(
     packId: string,
+    signal?: AbortSignal,
   ): Promise<{ store: AuthoringStore; cards: DraftCardView[] }> {
-    return requestJson(`/api/packs/${encodeURIComponent(packId)}/drafts`);
+    return requestJson(
+      `/api/packs/${encodeURIComponent(packId)}/drafts`,
+      signal ? { signal } : undefined,
+    );
   },
   saveDraft(
     packId: string,
@@ -211,7 +275,7 @@ export const studioApi = {
   },
   emitPackCode(
     packId: string,
-    payload: { cardIds?: string[]; includeDrafts?: boolean },
+    payload: { cardIds?: string[]; includeDrafts?: boolean; force?: boolean },
   ): Promise<EmitPackCodeResult> {
     return requestJson(
       `/api/packs/${encodeURIComponent(packId)}/authoring/emit`,
@@ -233,9 +297,13 @@ export const studioApi = {
       },
     );
   },
-  listAgentBatches(packId: string): Promise<{ batches: AgentBatchSummary[] }> {
+  listAgentBatches(
+    packId: string,
+    signal?: AbortSignal,
+  ): Promise<{ batches: AgentBatchSummary[] }> {
     return requestJson(
       `/api/packs/${encodeURIComponent(packId)}/authoring/agent-batches`,
+      signal ? { signal } : undefined,
     );
   },
   exportAgentBatch(
@@ -276,13 +344,49 @@ export const studioApi = {
       },
     );
   },
-  runPackAudit(packId: string): Promise<PackAuditReport> {
-    return requestJson(`/api/packs/${encodeURIComponent(packId)}/audit`);
+  getPackAudit(packId: string, signal?: AbortSignal): Promise<PackAuditReport> {
+    return requestJson(
+      `/api/packs/${encodeURIComponent(packId)}/audit`,
+      signal ? { signal } : undefined,
+    );
   },
 
+  runPackAudit(packId: string): Promise<PackAuditReport> {
+    return requestJson(`/api/packs/${encodeURIComponent(packId)}/audit`, {
+      method: "POST",
+    });
+  },
+  setPackTrust(
+    packId: string,
+    trusted: boolean,
+  ): Promise<{ packId: string; trust: PackTrustInfo }> {
+    return requestJson(`/api/packs/${encodeURIComponent(packId)}/trust`, {
+      method: "POST",
+      body: JSON.stringify({ trusted }),
+    });
+  },
+  cancelJob(jobId: string): Promise<JobRecord> {
+    return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: "POST",
+    });
+  },
+  batchVerifyDrafts(
+    packId: string,
+    payload: { cardIds: string[]; acknowledgeSourceChange?: boolean },
+  ): Promise<{
+    packId: string;
+    verified: string[];
+    rejected: Array<{ cardId: string; reason: string }>;
+    revision: number;
+  }> {
+    return requestJson(
+      `/api/packs/${encodeURIComponent(packId)}/drafts/batch-verify`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+  },
   // Module 4: Live Nakama Ops
-  getNakamaStatus(): Promise<NakamaStatusReport> {
-    return requestJson("/api/nakama/status");
+  getNakamaStatus(signal?: AbortSignal): Promise<NakamaStatusReport> {
+    return requestJson("/api/nakama/status", signal ? { signal } : undefined);
   },
   getNakamaPack(packId: string): Promise<Record<string, unknown>> {
     return requestJson(`/api/nakama/packs/${encodeURIComponent(packId)}`);
@@ -305,8 +409,10 @@ export const studioApi = {
   getNakamaSeries(code: string): Promise<Record<string, unknown>> {
     return requestJson(`/api/nakama/series/${encodeURIComponent(code)}`);
   },
-  listNakamaReplays(): Promise<{ replays: Array<Record<string, unknown>> }> {
-    return requestJson("/api/nakama/replays");
+  listNakamaReplays(
+    signal?: AbortSignal,
+  ): Promise<{ replays: Array<Record<string, unknown>> }> {
+    return requestJson("/api/nakama/replays", signal ? { signal } : undefined);
   },
   getNakamaReplay(replayId: string): Promise<Record<string, unknown>> {
     return requestJson(`/api/nakama/replays/${encodeURIComponent(replayId)}`);
@@ -316,6 +422,7 @@ export const studioApi = {
 export function subscribeToJobStream(
   jobId: string,
   callbacks: {
+    onError?: (err: Error) => void;
     onSnapshot: (data: {
       jobId: string;
       status: JobRecord["status"];
@@ -326,8 +433,12 @@ export function subscribeToJobStream(
     onDone: (data: { status: JobRecord["status"]; exitCode: number }) => void;
   },
 ): () => void {
+  let closed = false,
+    finished = false,
+    recovering = false;
   const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/stream`);
   es.addEventListener("snapshot", (ev) => {
+    if (closed || finished || recovering) return;
     const data = JSON.parse((ev as MessageEvent<string>).data) as {
       jobId: string;
       status: JobRecord["status"];
@@ -337,21 +448,47 @@ export function subscribeToJobStream(
     callbacks.onSnapshot(data);
   });
   es.addEventListener("chunk", (ev) => {
+    if (closed || finished || recovering) return;
     const data = JSON.parse((ev as MessageEvent<string>).data) as {
       chunk: string;
     };
     callbacks.onChunk(data.chunk);
   });
   es.addEventListener("done", (ev) => {
+    if (closed || finished || recovering) return;
     const data = JSON.parse((ev as MessageEvent<string>).data) as {
       status: JobRecord["status"];
       exitCode: number;
     };
+    finished = true;
     callbacks.onDone(data);
     es.close();
   });
   es.onerror = () => {
     es.close();
+    if (closed || finished || recovering) return;
+    recovering = true;
+    void studioApi.getJob(jobId).then(
+      (job) => {
+        if (closed || finished) return;
+        finished = true;
+        if (job.status === "running") {
+          callbacks.onError?.(new Error("Job stream disconnected"));
+          return;
+        }
+        callbacks.onSnapshot(job);
+        callbacks.onDone({ status: job.status, exitCode: job.exitCode ?? -1 });
+      },
+      (err) => {
+        if (!closed && !finished)
+          callbacks.onError?.(
+            err instanceof Error ? err : new Error(String(err)),
+          );
+      },
+    );
   };
-  return () => es.close();
+  return () => {
+    closed = true;
+    es.close();
+  };
 }
