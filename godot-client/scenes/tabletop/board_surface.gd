@@ -16,6 +16,7 @@ func render_projection(
 	_assets: PackAssetLoader,
 	_cosmetics: CosmeticsManager,
 	_selected_refs: Array,
-	_highlight_candidate_ids: Dictionary
+	_highlight_candidate_ids: Dictionary,
+	_prompt_active: bool = false
 ) -> void:
 	pass

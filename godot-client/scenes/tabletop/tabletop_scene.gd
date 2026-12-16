@@ -60,6 +60,10 @@ func _build_ui() -> void:
 	_prompt_overlay = PromptOverlay.new()
 	_prompt_overlay.option_chosen.connect(_on_prompt_option)
 	_prompt_overlay.entities_submitted.connect(_on_prompt_entities)
+	_prompt_overlay.selection_changed.connect(_rerender)
+	_prompt_overlay.prompt_cancelled.connect(func(pid: String) -> void:
+		_submit_intent({"kind": "prompt_response", "promptId": pid, "cancelled": true})
+	)
 	_prompt_overlay.candidate_hovered.connect(_on_entity_hovered)
 	left_col.add_child(_prompt_overlay)
 
@@ -100,25 +104,65 @@ func bind_services(
 	_fx_bus.cosmetics = cosmetics
 	_inspector.configure(i18n, assets, cosmetics)
 
+	session.match_changed.connect(func(_id: String, _spectate: bool, _hotseat: bool) -> void: reset_for_match())
+	session.hotseat_switch_pending.connect(_on_hotseat_switch_pending)
+	session.hotseat_seat_confirmed.connect(func(_seat: int) -> void: _set_locked(false))
+	session.ws_error.connect(func(code: int, message: String) -> void:
+		var msg := "[WS Error] %d: %s" % [code, message]
+		_inspector.append_log(msg)
+		_fx_bus.show_banner(msg, TcgThemeFactory.GLOW_ATTACK)
+	)
 	session.projection_received.connect(apply_projection)
 	session.clocks_received.connect(func(c: Dictionary) -> void: _inspector.update_clocks(c))
 	session.receipt_received.connect(_on_receipt)
 	session.replay_saved.connect(func(info: Dictionary) -> void:
-		_inspector.append_log("Replay saved: %s" % str(info.get("replayId", "")))
+		_inspector.append_log("Replay saved: %s" % TcgUtils.as_string(info.get("replayId", "")))
 		_fx_bus.show_banner("MATCH FINISHED — REPLAY SAVED", TcgThemeFactory.GLOW_LINK)
 	)
 
+func set_series_banner(text: String) -> void:
+	_series_label.text = text
+	_series_banner.visible = text != ""
+
+func _set_locked(locked: bool) -> void:
+	_inspector.set_interaction_locked(locked)
+	_surface.set_interaction_locked(locked)
+
+func reset_for_match() -> void:
+	_last_projection = {}
+	_surface.clear_board()
+	_inspector.reset_match()
+	_prompt_overlay.show_prompt({}, i18n)
+	_set_locked(false)
+	set_series_banner("")
+
+func _on_hotseat_switch_pending(_target_seat: int) -> void:
+	_set_locked(true)
+	_last_projection = {}
+	_inspector.clear_inspection()
+	_surface.clear_board()
+	_prompt_overlay.show_prompt({}, i18n)
+
 func apply_projection(projection: Dictionary) -> void:
-	var prev_turn := int(_last_projection.get("turnNumber", 0))
+	if session != null and session.is_hotseat_mode and session.pending_hotseat_seat >= 0:
+		_on_hotseat_switch_pending(session.pending_hotseat_seat)
+		return
+	if projection.is_empty():
+		reset_for_match()
+		return
+	_set_locked(false)
+	var prev_turn := TcgUtils.as_int(_last_projection.get("turnNumber", 0))
 	_last_projection = projection
-	var next_turn := int(projection.get("turnNumber", 0))
+	var next_turn := TcgUtils.as_int(projection.get("turnNumber", 0))
 	if prev_turn > 0 and next_turn > prev_turn:
 		_fx_bus.show_banner("TURN %d" % next_turn, TcgThemeFactory.BORDER_ACCENT)
 		_fx_bus.play_tone(640.0, 0.08)
 
-	var legal: Variant = projection.get("legalActions")
-	var prompt: Dictionary = legal.get("prompt", {}) if (legal is Dictionary and legal.get("prompt") is Dictionary) else {}
-	_prompt_overlay.show_prompt(prompt, i18n, [], _last_projection, assets)
+	var legal := TcgUtils.as_dict(projection.get("legalActions"))
+	var prompt := TcgUtils.as_dict(legal.get("prompt"))
+	if TcgUtils.as_dict(projection.get("viewer")).get("kind") == "spectator":
+		prompt = {}
+	_prompt_overlay.show_prompt(prompt, i18n, [], _last_projection, assets, cosmetics.smart_auto_pay if cosmetics != null else true)
 	_rerender()
 
 func _rerender() -> void:
@@ -139,55 +183,73 @@ func _rerender() -> void:
 
 func refresh_locale() -> void:
 	_inspector.refresh_locale()
+	_prompt_overlay.refresh_locale()
 	_rerender()
 
 func _on_entity_hovered(entity: Dictionary, meta: Dictionary) -> void:
-	_inspector.inspect_card(str(_last_projection.get("packId", "")), entity, meta)
+	_inspector.inspect_card(TcgUtils.as_string(_last_projection.get("packId", "")), entity, meta)
 
 func _on_entity_clicked(entity: Dictionary, meta: Dictionary) -> void:
-	_inspector.inspect_card(str(_last_projection.get("packId", "")), entity, meta)
-	if entity.has("ref") and _prompt_overlay.toggle_board_candidate(entity["ref"]):
-		_rerender()
+	_inspector.inspect_card(TcgUtils.as_string(_last_projection.get("packId", "")), entity, meta)
+	_prompt_overlay.toggle_board_candidate(TcgUtils.as_dict(entity.get("ref")))
 
 func _submit_intent(intent: Dictionary) -> void:
-	if session == null or _last_projection.is_empty():
+	if TcgUtils.as_dict(_last_projection.get("viewer")).get("kind") == "spectator":
+		return
+	if session == null or session.is_spectating or _last_projection.is_empty():
 		return
 	_fx_bus.play_tone(480.0, 0.05)
-	session.send_intent(int(_last_projection.get("revision", 0)), intent, false)
+	session.send_intent(TcgUtils.as_int(_last_projection.get("revision", 0)), intent, false)
 
-func _on_prompt_option(prompt_id: String, option_id: String) -> void:
-	_submit_intent({"kind": "prompt_response", "promptId": prompt_id, "optionId": option_id})
+func _on_prompt_option(prompt_id: String, option_id: String, payload: Dictionary = {}) -> void:
+	var intent := {"kind": "prompt_response", "promptId": prompt_id, "optionId": option_id}
+	intent.merge(payload, false)
+	_submit_intent(intent)
 
-func _on_prompt_entities(prompt_id: String, selected_refs: Array) -> void:
-	_submit_intent({"kind": "prompt_response", "promptId": prompt_id, "selectedRefs": selected_refs})
+func _on_prompt_entities(prompt_id: String, selected_refs: Array, prompt_kind: String = "select_entities") -> void:
+	var intent := {"kind": "prompt_response", "promptId": prompt_id}
+	intent["paymentRefs" if prompt_kind == "pay_cost" else "selectedRefs"] = selected_refs
+	_submit_intent(intent)
 
 func _on_end_phase() -> void:
 	var legal: Variant = _last_projection.get("legalActions")
 	if legal is Dictionary:
-		for act in legal.get("actions", []):
+		for act in TcgUtils.as_array(legal.get("actions", [])):
 			if act is Dictionary:
-				var k := str(act.get("intentKind", ""))
+				var k := TcgUtils.as_string(act.get("intentKind", ""))
 				if k == "end_main" or k == "end_turn":
-					_submit_intent({"kind": k})
+					_submit_intent(TcgUtils.build_action_intent(act, cosmetics.smart_auto_pay if cosmetics != null else true))
 					return
 
 func _on_concede() -> void:
-	if session == null or _last_projection.is_empty():
+	if session == null or session.is_spectating or _last_projection.is_empty():
 		return
-	session.send_intent(int(_last_projection.get("revision", 0)), {}, true)
+	var legal := TcgUtils.as_dict(_last_projection.get("legalActions"))
+	if TcgUtils.as_dict(_last_projection.get("viewer")).get("kind") != "seat":
+		return
+	if _last_projection.get("gameOver") is Dictionary or not _last_projection.get("legalActions") is Dictionary:
+		return
+	if TcgUtils.as_bool(legal.get("canConcede"), true):
+		session.send_intent(TcgUtils.as_int(_last_projection.get("revision")), {}, true)
 
 func _on_rematch() -> void:
 	if session == null or session.active_room_code == "":
 		return
 	session.call_rpc("tcg_room_rematch", {"roomCode": session.active_room_code}, func(val: Variant) -> void:
-		if val is Dictionary and val.has("matchId"):
-			session.join_match(str(val["matchId"]), false, session.is_hotseat_mode)
+		var mid := TcgUtils.as_nonempty_string(TcgUtils.as_dict(val).get("matchId"))
+		if mid != "":
+			session.join_match(mid, false, session.is_hotseat_mode)
 	)
 
 func _on_receipt(receipt: Dictionary) -> void:
-	if str(receipt.get("result", "")) == "rejected":
-		var msg := "%s: %s" % [str(receipt.get("code", "")), str(receipt.get("message", ""))]
+	var result := TcgUtils.as_string(receipt.get("result"))
+	if result == "rejected":
+		var msg := "%s: %s" % [TcgUtils.as_string(receipt.get("code", "")), TcgUtils.as_string(receipt.get("message", ""))]
 		_inspector.append_log("[Rejected] " + msg)
 		_fx_bus.show_banner(msg, TcgThemeFactory.GLOW_ATTACK)
+		if receipt.get("code") == "STALE_REVISION" and session != null:
+			session.request_sync()
+	elif result == "accepted":
+		_inspector.append_log("Action accepted (rev %d)" % TcgUtils.as_int(receipt.get("revision", 0)))
 	else:
-		_inspector.append_log("Action accepted (rev %d)" % int(receipt.get("revision", 0)))
+		_inspector.append_log("[Warning] Unknown receipt result: %s" % result)
