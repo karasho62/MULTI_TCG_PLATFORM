@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   LlmProviderKind,
   NakamaStatusReport,
@@ -13,6 +13,14 @@ import { PacksTab } from "./components/PacksTab.js";
 
 type ActiveTab = "doctor" | "packs" | "studio" | "nakama";
 
+const defaults = {
+  "openai-compatible": ["https://api.openai.com/v1", "OPENAI_API_KEY"],
+  gemini: [
+    "https://generativelanguage.googleapis.com/v1beta",
+    "GEMINI_API_KEY",
+  ],
+  anthropic: ["https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"],
+} as const;
 export function App() {
   const [tab, setTab] = useState<ActiveTab>("doctor");
   const [packs, setPacks] = useState<PackSummary[]>([]);
@@ -39,43 +47,74 @@ export function App() {
   const [llmModel, setLlmModel] = useState("");
   const [llmApiKeyEnv, setLlmApiKeyEnv] = useState("");
   const [llmApiKey, setLlmApiKey] = useState("");
-  const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
-
+  const [settingsMsg, setSettingsMsg] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
+  const [clearServerKey, setClearServerKey] = useState(false);
+  const [clearLocalApiKey, setClearLocalApiKey] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const loadRef = useRef<AbortController | null>(null);
   const loadWorkspace = async () => {
-    try {
-      const [packRes, settingsRes, nakamaRes] = await Promise.all([
-        studioApi.listPacks(),
-        studioApi.getSettings(),
-        studioApi.getNakamaStatus(),
-      ]);
-      setPacks(packRes.packs);
-      setSettings(settingsRes);
-      setNakamaStatus(nakamaRes);
+    loadRef.current?.abort();
+    const controller = new AbortController();
+    loadRef.current = controller;
+    const { signal } = controller;
+    const results = await Promise.allSettled([
+      studioApi.listPacks(signal),
+      studioApi.getSettings(signal),
+      studioApi.getNakamaStatus(signal),
+    ]);
+    if (signal.aborted) return;
+    const [list, config, status] = results;
+    if (list.status === "fulfilled") {
+      const { packs } = list.value;
+      setPacks(packs);
       setActivePackId((prev) =>
-        prev && packRes.packs.some((p) => p.packId === prev)
+        prev && packs.some((p) => p.packId === prev)
           ? prev
-          : (packRes.packs[0]?.packId ?? null),
+          : (packs[0]?.packId ?? null),
       );
-    } catch {
-      // handled per tab
     }
+    if (config.status === "fulfilled") setSettings(config.value);
+    if (status.status === "fulfilled") setNakamaStatus(status.value);
+    const errors = results.flatMap((result, i) =>
+      result.status === "rejected"
+        ? [["Packs", "Settings", "Nakama"][i] + ": " + String(result.reason)]
+        : [],
+    );
+    setWorkspaceError(errors.join(" · ") || null);
   };
-
   useEffect(() => {
     void loadWorkspace();
+    return () => loadRef.current?.abort();
   }, []);
-
+  const changeProvider = (next: LlmProviderKind) => {
+    const [url, env] = defaults[llmProvider];
+    if (!llmBaseUrl.trim() || llmBaseUrl === url)
+      setLlmBaseUrl(defaults[next][0]);
+    if (!llmApiKeyEnv.trim() || llmApiKeyEnv === env)
+      setLlmApiKeyEnv(defaults[next][1]);
+    setLlmProvider(next);
+  };
+  const closeSettings = () => {
+    setNakamaServerKey("");
+    setLlmApiKey("");
+    setShowSettingsModal(false);
+  };
   const openSettings = () => {
+    setClearServerKey(false);
+    setClearLocalApiKey(false);
+    setLlmApiKey("");
+    setNakamaServerKey("");
     if (settings) {
       setGodotAssetDir(settings.godotAssetDir);
       setNakamaUrl(settings.nakama.httpUrl);
       setNakamaConsoleUrl(settings.nakama.consoleUrl);
-      setNakamaServerKey("");
       setLlmProvider(settings.llm.provider);
       setLlmBaseUrl(settings.llm.baseUrl);
       setLlmModel(settings.llm.model);
       setLlmApiKeyEnv(settings.llm.apiKeyEnv ?? "");
-      setLlmApiKey("");
     }
     setSettingsMsg(null);
     setShowSettingsModal(true);
@@ -89,23 +128,34 @@ export function App() {
         nakama: {
           httpUrl: nakamaUrl,
           consoleUrl: nakamaConsoleUrl,
-          ...(nakamaServerKey.trim() ? { serverKey: nakamaServerKey } : {}),
+          clearServerKey,
+          ...(!clearServerKey && nakamaServerKey.trim()
+            ? { serverKey: nakamaServerKey }
+            : {}),
         },
         llm: {
           provider: llmProvider,
           baseUrl: llmBaseUrl,
           model: llmModel,
           apiKeyEnv: llmApiKeyEnv,
-          ...(llmApiKey.trim() ? { apiKey: llmApiKey.trim() } : {}),
+          clearLocalApiKey,
+          ...(!clearLocalApiKey && llmApiKey.trim()
+            ? { apiKey: llmApiKey.trim() }
+            : {}),
         },
       });
       setSettings(updated);
       setLlmApiKey("");
-      setSettingsMsg("Settings saved to .studio.local.json.");
-      const nk = await studioApi.getNakamaStatus();
-      setNakamaStatus(nk);
+      setNakamaServerKey("");
+      setClearServerKey(false);
+      setClearLocalApiKey(false);
+      setSettingsMsg({
+        kind: "ok",
+        text: "Settings saved to .studio.local.json.",
+      });
+      void loadWorkspace();
     } catch (err) {
-      setSettingsMsg(err instanceof Error ? err.message : String(err));
+      setSettingsMsg({ kind: "error", text: String(err) });
     }
   };
 
@@ -198,6 +248,12 @@ export function App() {
       </header>
 
       <main className="main-content">
+        {workspaceError && (
+          <div className="banner error">
+            {workspaceError}{" "}
+            <button onClick={() => setWorkspaceError(null)}>Dismiss</button>
+          </div>
+        )}
         {tab === "doctor" && (
           <DoctorTab
             activePackId={activePackId}
@@ -206,6 +262,7 @@ export function App() {
         )}
         {tab === "packs" && (
           <PacksTab
+            key={activePackId}
             packs={packs}
             activePackId={activePackId}
             onSelectPack={(id) => setActivePackId(id)}
@@ -214,6 +271,8 @@ export function App() {
         )}
         {tab === "studio" && (
           <CardStudioTab
+            key={activePackId}
+            onPacksChanged={() => void loadWorkspace()}
             packId={activePackId}
             settings={settings}
             onOpenSettings={openSettings}
@@ -273,21 +332,19 @@ export function App() {
 
       {/* Studio Settings Modal */}
       {showSettingsModal && (
-        <div
-          className="modal-backdrop"
-          onClick={() => setShowSettingsModal(false)}
-        >
+        <div className="modal-backdrop" onClick={closeSettings}>
           <div className="modal stack" onClick={(e) => e.stopPropagation()}>
             <div className="row-between">
               <h3 className="panel-title">Local Studio Settings</h3>
-              <button
-                className="sm ghost"
-                onClick={() => setShowSettingsModal(false)}
-              >
+              <button className="sm ghost" onClick={closeSettings}>
                 Close
               </button>
             </div>
-            {settingsMsg && <div className="banner ok">{settingsMsg}</div>}
+            {settingsMsg && (
+              <div className={`banner ${settingsMsg.kind}`}>
+                {settingsMsg.text}
+              </div>
+            )}
 
             <div className="field">
               <label>Godot User Asset Packs Directory</label>
@@ -320,13 +377,29 @@ export function App() {
             <div className="field">
               <label>Nakama Server Key</label>
               <input
-                type="text"
+                type="password"
+                placeholder={
+                  settings?.nakama.hasServerKey
+                    ? "•••••••• (saved locally; leave blank to keep)"
+                    : "Enter Nakama server key"
+                }
+                disabled={clearServerKey}
                 value={nakamaServerKey}
                 onChange={(e) => setNakamaServerKey(e.target.value)}
               />
+              <label>
+                <input
+                  type="checkbox"
+                  checked={clearServerKey}
+                  onChange={(e) => setClearServerKey(e.target.checked)}
+                />
+                Clear Nakama Key
+              </label>
             </div>
 
-            <hr style={{ border: "none", borderTop: "1px solid var(--border)" }} />
+            <hr
+              style={{ border: "none", borderTop: "1px solid var(--border)" }}
+            />
 
             <div className="row-between">
               <strong>LLM Rules Authoring Provider</strong>
@@ -345,7 +418,7 @@ export function App() {
                 <select
                   value={llmProvider}
                   onChange={(e) =>
-                    setLlmProvider(e.target.value as LlmProviderKind)
+                    changeProvider(e.target.value as LlmProviderKind)
                   }
                 >
                   <option value="openai-compatible">openai-compatible</option>
@@ -381,6 +454,16 @@ export function App() {
                   value={llmApiKeyEnv}
                   onChange={(e) => setLlmApiKeyEnv(e.target.value)}
                 />
+                {settings?.llm.hasLocalApiKey && (
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={clearLocalApiKey}
+                      onChange={(e) => setClearLocalApiKey(e.target.checked)}
+                    />
+                    Clear Saved Local LLM Key
+                  </label>
+                )}
               </div>
               <div className="field">
                 <label>Local API Key Override (Optional)</label>
@@ -391,6 +474,7 @@ export function App() {
                       ? "•••••••• (saved locally)"
                       : "Leave blank to use env var"
                   }
+                  disabled={clearLocalApiKey}
                   value={llmApiKey}
                   onChange={(e) => setLlmApiKey(e.target.value)}
                 />
@@ -398,7 +482,7 @@ export function App() {
             </div>
 
             <div className="row-between">
-              <button onClick={() => setShowSettingsModal(false)}>Close</button>
+              <button onClick={closeSettings}>Close</button>
               <button
                 className="primary"
                 onClick={() => void handleSaveSettings()}
