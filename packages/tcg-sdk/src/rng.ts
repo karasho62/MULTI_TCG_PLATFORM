@@ -1,5 +1,19 @@
 import { sha256 } from "@tcg/platform-kernel";
 
+const MAX_BOUND = 0x100000000;
+const MAX_SAFE_INT = 9007199254740991;
+function checkInteger(value: number, min: number, max: number, name: string) {
+  if (
+    typeof value !== "number" ||
+    !isFinite(value) ||
+    Math.floor(value) !== value ||
+    value < min ||
+    value > max
+  )
+    throw new RangeError(
+      `Invalid ${name}: expected integer in [${min}, ${max}]`,
+    );
+}
 /**
  * Deterministic SHA-256 counter stream with rejection sampling (zero modulo bias).
  */
@@ -9,10 +23,13 @@ export function nextBoundedUint(
   bound: number,
   counterStart = 0,
 ): { value: number; nextCounter: number } {
-  if (bound <= 1) return { value: 0, nextCounter: counterStart };
-  const ceiling = Math.floor(0x100000000 / bound) * bound;
+  checkInteger(bound, 1, MAX_BOUND, "bound");
+  checkInteger(counterStart, 0, MAX_SAFE_INT - 1, "counterStart");
+  if (bound === 1) return { value: 0, nextCounter: counterStart };
+  const ceiling = Math.floor(MAX_BOUND / bound) * bound;
   let counter = counterStart;
   for (;;) {
+    if (counter >= MAX_SAFE_INT) throw new RangeError("RNG counter exhausted");
     const hex = sha256(
       JSON.stringify(["tcg-sdk-rng-v1", seed, domain, counter++]),
     );
@@ -45,6 +62,8 @@ export function rollDiceDeterministic(
   seed: string,
   domain: string,
 ): number[] {
+  checkInteger(sides, 1, MAX_BOUND, "sides");
+  checkInteger(count, 0, 100000, "count");
   const results: number[] = [];
   let counter = 0;
   for (let i = 0; i < count; i++) {

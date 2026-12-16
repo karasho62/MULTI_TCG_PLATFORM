@@ -32,6 +32,7 @@ export type TriggerFrame = {
 
 export type TriggerOrderPrompt = {
   promptId: string;
+  batchId?: string;
   seatIndex: number;
   triggerIds: string[];
 };
@@ -70,12 +71,12 @@ export function enqueueTriggerBatch(
   }[],
 ): TriggerItem[] {
   if (observations.length === 0) return [];
-  const seenKeys = new Set<string>();
+  const seenKeys: Record<string, boolean> = Object.create(null);
   const added: TriggerItem[] = [];
   for (let i = 0; i < observations.length; i++) {
     const obs = observations[i]!;
-    if (seenKeys.has(obs.dedupKey)) continue;
-    seenKeys.add(obs.dedupKey);
+    if (seenKeys[obs.dedupKey]) continue;
+    seenKeys[obs.dedupKey] = true;
     const item: TriggerItem = {
       id: `trig-${queue.nextId++}`,
       batchId,
@@ -92,6 +93,7 @@ export function enqueueTriggerBatch(
     added.push(item);
   }
   if (added.length > 0) {
+    queue.pendingOrder = null;
     queue.frames.push({
       batchId,
       waitingIds: added.map((t) => t.id),
@@ -101,18 +103,22 @@ export function enqueueTriggerBatch(
   return added;
 }
 
+function lookup(queue: TriggerQueueState, id: string) {
+  for (const item of queue.items) if (item.id === id) return item;
+  return null;
+}
 export function getRunningTrigger(
   queue: TriggerQueueState,
 ): TriggerItem | null {
   const top = queue.frames[queue.frames.length - 1];
   if (!top || !top.runningId) return null;
-  return queue.items.find((t) => t.id === top.runningId) ?? null;
+  return lookup(queue, top.runningId);
 }
 
 export function completeRunningTrigger(queue: TriggerQueueState): void {
   const top = queue.frames[queue.frames.length - 1];
   if (!top || !top.runningId) return;
-  const item = queue.items.find((t) => t.id === top.runningId);
+  const item = lookup(queue, top.runningId);
   if (item && item.status === "running") item.status = "resolved";
   top.runningId = null;
 }
@@ -127,62 +133,76 @@ export function settleTriggerQueue(
     const top = queue.frames[queue.frames.length - 1]!;
     if (!top.runningId && top.waitingIds.length === 0) {
       queue.frames.pop();
-    } else {
-      break;
+      continue;
     }
-  }
-  if (queue.frames.length === 0) {
-    queue.pendingOrder = null;
+    if (top.runningId) {
+      return lookup(queue, top.runningId);
+    }
+    const waiting = top.waitingIds
+      .map((id) => lookup(queue, id))
+      .filter((t): t is TriggerItem => t !== null && t.status === "waiting");
+
+    if (waiting.length === 0) {
+      top.waitingIds = [];
+      continue;
+    }
+
+    // Pick highest priority tier present
+    let selectedTier = waiting[0]!.tier;
+    for (let i = 0; i < queue.tiers.length; i++) {
+      const tier = queue.tiers[i]!;
+      if (waiting.some((w) => w.tier === tier)) {
+        selectedTier = tier;
+        break;
+      }
+    }
+    const tierGroup = waiting.filter((w) => w.tier === selectedTier);
+
+    // Pick earliest seat in priority ring starting from activeSeat
+    const ring = orderedPriorityRing(seats, activeSeat, direction, true);
+    let chosenSeat: number | undefined;
+    for (let i = 0; i < ring.length; i++) {
+      const s = ring[i]!;
+      if (tierGroup.some((w) => w.controllerSeat === s)) {
+        chosenSeat = s;
+        break;
+      }
+    }
+    if (chosenSeat === undefined) {
+      for (const item of tierGroup) item.status = "cancelled";
+      top.waitingIds = waiting
+        .filter((item) => item.status === "waiting")
+        .map((item) => item.id);
+      queue.pendingOrder = null;
+      continue;
+    }
+    const candidates = tierGroup.filter((w) => w.controllerSeat === chosenSeat);
+    if (candidates.length === 1) {
+      const chosen = candidates[0]!;
+      top.waitingIds = top.waitingIds.filter((id) => id !== chosen.id);
+      top.runningId = chosen.id;
+      chosen.status = "running";
+      queue.pendingOrder = null;
+      return chosen;
+    }
+    const pending = queue.pendingOrder;
+    if (
+      pending &&
+      pending.batchId === top.batchId &&
+      pending.seatIndex === chosenSeat &&
+      pending.triggerIds.length === candidates.length &&
+      candidates.every((item, i) => pending.triggerIds[i] === item.id)
+    )
+      return null;
+    queue.pendingOrder = {
+      batchId: top.batchId,
+      promptId: `order-${queue.nextId++}`,
+      seatIndex: chosenSeat,
+      triggerIds: candidates.map((c) => c.id),
+    };
     return null;
   }
-  const top = queue.frames[queue.frames.length - 1]!;
-  if (top.runningId) {
-    return queue.items.find((t) => t.id === top.runningId) ?? null;
-  }
-  const waiting = top.waitingIds
-    .map((id) => queue.items.find((t) => t.id === id))
-    .filter((t): t is TriggerItem => t !== undefined && t.status === "waiting");
-
-  if (waiting.length === 0) {
-    top.waitingIds = [];
-    return settleTriggerQueue(queue, seats, activeSeat, direction);
-  }
-
-  // Pick highest priority tier present
-  let selectedTier = waiting[0]!.tier;
-  for (let i = 0; i < queue.tiers.length; i++) {
-    const tier = queue.tiers[i]!;
-    if (waiting.some((w) => w.tier === tier)) {
-      selectedTier = tier;
-      break;
-    }
-  }
-  const tierGroup = waiting.filter((w) => w.tier === selectedTier);
-
-  // Pick earliest seat in priority ring starting from activeSeat
-  const ring = orderedPriorityRing(seats, activeSeat, direction, true);
-  let chosenSeat = tierGroup[0]!.controllerSeat;
-  for (let i = 0; i < ring.length; i++) {
-    const s = ring[i]!;
-    if (tierGroup.some((w) => w.controllerSeat === s)) {
-      chosenSeat = s;
-      break;
-    }
-  }
-  const candidates = tierGroup.filter((w) => w.controllerSeat === chosenSeat);
-  if (candidates.length === 1) {
-    const chosen = candidates[0]!;
-    top.waitingIds = top.waitingIds.filter((id) => id !== chosen.id);
-    top.runningId = chosen.id;
-    chosen.status = "running";
-    queue.pendingOrder = null;
-    return chosen;
-  }
-  queue.pendingOrder = {
-    promptId: `order-${queue.nextId++}`,
-    seatIndex: chosenSeat,
-    triggerIds: candidates.map((c) => c.id),
-  };
+  queue.pendingOrder = null;
   return null;
 }
 
@@ -193,9 +213,22 @@ export function chooseTriggerOrder(
   if (!queue.pendingOrder) return null;
   if (queue.pendingOrder.triggerIds.indexOf(triggerId) < 0) return null;
   const top = queue.frames[queue.frames.length - 1];
-  if (!top) return null;
-  const chosen = queue.items.find((t) => t.id === triggerId);
-  if (!chosen) return null;
+  if (
+    !top ||
+    top.runningId !== null ||
+    (queue.pendingOrder.batchId !== undefined &&
+      queue.pendingOrder.batchId !== top.batchId) ||
+    top.waitingIds.indexOf(triggerId) < 0
+  )
+    return null;
+  const chosen = lookup(queue, triggerId);
+  if (
+    !chosen ||
+    chosen.status !== "waiting" ||
+    chosen.batchId !== top.batchId ||
+    chosen.controllerSeat !== queue.pendingOrder.seatIndex
+  )
+    return null;
   top.waitingIds = top.waitingIds.filter((id) => id !== chosen.id);
   top.runningId = chosen.id;
   chosen.status = "running";

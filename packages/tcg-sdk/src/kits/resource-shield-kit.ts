@@ -1,4 +1,8 @@
-import type { EntityRef } from "@tcg/platform-kernel";
+import {
+  isEntityRef,
+  sameEntityRef,
+  type EntityRef,
+} from "@tcg/platform-kernel";
 
 /**
  * Opt-in mechanics helpers for separate-resource-deck & shield/life-stack card games.
@@ -19,7 +23,14 @@ export function suggestResourcePayment(
   cost: number,
   preferConsumable = false,
 ): EntityRef[] | null {
-  if (cost <= 0) return [];
+  if (
+    typeof cost !== "number" ||
+    !isFinite(cost) ||
+    Math.floor(cost) !== cost ||
+    cost < 0
+  )
+    return null;
+  if (cost === 0) return [];
   const active = resources.filter((r) => r.active);
   if (active.length < cost) return null;
   const sorted = active.slice().sort((a, b) => {
@@ -35,19 +46,15 @@ export function validateResourcePayment(
   cost: number,
 ): boolean {
   if (chosenRefs.length !== cost) return false;
-  const seen = new Set<string>();
+  const seen: Record<string, boolean> = Object.create(null);
   for (let i = 0; i < chosenRefs.length; i++) {
     const ref = chosenRefs[i]!;
+    if (!isEntityRef(ref)) return false;
     const key = `${ref.entityId}@${ref.generation}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    const match = resources.find(
-      (r) =>
-        r.active &&
-        r.ref.entityId === ref.entityId &&
-        r.ref.generation === ref.generation,
-    );
-    if (!match) return false;
+    if (seen[key]) return false;
+    seen[key] = true;
+    if (!resources.some((r) => r.active && sameEntityRef(r.ref, ref)))
+      return false;
   }
   return true;
 }
