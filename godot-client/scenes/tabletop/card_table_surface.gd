@@ -23,6 +23,7 @@ var _current_projection: Dictionary = {}
 var _current_legal_by_source: Dictionary = {}
 var _pending_attack_source: Dictionary = {}
 var _pending_targeted_action: Dictionary = {}
+var _interaction_locked := false
 var _prompt_active: bool = false
 var _last_selected_refs: Array = []
 var _last_highlight_ids: Dictionary = {}
@@ -34,6 +35,33 @@ func _init() -> void:
 	size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_build_layout()
+
+func set_interaction_locked(locked: bool) -> void:
+	_interaction_locked = locked
+	if locked:
+		_clear_pending_selections()
+	visible = not locked
+
+func clear_board() -> void:
+	_current_projection = {}
+	_current_legal_by_source.clear()
+	_last_selected_refs.clear()
+	_last_highlight_ids.clear()
+	_prompt_active = false
+	_clear_pending_selections()
+	_direction_badge.text = ""
+	_teammate_hand_panel.visible = false
+	for box in [_opponents_box, _player_box, _hand_row, _teammate_hand_row]:
+		_clear_children(box)
+
+func _scroll_row(row: Control) -> ScrollContainer:
+	var scroll := ScrollContainer.new()
+	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.follow_focus = true
+	scroll.add_child(row)
+	return scroll
 
 func _build_layout() -> void:
 	_bg = PanelContainer.new()
@@ -56,7 +84,7 @@ func _build_layout() -> void:
 	_opponents_box = HBoxContainer.new()
 	_opponents_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_opponents_box.add_theme_constant_override("separation", 8)
-	_root.add_child(_opponents_box)
+	_root.add_child(_scroll_row(_opponents_box))
 
 	# Center status bar (Turn Direction CW/CCW, Combat banner, drop hint)
 	_center_strip = HBoxContainer.new()
@@ -66,7 +94,7 @@ func _build_layout() -> void:
 	_direction_badge.add_theme_font_size_override("font_size", 12)
 	_direction_badge.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
 	_center_strip.add_child(_direction_badge)
-	_root.add_child(_center_strip)
+	_root.add_child(_scroll_row(_center_strip))
 
 	# Allied / Active player board
 	_player_box = VBoxContainer.new()
@@ -85,7 +113,7 @@ func _build_layout() -> void:
 	mate_v.add_child(mate_title)
 	_teammate_hand_row = HBoxContainer.new()
 	_teammate_hand_row.add_theme_constant_override("separation", 6)
-	mate_v.add_child(_teammate_hand_row)
+	mate_v.add_child(_scroll_row(_teammate_hand_row))
 	_teammate_hand_panel.add_child(mate_v)
 	_root.add_child(_teammate_hand_panel)
 
@@ -94,7 +122,7 @@ func _build_layout() -> void:
 	_action_bar.visible = false
 	_action_bar.alignment = BoxContainer.ALIGNMENT_CENTER
 	_action_bar.add_theme_constant_override("separation", 8)
-	_root.add_child(_action_bar)
+	_root.add_child(_scroll_row(_action_bar))
 
 	# Own hand fan strip
 	var hand_panel := PanelContainer.new()
@@ -120,6 +148,9 @@ func render_projection(
 	highlight_candidate_ids: Dictionary,
 	prompt_active: bool = false
 ) -> void:
+	if projection.is_empty():
+		clear_board()
+		return
 	_current_projection = projection
 	_i18n = i18n
 	_assets = assets
@@ -139,24 +170,31 @@ func _rebuild_board_ui() -> void:
 	var mat := _cosmetics.get_playmat()
 	_bg.add_theme_stylebox_override("panel", TcgThemeFactory.make_panel_style(mat["bg"], mat["border"], 8, 1, 8))
 
-	var viewer: Dictionary = projection.get("viewer", {"kind": "spectator"})
-	var viewer_seat: int = int(viewer.get("seatIndex", 0)) if str(viewer.get("kind", "")) == "seat" else 0
-	var seats: Array = projection.get("seats", [])
-	var teams: Array = projection.get("teams", [])
-	var topology: Dictionary = projection.get("topology", {})
-	var layout_mode: String = str(topology.get("layoutMode", "1v1"))
-	var turn: Dictionary = projection.get("turn", {})
-	var dir: String = str(turn.get("turnDirection", "clockwise"))
+	var viewer := TcgUtils.as_dict(projection.get("viewer"))
+	var viewer_seat: int = TcgUtils.as_int(viewer.get("seatIndex", 0)) if TcgUtils.as_string(viewer.get("kind", "")) == "seat" else 0
+	var seats := TcgUtils.as_array(projection.get("seats", []))
+	var teams := TcgUtils.as_array(projection.get("teams"))
+	if teams.is_empty():
+		teams = []
+		for i in seats.size():
+			var seat := TcgUtils.as_dict(seats[i])
+			var idx := TcgUtils.as_int(seat.get("seatIndex"), i)
+			var team_id := TcgUtils.as_string(seat.get("teamId"), "seat-%d" % idx)
+			teams.append({"teamId": team_id, "seats": [idx], "leaderSeat": idx})
+	var topology := TcgUtils.as_dict(projection.get("topology", {}))
+	var layout_mode: String = TcgUtils.as_string(topology.get("layoutMode", "1v1"))
+	var turn := TcgUtils.as_dict(projection.get("turn", {}))
+	var dir: String = TcgUtils.as_string(turn.get("turnDirection", "clockwise"))
 
 	var viewer_team_id := _team_id_of_seat(seats, viewer_seat)
 	var dir_icon := "↻ CW" if dir == "clockwise" else "↺ CCW"
 	var combat: Variant = projection.get("combat")
 	var combat_text := ""
 	if combat is Dictionary:
-		combat_text = "  |  ⚔ COMBAT [%s]" % str(combat.get("stage", "")).to_upper()
+		combat_text = "  |  ⚔ COMBAT [%s]" % TcgUtils.as_string(combat.get("stage", "")).to_upper()
 	_direction_badge.text = "TURN %d · %s · %s · %s%s" % [
-		int(projection.get("turnNumber", 1)),
-		str(projection.get("phase", "")).to_upper(),
+		TcgUtils.as_int(projection.get("turnNumber", 1)),
+		TcgUtils.as_string(projection.get("phase", "")).to_upper(),
 		layout_mode.to_upper(),
 		dir_icon,
 		combat_text,
@@ -171,24 +209,29 @@ func _rebuild_board_ui() -> void:
 	var selected_ids := {}
 	for r in _last_selected_refs:
 		if r is Dictionary:
-			selected_ids[str(r.get("entityId", ""))] = true
+			selected_ids[TcgUtils.ref_key(r)] = true
 
 	var highlight_candidate_ids := _merged_highlight_ids()
 
 	# Render opposing teams (top row)
 	for t in teams:
-		var t_id := str(t.get("teamId", ""))
+		if not t is Dictionary:
+			continue
+		var t_id := TcgUtils.as_string(t.get("teamId", ""))
 		if t_id == viewer_team_id:
 			continue
 		var opp_panel := _build_team_side_panel(
 			projection, t, true, is_multi_team, selected_ids, highlight_candidate_ids, mat
 		)
+		opp_panel.custom_minimum_size.x = 380
 		_opponents_box.add_child(opp_panel)
 
 	# Render viewer's team (bottom side)
 	var own_team: Dictionary = {}
 	for t in teams:
-		if str(t.get("teamId", "")) == viewer_team_id:
+		if not t is Dictionary:
+			continue
+		if TcgUtils.as_string(t.get("teamId", "")) == viewer_team_id:
 			own_team = t
 			break
 	if not own_team.is_empty():
@@ -197,37 +240,45 @@ func _rebuild_board_ui() -> void:
 		)
 		_player_box.add_child(own_panel)
 
-	# Render Teammate Hand Strip (2v2 CR 12-3 teammate hand visibility!)
+	# Render Teammate Hand Strip (team-visible hand zones)
 	var show_mate := false
-	if is_multi_team and str(viewer.get("kind", "")) == "seat":
-		for z in projection.get("zones", []):
-			if str(z.get("zoneId", "")) == "hand":
-				var z_seat := int(z.get("ownerSeat", -1))
+	if is_multi_team and TcgUtils.as_string(viewer.get("kind", "")) == "seat":
+		for z in TcgUtils.as_array(projection.get("zones", [])):
+			if not z is Dictionary:
+				continue
+			if TcgUtils.as_string(z.get("zoneId", "")) == "hand":
+				var z_seat := TcgUtils.as_int(z.get("ownerSeat"), -1)
 				if z_seat != viewer_seat and _team_id_of_seat(seats, z_seat) == viewer_team_id:
-					var ents: Array = z.get("entities", [])
-					if ents.size() > 0 and not bool(ents[0].get("hidden", true)):
+					var ents := TcgUtils.as_array(z.get("entities", []))
+					if ents.size() > 0 and not TcgUtils.is_entity_hidden(ents[0]):
 						show_mate = true
 						var title_lbl := _teammate_hand_panel.find_child("MateTitle", true, false) as Label
 						if title_lbl:
 							title_lbl.text = "%s (P%d — %d)" % [_i18n.tr_key("table.teammate_hand"), z_seat + 1, ents.size()]
 						for ent in ents:
+							if not ent is Dictionary:
+								continue
 							var cv := CardView.new()
-							cv.setup(str(projection.get("packId", "")), ent, _i18n, _assets, _cosmetics, false, false, [], false, false, true)
+							cv.setup(TcgUtils.as_string(projection.get("packId", "")), ent, _i18n, _assets, _cosmetics, false, false, [], false, false, true)
 							cv.card_hovered.connect(func(e: Dictionary, m: Dictionary) -> void: entity_hovered.emit(e, m))
 							_teammate_hand_row.add_child(cv)
 	_teammate_hand_panel.visible = show_mate
 
 	# Render own hand
-	if str(viewer.get("kind", "")) == "seat":
-		for z in projection.get("zones", []):
-			if str(z.get("zoneId", "")) == "hand" and int(z.get("ownerSeat", -1)) == viewer_seat:
-				for ent in z.get("entities", []):
-					var ref_id := str(ent.get("ref", {}).get("entityId", ""))
+	if TcgUtils.as_string(viewer.get("kind", "")) == "seat":
+		for z in TcgUtils.as_array(projection.get("zones", [])):
+			if not z is Dictionary:
+				continue
+			if TcgUtils.as_string(z.get("zoneId", "")) == "hand" and TcgUtils.as_int(z.get("ownerSeat"), -1) == viewer_seat:
+				for ent in TcgUtils.as_array(z.get("entities", [])):
+					if not ent is Dictionary:
+						continue
+					var ref_id := TcgUtils.ref_key(ent.get("ref"))
 					var acts: Array = _current_legal_by_source.get(ref_id, [])
-					var can_act := acts.size() > 0 or highlight_candidate_ids.has(ref_id)
+					var can_act := acts.size() > 0 or _is_highlighted(ent.get("ref"), highlight_candidate_ids)
 					var cv := CardView.new()
 					cv.setup(
-						str(projection.get("packId", "")),
+						TcgUtils.as_string(projection.get("packId", "")),
 						ent,
 						_i18n,
 						_assets,
@@ -243,19 +294,18 @@ func _rebuild_board_ui() -> void:
 					cv.card_clicked.connect(_on_hand_card_clicked)
 					_hand_row.add_child(cv)
 
+func _is_highlighted(ref: Variant, ids: Dictionary) -> bool:
+	var rk := TcgUtils.ref_key(ref)
+	var eid := TcgUtils.ref_id(ref)
+	return (rk != "" and ids.has(rk)) or (eid != "" and ids.has(eid))
+
 func _merged_highlight_ids() -> Dictionary:
 	var merged := _last_highlight_ids.duplicate()
-	if not _pending_targeted_action.is_empty():
-		for t_ref in _pending_targeted_action.get("validTargetRefs", []):
-			if t_ref is Dictionary:
-				merged[str(t_ref.get("entityId", ""))] = true
-	elif not _pending_attack_source.is_empty():
-		var sid := str(_pending_attack_source.get("entityId", ""))
-		for act in _current_legal_by_source.get(sid, []):
-			if act is Dictionary and str(act.get("intentKind", "")) == "attack":
-				for t_ref in act.get("validTargetRefs", []):
-					if t_ref is Dictionary:
-						merged[str(t_ref.get("entityId", ""))] = true
+	for act in _pending_actions():
+		for ref in TcgUtils.as_array(act.get("validTargetRefs")):
+			var rk := TcgUtils.ref_key(ref)
+			if rk != "":
+				merged[rk] = true
 	return merged
 
 func _build_team_side_panel(
@@ -267,20 +317,23 @@ func _build_team_side_panel(
 	highlight_candidate_ids: Dictionary,
 	mat: Dictionary
 ) -> PanelContainer:
-	var t_id := str(team.get("teamId", ""))
-	var t_seats: Array = team.get("seats", [])
-	var seats_arr: Array = projection.get("seats", [])
+	var t_id := TcgUtils.as_string(team.get("teamId", ""))
+	var t_seats := TcgUtils.as_array(team.get("seats", []))
+	var seats_arr := TcgUtils.as_array(projection.get("seats", []))
 	var all_eliminated := true
 	for s_idx in t_seats:
-		if int(s_idx) < seats_arr.size() and not bool(seats_arr[int(s_idx)].get("eliminated", false)):
+		var idx := TcgUtils.as_int(s_idx, -1)
+		if idx >= 0 and idx < seats_arr.size() and not TcgUtils.as_bool(TcgUtils.as_dict(seats_arr[idx]).get("eliminated")):
 			all_eliminated = false
+			break
 
 	var panel := PanelContainer.new()
 	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var border_col: Color = TcgThemeFactory.GLOW_ATTACK if (is_opponent and _can_attack_team(t_id)) else mat["border"]
+	var can_target := is_opponent and _can_attack_team(t_id)
+	var border_col: Color = TcgThemeFactory.GLOW_ATTACK if can_target else mat["border"]
 	panel.add_theme_stylebox_override(
 		"panel",
-		TcgThemeFactory.make_panel_style(mat["zone"], border_col, 8, 2 if is_opponent and _can_attack_team(t_id) else 1, 8),
+		TcgThemeFactory.make_panel_style(mat["zone"], border_col, 8, 2 if can_target else 1, 8),
 	)
 	if all_eliminated:
 		panel.modulate = Color(0.45, 0.45, 0.50, 0.7)
@@ -292,24 +345,28 @@ func _build_team_side_panel(
 	# Team Header (Shield count, Base HP, Seat statuses, Attack Team target button!)
 	var header := HBoxContainer.new()
 	header.add_theme_constant_override("separation", 10)
-	var shield_zone := _find_zone(projection, "shields", "", t_id)
-	var base_zone := _find_zone(projection, "base", "", t_id)
+	# When teams are omitted, shared zones may be keyed by seat alone.
+	var owner_seat := ""
+	if TcgUtils.as_array(projection.get("teams")).is_empty() and t_seats.size() == 1:
+		owner_seat = TcgUtils.as_string(t_seats[0])
+	var shield_zone := _find_zone(projection, "shields", owner_seat, t_id)
+	var base_zone := _find_zone(projection, "base", owner_seat, t_id)
 	if base_zone.is_empty():
-		base_zone = _find_zone(projection, "bastion", "", t_id)
-	var sh_count := int(shield_zone.get("count", 0))
-	var base_ents: Array = base_zone.get("entities", [])
-	var base_hp_txt := "No Base"
-	if base_ents.size() > 0:
+		base_zone = _find_zone(projection, "bastion", owner_seat, t_id)
+	var sh_count := TcgUtils.as_int(shield_zone.get("count", 0))
+	var base_ents := TcgUtils.as_array(base_zone.get("entities")).filter(func(e: Variant) -> bool: return e is Dictionary)
+	var base_hp_txt := "No Base" if base_ents.is_empty() else "Base"
+	if base_ents.size() > 0 and not TcgUtils.is_entity_hidden(base_ents[0]):
 		var b_ent: Dictionary = base_ents[0]
-		var max_hp := int(b_ent.get("stats", {}).get("hp", 3))
-		var b_dmg := int(b_ent.get("counters", {}).get("damage", 0))
+		var max_hp := TcgUtils.as_int(TcgUtils.as_dict(b_ent.get("stats", {})).get("hp", 3))
+		var b_dmg := TcgUtils.as_int(TcgUtils.as_dict(b_ent.get("counters", {})).get("damage", 0))
 		base_hp_txt = "Base %d/%d" % [max(0, max_hp - b_dmg), max_hp]
 
 	var name_lbl := Label.new()
 	var seat_tags := PackedStringArray()
 	for s_idx in t_seats:
-		var tag := "P%d" % (int(s_idx) + 1)
-		if int(s_idx) == int(team.get("leaderSeat", -1)) and t_seats.size() > 1:
+		var tag := "P%d" % (TcgUtils.as_int(s_idx) + 1)
+		if TcgUtils.as_int(s_idx) == TcgUtils.as_int(team.get("leaderSeat", -1)) and t_seats.size() > 1:
 			tag += "★"
 		seat_tags.append(tag)
 	name_lbl.text = "%s (%s)  |  🛡 Shields: %d  |  🏰 %s%s" % [
@@ -331,16 +388,16 @@ func _build_team_side_panel(
 		var target_btn := Button.new()
 		target_btn.text = "⚔ Attack Shield/Base"
 		TcgThemeFactory.style_button(target_btn, true)
-		target_btn.visible = _can_attack_team(t_id)
+		target_btn.visible = can_target
 		target_btn.pressed.connect(func() -> void: team_target_clicked.emit(t_id))
 		header.add_child(target_btn)
 
-	vbox.add_child(header)
+	vbox.add_child(_scroll_row(header))
 
 	# Battle Area (team units + Base card)
-	var battle_zone := _find_zone(projection, "battle", "", t_id)
+	var battle_zone := _find_zone(projection, "battle", owner_seat, t_id)
 	if battle_zone.is_empty():
-		battle_zone = _find_zone(projection, "battlefield", "", t_id)
+		battle_zone = _find_zone(projection, "battlefield", owner_seat, t_id)
 	var battle_row := HBoxContainer.new()
 	battle_row.add_theme_constant_override("separation", 6)
 	battle_row.custom_minimum_size = Vector2(0, 110 if _cosmetics.square_cards_mode else 166)
@@ -348,15 +405,15 @@ func _build_team_side_panel(
 	# Show Base card at left of battle area
 	if base_ents.size() > 0:
 		var bv := CardView.new()
-		var b_ref_id := str(base_ents[0].get("ref", {}).get("entityId", ""))
+		var b_ref_id := TcgUtils.ref_key(base_ents[0].get("ref"))
 		var b_acts: Array = _current_legal_by_source.get(b_ref_id, [])
 		bv.setup(
-			str(projection.get("packId", "")),
+			TcgUtils.as_string(projection.get("packId", "")),
 			base_ents[0],
 			_i18n,
 			_assets,
 			_cosmetics,
-			b_acts.size() > 0,
+			b_acts.size() > 0 or _is_highlighted(base_ents[0].get("ref"), highlight_candidate_ids),
 			selected_ids.has(b_ref_id),
 			b_acts,
 			false,
@@ -365,15 +422,18 @@ func _build_team_side_panel(
 		)
 		bv.card_hovered.connect(func(e: Dictionary, m: Dictionary) -> void: entity_hovered.emit(e, m))
 		bv.card_clicked.connect(_on_board_card_clicked)
+		bv.card_dropped_on_entity.connect(_on_card_dropped_on_entity)
 		battle_row.add_child(bv)
 
-	for u in battle_zone.get("entities", []):
-		var ref_id := str(u.get("ref", {}).get("entityId", ""))
+	for u in TcgUtils.as_array(battle_zone.get("entities", [])):
+		if not u is Dictionary:
+			continue
+		var ref_id := TcgUtils.ref_key(u.get("ref"))
 		var u_acts: Array = _current_legal_by_source.get(ref_id, [])
-		var can_act := u_acts.size() > 0 or highlight_candidate_ids.has(ref_id)
+		var can_act := u_acts.size() > 0 or _is_highlighted(u.get("ref"), highlight_candidate_ids)
 		var uv := CardView.new()
 		uv.setup(
-			str(projection.get("packId", "")),
+			TcgUtils.as_string(projection.get("packId", "")),
 			u,
 			_i18n,
 			_assets,
@@ -389,92 +449,87 @@ func _build_team_side_panel(
 		uv.card_clicked.connect(_on_board_card_clicked)
 		uv.card_dropped_on_entity.connect(_on_card_dropped_on_entity)
 		battle_row.add_child(uv)
-	vbox.add_child(battle_row)
+	vbox.add_child(_scroll_row(battle_row))
 
 	# Per-seat Resource & Pile summary bar
 	var trays := HBoxContainer.new()
 	trays.add_theme_constant_override("separation", 12)
 	for s_idx in t_seats:
-		var seat_i := int(s_idx)
-		var res_z := _find_zone(projection, "resources", str(seat_i), "")
+		var seat_i := TcgUtils.as_int(s_idx)
+		var res_z := _find_zone(projection, "resources", TcgUtils.as_string(seat_i), "")
 		if res_z.is_empty():
-			res_z = _find_zone(projection, "mana", str(seat_i), "")
-		var deck_z := _find_zone(projection, "deck", str(seat_i), "")
-		var trash_z := _find_zone(projection, "trash", str(seat_i), "")
+			res_z = _find_zone(projection, "mana", TcgUtils.as_string(seat_i), "")
+		var deck_z := _find_zone(projection, "deck", TcgUtils.as_string(seat_i), "")
+		var trash_z := _find_zone(projection, "trash", TcgUtils.as_string(seat_i), "")
 		if trash_z.is_empty():
-			trash_z = _find_zone(projection, "grave", str(seat_i), "")
-		var hand_z := _find_zone(projection, "hand", str(seat_i), "")
+			trash_z = _find_zone(projection, "grave", TcgUtils.as_string(seat_i), "")
+		var hand_z := _find_zone(projection, "hand", TcgUtils.as_string(seat_i), "")
 
 		var active_res := 0
 		var ex_res := 0
-		for r in res_z.get("entities", []):
-			if str(r.get("orientation", "")) == "active":
+		for r in TcgUtils.as_array(res_z.get("entities", [])):
+			if not r is Dictionary:
+				continue
+			if TcgUtils.as_string(r.get("orientation", "")) == "active":
 				active_res += 1
-			if str(r.get("entityKind", "")) == "token":
+			if TcgUtils.as_string(r.get("entityKind", "")) == "token":
 				ex_res += 1
 
 		var tray_lbl := Label.new()
 		tray_lbl.text = "P%d: 💎 %d/%d (EX:%d) · 🃏 Hand:%d · 📚 Deck:%d · 🗑 Trash:%d" % [
 			seat_i + 1,
 			active_res,
-			int(res_z.get("count", 0)),
+			TcgUtils.as_int(res_z.get("count", 0)),
 			ex_res,
-			int(hand_z.get("count", 0)),
-			int(deck_z.get("count", 0)),
-			int(trash_z.get("count", 0)),
+			TcgUtils.as_int(hand_z.get("count", 0)),
+			TcgUtils.as_int(deck_z.get("count", 0)),
+			TcgUtils.as_int(trash_z.get("count", 0)),
 		]
 		tray_lbl.add_theme_font_size_override("font_size", 11)
 		tray_lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 		trays.add_child(tray_lbl)
-	vbox.add_child(trays)
+	vbox.add_child(_scroll_row(trays))
 
 	return panel
 
 func _index_legal_actions(projection: Dictionary) -> void:
 	_current_legal_by_source.clear()
-	var legal: Variant = projection.get("legalActions")
-	if not (legal is Dictionary):
+	if _prompt_active or TcgUtils.as_dict(projection.get("viewer")).get("kind") == "spectator":
 		return
-	for act in legal.get("actions", []):
-		if act is Dictionary and act.has("sourceRef"):
-			var sid := str(act["sourceRef"].get("entityId", ""))
-			if not _current_legal_by_source.has(sid):
-				_current_legal_by_source[sid] = []
-			_current_legal_by_source[sid].append(act)
+	var legal := TcgUtils.as_dict(projection.get("legalActions"))
+	for act in TcgUtils.as_array(legal.get("actions")):
+		if not act is Dictionary:
+			continue
+		var key := TcgUtils.ref_key(act.get("sourceRef"))
+		if key == "":
+			continue
+		if not _current_legal_by_source.has(key):
+			_current_legal_by_source[key] = []
+		_current_legal_by_source[key].append(act)
+
+func _pending_actions() -> Array:
+	if not _pending_targeted_action.is_empty():
+		return [_pending_targeted_action]
+	if _pending_attack_source.is_empty():
+		return []
+	var actions: Array = _current_legal_by_source.get(TcgUtils.ref_key(_pending_attack_source), [])
+	return actions.filter(func(act: Dictionary) -> bool: return act.get("intentKind") == "attack")
+
+func _team_actions(team_id: String) -> Array:
+	if _prompt_active or _interaction_locked:
+		return []
+	var choices := _pending_actions()
+	if _pending_targeted_action.is_empty() and _pending_attack_source.is_empty():
+		for actions in _current_legal_by_source.values():
+			for act in actions:
+				if act.get("intentKind") == "attack":
+					choices.append(act)
+	return choices.filter(func(act: Dictionary) -> bool:
+		return TcgUtils.as_array(act.get("validTargetTeams")).has(team_id)
+	)
 
 func _can_attack_team(team_id: String) -> bool:
-	if not _pending_targeted_action.is_empty():
-		var t_teams: Variant = _pending_targeted_action.get("validTargetTeams", [])
-		return t_teams is Array and (t_teams as Array).has(team_id)
-	if not _pending_attack_source.is_empty():
-		var sid := str(_pending_attack_source.get("entityId", ""))
-		for act in _current_legal_by_source.get(sid, []):
-			if act is Dictionary and str(act.get("intentKind", "")) == "attack":
-				var teams: Array = act.get("validTargetTeams", [])
-				if teams.has(team_id):
-					return true
-		return false
-	var legal: Variant = _current_projection.get("legalActions")
-	if not (legal is Dictionary):
-		return false
-	for act in legal.get("actions", []):
-		if act is Dictionary and str(act.get("intentKind", "")) == "attack":
-			var teams: Array = act.get("validTargetTeams", [])
-			if teams.has(team_id):
-				return true
-	return false
-
-func _is_targeted_action(act: Dictionary) -> bool:
-	var refs: Variant = act.get("validTargetRefs")
-	if refs is Array and not (refs as Array).is_empty():
-		return true
-	var teams: Variant = act.get("validTargetTeams")
-	if teams is Array and not (teams as Array).is_empty():
-		return true
-	var seats: Variant = act.get("validTargetSeats")
-	if seats is Array and not (seats as Array).is_empty():
-		return true
-	return false
+	return not _team_actions(team_id).is_empty()
 
 func _clear_action_bar() -> void:
 	if _action_bar == null:
@@ -487,225 +542,130 @@ func _clear_pending_selections() -> void:
 	_pending_targeted_action = {}
 	_clear_action_bar()
 
-func begin_action_target_selection(act: Dictionary) -> void:
-	if _prompt_active:
+func _add_action_button(label: String, callback: Callable, primary: bool = true) -> void:
+	var button := Button.new()
+	button.text = label
+	TcgThemeFactory.style_button(button, primary)
+	button.pressed.connect(callback)
+	_action_bar.add_child(button)
+
+func _cancel_selection() -> void:
+	_clear_pending_selections()
+	_rebuild_board_ui()
+
+func _add_cancel() -> void:
+	_add_action_button(_i18n.tr_key("table.cancel") if _i18n else "Cancel", _cancel_selection, false)
+
+func _submit_target(act: Dictionary, field: String, value: Variant) -> void:
+	if _interaction_locked or _prompt_active:
 		return
-	_pending_attack_source = {}
+	var intent := _build_intent(act)
+	intent[field] = value
+	_clear_pending_selections()
+	action_triggered.emit(intent)
+
+func begin_action_target_selection(act: Dictionary) -> void:
+	if _prompt_active or _interaction_locked:
+		return
+	_clear_pending_selections()
+	if act.get("intentKind") == "attack":
+		_pending_attack_source = TcgUtils.as_dict(act.get("sourceRef"))
 	_pending_targeted_action = act
-	_clear_action_bar()
 	_action_bar.visible = true
 
-	var act_label := _i18n.resolve_text(act.get("label", act.get("intentKind", "Action"))) if _i18n else str(act.get("intentKind", "Action"))
+	var act_label := _i18n.resolve_text(act.get("label", act.get("intentKind", "Action"))) if _i18n else TcgUtils.as_string(act.get("intentKind", "Action"))
 	var hint := Label.new()
 	hint.text = "Select target for: %s" % act_label
 	hint.add_theme_font_size_override("font_size", 12)
 	hint.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
 	_action_bar.add_child(hint)
 
-	var teams: Variant = act.get("validTargetTeams", [])
-	if teams is Array:
-		for tid in teams:
-			var t_str := str(tid)
-			var t_btn := Button.new()
-			t_btn.text = "Target %s" % t_str.to_upper()
-			TcgThemeFactory.style_button(t_btn, true)
-			t_btn.pressed.connect(func() -> void:
-				var intent := _build_intent(act)
-				intent["targetTeamId"] = t_str
-				_clear_pending_selections()
-				action_triggered.emit(intent)
-			)
-			_action_bar.add_child(t_btn)
-
-	var cancel_btn := Button.new()
-	cancel_btn.text = "Cancel"
-	TcgThemeFactory.style_button(cancel_btn, false)
-	cancel_btn.pressed.connect(func() -> void:
-		_clear_pending_selections()
-		_rebuild_board_ui()
-	)
-	_action_bar.add_child(cancel_btn)
+	for tid in TcgUtils.as_array(act.get("validTargetTeams")):
+		var team := TcgUtils.as_string(tid)
+		_add_action_button("Target %s" % team.to_upper(), _submit_target.bind(act, "targetTeamId", team))
+	for seat in TcgUtils.as_array(act.get("validTargetSeats")):
+		var idx := TcgUtils.as_int(seat)
+		_add_action_button("Target P%d" % (idx + 1), _submit_target.bind(act, "targetSeat", idx))
+	_add_cancel()
 	_rebuild_board_ui()
 
-func _begin_attack_selection(source_entity: Dictionary) -> void:
-	_pending_targeted_action = {}
-	_pending_attack_source = source_entity.get("ref", {})
-	_clear_action_bar()
-	_action_bar.visible = true
-
-	var hint := Label.new()
-	hint.text = "Select attack target (enemy unit or Attack Shield/Base)"
-	hint.add_theme_font_size_override("font_size", 12)
-	hint.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK)
-	_action_bar.add_child(hint)
-
-	var cancel_btn := Button.new()
-	cancel_btn.text = "Cancel"
-	TcgThemeFactory.style_button(cancel_btn, false)
-	cancel_btn.pressed.connect(func() -> void:
-		_clear_pending_selections()
-		_rebuild_board_ui()
-	)
-	_action_bar.add_child(cancel_btn)
-	_rebuild_board_ui()
-
-func _show_action_bar_choices(acts: Array, source_entity: Dictionary) -> void:
+func _show_action_bar_choices(acts: Array) -> void:
 	_clear_pending_selections()
 	_action_bar.visible = true
 	for act in acts:
-		if not (act is Dictionary):
-			continue
-		var btn := Button.new()
-		var ik := str(act.get("intentKind", ""))
-		btn.text = _i18n.resolve_text(act.get("label", ik)) if _i18n else ik
-		TcgThemeFactory.style_button(btn, true)
-		var captured_act: Dictionary = act
-		btn.pressed.connect(func() -> void:
-			_execute_or_select_action(captured_act, source_entity)
-		)
-		_action_bar.add_child(btn)
+		var kind := TcgUtils.as_string(act.get("intentKind"))
+		var label := _i18n.resolve_text(act.get("label", kind)) if _i18n else kind
+		_add_action_button(label, _execute_or_select_action.bind(act))
+	_add_cancel()
 
-	var cancel_btn := Button.new()
-	cancel_btn.text = "Cancel"
-	TcgThemeFactory.style_button(cancel_btn, false)
-	cancel_btn.pressed.connect(func() -> void:
-		_clear_pending_selections()
-		_rebuild_board_ui()
-	)
-	_action_bar.add_child(cancel_btn)
-
-func _execute_or_select_action(act: Dictionary, source_entity: Dictionary) -> void:
-	if str(act.get("intentKind", "")) == "attack":
-		_begin_attack_selection(source_entity)
-	elif _is_targeted_action(act):
+func _execute_or_select_action(act: Dictionary) -> void:
+	if _prompt_active or _interaction_locked:
+		return
+	if TcgUtils.is_targeted_action(act):
 		begin_action_target_selection(act)
 	else:
 		_clear_pending_selections()
 		action_triggered.emit(_build_intent(act))
 
 func _on_hand_card_clicked(entity: Dictionary, meta: Dictionary) -> void:
-	entity_clicked.emit(entity, meta)
-	if _prompt_active:
-		return
-	var ref_id := str(entity.get("ref", {}).get("entityId", ""))
-	if not _pending_targeted_action.is_empty():
-		for t_ref in _pending_targeted_action.get("validTargetRefs", []):
-			if t_ref is Dictionary and str(t_ref.get("entityId", "")) == ref_id:
-				var intent := _build_intent(_pending_targeted_action)
-				intent["targetRef"] = entity["ref"]
-				_clear_pending_selections()
-				action_triggered.emit(intent)
-				return
-		_clear_pending_selections()
-		_rebuild_board_ui()
-
-	var acts: Array = _current_legal_by_source.get(ref_id, [])
-	if acts.size() == 1:
-		var act: Dictionary = acts[0]
-		if _is_targeted_action(act):
-			begin_action_target_selection(act)
-		else:
-			_clear_pending_selections()
-			action_triggered.emit(_build_intent(act))
-	elif acts.size() >= 2:
-		_show_action_bar_choices(acts, entity)
+	_on_board_card_clicked(entity, meta)
 
 func _on_board_card_clicked(entity: Dictionary, meta: Dictionary) -> void:
 	entity_clicked.emit(entity, meta)
-	if _prompt_active:
+	if _prompt_active or _interaction_locked:
 		return
-	var ref_id := str(entity.get("ref", {}).get("entityId", ""))
-	if not _pending_targeted_action.is_empty():
-		for t_ref in _pending_targeted_action.get("validTargetRefs", []):
-			if t_ref is Dictionary and str(t_ref.get("entityId", "")) == ref_id:
-				var intent := _build_intent(_pending_targeted_action)
-				intent["targetRef"] = entity["ref"]
-				_clear_pending_selections()
-				action_triggered.emit(intent)
-				return
-		_pending_targeted_action = {}
-	elif not _pending_attack_source.is_empty():
-		var atk_acts: Array = _current_legal_by_source.get(str(_pending_attack_source.get("entityId", "")), [])
-		for act in atk_acts:
-			if act is Dictionary and str(act.get("intentKind", "")) == "attack":
-				for t_ref in act.get("validTargetRefs", []):
-					if t_ref is Dictionary and str(t_ref.get("entityId", "")) == ref_id:
-						var intent := _build_intent(act)
-						intent["targetRef"] = entity["ref"]
-						_clear_pending_selections()
-						action_triggered.emit(intent)
-						return
-		_pending_attack_source = {}
-
-	var acts: Array = _current_legal_by_source.get(ref_id, [])
+	var ref := TcgUtils.as_dict(entity.get("ref"))
+	if not _pending_targeted_action.is_empty() or not _pending_attack_source.is_empty():
+		if not _try_entity_target(_pending_actions(), ref):
+			_cancel_selection()
+		return
+	var acts: Array = _current_legal_by_source.get(TcgUtils.ref_key(ref), [])
 	if acts.is_empty():
 		_clear_action_bar()
-		_rebuild_board_ui()
-		return
-	if acts.size() == 1:
-		_execute_or_select_action(acts[0], entity)
+	elif acts.size() == 1:
+		_execute_or_select_action(acts[0])
 	else:
-		_show_action_bar_choices(acts, entity)
+		_show_action_bar_choices(acts)
+
+func _try_entity_target(actions: Array, ref: Dictionary) -> bool:
+	for act in actions:
+		for target in TcgUtils.as_array(act.get("validTargetRefs")):
+			if TcgUtils.same_entity_ref(target, ref):
+				_submit_target(act, "targetRef", ref)
+				return true
+	return false
 
 func _on_card_dropped_on_entity(drag_payload: Dictionary, target_entity: Dictionary) -> void:
-	if _prompt_active:
+	if _prompt_active or _interaction_locked:
 		return
-	var target_ref: Dictionary = target_entity.get("ref", {})
-	var target_id := str(target_ref.get("entityId", ""))
-	for act in drag_payload.get("actions", []):
-		if act is Dictionary:
-			for ref in act.get("validTargetRefs", []):
-				if str(ref.get("entityId", "")) == target_id:
-					var intent := _build_intent(act)
-					intent["targetRef"] = target_ref
-					_clear_pending_selections()
-					action_triggered.emit(intent)
-					return
+	var source := TcgUtils.as_dict(drag_payload.get("entity"))
+	var key := TcgUtils.ref_key(source.get("ref"))
+	_try_entity_target(_current_legal_by_source.get(key, []), TcgUtils.as_dict(target_entity.get("ref")))
 
 func trigger_attack_against_team(team_id: String) -> void:
-	if _prompt_active:
-		return
-	if not _pending_targeted_action.is_empty():
-		var t_teams: Variant = _pending_targeted_action.get("validTargetTeams", [])
-		if t_teams is Array and (t_teams as Array).has(team_id):
-			var intent := _build_intent(_pending_targeted_action)
-			intent["targetTeamId"] = team_id
-			_clear_pending_selections()
-			action_triggered.emit(intent)
-			return
-	var legal: Variant = _current_projection.get("legalActions")
-	if not (legal is Dictionary):
-		return
-	var chosen_source_id := str(_pending_attack_source.get("entityId", ""))
-	var candidates: Array = _current_legal_by_source.get(chosen_source_id, []) if chosen_source_id != "" else legal.get("actions", [])
-	for act in candidates:
-		if act is Dictionary and str(act.get("intentKind", "")) == "attack":
-			var teams: Array = act.get("validTargetTeams", [])
-			if teams.has(team_id):
-				var intent := _build_intent(act)
-				intent["targetTeamId"] = team_id
-				_clear_pending_selections()
-				action_triggered.emit(intent)
-				return
+	var choices := _team_actions(team_id)
+	if choices.size() == 1:
+		_submit_target(choices[0], "targetTeamId", team_id)
+	elif choices.size() > 1:
+		_clear_pending_selections()
+		_action_bar.visible = true
+		for act in choices:
+			var source := TcgUtils.ref_id(act.get("sourceRef"))
+			_add_action_button("Attack %s with %s" % [team_id, source], _submit_target.bind(act, "targetTeamId", team_id))
+		_add_cancel()
 
 func _build_intent(act: Dictionary) -> Dictionary:
-	var intent: Dictionary = {"kind": str(act.get("intentKind", ""))}
-	if act.has("payload") and act["payload"] is Dictionary:
-		for k in act["payload"]:
-			intent[k] = act["payload"][k]
-	if act.has("sourceRef"):
-		intent["sourceRef"] = act["sourceRef"]
-	if act.has("requiresCost") and act["requiresCost"] is Dictionary:
-		intent["paymentRefs"] = act["requiresCost"].get("suggestedRefs", [])
-	return intent
+	return TcgUtils.build_action_intent(act, _cosmetics.smart_auto_pay if _cosmetics != null else true)
 
 func _find_zone(projection: Dictionary, zone_id: String, seat_str: String, team_id: String) -> Dictionary:
-	for z in projection.get("zones", []):
-		if str(z.get("zoneId", "")) != zone_id:
+	for z in TcgUtils.as_array(projection.get("zones", [])):
+		if not z is Dictionary:
 			continue
-		if team_id != "" and str(z.get("teamId", "")) == team_id:
+		if TcgUtils.as_string(z.get("zoneId", "")) != zone_id:
+			continue
+		if team_id != "" and TcgUtils.as_string(z.get("teamId", "")) == team_id:
 			return z
-		if seat_str != "" and str(z.get("ownerSeat", "")) == seat_str:
+		if seat_str != "" and (team_id == "" or not z.has("teamId")) and TcgUtils.as_int(z.get("ownerSeat"), -1) == TcgUtils.as_int(seat_str, -2):
 			return z
 	return {}
 
@@ -716,6 +676,8 @@ func _clear_children(container: Node) -> void:
 
 func _team_id_of_seat(seats: Array, seat_idx: int) -> String:
 	for s in seats:
-		if int(s.get("seatIndex", -1)) == seat_idx:
-			return str(s.get("teamId", "seat-%d" % seat_idx))
+		if not s is Dictionary:
+			continue
+		if TcgUtils.as_int(s.get("seatIndex", -1)) == seat_idx:
+			return TcgUtils.as_string(s.get("teamId"), "seat-%d" % seat_idx)
 	return "seat-%d" % seat_idx

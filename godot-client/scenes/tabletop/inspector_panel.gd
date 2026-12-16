@@ -17,6 +17,17 @@ var _i18n: TcgI18n
 var _assets: PackAssetLoader
 var _cosmetics: CosmeticsManager
 
+var _insp_title: Label
+var _read_only := false
+var _interaction_locked := false
+var _spectator := true
+var _standalone_actions := false
+var _game_over := false
+var _has_prompt := false
+var _can_end := false
+var _can_pass := false
+var _can_concede := false
+var _show_hotseat := false
 var _art_preview: TextureRect
 var _card_name: Label
 var _card_meta_line: Label
@@ -39,6 +50,7 @@ func _init() -> void:
 		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL, TcgThemeFactory.BORDER_SUBTLE, 8, 1, 10),
 	)
 	_build_ui()
+	_update_controls()
 
 func _build_ui() -> void:
 	var vbox := VBoxContainer.new()
@@ -73,11 +85,11 @@ func _build_ui() -> void:
 	vbox.add_child(hud_panel)
 
 	# Card Inspector
-	var insp_title := Label.new()
-	insp_title.text = "CARD INSPECTOR"
-	insp_title.add_theme_font_size_override("font_size", 11)
-	insp_title.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
-	vbox.add_child(insp_title)
+	_insp_title = Label.new()
+	_insp_title.text = "CARD INSPECTOR"
+	_insp_title.add_theme_font_size_override("font_size", 11)
+	_insp_title.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
+	vbox.add_child(_insp_title)
 
 	var art_box := PanelContainer.new()
 	art_box.custom_minimum_size = Vector2(0, 175)
@@ -180,62 +192,121 @@ func configure(i18n: TcgI18n, assets: PackAssetLoader, cosmetics: CosmeticsManag
 func refresh_locale() -> void:
 	if _i18n == null:
 		return
+	_insp_title.text = _i18n.tr_key("table.inspector")
+	_rematch_btn.text = _i18n.tr_key("table.rematch")
 	_end_btn.text = _i18n.tr_key("table.end_phase")
 	_pass_btn.text = _i18n.tr_key("table.pass")
 	_concede_btn.text = _i18n.tr_key("table.concede")
 	_square_toggle.text = _i18n.tr_key("table.square_cards")
 
+func set_read_only(enabled: bool) -> void:
+	_read_only = enabled
+	_update_controls()
+
+func set_interaction_locked(locked: bool) -> void:
+	_interaction_locked = locked
+	_update_controls()
+
+func _update_controls() -> void:
+	var blocked := _read_only or _interaction_locked or _spectator
+	var inactive := blocked or _game_over or _has_prompt
+	_end_btn.visible = not _read_only
+	_pass_btn.visible = not _read_only
+	_concede_btn.visible = not _read_only
+	_end_btn.disabled = inactive or not _can_end
+	_pass_btn.disabled = inactive or not _can_pass
+	_concede_btn.disabled = blocked or _game_over or not _can_concede
+	_rematch_btn.visible = _game_over and not _read_only and not _spectator
+	_rematch_btn.disabled = blocked or not _game_over
+	_hotseat_box.visible = _show_hotseat and not _read_only and not _spectator
+	_quick_actions_box.get_parent().visible = not _read_only and not _interaction_locked
+	for button in _quick_actions_box.get_children():
+		button.disabled = _actions_blocked()
+	for button in _hotseat_box.get_children():
+		button.disabled = blocked
+
+func clear_inspection() -> void:
+	_art_preview.texture = null
+	_card_name.text = "Hover any card to inspect"
+	_card_meta_line.text = ""
+	_card_text.text = ""
+
+func reset_match() -> void:
+	clear_inspection()
+	update_match_state({}, false, 0)
+	_phase_label.text = "WAITING FOR MATCH"
+	_clock_label.text = "Clocks: --"
+	_log_box.clear()
+
 func inspect_card(pack_id: String, entity: Dictionary, meta: Dictionary) -> void:
+	if _interaction_locked:
+		return
+	if TcgUtils.is_entity_hidden(entity):
+		clear_inspection()
+		_card_name.text = "Face-Down Card"
+		_card_meta_line.text = "Hidden"
+		return
 	if _i18n == null or _assets == null:
 		return
-	var card_id := str(entity.get("cardId", meta.get("cardId", "")))
+	var card_id := TcgUtils.as_string(entity.get("cardId", meta.get("cardId", "")))
 	_art_preview.texture = _assets.get_card_texture(pack_id, card_id)
 	_card_name.text = _i18n.resolve_text(meta.get("name", card_id))
 
-	var colors: Array = meta.get("colors", [])
-	var traits: Array = meta.get("traits", [])
+	var colors := TcgUtils.as_array(meta.get("colors", []))
+	var traits := TcgUtils.as_array(meta.get("traits", []))
 	_card_meta_line.text = "%s · %s · Lv.%d / Cost %d · [%s]" % [
 		card_id,
-		str(meta.get("cardType", "")).to_upper(),
-		int(meta.get("level", 0)),
-		int(meta.get("cost", 0)),
-		", ".join(traits.map(func(x: Variant) -> String: return str(x))) if traits.size() > 0 else ", ".join(colors.map(func(x: Variant) -> String: return str(x))),
+		TcgUtils.as_string(meta.get("cardType", "")).to_upper(),
+		TcgUtils.as_int(meta.get("level", 0)),
+		TcgUtils.as_int(meta.get("cost", 0)),
+		", ".join(traits.map(func(x: Variant) -> String: return TcgUtils.as_string(x))) if traits.size() > 0 else ", ".join(colors.map(func(x: Variant) -> String: return TcgUtils.as_string(x))),
 	]
 
 	var body := _i18n.resolve_text(meta.get("text", ""))
-	var stats: Dictionary = entity.get("stats", {})
+	var stats := TcgUtils.as_dict(entity.get("stats", {}))
 	var stat_summary := ""
 	if stats.has("ap") and stats.has("hp"):
-		var dmg := int(entity.get("counters", {}).get("damage", 0))
-		stat_summary = "\n[b]Current Stats:[/b] AP %d / HP %d (Damage: %d)" % [int(stats["ap"]), int(stats["hp"]), dmg]
-	var atts: Array = entity.get("attachments", [])
-	if atts.size() > 0:
-		var att_id := str(atts[0].get("cardId", ""))
-		var att_meta := _assets.get_card_meta(pack_id, att_id)
-		stat_summary += "\n[color=#fde68a][b]Attached:[/b] %s[/color]" % _i18n.resolve_text(att_meta.get("name", att_id))
-	_card_text.text = body + stat_summary
+		var dmg := TcgUtils.as_int(TcgUtils.as_dict(entity.get("counters", {})).get("damage", 0))
+		stat_summary = "\n[b]Current Stats:[/b] AP %d / HP %d (Damage: %d)" % [TcgUtils.as_int(stats["ap"]), TcgUtils.as_int(stats["hp"]), dmg]
+	var atts := TcgUtils.as_array(entity.get("attachments", []))
+	for att in atts:
+		if not att is Dictionary:
+			continue
+		var att_name := "Face-Down Card"
+		if not TcgUtils.is_entity_hidden(att):
+			var att_id := TcgUtils.as_string(att.get("cardId"))
+			var att_meta := _assets.get_card_meta(pack_id, att_id)
+			att_name = _i18n.resolve_text(att_meta.get("name", att_id))
+		stat_summary += "\n[color=#fde68a][b]Attached:[/b] %s[/color]" % TcgUtils.escape_bbcode(att_name)
+	_card_text.text = TcgUtils.escape_bbcode(body) + stat_summary
 
 func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: int) -> void:
 	var game_over: Variant = projection.get("gameOver")
+	var viewer := TcgUtils.as_dict(projection.get("viewer"))
+	# Standalone action lists can omit viewer information. Concede always requires a seat.
+	_spectator = viewer.get("kind") != "seat"
+	_standalone_actions = not projection.has("viewer") and not projection.has("matchId")
+	_game_over = game_over is Dictionary
 	if game_over is Dictionary:
-		_phase_label.text = "MATCH OVER · %s" % str(game_over.get("reason", "")).to_upper()
-		_rematch_btn.visible = true
+		_phase_label.text = "MATCH OVER · %s" % TcgUtils.as_string(game_over.get("reason", "")).to_upper()
 	else:
 		_phase_label.text = "Turn %d · %s · Active: %s" % [
-			int(projection.get("turnNumber", 1)),
-			str(projection.get("phase", "")).to_upper(),
-			str(projection.get("turn", {}).get("activeSeats", [])),
+			TcgUtils.as_int(projection.get("turnNumber", 1)),
+			TcgUtils.as_string(projection.get("phase", "")).to_upper(),
+			str(TcgUtils.as_array(TcgUtils.as_dict(projection.get("turn")).get("activeSeats"))),
 		]
-		_rematch_btn.visible = false
 
 	# Hotseat Seat Switcher (P1..P4)
 	for c in _hotseat_box.get_children():
+		_hotseat_box.remove_child(c)
 		c.queue_free()
-	var seats: Array = projection.get("seats", [])
-	_hotseat_box.visible = is_hotseat and seats.size() > 1
-	if _hotseat_box.visible:
+	var seats := TcgUtils.as_array(projection.get("seats", []))
+	_show_hotseat = is_hotseat and seats.size() > 1
+	if _show_hotseat:
 		for s in seats:
-			var idx := int(s.get("seatIndex", 0))
+			if not s is Dictionary:
+				continue
+			var idx := TcgUtils.as_int(s.get("seatIndex", 0))
 			var btn := Button.new()
 			btn.text = "P%d" % (idx + 1)
 			TcgThemeFactory.style_button(btn, idx == hotseat_seat)
@@ -244,58 +315,61 @@ func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: 
 
 	# Quick legal actions
 	for c in _quick_actions_box.get_children():
+		_quick_actions_box.remove_child(c)
 		c.queue_free()
 	var legal: Variant = projection.get("legalActions")
-	var can_end := false
-	var can_pass := false
+	_can_end = false
+	_can_pass = false
+	_has_prompt = legal is Dictionary and legal.get("prompt") is Dictionary
+	_can_concede = viewer.get("kind") == "seat" and legal is Dictionary and TcgUtils.as_bool(legal.get("canConcede"), true)
 	if legal is Dictionary:
-		for act in legal.get("actions", []):
+		for act in TcgUtils.as_array(legal.get("actions", [])):
 			if not (act is Dictionary):
 				continue
-			var ik := str(act.get("intentKind", ""))
+			var ik := TcgUtils.as_string(act.get("intentKind", ""))
 			if ik == "end_main" or ik == "end_turn":
-				can_end = true
+				_can_end = true
 				continue
 			if ik == "pass":
-				can_pass = true
+				_can_pass = true
 				continue
 			var btn := Button.new()
 			btn.text = _i18n.resolve_text(act.get("label", ik)) if _i18n else ik
 			btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
 			TcgThemeFactory.style_button(btn, false)
-			var captured: Dictionary = act
-			btn.pressed.connect(func() -> void:
-				var target_refs: Array = captured.get("validTargetRefs", []) if captured.get("validTargetRefs") is Array else []
-				var target_teams: Array = captured.get("validTargetTeams", []) if captured.get("validTargetTeams") is Array else []
-				if target_refs.size() > 1 or target_teams.size() > 1:
-					action_target_selection_requested.emit(captured)
-					return
-				var intent: Dictionary = {"kind": str(captured.get("intentKind", ""))}
-				if captured.has("payload") and captured["payload"] is Dictionary:
-					for k in captured["payload"]:
-						intent[k] = captured["payload"][k]
-				if captured.has("sourceRef"):
-					intent["sourceRef"] = captured["sourceRef"]
-				if target_refs.size() > 0:
-					intent["targetRef"] = target_refs[0]
-				elif target_teams.size() > 0:
-					intent["targetTeamId"] = target_teams[0]
-				if captured.has("requiresCost") and captured["requiresCost"] is Dictionary:
-					intent["paymentRefs"] = captured["requiresCost"].get("suggestedRefs", [])
-				quick_action_triggered.emit(intent)
-			)
+			btn.pressed.connect(_on_quick_action.bind(act))
 			_quick_actions_box.add_child(btn)
-	_end_btn.disabled = not can_end
-	_pass_btn.disabled = not can_pass
+	_update_controls()
+
+func _actions_blocked() -> bool:
+	return _interaction_locked or _read_only or (_spectator and not _standalone_actions) or _game_over or _has_prompt
+
+func _on_quick_action(act: Dictionary) -> void:
+	if _actions_blocked():
+		return
+	if TcgUtils.count_action_targets(act) > 1:
+		action_target_selection_requested.emit(act)
+		return
+	var intent := TcgUtils.build_action_intent(act, _cosmetics.smart_auto_pay if _cosmetics != null else true)
+	var refs := TcgUtils.as_array(act.get("validTargetRefs"))
+	var teams := TcgUtils.as_array(act.get("validTargetTeams"))
+	var seats := TcgUtils.as_array(act.get("validTargetSeats"))
+	if refs.size() == 1:
+		intent["targetRef"] = refs[0]
+	elif teams.size() == 1:
+		intent["targetTeamId"] = teams[0]
+	elif seats.size() == 1:
+		intent["targetSeat"] = TcgUtils.as_int(seats[0])
+	quick_action_triggered.emit(intent)
 
 func update_clocks(clocks: Dictionary) -> void:
 	var parts := PackedStringArray()
-	for s in clocks.get("seats", []):
+	for s in TcgUtils.as_array(clocks.get("seats", [])):
 		if s is Dictionary:
-			var idx := int(s.get("seatIndex", 0)) + 1
-			var turn_s := int(s.get("turnRemainingMs", 0)) / 1000
-			var dec_s := int(s.get("decisionRemainingMs", 0)) / 1000
-			var conn := "●" if bool(s.get("connected", false)) else "○"
+			var idx := TcgUtils.as_int(s.get("seatIndex", 0)) + 1
+			var turn_s := TcgUtils.as_int(s.get("turnRemainingMs", 0)) / 1000
+			var dec_s := TcgUtils.as_int(s.get("decisionRemainingMs", 0)) / 1000
+			var conn := "●" if TcgUtils.as_bool(s.get("connected", false)) else "○"
 			parts.append("%sP%d %ds/%ds" % [conn, idx, turn_s, dec_s])
 	_clock_label.text = "  |  ".join(parts)
 

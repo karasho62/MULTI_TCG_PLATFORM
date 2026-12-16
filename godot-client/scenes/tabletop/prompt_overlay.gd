@@ -7,10 +7,24 @@ extends PanelContainer
 ## - pay_cost (manual resource override)
 ## Zero game-specific forms hardcoded!
 
-signal option_chosen(prompt_id: String, option_id: String)
-signal entities_submitted(prompt_id: String, selected_refs: Array)
+signal option_chosen(prompt_id: String, option_id: String, payload: Dictionary)
+signal entities_submitted(prompt_id: String, selected_refs: Array, prompt_kind: String)
+signal prompt_cancelled(prompt_id: String)
+signal selection_changed
 signal candidate_hovered(entity: Dictionary, meta: Dictionary)
 
+var _last_i18n: TcgI18n
+var _last_projection: Dictionary
+var _last_assets: PackAssetLoader
+var _last_smart_auto_pay := true
+var _cancel_btn: Button
+var _hint_label: Label
+var _candidates: Array = []
+var _allow_manual := true
+var _selection_edited := false
+var _min_n := 0
+var _max_n := 0
+var _scroll: ScrollContainer
 var _title: Label
 var _options_box: VBoxContainer
 var _submit_btn: Button
@@ -19,7 +33,7 @@ var _selected_refs: Array = []
 
 func _init() -> void:
 	visible = false
-	custom_minimum_size = Vector2(460, 0)
+	custom_minimum_size = Vector2(320, 0)
 	add_theme_stylebox_override(
 		"panel",
 		TcgThemeFactory.make_panel_style(Color(0.08, 0.12, 0.21, 0.96), TcgThemeFactory.BORDER_ACCENT, 10, 2, 14),
@@ -34,88 +48,143 @@ func _init() -> void:
 	_title.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
 	v.add_child(_title)
 
+	_hint_label = Label.new()
+	_hint_label.add_theme_font_size_override("font_size", 11)
+	_hint_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
+	v.add_child(_hint_label)
+
+	_scroll = ScrollContainer.new()
+	_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_scroll.follow_focus = true
+	v.add_child(_scroll)
 	_options_box = VBoxContainer.new()
+	_options_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_options_box.add_theme_constant_override("separation", 6)
-	v.add_child(_options_box)
+	_scroll.add_child(_options_box)
+
+	var footer := HBoxContainer.new()
+	v.add_child(footer)
 
 	_submit_btn = Button.new()
 	_submit_btn.text = "Confirm Selection"
 	_submit_btn.visible = false
 	TcgThemeFactory.style_button(_submit_btn, true)
 	_submit_btn.pressed.connect(func() -> void:
-		entities_submitted.emit(str(_prompt.get("promptId", "")), _selected_refs.duplicate())
+		if visible and _submit_btn.visible and not _submit_btn.disabled:
+			entities_submitted.emit(TcgUtils.as_nonempty_string(_prompt.get("promptId")), get_selected_refs(), TcgUtils.as_string(_prompt.get("kind")))
 	)
-	v.add_child(_submit_btn)
+	footer.add_child(_submit_btn)
+	_cancel_btn = Button.new()
+	TcgThemeFactory.style_button(_cancel_btn, false)
+	_cancel_btn.pressed.connect(func() -> void:
+		if visible and _cancel_btn.visible:
+			prompt_cancelled.emit(TcgUtils.as_nonempty_string(_prompt.get("promptId")))
+	)
+	footer.add_child(_cancel_btn)
+
+func refresh_locale() -> void:
+	if visible and _last_i18n != null:
+		show_prompt(_prompt, _last_i18n, _selected_refs, _last_projection, _last_assets, _last_smart_auto_pay)
 
 func show_prompt(
 	prompt: Dictionary,
 	i18n: TcgI18n,
 	selected_refs: Array = [],
 	projection: Dictionary = {},
-	assets: PackAssetLoader = null
+	assets: PackAssetLoader = null,
+	smart_auto_pay: bool = true
 ) -> void:
+	var pid := TcgUtils.as_nonempty_string(prompt.get("promptId"))
+	var kind := TcgUtils.as_string(prompt.get("kind"))
+	var same: bool = pid != "" and pid == _prompt.get("promptId") and kind == _prompt.get("kind")
+	var initial := _selected_refs if same and selected_refs.is_empty() else selected_refs
+	_last_i18n = i18n
+	_last_projection = projection
+	_last_assets = assets
+	_last_smart_auto_pay = smart_auto_pay
 	_prompt = prompt
-	_selected_refs = selected_refs.duplicate()
+	_selected_refs = []
+	_candidates = []
+	_hint_label.visible = false
+	_submit_btn.visible = false
+	_cancel_btn.visible = TcgUtils.as_bool(prompt.get("cancelable"))
+	if not same:
+		_selection_edited = false
+		_scroll.scroll_vertical = 0
 	for c in _options_box.get_children():
 		_options_box.remove_child(c)
 		c.queue_free()
 
 	if prompt.is_empty():
+		_title.text = ""
+		_hint_label.text = ""
 		visible = false
 		return
 
 	visible = true
 	_title.text = i18n.resolve_text(prompt.get("label", prompt.get("title", "Choose an action")))
-	var kind := str(prompt.get("kind", ""))
+	_cancel_btn.text = i18n.tr_key("table.cancel")
 
 	if kind == "choose_option":
-		_submit_btn.visible = false
-		for opt in prompt.get("options", []):
+		for opt in TcgUtils.as_array(prompt.get("options", [])):
 			if not (opt is Dictionary):
 				continue
 			var btn := Button.new()
 			btn.text = i18n.resolve_text(opt.get("label", opt.get("id", "")))
+			btn.clip_text = true
+			btn.tooltip_text = btn.text
 			TcgThemeFactory.style_button(btn, true)
-			var opt_id := str(opt.get("id", ""))
-			var pid := str(prompt.get("promptId", ""))
-			btn.pressed.connect(func() -> void: option_chosen.emit(pid, opt_id))
+			var opt_id := TcgUtils.as_string(opt.get("id", ""))
+			var payload := TcgUtils.as_dict(opt.get("payload"))
+			btn.pressed.connect(func() -> void: option_chosen.emit(pid, opt_id, payload))
 			_options_box.add_child(btn)
 	elif kind == "select_entities" or kind == "pay_cost":
 		var is_pay := kind == "pay_cost"
-		var min_n := int(prompt.get("amount", 1)) if is_pay else int(prompt.get("min", prompt.get("minSelect", 0)))
-		var max_n := int(prompt.get("amount", 1)) if is_pay else int(prompt.get("max", prompt.get("maxSelect", 1)))
-		var is_ordered := bool(prompt.get("ordered", false))
-		var candidates: Array = prompt.get("poolRefs", []) if is_pay else prompt.get("candidateRefs", [])
-		if is_pay and _selected_refs.is_empty() and prompt.get("suggestedRefs") is Array:
-			_selected_refs = (prompt.get("suggestedRefs") as Array).duplicate()
+		_min_n = TcgUtils.as_int(prompt.get("amount", 1)) if is_pay else TcgUtils.as_int(prompt.get("min", prompt.get("minSelect", 0)))
+		_max_n = TcgUtils.as_int(prompt.get("amount", 1)) if is_pay else TcgUtils.as_int(prompt.get("max", prompt.get("maxSelect", 1)))
+		var is_ordered := TcgUtils.as_bool(prompt.get("ordered", false))
+		_candidates = TcgUtils.as_array(prompt.get("poolRefs" if is_pay else "candidateRefs"))
+		_allow_manual = not is_pay or TcgUtils.as_bool(prompt.get("allowManualOverride"), true)
+		if _allow_manual:
+			for ref in initial:
+				if _position(_candidates, ref) >= 0:
+					_toggle_ref(ref, true, _max_n)
+		if is_pay and (not _allow_manual or (smart_auto_pay and _selected_refs.is_empty() and not _selection_edited)):
+			for ref in TcgUtils.as_array(prompt.get("suggestedRefs")):
+				if _position(_candidates, ref) >= 0:
+					_toggle_ref(ref, true, _max_n)
 
-		var hint := Label.new()
-		hint.text = "Selected %d / %d..%d — click highlighted cards on board/hand or toggle below:" % [_selected_refs.size(), min_n, max_n]
-		hint.add_theme_font_size_override("font_size", 11)
-		hint.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
-		_options_box.add_child(hint)
-
-		var cand_meta_map: Dictionary = prompt.get("candidateMeta") if prompt.get("candidateMeta") is Dictionary else {}
-		var pack_id := str(projection.get("packId", ""))
+		_hint_label.visible = true
+		var cand_meta_map := TcgUtils.as_dict(prompt.get("candidateMeta"))
+		var pack_id := TcgUtils.as_string(projection.get("packId", ""))
 		var cand_idx := 0
 
-		for cand in candidates:
-			if not (cand is Dictionary):
+		for cand in _candidates:
+			if TcgUtils.ref_id(cand) == "":
 				continue
 			cand_idx += 1
-			var cid := str(cand.get("entityId", ""))
-			var c_meta: Dictionary = cand_meta_map[cid] if (cand_meta_map.has(cid) and cand_meta_map[cid] is Dictionary) else {}
-			var proj_hit := _find_projection_entity(projection, cid)
-			var zone_ent: Dictionary = proj_hit.get("entity", {})
+			var cid := TcgUtils.as_string(cand.get("entityId", ""))
+			var c_meta := TcgUtils.as_dict(cand_meta_map.get(cid))
+			var proj_hit := _find_projection_entity(projection, cand)
+			var zone_ent := TcgUtils.as_dict(proj_hit.get("entity", {}))
 
-			var card_id := str(c_meta.get("cardId", zone_ent.get("cardId", "")))
-			var zone_id := str(c_meta.get("zoneId", zone_ent.get("zoneId", proj_hit.get("zoneId", ""))))
-			var orientation := str(c_meta.get("orientation", zone_ent.get("orientation", "")))
-			var stats: Dictionary = c_meta.get("stats", {}) if (c_meta.get("stats") is Dictionary and not (c_meta.get("stats") as Dictionary).is_empty()) else (zone_ent.get("stats", {}) if zone_ent.get("stats") is Dictionary else {})
+			var card_id := TcgUtils.as_string(c_meta.get("cardId", zone_ent.get("cardId", "")))
+			var zone_id := TcgUtils.as_string(c_meta.get("zoneId", zone_ent.get("zoneId", proj_hit.get("zoneId", ""))))
+			var orientation := TcgUtils.as_string(c_meta.get("orientation", zone_ent.get("orientation", "")))
+			var stats := TcgUtils.as_dict(c_meta.get("stats"))
+			if stats.is_empty():
+				stats = TcgUtils.as_dict(zone_ent.get("stats"))
+			var hidden := TcgUtils.is_entity_hidden(zone_ent) or TcgUtils.is_entity_hidden(c_meta)
+			if hidden:
+				card_id = ""
+				stats = {}
+				orientation = "face_down"
 			var card_meta: Dictionary = assets.get_card_meta(pack_id, card_id) if (assets != null and card_id != "") else {}
 
 			var display_name := cid
-			if c_meta.has("label"):
+			if hidden:
+				display_name = "Face-Down Card"
+			elif c_meta.has("label"):
 				display_name = i18n.resolve_text(c_meta["label"])
 			elif not card_meta.is_empty() and card_meta.has("name"):
 				display_name = i18n.resolve_text(card_meta["name"])
@@ -126,23 +195,25 @@ func show_prompt(
 			var zone_prefix := ("[%s] " % zone_id.to_upper()) if zone_id != "" else ""
 			var stats_suffix := ""
 			if stats.has("ap") and stats.has("hp"):
-				stats_suffix = " (AP %d / HP %d)" % [int(stats["ap"]), int(stats["hp"])]
+				stats_suffix = " (AP %d / HP %d)" % [TcgUtils.as_int(stats["ap"]), TcgUtils.as_int(stats["hp"])]
 			elif stats.has("hp"):
-				stats_suffix = " (HP %d)" % int(stats["hp"])
+				stats_suffix = " (HP %d)" % TcgUtils.as_int(stats["hp"])
 			elif stats.has("apBonus") or stats.has("hpBonus"):
-				stats_suffix = " (+%d / +%d)" % [int(stats.get("apBonus", 0)), int(stats.get("hpBonus", 0))]
+				stats_suffix = " (+%d / +%d)" % [TcgUtils.as_int(stats.get("apBonus", 0)), TcgUtils.as_int(stats.get("hpBonus", 0))]
 			var orient_suffix := (" · %s" % orientation) if (orientation == "rested" or orientation == "face_down") else ""
 
 			var cb := CheckBox.new()
 			cb.text = "%s%s%s%s%s" % [order_prefix, zone_prefix, display_name, stats_suffix, orient_suffix]
-			cb.set_meta("entity_id", cid)
-			cb.button_pressed = _has_ref(_selected_refs, cid)
+			cb.clip_text = true
+			cb.set_meta("ref", cand)
+			cb.set_meta("base_text", cb.text)
+			cb.disabled = not _allow_manual or _max_n <= 0
 			var captured_ref: Dictionary = cand
 			var hover_entity: Dictionary = zone_ent.duplicate() if not zone_ent.is_empty() else {
 				"ref": captured_ref,
 				"cardId": card_id,
 				"zoneId": zone_id,
-				"ownerSeat": int(c_meta.get("ownerSeat", 0)),
+				"ownerSeat": TcgUtils.as_int(c_meta.get("ownerSeat", 0)),
 				"orientation": orientation,
 				"stats": stats,
 			}
@@ -150,95 +221,90 @@ func show_prompt(
 				"cardId": card_id,
 				"name": display_name,
 			}
+			if hidden:
+				hover_entity = {"ref": cand, "hidden": true, "orientation": "face_down"}
+				hover_meta = {}
 			cb.mouse_entered.connect(func() -> void: candidate_hovered.emit(hover_entity, hover_meta))
 			cb.focus_entered.connect(func() -> void: candidate_hovered.emit(hover_entity, hover_meta))
-			cb.toggled.connect(func(on: bool) -> void:
-				_toggle_ref(captured_ref, on, max_n)
-				_sync_checkboxes()
-				_update_submit_state(min_n, max_n)
-			)
+			cb.toggled.connect(func(on: bool) -> void: _change_selection(captured_ref, on))
 			_options_box.add_child(cb)
 
 		_submit_btn.visible = true
-		_update_submit_state(min_n, max_n)
+		_sync_checkboxes()
+		_update_submit_state()
+	_scroll.custom_minimum_size.y = minf(220, 44 * _options_box.get_child_count())
 
 func toggle_board_candidate(ref: Dictionary) -> bool:
-	var kind := str(_prompt.get("kind", ""))
-	if not visible or (kind != "select_entities" and kind != "pay_cost"):
+	if not visible or not _allow_manual or _max_n <= 0 or _position(_candidates, ref) < 0:
 		return false
-	var cid := str(ref.get("entityId", ""))
-	var candidates: Array = _prompt.get("poolRefs", []) if kind == "pay_cost" else _prompt.get("candidateRefs", [])
-	var valid := false
-	for cand in candidates:
-		if cand is Dictionary and str(cand.get("entityId", "")) == cid:
-			valid = true
-			break
-	if not valid:
-		return false
-	var is_pay := kind == "pay_cost"
-	var max_n := int(_prompt.get("amount", 1)) if is_pay else int(_prompt.get("max", _prompt.get("maxSelect", 1)))
-	var min_n := int(_prompt.get("amount", 1)) if is_pay else int(_prompt.get("min", _prompt.get("minSelect", 0)))
-	var currently := _has_ref(_selected_refs, cid)
-	_toggle_ref(ref, not currently, max_n)
-	_sync_checkboxes()
-	_update_submit_state(min_n, max_n)
+	_change_selection(ref, _position(_selected_refs, ref) < 0)
 	return true
+
+func _change_selection(ref: Dictionary, on: bool) -> void:
+	if _allow_manual and _max_n > 0:
+		_selection_edited = true
+		_toggle_ref(ref, on, _max_n)
+		_sync_checkboxes()
+		_update_submit_state()
+		selection_changed.emit()
 
 func get_selected_refs() -> Array:
 	return _selected_refs.duplicate()
 
 func get_candidate_id_map() -> Dictionary:
-	var m: Dictionary = {}
-	var kind := str(_prompt.get("kind", ""))
-	if visible and (kind == "select_entities" or kind == "pay_cost"):
-		var candidates: Array = _prompt.get("poolRefs", []) if kind == "pay_cost" else _prompt.get("candidateRefs", [])
-		for cand in candidates:
-			if cand is Dictionary:
-				m[str(cand.get("entityId", ""))] = true
-	return m
+	var result := {}
+	for cand in _candidates:
+		var key := TcgUtils.ref_key(cand)
+		if key != "":
+			result[key] = true
+	return result
 
-func _find_projection_entity(projection: Dictionary, cid: String) -> Dictionary:
-	for z in projection.get("zones", []):
+func _find_projection_entity(projection: Dictionary, ref: Dictionary) -> Dictionary:
+	for z in TcgUtils.as_array(projection.get("zones", [])):
 		if not (z is Dictionary):
 			continue
-		var z_id := str(z.get("zoneId", ""))
-		for ent in z.get("entities", []):
+		var z_id := TcgUtils.as_string(z.get("zoneId", ""))
+		for ent in TcgUtils.as_array(z.get("entities", [])):
 			if ent is Dictionary:
-				if str(ent.get("ref", {}).get("entityId", "")) == cid:
+				if TcgUtils.same_entity_ref(ent.get("ref"), ref):
 					return {"entity": ent, "zoneId": z_id}
-				for att in ent.get("attachments", []):
-					if att is Dictionary and str(att.get("ref", {}).get("entityId", "")) == cid:
+				for att in TcgUtils.as_array(ent.get("attachments", [])):
+					if att is Dictionary and TcgUtils.same_entity_ref(att.get("ref"), ref):
 						return {"entity": att, "zoneId": z_id}
 	return {}
 
 func _sync_checkboxes() -> void:
 	for c in _options_box.get_children():
-		if c is CheckBox and c.has_meta("entity_id"):
-			var eid := str(c.get_meta("entity_id"))
-			(c as CheckBox).set_pressed_no_signal(_has_ref(_selected_refs, eid))
+		if c is CheckBox:
+			var pos := _position(_selected_refs, c.get_meta("ref"))
+			c.set_pressed_no_signal(pos >= 0)
+			c.text = c.get_meta("base_text")
+			if pos >= 0 and TcgUtils.as_bool(_prompt.get("ordered")):
+				c.text += " [Order #%d]" % (pos + 1)
+			c.tooltip_text = c.text
 
-func _has_ref(arr: Array, entity_id: String) -> bool:
-	for r in arr:
-		if r is Dictionary and str(r.get("entityId", "")) == entity_id:
-			return true
-	return false
+func _position(refs: Array, ref: Variant) -> int:
+	for i in refs.size():
+		if TcgUtils.same_entity_ref(refs[i], ref):
+			return i
+	return -1
 
 func _toggle_ref(ref: Dictionary, on: bool, max_n: int) -> void:
-	var eid := str(ref.get("entityId", ""))
 	var next: Array = []
 	for r in _selected_refs:
-		if str(r.get("entityId", "")) != eid:
+		if not TcgUtils.same_entity_ref(r, ref):
 			next.append(r)
-	if on:
-		while next.size() >= max_n and next.size() > 0:
+	if on and max_n > 0:
+		while next.size() >= max_n:
 			next.pop_front()
 		next.append(ref)
 	_selected_refs = next
 
-func _update_submit_state(min_n: int, max_n: int) -> void:
+func _update_submit_state() -> void:
 	var n := _selected_refs.size()
-	_submit_btn.disabled = n < min_n or n > max_n
-	if min_n == 0 and n == 0:
+	_hint_label.text = "Selected %d / %d..%d" % [n, _min_n, _max_n]
+	_submit_btn.disabled = n < _min_n or n > _max_n
+	if _min_n == 0 and n == 0:
 		_submit_btn.text = "Confirm (0 — Skip)"
 	else:
-		_submit_btn.text = "Confirm (%d / %d..%d)" % [n, min_n, max_n]
+		_submit_btn.text = "Confirm (%d / %d..%d)" % [n, _min_n, _max_n]

@@ -5,6 +5,10 @@ extends Control
 ## Provides instant switching between Lobby, Tabletop, Deck Lab, Replays, and Cosmetics,
 ## plus live EN -> JA -> ZH localization toggling and shared Nakama session state.
 
+var settings_path_override := ""
+var profile_path_override := ""
+var _error_bar := PanelContainer.new()
+var _error_label := Label.new()
 var session: TcgSession
 var i18n: TcgI18n
 var assets: PackAssetLoader
@@ -26,6 +30,8 @@ func _ready() -> void:
 	set_anchors_preset(Control.PRESET_FULL_RECT)
 	i18n = TcgI18n.new()
 	cosmetics = CosmeticsManager.new()
+	if settings_path_override != "":
+		cosmetics.settings_path = settings_path_override
 	cosmetics.load_settings()
 	i18n.set_locale(cosmetics.locale)
 
@@ -33,6 +39,8 @@ func _ready() -> void:
 	assets.asset_root = cosmetics.custom_asset_root
 
 	session = TcgSession.new()
+	if profile_path_override != "":
+		session.profile_path = profile_path_override
 	add_child(session)
 
 	_build_shell()
@@ -97,6 +105,18 @@ func _build_shell() -> void:
 		_lang_buttons[loc] = lbtn
 
 	vbox.add_child(top_bar)
+	var errors := HBoxContainer.new()
+	_error_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_error_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_error_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK)
+	errors.add_child(_error_label)
+	var dismiss := Button.new()
+	dismiss.text = "×"
+	dismiss.pressed.connect(_error_bar.hide)
+	errors.add_child(dismiss)
+	_error_bar.add_child(errors)
+	_error_bar.hide()
+	vbox.add_child(_error_bar)
 
 	# Main Page Stack
 	var stack := MarginContainer.new()
@@ -131,31 +151,51 @@ func _build_shell() -> void:
 	replay_scene.bind_services(session, i18n, assets, cosmetics)
 	cosmetics_scene.bind_services(cosmetics, assets, i18n)
 
+func _show_error(message: String) -> void:
+	_error_label.text = message
+	_error_bar.show()
+
+func _badge(message: String, color: Color) -> void:
+	_conn_badge.text = "● " + message
+	_conn_badge.add_theme_color_override("font_color", color)
+
 func _wire_signals() -> void:
-	session.authenticated.connect(func(_uid: String, uname: String) -> void:
-		_conn_badge.text = "● %s" % uname
-		_conn_badge.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
+	session.rpc_error.connect(func(id: String, msg: String): _show_error("[%s] %s" % [id, msg]))
+	session.ws_error.connect(func(code: int, msg: String): _show_error("[%d] %s" % [code, msg]))
+	session.authenticated.connect(func(_uid: String, uname: String):
+		_badge(uname, TcgThemeFactory.GLOW_LEGAL)
 	)
-	session.socket_disconnected.connect(func() -> void:
-		_conn_badge.text = "● Reconnecting..."
-		_conn_badge.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LINK)
+	session.socket_connected.connect(func():
+		_badge(session.username if session.username != "" else "Connected", TcgThemeFactory.GLOW_LEGAL)
 	)
+	session.socket_disconnected.connect(func():
+		if session.auto_reconnect:
+			_badge("Reconnecting...", Color("#fbbf24"))
+		else:
+			_badge("Disconnected", TcgThemeFactory.GLOW_ATTACK)
+	)
+	session.auth_failed.connect(func(_reason: String): _badge("Auth Failed", TcgThemeFactory.GLOW_ATTACK))
+	lobby_scene.series_banner_updated.connect(tabletop_scene.set_series_banner)
 	lobby_scene.pack_selected.connect(func(pack_id: String) -> void:
 		deck_lab_scene.load_pack(pack_id)
 	)
 	lobby_scene.enter_match.connect(func(match_id: String, spectate: bool, hotseat: bool, room_code: String) -> void:
+		lobby_scene.cancel_room_polling()
 		session.active_room_code = room_code
 		session.join_match(match_id, spectate, hotseat)
 		_switch_page("tabletop")
 	)
-	deck_lab_scene.launch_deck_match.connect(func(pack_id: String, format_id: String, deck_id: String, mode: String) -> void:
+	deck_lab_scene.launch_deck_match.connect(func(pack_id: String, format_id: String, deck_id: String, mode: String, deck_data: Dictionary) -> void:
 		var req := {"packId": pack_id, "formatId": format_id, "roomMode": mode}
-		if deck_id != "":
+		if not deck_data.is_empty():
+			req["deck"] = deck_data
+		elif deck_id != "":
 			req["deckId"] = deck_id
 		session.call_rpc("tcg_room_create", req, func(val: Variant) -> void:
-			if val is Dictionary and val.has("matchId"):
-				session.active_room_code = str(val.get("roomCode", ""))
-				session.join_match(str(val["matchId"]), false, mode == "hotseat")
+			var mid := TcgUtils.as_nonempty_string(TcgUtils.as_dict(val).get("matchId"))
+			if mid != "":
+				session.active_room_code = TcgUtils.as_nonempty_string(val.get("roomCode"))
+				session.join_match(mid, false, mode == "hotseat")
 				_switch_page("tabletop")
 		)
 	)
@@ -165,6 +205,10 @@ func _wire_signals() -> void:
 	)
 
 func _switch_page(page_id: String) -> void:
+	if page_id != "replays":
+		replay_scene.pause_playback()
+	if page_id != "lobby":
+		lobby_scene.cancel_room_polling()
 	for pid in _pages:
 		var active: bool = pid == page_id
 		(_pages[pid] as Control).visible = active
@@ -190,3 +234,5 @@ func _refresh_locale() -> void:
 	tabletop_scene.refresh_locale()
 	deck_lab_scene.refresh_locale()
 	replay_scene.refresh_locale()
+	lobby_scene.refresh_locale()
+	cosmetics_scene.refresh_locale()

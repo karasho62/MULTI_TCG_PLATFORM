@@ -8,6 +8,9 @@ signal cosmetics_changed
 
 const SETTINGS_PATH := "user://tabletop_settings.cfg"
 
+var settings_path: String = SETTINGS_PATH
+var last_save_error: int = OK
+
 var locale: String = "en"
 var square_cards_mode: bool = false
 var playmat_id: String = "midnight_grid"
@@ -18,15 +21,20 @@ var custom_asset_root: String = "user://asset-packs"
 
 func load_settings() -> void:
 	var cfg := ConfigFile.new()
-	if cfg.load(SETTINGS_PATH) != OK:
+	if cfg.load(settings_path) != OK:
 		return
-	locale = str(cfg.get_value("ui", "locale", "en"))
-	square_cards_mode = bool(cfg.get_value("ui", "square_cards_mode", false))
-	playmat_id = str(cfg.get_value("cosmetics", "playmat_id", "midnight_grid"))
-	sleeve_id = str(cfg.get_value("cosmetics", "sleeve_id", "obsidian_hex"))
-	smart_auto_pay = bool(cfg.get_value("gameplay", "smart_auto_pay", true))
-	sfx_muted = bool(cfg.get_value("audio", "sfx_muted", false))
-	custom_asset_root = str(cfg.get_value("assets", "root", "user://asset-packs"))
+	var loc := TcgUtils.as_nonempty_string(cfg.get_value("ui", "locale", "en"))
+	var pm := TcgUtils.as_nonempty_string(cfg.get_value("cosmetics", "playmat_id", "midnight_grid"))
+	var sl := TcgUtils.as_nonempty_string(cfg.get_value("cosmetics", "sleeve_id", "obsidian_hex"))
+	locale = loc if TcgI18n.LOCALES.has(loc) else "en"
+	playmat_id = pm if TcgThemeFactory.PLAYMAT_THEMES.has(pm) else "midnight_grid"
+	sleeve_id = sl if TcgThemeFactory.SLEEVE_THEMES.has(sl) else "obsidian_hex"
+	square_cards_mode = TcgUtils.as_bool(cfg.get_value("ui", "square_cards_mode", false))
+	smart_auto_pay = TcgUtils.as_bool(cfg.get_value("gameplay", "smart_auto_pay", true), true)
+	sfx_muted = TcgUtils.as_bool(cfg.get_value("audio", "sfx_muted", false))
+	custom_asset_root = TcgUtils.as_nonempty_string(cfg.get_value("assets", "root", "")).strip_edges()
+	if custom_asset_root == "":
+		custom_asset_root = "user://asset-packs"
 
 func save_settings() -> void:
 	var cfg := ConfigFile.new()
@@ -37,7 +45,9 @@ func save_settings() -> void:
 	cfg.set_value("gameplay", "smart_auto_pay", smart_auto_pay)
 	cfg.set_value("audio", "sfx_muted", sfx_muted)
 	cfg.set_value("assets", "root", custom_asset_root)
-	cfg.save(SETTINGS_PATH)
+	last_save_error = cfg.save(settings_path)
+	if last_save_error != OK:
+		push_warning("Failed to save settings to %s (err=%d)" % [settings_path, last_save_error])
 	cosmetics_changed.emit()
 
 func set_square_cards(enabled: bool) -> void:
