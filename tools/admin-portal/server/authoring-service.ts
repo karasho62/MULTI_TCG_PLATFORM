@@ -1659,6 +1659,51 @@ export async function runTargetedCardTest(
 
 // --- Pack Audit ---
 
+export function prepareAuditCommand(auditCommand: string) {
+  const parsed = parseCommandString(auditCommand);
+  const { executable, args } = parsed;
+  const exeName = path.basename(executable.replace(/\\/g, "/")).toLowerCase();
+  const isNpm = exeName === "npm" || exeName === "npm.cmd";
+  if (!isNpm || (args[0] !== "run" && args[0] !== "run-script")) {
+    return args.includes("--json")
+      ? parsed
+      : appendCommandArgs(parsed, ["--json"]);
+  }
+
+  const separator = args.indexOf("--");
+  const npmArgs = separator < 0 ? args : args.slice(0, separator);
+  const scriptArgs = separator < 0 ? [] : args.slice(separator + 1);
+  if (
+    !npmArgs.some((arg) =>
+      ["--silent", "-s", "--loglevel=silent"].includes(arg),
+    )
+  ) {
+    npmArgs.splice(1, 0, "--silent");
+  }
+  if (!scriptArgs.includes("--json")) scriptArgs.push("--json");
+  return { executable, args: [...npmArgs, "--", ...scriptArgs] };
+}
+
+function parseAuditJsonOutput(
+  stdout: string,
+): { ok: true; value: unknown } | { ok: false } {
+  const text = stdout.trim();
+  if (!text) return { ok: false };
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    // Skip banner lines only if the entire remaining output is an object or array.
+    for (const match of text.matchAll(/\n[ \t]*(?=[{\[])/g)) {
+      try {
+        return { ok: true, value: JSON.parse(text.slice(match.index + 1)) };
+      } catch {
+        // A banner itself may start with a bracket.
+      }
+    }
+    return { ok: false };
+  }
+}
+
 export async function runPackAudit(
   pack: DiscoveredPack,
   options: {
@@ -1724,9 +1769,7 @@ export async function runPackAudit(
     if (!options.registry)
       throw new StudioError(403, "PACK_NOT_TRUSTED", "Audit requires approval");
     options.registry.assertPackTrusted(pack, "audit");
-    const parsed = appendCommandArgs(parseCommandString(auditCommand), [
-      "--json",
-    ]);
+    const parsed = prepareAuditCommand(auditCommand);
     const proc = await runSubprocess(parsed.executable, parsed.args, {
       cwd: pack.packDir,
       timeoutMs: 60_000,
@@ -1739,9 +1782,10 @@ export async function runPackAudit(
       timedOut: proc.timedOut,
       stderr: proc.stderr,
     };
-    try {
-      customAudit.parsed = rawOutput = JSON.parse(proc.stdout.trim());
-    } catch {
+    const output = parseAuditJsonOutput(proc.stdout);
+    if (output.ok) {
+      customAudit.parsed = rawOutput = output.value;
+    } else {
       rawOutput = {
         exitCode: proc.exitCode,
         stdout: proc.stdout,

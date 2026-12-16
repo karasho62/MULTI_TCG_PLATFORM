@@ -7,6 +7,8 @@ import {
   getDraftCardViews,
   importAgentBatch,
   loadAuthoringStore,
+  prepareAuditCommand,
+  runPackAudit,
   upsertCardDraft,
 } from "../server/authoring-service.js";
 import {
@@ -332,6 +334,86 @@ function isolatedPack(t: TestContext, hook = false) {
     file: path.join(dir, "authoring", "drafts.json"),
   };
 }
+
+test("audit commands keep npm flags separate from script arguments", () => {
+  assert.deepEqual(prepareAuditCommand("npm run audit").args, [
+    "run",
+    "--silent",
+    "audit",
+    "--",
+    "--json",
+  ]);
+  assert.deepEqual(
+    prepareAuditCommand("npm run --silent audit -- --strict").args,
+    ["run", "--silent", "audit", "--", "--strict", "--json"],
+  );
+  assert.deepEqual(
+    prepareAuditCommand("C:\\bin\\npm.cmd run-script audit -- --json").args,
+    ["run-script", "--silent", "audit", "--", "--json"],
+  );
+});
+
+function isolatedAudit(t: TestContext, audit: string) {
+  const { dir, registry } = isolatedPack(t);
+  const packId = "fixture-unit";
+  fs.writeFileSync(
+    path.join(dir, "studio.config.json"),
+    JSON.stringify({
+      schema: "tcg-pack-studio-1",
+      packId,
+      commands: { audit },
+    }),
+  );
+  const pack = registry.getDiscoveredPack(packId);
+  registry.setPackTrust(pack, true);
+  return {
+    dir,
+    run: () => runPackAudit(pack, { executeCustomCommand: true, registry }),
+  };
+}
+
+test("npm audit scripts receive --json and return a parsed report", async (t) => {
+  const { dir, run } = isolatedAudit(t, "npm run audit");
+  fs.writeFileSync(
+    path.join(dir, "package.json"),
+    JSON.stringify({ scripts: { audit: "node audit-script.mjs" } }),
+  );
+  fs.writeFileSync(
+    path.join(dir, "audit-script.mjs"),
+    [
+      'if (!process.argv.includes("--json")) process.exit(1);',
+      "console.log(JSON.stringify({ receivedJsonFlag: true, totalCards: 2 }));",
+    ].join("\n"),
+  );
+  const report = await run();
+  assert.equal(report.source, "custom_command");
+  assert.equal(report.customAudit?.ok, true, report.customAudit?.stderr);
+  assert.equal(report.customAudit?.exitCode, 0);
+  assert.deepEqual(report.customAudit?.parsed, {
+    receivedJsonFlag: true,
+    totalCards: 2,
+  });
+});
+
+test("custom audits accept banners before multiline JSON and preserve invalid output", async (t) => {
+  const { dir, run } = isolatedAudit(t, "node audit.mjs");
+  const script = path.join(dir, "audit.mjs");
+  fs.writeFileSync(
+    script,
+    'console.log("Starting audit"); console.log("[info] ready"); console.log(JSON.stringify({ totalCards: 2 }, null, 2));',
+  );
+  const report = await run();
+  assert.equal(report.customAudit?.ok, true);
+  assert.deepEqual(report.customAudit?.parsed, { totalCards: 2 });
+  fs.writeFileSync(script, 'console.log("{}"); console.log("trailing noise");');
+  const invalid = await run();
+  assert.equal(invalid.customAudit?.parsed, undefined);
+  assert.deepEqual(invalid.rawOutput, {
+    exitCode: 0,
+    stdout: "{}\ntrailing noise\n",
+    stderr: "",
+  });
+});
 
 test("serializes competing revisions and rejects malformed stores without writing", async (t) => {
   const { pack, file } = isolatedPack(t);
