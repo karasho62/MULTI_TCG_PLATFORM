@@ -1,8 +1,19 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import vm from "node:vm";
+import { buildGamePack } from "../src/pack-builder.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { EntityRef, PromptCandidateMeta } from "@tcg/platform-kernel";
 import {
   advanceContinuation,
+  currentPrioritySeat,
+  validateResourcePayment,
+  nextBoundedUint,
+  isValidSemver,
+  type EffectStep,
+  type ContinuationFrame,
   buildInterleavedTeamStack,
   checkEngineCompat,
   chooseTriggerOrder,
@@ -268,9 +279,7 @@ test("checkEngineCompat validates protocol and SDK version bounds", () => {
   assert.equal(okRes.ok, true);
   assert.equal(okRes.errors.length, 0);
 
-  const warnRes = checkEngineCompat(undefined);
-  assert.equal(warnRes.ok, true);
-  assert.equal(warnRes.warnings.length, 1);
+  assert.equal(checkEngineCompat(undefined).ok, false);
 
   const badRes = checkEngineCompat({
     protocolVersion: "tcg-platform-v2",
@@ -376,4 +385,417 @@ test("advanceContinuation attaches candidateMeta when describeCandidate returns 
   assert.equal(resWithoutMeta.done, false);
   assert.equal(resWithoutMeta.prompt?.kind, "select_entities");
   assert.equal("candidateMeta" in resWithoutMeta.prompt!, false);
+});
+
+test("RNG validates bounds even on fast paths and stops on counter exhaustion", () => {
+  const max = 2 ** 32,
+    last = Number.MAX_SAFE_INTEGER - 1;
+  for (const n of [0, -1, 1.5, NaN, Infinity, max + 1]) {
+    assert.throws(() => nextBoundedUint("s", "d", n), RangeError);
+    assert.throws(() => rollDiceDeterministic(n, 0, "s", "d"), RangeError);
+  }
+  for (const n of [-1, 1.5, NaN, Infinity, last + 1, last + 2])
+    assert.throws(() => nextBoundedUint("s", "d", 1, n), RangeError);
+  for (const n of [-1, 1.5, NaN, Infinity, 100001])
+    assert.throws(() => rollDiceDeterministic(1, n, "s", "d"), RangeError);
+  assert.equal(nextBoundedUint("s", "d", max, last).nextCounter, last + 1);
+  assert.equal(nextBoundedUint("s", "d", 1, last).nextCounter, last);
+  assert.throws(
+    () => nextBoundedUint("seed", "0", 2 ** 31 + 1, last),
+    /counter exhausted/,
+  );
+  assert.deepEqual(rollDiceDeterministic(max, 0, "s", "d"), []);
+});
+
+const a = { entityId: "TST-01", generation: 1 },
+  b = { entityId: "TST-02", generation: 1 },
+  c = { entityId: "TST-03", generation: 1 };
+const stale = { ...a, generation: 0 };
+const label = { en: "Choose" };
+const selection = {
+  step: "choose_entities" as const,
+  bind: "pick",
+  seatIndex: 0,
+  label,
+  candidateRefs: [a, b, c],
+  min: 2,
+  max: 2,
+};
+const ctx = { state: {}, executeOp: () => null, allocatePromptId: () => "p" };
+function makeFrame(...steps: EffectStep[]) {
+  const frame = createContinuationFrame({
+    frameId: "f",
+    sourceRef: a,
+    controllerSeat: 0,
+    cardId: a.entityId,
+    abilityId: "test",
+    steps,
+  });
+  advanceContinuation(frame, ctx);
+  return frame;
+}
+function rejectAnswers(frame: ContinuationFrame, answers: unknown[]) {
+  const before = structuredClone(frame);
+  for (const answer of answers) {
+    assert.equal(resumeContinuation(frame, "p", answer), false);
+    assert.deepEqual(frame, before);
+  }
+}
+test("Continuation skips impossible prompts and clamps available choices", () => {
+  const frame = makeFrame(
+    fx.chooseEntities("empty", 0, label, [], 0),
+    fx.chooseEntities("required", 0, label, []),
+    fx.chooseEntities("zero", 0, label, [a], 0, 0),
+    { ...selection, strictMin: true, candidateRefs: [a], bind: "strict" },
+    fx.chooseOption("none", 0, label, []),
+    { ...selection, candidateRefs: [a] },
+  );
+  assert.deepEqual(frame.bindings, {
+    empty: [],
+    required: [],
+    zero: [],
+    strict: [],
+    none: null,
+  });
+  assert.ok(frame.waitingPrompt?.kind === "select_entities");
+  assert.equal(frame.waitingPrompt.min, 1);
+  assert.equal(frame.waitingPrompt.max, 1);
+  assert.ok(resumeContinuation(frame, "p", [a]));
+});
+test("Continuation validates selections and payments atomically and copies accepted refs", () => {
+  for (const payment of [false, true]) {
+    const frame = makeFrame(selection);
+    if (payment)
+      frame.waitingPrompt = {
+        kind: "pay_cost",
+        seatIndex: 0,
+        label,
+        promptId: "p",
+        amount: 2,
+        poolRefs: [a, b, c],
+        suggestedRefs: [a, b],
+        allowManualOverride: true,
+        cancelable: false,
+      };
+    const before = structuredClone(frame);
+    assert.equal(resumeContinuation(frame, "old", [a, b]), false);
+    assert.deepEqual(frame, before);
+    rejectAnswers(frame, [
+      null,
+      undefined,
+      [],
+      a,
+      [a],
+      [a, b, c],
+      [a, null],
+      [a, {}],
+      [a, { ...b, entityId: "outside" }],
+      [stale, b],
+      [a, { ...a }],
+    ]);
+    const answer = [{ ...b, extra: 1 }, a];
+    assert.ok(resumeContinuation(frame, "p", answer));
+    answer[0]!.generation++;
+    assert.deepEqual(frame.bindings.pick, [b, a]);
+    assert.equal(frame.waitingPrompt, null);
+    assert.equal(frame.waitingBind, null);
+    for (const cancel of [null, undefined, []]) {
+      const optional = structuredClone(before);
+      optional.waitingPrompt!.cancelable = true;
+      assert.ok(resumeContinuation(optional, "p", cancel));
+      assert.deepEqual(optional.bindings.pick, []);
+    }
+  }
+  const frame = makeFrame({ ...selection, min: 0 });
+  rejectAnswers(frame, [null]);
+  assert.ok(resumeContinuation(frame, "p", []));
+});
+test("Continuation requires an offered option or explicit cancellation", () => {
+  const step = {
+    step: "choose_option" as const,
+    label,
+    bind: "pick",
+    seatIndex: 0,
+    options: [{ id: "yes", label }],
+  };
+  const frame = makeFrame(step);
+  rejectAnswers(frame, [null, undefined, [], "no", 1]);
+  assert.ok(resumeContinuation(frame, "p", "yes"));
+  assert.equal(frame.bindings.pick, "yes");
+  const optional = makeFrame({ ...step, cancelable: true });
+  assert.ok(resumeContinuation(optional, "p", null));
+  assert.equal(optional.bindings.pick, null);
+});
+
+const seats = [
+  { seatIndex: 0, playerId: "p0", eliminated: false },
+  { seatIndex: 1, playerId: "p1", eliminated: true },
+];
+const observation = {
+  controllerSeat: 0,
+  tier: "ordinary",
+  sourceRef: a,
+  cardId: a.entityId,
+  abilityId: "test",
+  dedupKey: "__proto__",
+};
+test("Trigger ordering stays stable and cannot cross frames or revive cancelled items", () => {
+  const q = createTriggerQueue();
+  const parent = enqueueTriggerBatch(q, "parent", [
+    observation,
+    observation,
+    { ...observation, dedupKey: "second" },
+  ]);
+  assert.equal(parent.length, 2);
+  const id = parent[0]!.id;
+  assert.equal(settleTriggerQueue(q, seats, 0), null);
+  const prompt = q.pendingOrder!;
+  assert.equal(prompt.batchId, "parent");
+  const before = structuredClone(q);
+  settleTriggerQueue(q, seats, 0);
+  assert.deepEqual(q, before);
+  const child = enqueueTriggerBatch(q, "child", [observation])[0]!;
+  assert.equal(q.pendingOrder, null);
+  assert.equal(chooseTriggerOrder(q, id), null);
+  q.pendingOrder = prompt;
+  const snapshot = structuredClone(q);
+  assert.equal(chooseTriggerOrder(q, id), null);
+  assert.deepEqual(q, snapshot);
+  assert.equal(settleTriggerQueue(q, seats, 0), child);
+  completeRunningTrigger(q);
+  settleTriggerQueue(q, seats, 0);
+  for (const change of ["batch", "running", "seat", "waiting", "cancelled"]) {
+    const copy = structuredClone(q);
+    const top = copy.frames[0]!;
+    if (change === "batch") copy.pendingOrder!.batchId = "old";
+    if (change === "running") top.runningId = parent[1]!.id;
+    if (change === "seat") copy.pendingOrder!.seatIndex = 1;
+    if (change === "waiting") top.waitingIds.shift();
+    if (change === "cancelled") copy.items[0]!.status = "cancelled";
+    const original = structuredClone(copy);
+    assert.equal(chooseTriggerOrder(copy, id), null);
+    assert.deepEqual(copy, original);
+  }
+  delete q.pendingOrder!.batchId;
+  assert.equal(chooseTriggerOrder(q, id), parent[0]);
+});
+test("Eliminated controllers are skipped across tiers", () => {
+  const q = createTriggerQueue();
+  const items = enqueueTriggerBatch(q, "batch", [
+    { ...observation, controllerSeat: 1, tier: "burst" },
+    { ...observation, dedupKey: "next" },
+  ]);
+  assert.equal(settleTriggerQueue(q, seats, 0), items[1]);
+  assert.equal(items[0]!.status, "cancelled");
+  completeRunningTrigger(q);
+  assert.equal(settleTriggerQueue(q, seats, 0), null);
+  assert.equal(q.frames.length, 0);
+});
+test("Priority actions cannot reopen empty or passed windows", () => {
+  for (const participants of [[], seats]) {
+    const win = openPriorityWindow({
+      windowId: "w",
+      seats: participants,
+      startSeat: 0,
+      includeStart: true,
+    });
+    assert.equal(win.closed, participants.length === 0);
+    assert.deepEqual(recordPriorityPass(win), { closed: true, nextSeat: null });
+    assert.equal(currentPrioritySeat(win), null);
+    const closed = structuredClone(win);
+    assert.equal(recordPriorityAction(win).nextSeat, null);
+    recordPriorityPass(win);
+    assert.deepEqual(win, closed);
+    assert.ok(Number.isFinite(win.currentIndex));
+  }
+});
+test("Resource payments reject invalid costs and malformed, repeated or stale refs", () => {
+  const resources = [a, b].map((ref) => ({
+    ref,
+    active: true,
+    consumable: false,
+  }));
+  for (const cost of [-1, 0.5, Infinity, NaN])
+    assert.equal(suggestResourcePayment(resources, cost), null);
+  assert.deepEqual(suggestResourcePayment(resources, 0), []);
+  for (const refs of [
+    [a, a],
+    [stale, b],
+    [null, b],
+  ])
+    assert.equal(
+      validateResourcePayment(resources, refs as EntityRef[], 2),
+      false,
+    );
+  assert.ok(validateResourcePayment(resources, [a, b], 2));
+});
+test("SemVer validates identifiers and compares prereleases independently of builds", () => {
+  for (const v of [
+    "01.0.0",
+    "1.00.0",
+    "1.0.00",
+    "1.0.0-01",
+    "1.0.0-x.01",
+    "1.0.0-.",
+    "1.0.0--",
+    "1.0.0+",
+    "1.0.0+a..b",
+  ])
+    assert.equal(isValidSemver(v), false, v);
+  const versions = [
+    "alpha",
+    "alpha.1",
+    "alpha.2",
+    "alpha.10",
+    "alpha.beta",
+    "beta",
+    "rc-1",
+  ]
+    .map((v) => "1.0.0-" + v)
+    .concat("1.0.0");
+  for (let i = 1; i < versions.length; i++) {
+    assert.ok(isValidSemver(versions[i]!));
+    assert.equal(compareSemver(versions[i - 1]!, versions[i]!), -1);
+    assert.equal(compareSemver(versions[i]!, versions[i - 1]!), 1);
+  }
+  assert.equal(compareSemver("1.0.0-alpha+01", "1.0.0-alpha+b"), 0);
+  assert.equal(
+    compareSemver("9007199254740992.0.0", "9007199254740993.0.0"),
+    -1,
+  );
+  const protocolVersion = createRuntimeSdk().protocolVersion,
+    minSdkVersion = "1.0.0";
+  for (const compat of [
+    {},
+    { protocolVersion },
+    { minSdkVersion },
+    { protocolVersion, minSdkVersion: "" },
+    { protocolVersion: " ", minSdkVersion },
+  ]) {
+    assert.equal(checkEngineCompat(compat).ok, false);
+  }
+  assert.equal(
+    checkEngineCompat(
+      { protocolVersion, minSdkVersion },
+      protocolVersion,
+      "1.0.0-alpha",
+    ).ok,
+    false,
+  );
+});
+
+test("Pack builder confines inputs, validates exports and emits portable ES5", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-test-"));
+  try {
+    const packDir = path.join(root, "pack"),
+      outDir = path.join(packDir, "dist");
+    fs.mkdirSync(packDir);
+    const write = (file: string, data: unknown) =>
+      fs.writeFileSync(path.join(packDir, file), JSON.stringify(data));
+    const manifest = {
+      schema: "tcg-pack-manifest-1",
+      packId: "test-pack",
+      packVersion: "1.0.0",
+      engineCompat: {
+        protocolVersion: createRuntimeSdk().protocolVersion,
+        minSdkVersion: "1.0.0",
+      },
+      formats: [{ id: "test" }],
+      boardFile: "board.json",
+      cardFiles: ["cards.json"],
+      rulesEntry: "rules.ts",
+    };
+    const card = {
+      cardId: "TST-01",
+      setId: "TST",
+      cardType: "unit",
+      name: label,
+    };
+    const rules = `import {SDK_API_VERSION} from "@tcg/sdk";
+ const base={packId:"test-pack",version:SDK_API_VERSION};
+ export default {...base,validateDeck(){},createInitialState(){},dispatch(){},projectForSeat(){},queryLegalActions(){},extractClockFacts(){}};`;
+    const entry = path.join(packDir, manifest.rulesEntry);
+    fs.writeFileSync(entry, rules);
+    write("cards.json", [card]);
+    write("board.json", { cardZones: [] });
+    const build = (
+      overrides: Record<string, unknown> = {},
+      output = outDir,
+    ) => {
+      write("manifest.json", { ...manifest, ...overrides });
+      return buildGamePack({ packDir, outDir: output });
+    };
+    const result = await build();
+    assert.equal(result.cardCount, 1);
+    assert.deepEqual(fs.readdirSync(outDir).sort(), [
+      "board.json",
+      "catalog.json",
+      "client-pack.json",
+      "manifest.json",
+      "rules.es5.js",
+    ]);
+    const code = fs.readFileSync(path.join(outDir, "rules.es5.js"), "utf8");
+    assert.doesNotMatch(code, /getOwnPropertyDescriptors|__spreadProps/);
+    const mod = { exports: {} };
+    const loaded = vm.runInNewContext(
+      "Object.assign=undefined;Object.getOwnPropertyDescriptors=undefined;\n" +
+        code +
+        "\nmodule.exports.default;",
+      { module: mod, exports: mod.exports, sdk: createRuntimeSdk() },
+    );
+    assert.equal(loaded.version, SDK_API_VERSION);
+    assert.equal(loaded.packId, manifest.packId);
+    for (const dir of [packDir, root])
+      await assert.rejects(build({}, dir), /Unsafe outDir/);
+    for (const [field, value] of Object.entries({
+      packId: "../bad",
+      packVersion: "1.0.00",
+      formats: [],
+      cardFiles: [],
+      engineCompat: undefined,
+    }))
+      await assert.rejects(build({ [field]: value }), new RegExp(field));
+
+    fs.symlinkSync(root, path.join(packDir, "outside"));
+    for (const overrides of [
+      { boardFile: "../board.json" },
+      { cardFiles: ["../cards.json"] },
+      { rulesEntry: path.join(root, "outside.ts") },
+    ])
+      await assert.rejects(build(overrides), /Invalid pack path/);
+    write("../board.json", { cardZones: [] });
+    await assert.rejects(
+      build({ boardFile: "outside/board.json" }),
+      /Invalid pack path/,
+    );
+    write("board.json", {});
+    await assert.rejects(build(), /cardZones/);
+    write("board.json", { cardZones: [] });
+    write("cards.json", []);
+    await assert.rejects(build(), /Missing cards/);
+    for (const key of ["cardId", "setId", "cardType", "name"]) {
+      write("cards.json", [{ ...card, [key]: undefined }]);
+      await assert.rejects(build(), /Invalid card/);
+    }
+    write("cards.json", { cards: [card] });
+    await assert.rejects(
+      build({ cardFiles: ["cards.json", "cards.json"] }),
+      /Duplicate cardId/,
+    );
+    fs.writeFileSync(entry, rules.replace("test-pack", "other"));
+    await assert.rejects(build(), /packId mismatch/);
+    fs.writeFileSync(entry, rules.replace("extractClockFacts", "missing"));
+    await assert.rejects(build(), /extractClockFacts/);
+    assert.equal(
+      fs.readFileSync(path.join(outDir, "rules.es5.js"), "utf8"),
+      code,
+    );
+    fs.writeFileSync(
+      entry,
+      rules.replace("export default", "module.exports ="),
+    );
+    assert.equal((await build()).packId, manifest.packId);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

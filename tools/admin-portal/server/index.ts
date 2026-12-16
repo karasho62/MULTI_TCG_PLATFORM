@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { DeckSubmission } from "@tcg/platform-kernel";
 import {
   compilePackCards,
+  batchVerifyDrafts,
   emitPackCode,
   exportAgentBatch,
   generatePackCardsWithLlm,
@@ -54,6 +55,31 @@ import {
 
 const MAX_JSON_BODY_BYTES = 25 * 1024 * 1024; // 25 MB to support inbox file drops
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+function assertLocalhostHost(
+  req: http.IncomingMessage,
+  boundPort: number | null,
+) {
+  const raw = req.headers.host;
+  if (
+    raw &&
+    req.headersDistinct.host?.length === 1 &&
+    /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(raw)
+  ) {
+    try {
+      const parsed = new URL("http://" + raw);
+      if (
+        LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) &&
+        Number(parsed.port || 80) === boundPort
+      )
+        return;
+    } catch {}
+  }
+  throw new StudioError(
+    403,
+    "INVALID_HOST",
+    "Invalid Host header; only local loopback access is permitted",
+  );
+}
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 const STATIC_MIME_TYPES: Record<string, string> = {
@@ -257,6 +283,8 @@ export function createStudioApp(
 ): StudioAppHandle {
   const registry = new WorkspaceRegistry(options);
   const jobManager = new JobManager();
+  let boundPort: number | null = null;
+  const streams = new Set<http.ServerResponse>();
   const webDistDir = path.resolve(
     options?.webDistDir ?? path.join(registry.portalRoot, "dist", "web"),
   );
@@ -315,6 +343,17 @@ export function createStudioApp(
       return;
     }
 
+    if (
+      method === "POST" &&
+      segments.length === 4 &&
+      segments[1] === "jobs" &&
+      segments[3] === "cancel"
+    ) {
+      const job = jobManager.cancelJob(decodeSegment(segments[2]!));
+      if (!job) throw new StudioError(404, "JOB_NOT_FOUND", "Job not found");
+      sendJson(res, 200, job);
+      return;
+    }
     if (method === "GET" && pathname === "/api/jobs") {
       sendJson(res, 200, { jobs: jobManager.listJobs() });
       return;
@@ -347,12 +386,17 @@ export function createStudioApp(
       if (!job) {
         throw new StudioError(404, "JOB_NOT_FOUND", `Job '${jobId}' not found`);
       }
+      streams.add(res);
+      res.once("close", () => streams.delete(res));
+      const writeEvent = (data: string) => {
+        if (!res.destroyed && !res.writableEnded) res.write(data);
+      };
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache",
         Connection: "keep-alive",
       });
-      res.write(
+      writeEvent(
         `event: snapshot\ndata: ${JSON.stringify({
           jobId: job.jobId,
           status: job.status,
@@ -361,7 +405,7 @@ export function createStudioApp(
         })}\n\n`,
       );
       if (job.status !== "running") {
-        res.write(
+        writeEvent(
           `event: done\ndata: ${JSON.stringify({
             status: job.status,
             exitCode: job.exitCode ?? 0,
@@ -372,12 +416,13 @@ export function createStudioApp(
       }
 
       const unsubscribe = jobManager.subscribe(jobId, (event) => {
+        if (res.destroyed || res.writableEnded) return;
         if (event.type === "chunk") {
-          res.write(
+          writeEvent(
             `event: chunk\ndata: ${JSON.stringify({ chunk: event.chunk })}\n\n`,
           );
         } else {
-          res.write(
+          writeEvent(
             `event: done\ndata: ${JSON.stringify({
               status: event.status,
               exitCode: event.exitCode,
@@ -387,7 +432,7 @@ export function createStudioApp(
           res.end();
         }
       });
-      req.on("close", () => {
+      res.on("close", () => {
         unsubscribe();
       });
       return;
@@ -403,7 +448,7 @@ export function createStudioApp(
       const body = await readJsonBody(req);
       const rawPath = typeof body.path === "string" ? body.path : "";
       const mounted = registry.mountPackPath(rawPath);
-      const detail = getPackDetail(mounted);
+      const detail = getPackDetail(mounted, registry);
       sendJson(res, 201, detail, {
         Location: `/api/packs/${encodeURIComponent(mounted.packId)}`,
       });
@@ -430,16 +475,17 @@ export function createStudioApp(
 
       // GET /api/packs/:packId
       if (method === "GET" && sub.length === 0) {
-        sendJson(res, 200, getPackDetail(pack));
+        sendJson(res, 200, getPackDetail(pack, registry));
         return;
       }
 
       // PUT /api/packs/:packId/manifest
       if (method === "PUT" && sub.length === 1 && sub[0] === "manifest") {
         const body = await readJsonBody(req);
-        const detail = updatePackManifest(
+        const detail = await updatePackManifest(
           pack,
           body as Parameters<typeof updatePackManifest>[1],
+          registry,
         );
         sendJson(res, 200, detail);
         return;
@@ -448,7 +494,7 @@ export function createStudioApp(
       // PUT /api/packs/:packId/board
       if (method === "PUT" && sub.length === 1 && sub[0] === "board") {
         const body = await readJsonBody(req);
-        const detail = updatePackBoard(pack, body);
+        const detail = await updatePackBoard(pack, body, registry);
         sendJson(res, 200, detail);
         return;
       }
@@ -506,7 +552,7 @@ export function createStudioApp(
       if (method === "PUT" && sub.length === 2 && sub[0] === "cards") {
         const cardId = sub[1]!;
         const body = await readJsonBody(req);
-        const updated = updatePackCard(pack, cardId, body);
+        const updated = await updatePackCard(pack, cardId, body);
         sendJson(res, 200, updated);
         return;
       }
@@ -559,7 +605,7 @@ export function createStudioApp(
         if (typeof body.contentBase64 === "string") {
           uploadInput.contentBase64 = body.contentBase64;
         }
-        const result = uploadInboxFile(pack, uploadInput);
+        const result = await uploadInboxFile(pack, uploadInput);
         sendJson(res, 201, result);
         return;
       }
@@ -578,11 +624,7 @@ export function createStudioApp(
           checkUpdates?: boolean;
           fromFile?: string;
         } = {};
-        if (Array.isArray(body.sets)) {
-          fetchInput.sets = body.sets.filter(
-            (s): s is string => typeof s === "string",
-          );
-        }
+        if (body.sets !== undefined) fetchInput.sets = body.sets as string[];
         if (typeof body.withArt === "boolean")
           fetchInput.withArt = body.withArt;
         if (typeof body.checkUpdates === "boolean") {
@@ -591,7 +633,7 @@ export function createStudioApp(
         if (typeof body.fromFile === "string") {
           fetchInput.fromFile = body.fromFile;
         }
-        const job = runFetchHook(pack, jobManager, fetchInput);
+        const job = runFetchHook(pack, registry, jobManager, fetchInput);
         sendJson(res, 202, job);
         return;
       }
@@ -608,7 +650,7 @@ export function createStudioApp(
         if (typeof body.fromFile === "string") {
           extractInput.fromFile = body.fromFile;
         }
-        const job = runArtExtractHook(pack, jobManager, extractInput);
+        const job = runArtExtractHook(pack, registry, jobManager, extractInput);
         sendJson(res, 202, job);
         return;
       }
@@ -619,11 +661,32 @@ export function createStudioApp(
         return;
       }
 
+      if (
+        method === "POST" &&
+        sub.length === 2 &&
+        sub[0] === "drafts" &&
+        sub[1] === "batch-verify"
+      ) {
+        const body = await readJsonBody(req);
+        sendJson(
+          res,
+          200,
+          await batchVerifyDrafts(pack, {
+            cardIds: body.cardIds as string[],
+            acknowledgeSourceChange: body.acknowledgeSourceChange === true,
+          }),
+        );
+        return;
+      }
       // PUT /api/packs/:packId/drafts/:cardId
       if (method === "PUT" && sub.length === 2 && sub[0] === "drafts") {
         const cardId = sub[1]!;
         const body = await readJsonBody(req);
-        const draft = upsertCardDraft(pack, cardId, body as UpsertDraftInput);
+        const draft = await upsertCardDraft(
+          pack,
+          cardId,
+          body as UpsertDraftInput,
+        );
         sendJson(res, 200, draft);
         return;
       }
@@ -636,16 +699,7 @@ export function createStudioApp(
         sub[1] === "compile"
       ) {
         const body = await readJsonBody(req);
-        const compileInput: { cardIds?: string[]; setId?: string } = {};
-        if (Array.isArray(body.cardIds)) {
-          compileInput.cardIds = body.cardIds.filter(
-            (id): id is string => typeof id === "string",
-          );
-        }
-        if (typeof body.setId === "string" && body.setId.trim() !== "") {
-          compileInput.setId = body.setId.trim();
-        }
-        const result = await compilePackCards(pack, compileInput);
+        const result = await compilePackCards(pack, registry, body);
         sendJson(res, 200, result);
         return;
       }
@@ -658,16 +712,22 @@ export function createStudioApp(
         sub[1] === "emit"
       ) {
         const body = await readJsonBody(req);
-        const emitInput: { cardIds?: string[]; includeDrafts?: boolean } = {};
-        if (Array.isArray(body.cardIds)) {
-          emitInput.cardIds = body.cardIds.filter(
-            (id): id is string => typeof id === "string",
+        if (
+          body.cardIds !== undefined &&
+          (!Array.isArray(body.cardIds) ||
+            !body.cardIds.every((id) => typeof id === "string"))
+        ) {
+          throw new StudioError(
+            400,
+            "INVALID_CARD_ID",
+            "Expected an array of card IDs",
           );
         }
-        if (typeof body.includeDrafts === "boolean") {
-          emitInput.includeDrafts = body.includeDrafts;
-        }
-        const result = emitPackCode(pack, emitInput);
+        const result = await emitPackCode(pack, {
+          ...(body.cardIds !== undefined ? { cardIds: body.cardIds } : {}),
+          includeDrafts: body.includeDrafts === true,
+          force: body.force === true,
+        });
         sendJson(res, 200, result);
         return;
       }
@@ -767,7 +827,7 @@ export function createStudioApp(
         if (Array.isArray(body.items)) {
           importInput.items = body.items as AgentBatchImportEntry[];
         }
-        const result = importAgentBatch(pack, importInput);
+        const result = await importAgentBatch(pack, importInput);
         sendJson(res, 200, result);
         return;
       }
@@ -781,14 +841,34 @@ export function createStudioApp(
       ) {
         const body = await readJsonBody(req);
         const cardId = typeof body.cardId === "string" ? body.cardId : "";
-        const result = await runTargetedCardTest(pack, cardId);
+        const result = await runTargetedCardTest(pack, registry, cardId);
         sendJson(res, 200, result);
         return;
       }
 
-      // GET /api/packs/:packId/audit
-      if (method === "GET" && sub.length === 1 && sub[0] === "audit") {
-        const report = await runPackAudit(pack);
+      if (method === "POST" && sub.length === 1 && sub[0] === "trust") {
+        const body = await readJsonBody(req);
+        if (body.trusted !== undefined && typeof body.trusted !== "boolean")
+          throw new StudioError(
+            422,
+            "INVALID_TRUST",
+            "trusted must be boolean",
+          );
+        sendJson(res, 200, {
+          packId: pack.packId,
+          trust: registry.setPackTrust(pack, body.trusted ?? true),
+        });
+        return;
+      }
+      if (
+        (method === "GET" || method === "POST") &&
+        sub.length === 1 &&
+        sub[0] === "audit"
+      ) {
+        const report = await runPackAudit(pack, {
+          registry,
+          executeCustomCommand: method === "POST",
+        });
         sendJson(res, 200, report);
         return;
       }
@@ -879,6 +959,7 @@ export function createStudioApp(
   const server = http.createServer((req, res) => {
     void (async () => {
       try {
+        assertLocalhostHost(req, boundPort);
         const rawUrl = req.url ?? "/";
         const qIdx = rawUrl.indexOf("?");
         const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
@@ -935,13 +1016,18 @@ export function createStudioApp(
         server.listen(targetPort, host, () => {
           server.off("error", reject);
           const addr = server.address() as AddressInfo;
-          const url = `http://${host}:${addr.port}`;
+          boundPort = addr.port;
+          const url = `http://${host === "::1" ? "[::1]" : host}:${addr.port}`;
           resolve({ host, port: addr.port, url });
         });
       });
     },
     close() {
       return new Promise((resolve, reject) => {
+        boundPort = null;
+        for (const stream of streams)
+          if (!stream.destroyed && !stream.writableEnded) stream.end();
+        jobManager.shutdown();
         server.close((err) => (err ? reject(err) : resolve()));
       });
     },

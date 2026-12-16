@@ -1,3 +1,4 @@
+import { VALID_PACK_ID_RE } from "./workspace-registry.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import {
 } from "@tcg/platform-kernel";
 import { checkEngineCompat, SDK_API_VERSION } from "@tcg/sdk";
 import {
+  resolveInsideDir,
   JobManager,
   StudioError,
   parseCommandString,
@@ -50,65 +52,69 @@ function inspectPackStaging(
   stagedVersion?: string;
   stagingDetails?: string;
 } {
-  const stagedManifestPath = path.join(
-    platformRoot,
-    ".local-packs",
-    packId,
-    "manifest.json",
-  );
-  const stagedRulesPath = path.join(
-    platformRoot,
-    ".local-packs",
-    packId,
-    "rules.es5.js",
-  );
-
-  if (!fs.existsSync(stagedManifestPath)) {
-    return {
-      stagingStatus: "unstaged",
-      stagingDetails: "Not staged in .local-packs/",
-    };
-  }
-
-  let stagedVersion = "";
   try {
-    const stagedManifest = JSON.parse(
-      fs.readFileSync(stagedManifestPath, "utf8"),
-    ) as Partial<PackManifest>;
-    stagedVersion =
-      typeof stagedManifest.packVersion === "string"
-        ? stagedManifest.packVersion
-        : "";
-  } catch {
-    return {
-      stagingStatus: "stale",
-      stagingDetails: "Staged manifest.json is unreadable",
-    };
-  }
+    if (!VALID_PACK_ID_RE.test(packId)) throw new Error("Invalid packId");
+    const root = resolveInsideDir(platformRoot, ".local-packs");
+    const dir = resolveInsideDir(root, packId);
+    const stagedManifestPath = resolveInsideDir(dir, "manifest.json");
+    const stagedRulesPath = resolveInsideDir(dir, "rules.es5.js");
+    if (!fs.existsSync(stagedManifestPath)) {
+      return {
+        stagingStatus: "unstaged",
+        stagingDetails: "Not staged in .local-packs/",
+      };
+    }
 
-  if (stagedVersion && stagedVersion !== manifestVersion) {
-    return {
-      stagingStatus: "stale",
-      stagedVersion,
-      stagingDetails: `Staged v${stagedVersion} differs from source v${manifestVersion}`,
-    };
-  }
-
-  if (hasDist) {
-    const distManifestPath = path.join(packDir, "dist", "manifest.json");
-    const distRulesPath = path.join(packDir, "dist", "rules.es5.js");
+    if (!fs.statSync(stagedRulesPath, { throwIfNoEntry: false })?.isFile())
+      throw new Error("Missing staged rules.es5.js in .local-packs/");
+    const index = JSON.parse(
+      fs.readFileSync(resolveInsideDir(root, "index.json"), "utf8"),
+    ) as DoctorReport;
+    if (
+      !Array.isArray(index.packs) ||
+      !index.packs.some((p) => p.packId === packId)
+    )
+      throw new Error("Pack missing from .local-packs/index.json");
+    let stagedVersion = "";
     try {
+      const stagedManifest = JSON.parse(
+        fs.readFileSync(stagedManifestPath, "utf8"),
+      ) as Partial<PackManifest>;
+      if (stagedManifest.packId !== packId) throw new Error("Pack ID mismatch");
+      stagedVersion =
+        typeof stagedManifest.packVersion === "string"
+          ? stagedManifest.packVersion
+          : "";
+    } catch {
+      return {
+        stagingStatus: "stale",
+        stagingDetails: "Staged manifest.json is unreadable",
+      };
+    }
+
+    if (!stagedVersion || stagedVersion !== manifestVersion) {
+      return {
+        stagingStatus: "stale",
+        stagedVersion,
+        stagingDetails: `Staged v${stagedVersion} differs from source v${manifestVersion}`,
+      };
+    }
+
+    if (hasDist) {
+      const distManifestPath = resolveInsideDir(
+        packDir,
+        "dist",
+        "manifest.json",
+      );
+      const distRulesPath = resolveInsideDir(packDir, "dist", "rules.es5.js");
       const distLatest = Math.max(
         fs.statSync(distManifestPath).mtimeMs,
         fs.statSync(distRulesPath).mtimeMs,
       );
-      const stagedOldest = fs.existsSync(stagedRulesPath)
-        ? Math.min(
-            fs.statSync(stagedManifestPath).mtimeMs,
-            fs.statSync(stagedRulesPath).mtimeMs,
-          )
-        : fs.statSync(stagedManifestPath).mtimeMs;
-
+      const stagedOldest = Math.min(
+        fs.statSync(stagedManifestPath).mtimeMs,
+        fs.statSync(stagedRulesPath).mtimeMs,
+      );
       if (distLatest > stagedOldest + 1000) {
         return {
           stagingStatus: "stale",
@@ -117,15 +123,14 @@ function inspectPackStaging(
             "Built dist/ is newer than .local-packs/; re-run stage:packs",
         };
       }
-    } catch {
-      // fall through
     }
+    return {
+      stagingStatus: "fresh",
+      ...(stagedVersion ? { stagedVersion } : {}),
+    };
+  } catch (err) {
+    return { stagingStatus: "stale", stagingDetails: String(err) };
   }
-
-  return {
-    stagingStatus: "fresh",
-    ...(stagedVersion ? { stagedVersion } : {}),
-  };
 }
 
 export async function runDoctorReport(
@@ -181,7 +186,7 @@ export async function runDoctorReport(
   } else {
     const psRes = await runSubprocess(
       "docker",
-      ["ps", "--format", "{{.Names}} ({{.Status}})"],
+      ["ps", "--format", "{{.Names}}\t{{.Status}}"],
       {
         cwd: registry.platformRoot,
         timeoutMs: 5000,
@@ -200,13 +205,24 @@ export async function runDoctorReport(
         .split("\n")
         .map((l) => l.trim())
         .filter(Boolean);
-      const stackLines = runningLines.filter((line) =>
-        /nakama|postgres/i.test(line),
+      const stackLines = runningLines.filter((line) => {
+        const [name = "", status = ""] = line.split("\t");
+        return (
+          /nakama|postgres/i.test(name) &&
+          /^Up\b/i.test(status) &&
+          !/unhealthy|restarting/i.test(status)
+        );
+      });
+      const names = stackLines.map((line) => line.split("\t")[0]!);
+      const ready = names.some(
+        (name, i) =>
+          /nakama/i.test(name) &&
+          names.some((other, j) => j !== i && /postgres/i.test(other)),
       );
       checks.push({
         id: "docker",
         label: "Docker & Nakama Stack",
-        status: stackLines.length >= 2 ? "ok" : "warn",
+        status: ready ? "ok" : "warn",
         value:
           stackLines.length > 0
             ? `${stackLines.length} stack container(s) running`
@@ -245,12 +261,17 @@ export async function runDoctorReport(
       timeoutMs: 5000,
     });
     const versionText = gVer.stdout.trim().split("\n")[0] || "detected";
+    const version = /^(\d+)\.(\d+)/.exec(versionText);
+    const major = Number(version?.[1]),
+      minor = Number(version?.[2]);
+    const supported =
+      gVer.exitCode === 0 && (major > 4 || (major === 4 && minor >= 3));
     checks.push({
       id: "godot",
       label: "Godot Desktop Binary",
-      status: gVer.exitCode === 0 ? "ok" : "warn",
+      status: supported ? "ok" : "warn",
       value: versionText,
-      details: godotBin,
+      details: supported ? godotBin : "Expected Godot >= 4.3 at " + godotBin,
     });
   }
 
@@ -306,6 +327,8 @@ export async function runDoctorReport(
     try {
       const manifest = readPackManifest(discovered);
       const compat = checkEngineCompat(manifest.engineCompat);
+      if (discovered.studioConfigError)
+        compat.warnings.push(discovered.studioConfigError);
       const { hasDist, distFreshness } = computeDistFreshness(
         discovered,
         manifest,
@@ -318,6 +341,10 @@ export async function runDoctorReport(
         hasDist,
       );
       packs.push({
+        trust: registry.getPackTrustInfo(discovered),
+        ...(discovered.studioConfigError
+          ? { studioConfigError: discovered.studioConfigError }
+          : {}),
         packId: manifest.packId,
         packVersion: manifest.packVersion,
         source: discovered.source,
@@ -336,6 +363,10 @@ export async function runDoctorReport(
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       packs.push({
+        trust: registry.getPackTrustInfo(discovered),
+        ...(discovered.studioConfigError
+          ? { studioConfigError: discovered.studioConfigError }
+          : {}),
         packId: discovered.packId,
         packVersion: "unknown",
         source: discovered.source,
@@ -373,7 +404,12 @@ export async function runDoctorReport(
     });
   } else {
     try {
-      const parsed = JSON.parse(fs.readFileSync(stagedIndexPath, "utf8")) as {
+      const parsed = JSON.parse(
+        fs.readFileSync(
+          resolveInsideDir(registry.platformRoot, ".local-packs", "index.json"),
+          "utf8",
+        ),
+      ) as {
         packs?: Array<{
           packId: string;
           packVersion: string;
@@ -529,6 +565,7 @@ export function runDoctorTask(
       );
     }
     const pack = registry.getDiscoveredPack(packId);
+    registry.assertPackTrusted(pack, task);
     const cmds = pack.studioConfig?.commands;
     let commandStr: string | undefined;
     if (task === "pack:typecheck") {

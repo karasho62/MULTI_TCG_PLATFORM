@@ -11,8 +11,9 @@ import {
   listInstalledPacksSummary,
   loadPack,
   readPackIndex,
+  invalidatePackCache,
 } from "../src/pack-registry.js";
-import { createMockNakama } from "./mock-nakama.js";
+import { createMockNakama, createMockLogger } from "./mock-nakama.js";
 
 function makeVirtualPackFixture(overrides: {
   packId: string;
@@ -307,5 +308,90 @@ describe("pack-registry", () => {
     const noDesc = summaries.find((s) => s.packId === "no-desc-pack");
     assert.ok(noDesc);
     assert.equal(noDesc.description, null);
+  });
+});
+
+describe("pack boundaries", () => {
+  afterEach(() => clearPackCacheForTests());
+  it("isolates prototype keys and checks both cold and warm versions", () => {
+    const h = createMockNakama();
+    for (const id of [
+      "toString",
+      "constructor",
+      "__proto__",
+      "../x",
+      "A",
+      "x".repeat(65),
+    ])
+      assert.throws(() => loadPack(h.nk, id), /PACK_NOT_FOUND/);
+    const id = "constructor";
+    h.registerVirtualPack(makeVirtualPackFixture({ packId: id }));
+    assert.throws(
+      () => loadPack(h.nk, id, "old"),
+      /PACK_VERSION_MISMATCH:constructor:old:1.2.3/,
+    );
+    const pack = loadPack(h.nk, id, "1.2.3");
+    const reads = h.fileReadCalls.length;
+    assert.throws(() => loadPack(h.nk, id, "old"), /PACK_VERSION_MISMATCH/);
+    assert.equal(loadPack(h.nk, id), pack);
+    assert.equal(h.fileReadCalls.length, reads);
+    invalidatePackCache(id);
+    assert.notEqual(loadPack(h.nk, id), pack);
+  });
+  it("rejects incomplete modules even with createInitialState", () => {
+    const h = createMockNakama();
+    const fixture = makeVirtualPackFixture({ packId: "partial" });
+    h.registerVirtualPack({
+      ...fixture,
+      rulesSource: fixture.rulesSource.replace("extractClockFacts", "missing"),
+    });
+    assert.throws(() => loadPack(h.nk, "partial"), /INVALID_PACK_MODULE/);
+  });
+  it("rejects unsafe paths, incompatible engines and mismatched manifests while listing healthy peers", () => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const fixture = makeVirtualPackFixture({ packId: "bad" });
+    const entry = h.registerVirtualPack(fixture);
+    const good = readPackIndex(h.nk)[0]!;
+    for (const path of [
+      "packs/bad/../other",
+      "packs/bad/\\bad",
+      "packs/bad/\0",
+      "packs/other/a",
+    ]) {
+      for (const field of ["manifestPath", "rulesPath"]) {
+        h.setFile(
+          "packs/index.json",
+          JSON.stringify({ packs: [{ ...entry, [field]: path }, good] }),
+        );
+        assert.throws(() => loadPack(h.nk, "bad"), /INVALID_PACK_PATH/);
+        assert.deepEqual(
+          listInstalledPacksSummary(h.nk, logger).map((p) => p.packId),
+          ["demo-elements"],
+        );
+        assert.ok(!h.fileReadCalls.includes(path));
+      }
+    }
+    h.registerVirtualPack(fixture);
+    for (const override of [
+      { packId: "other" },
+      { packVersion: "wrong" },
+      { engineCompat: { protocolVersion: "wrong", minSdkVersion: "1.0.0" } },
+    ]) {
+      h.setFile(
+        entry.manifestPath,
+        JSON.stringify({ ...fixture.manifest, ...override }),
+      );
+      assert.throws(
+        () => loadPack(h.nk, "bad"),
+        "engineCompat" in override
+          ? /INCOMPATIBLE_PACK/
+          : /INVALID_PACK_MANIFEST/,
+      );
+      assert.equal(listInstalledPacksSummary(h.nk, logger).length, 1);
+    }
+    h.setFile(entry.manifestPath, "{");
+    assert.equal(listInstalledPacksSummary(h.nk, logger).length, 1);
+    assert.equal(logger.entries.filter((e) => e.level === "warn").length, 12);
   });
 });

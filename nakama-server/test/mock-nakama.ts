@@ -41,6 +41,8 @@ export type MockNakamaOptions = {
 };
 
 export type MockNakamaHarness = {
+  beforeStorageWrite?: (writes: nkruntime.StorageWriteRequest[]) => void;
+  setMatchSignal: (matchId: string, handler: (data: string) => string) => void;
   nk: nkruntime.Nakama;
   storage: Map<string, nkruntime.StorageObject>;
   fileReadCalls: string[];
@@ -59,6 +61,7 @@ export function createMockNakama(
   const fileReadCalls: string[] = [];
   const createdMatches: RecordedMatchCreate[] = [];
 
+  const signals = new Map<string, (data: string) => string>();
   let uuidCounter = 0;
   let matchCounter = 0;
   let versionCounter = 0;
@@ -140,6 +143,18 @@ export function createMockNakama(
     storageWrite(
       writes: nkruntime.StorageWriteRequest[],
     ): nkruntime.StorageWriteAck[] {
+      harness.beforeStorageWrite?.(writes);
+      for (const w of writes) {
+        const prev = storage.get(
+          storageKey(w.userId ?? SYSTEM_USER_ID, w.collection, w.key),
+        );
+        if (
+          w.version === "*"
+            ? !!prev
+            : w.version !== undefined && prev?.version !== w.version
+        )
+          throw new Error("Storage write rejected: version check failed");
+      }
       const acks: nkruntime.StorageWriteAck[] = [];
       const nowSec = Math.floor(Date.now() / 1000);
       for (const w of writes) {
@@ -173,18 +188,32 @@ export function createMockNakama(
       userId: string | void,
       collection: string,
       limit = 100,
+      cursor?: string,
     ): nkruntime.StorageObjectList {
       const matched: nkruntime.StorageObject[] = [];
       for (const obj of storage.values()) {
         if (obj.collection !== collection) continue;
         if (typeof userId === "string" && obj.userId !== userId) continue;
         matched.push(cloneJson(obj));
-        if (matched.length >= limit) break;
       }
-      return { objects: matched };
+      matched.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      const start = Number(cursor) || 0;
+      const end = start + limit;
+      return {
+        objects: matched.slice(start, end),
+        ...(end < matched.length ? { cursor: String(end) } : {}),
+      };
     },
 
     storageDelete(deletes: nkruntime.StorageDeleteRequest[]): void {
+      for (const req of deletes) {
+        if (
+          req.version !== undefined &&
+          storage.get(storageKey(req.userId, req.collection, req.key))
+            ?.version !== req.version
+        )
+          throw new Error("Storage delete rejected: version check failed");
+      }
       for (const req of deletes) {
         storage.delete(storageKey(req.userId, req.collection, req.key));
       }
@@ -200,9 +229,14 @@ export function createMockNakama(
       return matchId;
     },
 
+    matchSignal(id: string, data = "") {
+      const handler = signals.get(id);
+      if (!handler) throw new Error("Match not found");
+      return handler(data);
+    },
     uuidv4(): string {
       const suffix = String(++uuidCounter).padStart(12, "0");
-      return `00000000-0000-4000-8000-${suffix}`;
+      return `${uuidCounter.toString(16).padStart(8, "0")}-0000-4000-8000-${suffix}`;
     },
 
     sha256Hash(input: string): string {
@@ -210,11 +244,20 @@ export function createMockNakama(
     },
 
     binaryToString(data: ArrayBuffer): string {
-      return new TextDecoder("utf-8").decode(data);
+      if (!(data instanceof ArrayBuffer))
+        throw new TypeError("expects a ArrayBuffer object");
+      try {
+        return new TextDecoder("utf-8", { fatal: true }).decode(data);
+      } catch {
+        throw new TypeError("expects data to be UTF-8 encoded");
+      }
     },
   };
 
-  return {
+  const harness: MockNakamaHarness = {
+    setMatchSignal(id, handler) {
+      signals.set(id, handler);
+    },
     nk: nkImpl as nkruntime.Nakama,
     storage,
     fileReadCalls,
@@ -261,6 +304,7 @@ export function createMockNakama(
       return entry;
     },
   };
+  return harness;
 }
 
 export type CapturedLogEntry = {

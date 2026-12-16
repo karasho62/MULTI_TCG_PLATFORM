@@ -46,6 +46,7 @@ export type ClockFacts = {
   terminal: boolean;
   turnNumber: number;
   turnOwnerSeats: number[];
+  decisionId?: string;
   decisionSeats: number[];
   turnClockRunning: boolean;
   decisionClockRunning: boolean;

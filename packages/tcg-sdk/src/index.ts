@@ -27,30 +27,54 @@ export type CompatCheckResult = {
   warnings: string[];
 };
 
-const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
+function parseSemver(version: string): RegExpExecArray | null {
+  if (typeof version !== "string") return null;
+  const match = SEMVER_RE.exec(version);
+  if (!match) return null;
+  const pre = match[4];
+  // Pack versions also exclude a standalone hyphen prerelease.
+  if (pre === "-" || pre?.split(".").some((id) => /^0\d+$/.test(id)))
+    return null;
+  return match;
+}
 export function isValidSemver(version: string): boolean {
-  return SEMVER_RE.test(version);
+  return parseSemver(version) !== null;
+}
+
+function compareIdentifier(a: string, b: string): number {
+  if (a === b) return 0;
+  const numericA = /^\d+$/.test(a),
+    numericB = /^\d+$/.test(b);
+  if (numericA !== numericB) return numericA ? -1 : 1;
+  if (numericA) {
+    // Equal-length large integers sort exactly as decimal strings.
+    if (a.length !== b.length) return a.length < b.length ? -1 : 1;
+    if (a.length < 16) return parseInt(a, 10) < parseInt(b, 10) ? -1 : 1;
+  }
+  return a < b ? -1 : 1;
 }
 
 export function compareSemver(a: string, b: string): number {
-  const pa = a
-    .split("-")[0]!
-    .split("+")[0]!
-    .split(".")
-    .map((part) => Number.parseInt(part, 10) || 0);
-  const pb = b
-    .split("-")[0]!
-    .split("+")[0]!
-    .split(".")
-    .map((part) => Number.parseInt(part, 10) || 0);
-  const len = Math.max(pa.length, pb.length, 3);
-  for (let i = 0; i < len; i++) {
-    const da = pa[i] ?? 0;
-    const db = pb[i] ?? 0;
-    if (da !== db) return da < db ? -1 : 1;
+  const left = parseSemver(a),
+    right = parseSemver(b);
+  if (!left || !right) throw new RangeError("Malformed version");
+  for (let i = 1; i <= 3; i++) {
+    const diff = compareIdentifier(left[i]!, right[i]!);
+    if (diff) return diff;
   }
-  return 0;
+  if (left[4] === right[4]) return 0;
+  if (!left[4]) return 1;
+  if (!right[4]) return -1;
+  const x = left[4].split("."),
+    y = right[4].split(".");
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const diff = compareIdentifier(x[i]!, y[i]!);
+    if (diff) return diff;
+  }
+  return x.length < y.length ? -1 : 1;
 }
 
 export function checkEngineCompat(
@@ -61,20 +85,30 @@ export function checkEngineCompat(
   const errors: string[] = [];
   const warnings: string[] = [];
   if (!compat) {
-    warnings.push(
-      `Pack manifest omits engineCompat; assuming ${currentProtocol} / SDK ${currentSdk}.`,
-    );
+    errors.push("Missing engineCompat");
   } else {
-    if (compat.protocolVersion && compat.protocolVersion !== currentProtocol) {
+    if (
+      typeof compat.protocolVersion !== "string" ||
+      !compat.protocolVersion.trim()
+    )
+      errors.push("Missing engineCompat.protocolVersion");
+    else if (compat.protocolVersion !== currentProtocol) {
       errors.push(
         `Protocol mismatch: pack requires ${compat.protocolVersion}, host provides ${currentProtocol}.`,
       );
     }
-    if (compat.minSdkVersion) {
+    if (
+      typeof compat.minSdkVersion !== "string" ||
+      !compat.minSdkVersion.trim()
+    )
+      errors.push("Missing engineCompat.minSdkVersion");
+    else {
       if (!isValidSemver(compat.minSdkVersion)) {
         errors.push(
           `Invalid minSdkVersion "${compat.minSdkVersion}": expected strict semver (e.g. "1.0.0").`,
         );
+      } else if (!isValidSemver(currentSdk)) {
+        errors.push("Invalid host SDK version");
       } else if (compareSemver(currentSdk, compat.minSdkVersion) < 0) {
         errors.push(
           `SDK version too old: pack requires >= ${compat.minSdkVersion}, host provides ${currentSdk}.`,

@@ -1,3 +1,4 @@
+import { isEntityRef, sameEntityRef } from "@tcg/platform-kernel";
 import type {
   EntityRef,
   LocalizedText,
@@ -23,6 +24,7 @@ export type EffectStep =
       min: number;
       max: number;
       ordered?: boolean;
+      strictMin?: boolean;
       candidateRefs: EntityRef[];
       cancelable?: boolean;
     }
@@ -116,10 +118,15 @@ export function advanceContinuation<TState>(
   while (frame.remaining.length > 0) {
     const next = frame.remaining.shift()!;
     if (next.step === "choose_entities") {
-      if (next.candidateRefs.length === 0 && next.min === 0) {
+      if (
+        next.candidateRefs.length === 0 ||
+        next.max <= 0 ||
+        (next.strictMin === true && next.candidateRefs.length < next.min)
+      ) {
         frame.bindings[next.bind] = [];
         continue;
       }
+      const min = Math.min(Math.max(0, next.min), next.candidateRefs.length);
       let candidateMeta: Record<string, PromptCandidateMeta> | undefined;
       if (ctx.describeCandidate) {
         const collected: Record<string, PromptCandidateMeta> = {};
@@ -140,8 +147,8 @@ export function advanceContinuation<TState>(
         promptId: ctx.allocatePromptId(),
         seatIndex: next.seatIndex,
         label: next.label,
-        min: Math.min(next.min, next.candidateRefs.length),
-        max: Math.min(next.max, next.candidateRefs.length),
+        min,
+        max: Math.min(Math.max(min, next.max), next.candidateRefs.length),
         ordered: next.ordered === true,
         candidateRefs: next.candidateRefs.map((r) => ({ ...r })),
         ...(candidateMeta !== undefined ? { candidateMeta } : {}),
@@ -153,6 +160,10 @@ export function advanceContinuation<TState>(
     }
 
     if (next.step === "choose_option") {
+      if (!next.options.length) {
+        frame.bindings[next.bind] = null;
+        continue;
+      }
       const prompt: PromptSpec = {
         kind: "choose_option",
         promptId: ctx.allocatePromptId(),
@@ -195,9 +206,49 @@ export function resumeContinuation(
   if (!frame.waitingPrompt || frame.waitingPrompt.promptId !== promptId) {
     return false;
   }
-  if (frame.waitingBind) {
-    frame.bindings[frame.waitingBind] = answer;
+  const prompt = frame.waitingPrompt;
+  const canceled = answer === null || answer === undefined;
+  if (canceled && prompt.cancelable !== true) return false;
+  let value: EntityRef[] | string | null;
+  if (prompt.kind === "choose_option") {
+    if (canceled) value = null;
+    else if (
+      typeof answer === "string" &&
+      prompt.options.some((o) => o.id === answer)
+    )
+      value = answer;
+    else return false;
+  } else {
+    const refs: EntityRef[] = [];
+    if (!canceled) {
+      if (!Array.isArray(answer)) return false;
+      const pool =
+        prompt.kind === "pay_cost" ? prompt.poolRefs : prompt.candidateRefs;
+      if (answer.length === 0) {
+        if (
+          prompt.cancelable !== true &&
+          !(prompt.kind === "select_entities" && prompt.min === 0)
+        )
+          return false;
+      } else if (
+        prompt.kind === "pay_cost"
+          ? answer.length !== prompt.amount
+          : answer.length < prompt.min || answer.length > prompt.max
+      )
+        return false;
+      const seen: Record<string, boolean> = Object.create(null);
+      for (const item of answer) {
+        if (!isEntityRef(item) || !pool.some((ref) => sameEntityRef(ref, item)))
+          return false;
+        const key = `${item.entityId}@${item.generation}`;
+        if (seen[key]) return false;
+        seen[key] = true;
+        refs.push({ entityId: item.entityId, generation: item.generation });
+      }
+    }
+    value = refs;
   }
+  if (frame.waitingBind !== null) frame.bindings[frame.waitingBind] = value;
   frame.waitingPrompt = null;
   frame.waitingBind = null;
   return true;

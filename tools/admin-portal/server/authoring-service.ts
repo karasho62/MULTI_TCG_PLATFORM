@@ -4,6 +4,10 @@ import path from "node:path";
 import type { CardMetadata } from "@tcg/platform-kernel";
 import {
   JobManager,
+  packMutex,
+  packLockKey,
+  atomicWriteFileSync,
+  resolveInsideDirForWrite,
   StudioError,
   appendCommandArgs,
   parseCommandString,
@@ -59,11 +63,17 @@ function getAuthoringDir(pack: DiscoveredPack): string {
 }
 
 function getDraftsFilePath(pack: DiscoveredPack): string {
-  return path.join(getAuthoringDir(pack), "drafts.json");
+  return resolveInsideDir(getAuthoringDir(pack), "drafts.json");
 }
 
 function getAgentBatchesDir(pack: DiscoveredPack): string {
-  return path.join(getAuthoringDir(pack), "agent-batches");
+  return resolveInsideDir(getAuthoringDir(pack), "agent-batches");
+}
+
+function revisionOf(value: unknown) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0
+    ? value
+    : 0;
 }
 
 export function loadAuthoringStore(pack: DiscoveredPack): AuthoringStore {
@@ -74,19 +84,45 @@ export function loadAuthoringStore(pack: DiscoveredPack): AuthoringStore {
       packId: pack.packId,
       updatedAt: new Date().toISOString(),
       drafts: {},
+      revision: 0,
     };
   }
-  const raw = JSON.parse(
-    fs.readFileSync(filePath, "utf8"),
-  ) as Partial<AuthoringStore>;
+  let raw: Partial<AuthoringStore>;
+  try {
+    raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+      throw new Error();
+  } catch {
+    throw new StudioError(
+      422,
+      "INVALID_AUTHORING_STORE",
+      "Expected a JSON object in drafts.json",
+    );
+  }
+  if (raw.schema !== AUTHORING_STORE_SCHEMA)
+    throw new StudioError(
+      422,
+      "UNSUPPORTED_AUTHORING_SCHEMA",
+      `Unsupported authoring store schema '${String(raw.schema)}'`,
+    );
+  if (
+    raw.drafts !== undefined &&
+    (!raw.drafts || typeof raw.drafts !== "object" || Array.isArray(raw.drafts))
+  )
+    throw new StudioError(
+      422,
+      "INVALID_AUTHORING_STORE",
+      "drafts must be a plain object",
+    );
   return {
     schema: AUTHORING_STORE_SCHEMA,
+    revision: revisionOf(raw.revision),
     packId: typeof raw.packId === "string" ? raw.packId : pack.packId,
     updatedAt:
       typeof raw.updatedAt === "string"
         ? raw.updatedAt
         : new Date().toISOString(),
-    drafts: raw.drafts && typeof raw.drafts === "object" ? raw.drafts : {},
+    drafts: raw.drafts ?? {},
   };
 }
 
@@ -94,15 +130,18 @@ export function saveAuthoringStore(
   pack: DiscoveredPack,
   store: AuthoringStore,
 ): AuthoringStore {
-  const filePath = getDraftsFilePath(pack);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const filePath = resolveInsideDirForWrite(
+    getAuthoringDir(pack),
+    "drafts.json",
+  );
   const next: AuthoringStore = {
     ...store,
+    revision: revisionOf(store.revision) + 1,
     schema: AUTHORING_STORE_SCHEMA,
     packId: pack.packId,
     updatedAt: new Date().toISOString(),
   };
-  fs.writeFileSync(filePath, JSON.stringify(next, null, 2) + "\n", "utf8");
+  atomicWriteFileSync(filePath, JSON.stringify(next, null, 2) + "\n");
   return next;
 }
 
@@ -129,6 +168,8 @@ export function getDraftCardViews(pack: DiscoveredPack): {
 }
 
 export type UpsertDraftInput = {
+  expectedRevision?: number;
+  acknowledgeSourceChange?: boolean;
   status?: ReviewStatus;
   engineMode?: "declarative" | "script" | "hybrid";
   declarativeSpec?: Record<string, unknown> | null;
@@ -141,147 +182,168 @@ export type UpsertDraftInput = {
   dismissProposalIndex?: number;
 };
 
-export function upsertCardDraft(
+export async function upsertCardDraft(
   pack: DiscoveredPack,
   cardId: string,
   input: UpsertDraftInput,
-): AuthoringCardDraft {
-  const manifest = readPackManifest(pack);
-  const records = loadPackCardRecords(pack, manifest);
-  const rec = records.find((r) => r.card.cardId === cardId);
-  if (!rec) {
-    throw new StudioError(
-      404,
-      "CARD_NOT_FOUND",
-      `Card '${cardId}' not found in pack '${pack.packId}'`,
-    );
-  }
-
-  const store = loadAuthoringStore(pack);
-  const now = new Date().toISOString();
-  const existing = store.drafts[cardId];
-
-  const locked = new Set<string>(existing?.manualOverrides.lockedFields ?? []);
-  const draft: AuthoringCardDraft = existing
-    ? {
-        ...existing,
-        manualOverrides: {
-          ...existing.manualOverrides,
-          lockedFields: Array.from(locked),
-        },
-        ...(existing.pendingProposals
-          ? { pendingProposals: existing.pendingProposals.slice() }
-          : {}),
-      }
-    : {
-        cardId: rec.card.cardId,
-        setId: rec.card.setId,
-        sourceDigest: rec.sourceDigest,
-        status: "draft",
-        engineMode: "declarative",
-        manualOverrides: {
-          lockedFields: [],
-        },
-      };
-
-  // Accept or dismiss a pending proposal first
-  if (typeof input.acceptProposalIndex === "number") {
-    const proposals = draft.pendingProposals ?? [];
-    const target = proposals[input.acceptProposalIndex];
-    if (!target) {
+): Promise<AuthoringCardDraft> {
+  return packMutex.withLock(packLockKey(pack.packDir), () => {
+    const manifest = readPackManifest(pack);
+    const records = loadPackCardRecords(pack, manifest);
+    const rec = records.find((r) => r.card.cardId === cardId);
+    if (!rec) {
       throw new StudioError(
         404,
-        "PROPOSAL_NOT_FOUND",
-        `Pending proposal index ${input.acceptProposalIndex} not found`,
+        "CARD_NOT_FOUND",
+        `Card '${cardId}' not found in pack '${pack.packId}'`,
       );
     }
-    if (target.declarativeSpec !== undefined) {
-      draft.declarativeSpec = target.declarativeSpec;
-    }
-    if (target.scriptSnippet !== undefined) {
-      draft.scriptSnippet = target.scriptSnippet;
-    }
-    if (target.notes) {
-      draft.reviewNotes = target.notes;
-    }
-    draft.sourceDigest = rec.sourceDigest;
-    draft.lastGeneratedBy = target.source;
-    draft.lastGeneratedAt = target.createdAt;
-    proposals.splice(input.acceptProposalIndex, 1);
-    draft.pendingProposals = proposals;
-  } else if (typeof input.dismissProposalIndex === "number") {
-    const proposals = draft.pendingProposals ?? [];
+
+    const store = loadAuthoringStore(pack);
     if (
-      input.dismissProposalIndex < 0 ||
-      input.dismissProposalIndex >= proposals.length
-    ) {
+      input.expectedRevision !== undefined &&
+      input.expectedRevision !== (store.revision ?? 0)
+    )
       throw new StudioError(
-        404,
-        "PROPOSAL_NOT_FOUND",
-        `Pending proposal index ${input.dismissProposalIndex} not found`,
+        409,
+        "REVISION_CONFLICT",
+        `Draft store revision mismatch (expected ${input.expectedRevision}, current ${store.revision ?? 0})`,
       );
+    const now = new Date().toISOString();
+    const existing = store.drafts[cardId];
+
+    const locked = new Set<string>(
+      existing?.manualOverrides.lockedFields ?? [],
+    );
+    const draft: AuthoringCardDraft = existing
+      ? {
+          ...existing,
+          manualOverrides: {
+            ...existing.manualOverrides,
+            lockedFields: Array.from(locked),
+          },
+          ...(existing.pendingProposals
+            ? { pendingProposals: existing.pendingProposals.slice() }
+            : {}),
+        }
+      : {
+          cardId: rec.card.cardId,
+          setId: rec.card.setId,
+          sourceDigest: rec.sourceDigest,
+          status: "draft",
+          engineMode: "declarative",
+          manualOverrides: {
+            lockedFields: [],
+          },
+        };
+
+    // Accept or dismiss a pending proposal first
+    if (typeof input.acceptProposalIndex === "number") {
+      const proposals = draft.pendingProposals ?? [];
+      const target = proposals[input.acceptProposalIndex];
+      if (!target) {
+        throw new StudioError(
+          404,
+          "PROPOSAL_NOT_FOUND",
+          `Pending proposal index ${input.acceptProposalIndex} not found`,
+        );
+      }
+      if (target.declarativeSpec !== undefined) {
+        draft.declarativeSpec = target.declarativeSpec;
+      }
+      if (target.scriptSnippet !== undefined) {
+        draft.scriptSnippet = target.scriptSnippet;
+      }
+      if (target.engineMode !== undefined) draft.engineMode = target.engineMode;
+      if (target.status !== undefined) draft.status = target.status;
+      if (target.unparsedClauses !== undefined)
+        draft.unparsedClauses = target.unparsedClauses;
+      if (!draft.reviewNotes && target.notes) {
+        draft.reviewNotes = target.notes;
+      }
+      if (target.sourceDigest === rec.sourceDigest)
+        draft.sourceDigest = rec.sourceDigest;
+      draft.lastGeneratedBy = target.source;
+      draft.lastGeneratedAt = target.createdAt;
+      proposals.splice(input.acceptProposalIndex, 1);
+      draft.pendingProposals = proposals;
+    } else if (typeof input.dismissProposalIndex === "number") {
+      const proposals = draft.pendingProposals ?? [];
+      if (
+        input.dismissProposalIndex < 0 ||
+        input.dismissProposalIndex >= proposals.length
+      ) {
+        throw new StudioError(
+          404,
+          "PROPOSAL_NOT_FOUND",
+          `Pending proposal index ${input.dismissProposalIndex} not found`,
+        );
+      }
+      proposals.splice(input.dismissProposalIndex, 1);
+      draft.pendingProposals = proposals;
     }
-    proposals.splice(input.dismissProposalIndex, 1);
-    draft.pendingProposals = proposals;
-  }
 
-  const autoLock = input.autoLockEdited !== false;
+    const autoLock = input.autoLockEdited !== false;
 
-  if (input.status !== undefined) {
-    draft.status = input.status;
-    if (autoLock) locked.add("status");
-  }
-  if (input.engineMode !== undefined) {
-    draft.engineMode = input.engineMode;
-    if (autoLock) locked.add("engineMode");
-  }
-  if (input.declarativeSpec !== undefined) {
-    draft.declarativeSpec = input.declarativeSpec;
-    if (autoLock) locked.add("declarativeSpec");
-  }
-  if (input.scriptSnippet !== undefined) {
-    draft.scriptSnippet = input.scriptSnippet;
-    if (autoLock) locked.add("scriptSnippet");
-  }
-  if (input.unparsedClauses !== undefined) {
-    draft.unparsedClauses = input.unparsedClauses;
-  }
-  if (input.reviewNotes !== undefined) {
-    draft.reviewNotes = input.reviewNotes;
-  }
+    if (input.status !== undefined) {
+      draft.status = input.status;
+      if (autoLock) locked.add("status");
+    }
+    if (input.engineMode !== undefined) {
+      draft.engineMode = input.engineMode;
+      if (autoLock) locked.add("engineMode");
+    }
+    if (input.declarativeSpec !== undefined) {
+      draft.declarativeSpec = input.declarativeSpec;
+      if (autoLock) locked.add("declarativeSpec");
+    }
+    if (input.scriptSnippet !== undefined) {
+      draft.scriptSnippet = input.scriptSnippet;
+      if (autoLock) locked.add("scriptSnippet");
+    }
+    if (input.unparsedClauses !== undefined) {
+      draft.unparsedClauses = input.unparsedClauses;
+    }
+    if (input.reviewNotes !== undefined) {
+      draft.reviewNotes = input.reviewNotes;
+    }
 
-  // Explicit lockedFields array overrides auto-locking only when intentionally provided
-  if (Array.isArray(input.lockedFields)) {
-    draft.manualOverrides = {
-      lockedFields: Array.from(
-        new Set(
-          input.lockedFields.filter((f): f is string => typeof f === "string"),
+    // Explicit lockedFields array overrides auto-locking only when intentionally provided
+    if (Array.isArray(input.lockedFields)) {
+      draft.manualOverrides = {
+        lockedFields: Array.from(
+          new Set(
+            input.lockedFields.filter(
+              (f): f is string => typeof f === "string",
+            ),
+          ),
         ),
-      ),
-      updatedAt: now,
-      updatedBy: "human",
-    };
-  } else {
-    draft.manualOverrides = {
-      lockedFields: Array.from(locked),
-      updatedAt: now,
-      updatedBy: "human",
-    };
-  }
+        updatedAt: now,
+        updatedBy: "human",
+      };
+    } else {
+      draft.manualOverrides = {
+        lockedFields: Array.from(locked),
+        updatedAt: now,
+        updatedBy: "human",
+      };
+    }
 
-  draft.sourceDigest = rec.sourceDigest;
-  draft.setId = rec.card.setId;
-  if (
-    input.acceptProposalIndex === undefined &&
-    input.dismissProposalIndex === undefined
-  ) {
-    draft.lastGeneratedBy = "manual";
-    draft.lastGeneratedAt = now;
-  }
+    if (input.acknowledgeSourceChange === true)
+      draft.sourceDigest = rec.sourceDigest;
+    draft.setId = rec.card.setId;
+    if (
+      input.acceptProposalIndex === undefined &&
+      input.dismissProposalIndex === undefined
+    ) {
+      draft.lastGeneratedBy = "manual";
+      draft.lastGeneratedAt = now;
+    }
 
-  store.drafts[cardId] = draft;
-  saveAuthoringStore(pack, store);
-  return draft;
+    store.drafts[cardId] = draft;
+    saveAuthoringStore(pack, store);
+    return draft;
+  });
 }
 
 /**
@@ -293,15 +355,7 @@ export function upsertCardDraft(
 export function applyGeneratedProposalToStore(
   store: AuthoringStore,
   card: CardMetadata,
-  incoming: {
-    source: "compiler" | "llm" | "agent";
-    engineMode?: "declarative" | "script" | "hybrid";
-    status?: ReviewStatus;
-    declarativeSpec?: Record<string, unknown> | null;
-    scriptSnippet?: string;
-    unparsedClauses?: string[];
-    notes?: string;
-  },
+  incoming: Omit<AuthoringProposal, "createdAt">,
 ): {
   action: "updated" | "proposed";
   draft: AuthoringCardDraft;
@@ -309,7 +363,19 @@ export function applyGeneratedProposalToStore(
 } {
   const digest = computeCardSourceDigest(card);
   const now = new Date().toISOString();
+  const digestMismatch =
+    incoming.sourceDigest !== undefined && incoming.sourceDigest !== digest;
+  const proposal: AuthoringProposal = {
+    ...incoming,
+    createdAt: now,
+    sourceDigest: incoming.sourceDigest ?? digest,
+  };
   const existing = store.drafts[card.cardId];
+  const stale =
+    digestMismatch ||
+    (existing &&
+      existing.sourceDigest !== digest &&
+      incoming.sourceDigest === undefined);
   const lockedSet = new Set<string>(
     existing?.manualOverrides.lockedFields ?? [],
   );
@@ -333,33 +399,9 @@ export function applyGeneratedProposalToStore(
       touchesLockedSpec ||
       touchesLockedScript ||
       touchesLockedEngineMode ||
-      touchesLockedStatus
+      touchesLockedStatus ||
+      stale
     ) {
-      const noteParts: string[] = [];
-      if (incoming.notes) noteParts.push(incoming.notes);
-      if (touchesLockedEngineMode && incoming.engineMode) {
-        noteParts.push(`Suggested engineMode=${incoming.engineMode}`);
-      }
-      if (touchesLockedStatus && incoming.status) {
-        noteParts.push(`Suggested status=${incoming.status}`);
-      }
-      if (noteParts.length === 0) {
-        noteParts.push(
-          `Queued by ${incoming.source} because fields [${Array.from(lockedSet).join(", ")}] are locked`,
-        );
-      }
-
-      const proposal: AuthoringProposal = {
-        source: incoming.source,
-        createdAt: now,
-        ...(incoming.declarativeSpec !== undefined
-          ? { declarativeSpec: incoming.declarativeSpec }
-          : {}),
-        ...(incoming.scriptSnippet !== undefined
-          ? { scriptSnippet: incoming.scriptSnippet }
-          : {}),
-        notes: noteParts.join(" | "),
-      };
       const nextProposals = [...(existing.pendingProposals ?? []), proposal];
       const updated: AuthoringCardDraft = {
         ...existing,
@@ -369,7 +411,9 @@ export function applyGeneratedProposalToStore(
       return {
         action: "proposed",
         draft: updated,
-        reason: `Locked fields preserved (${Array.from(lockedSet).join(", ")})`,
+        reason: stale
+          ? "Source digest mismatch"
+          : `Locked fields preserved (${Array.from(lockedSet).join(", ")})`,
       };
     }
   }
@@ -396,8 +440,8 @@ export function applyGeneratedProposalToStore(
   const nextDraft: AuthoringCardDraft = {
     cardId: card.cardId,
     setId: card.setId,
-    sourceDigest: digest,
-    status: nextStatus,
+    sourceDigest: incoming.sourceDigest ?? digest,
+    status: digestMismatch ? "needs_review" : nextStatus,
     engineMode: nextEngineMode,
     manualOverrides: existing?.manualOverrides ?? { lockedFields: [] },
     lastGeneratedBy: incoming.source,
@@ -413,7 +457,7 @@ export function applyGeneratedProposalToStore(
         ? { scriptSnippet: existing.scriptSnippet }
         : {}),
     ...(nextUnparsed.length > 0 ? { unparsedClauses: nextUnparsed } : {}),
-    ...(incoming.notes !== undefined
+    ...(!existing?.reviewNotes && incoming.notes !== undefined
       ? { reviewNotes: incoming.notes }
       : existing?.reviewNotes !== undefined
         ? { reviewNotes: existing.reviewNotes }
@@ -484,48 +528,57 @@ export function scanInbox(pack: DiscoveredPack): InboxScanResult {
   };
 }
 
-export function uploadInboxFile(
+export async function uploadInboxFile(
   pack: DiscoveredPack,
   input: {
     filename: string;
     contentText?: string;
     contentBase64?: string;
   },
-): { file: InboxFileEntry; scan: InboxScanResult } {
-  const safeName = sanitizeFilename(input.filename);
-  const inboxDir = getInboxDir(pack);
-  fs.mkdirSync(inboxDir, { recursive: true });
-  const targetPath = resolveInsideDir(inboxDir, safeName);
+): Promise<{ file: InboxFileEntry; scan: InboxScanResult }> {
+  return packMutex.withLock(packLockKey(pack.packDir), () => {
+    const safeName = sanitizeFilename(input.filename);
+    const inboxDir = getInboxDir(pack);
+    fs.mkdirSync(inboxDir, { recursive: true });
+    const targetPath = resolveInsideDirForWrite(inboxDir, safeName);
 
-  if (typeof input.contentBase64 === "string") {
-    const buffer = Buffer.from(input.contentBase64, "base64");
-    fs.writeFileSync(targetPath, buffer);
-  } else if (typeof input.contentText === "string") {
-    fs.writeFileSync(targetPath, input.contentText, "utf8");
-  } else {
-    throw new StudioError(
-      400,
-      "MISSING_CONTENT",
-      "Provide either contentText or contentBase64 when uploading to inbox",
-    );
-  }
+    if (typeof input.contentBase64 === "string") {
+      const buffer = Buffer.from(input.contentBase64, "base64");
+      atomicWriteFileSync(targetPath, buffer);
+    } else if (typeof input.contentText === "string") {
+      atomicWriteFileSync(targetPath, input.contentText);
+    } else {
+      throw new StudioError(
+        400,
+        "MISSING_CONTENT",
+        "Provide either contentText or contentBase64 when uploading to inbox",
+      );
+    }
 
-  const scan = scanInbox(pack);
-  const file = scan.files.find((f) => f.name === safeName);
-  if (!file) {
-    throw new StudioError(
-      500,
-      "UPLOAD_FAILED",
-      "Uploaded file could not be verified",
-    );
-  }
-  return { file, scan };
+    const scan = scanInbox(pack);
+    const file = scan.files.find((f) => f.name === safeName);
+    if (!file) {
+      throw new StudioError(
+        500,
+        "UPLOAD_FAILED",
+        "Uploaded file could not be verified",
+      );
+    }
+    return { file, scan };
+  });
 }
 
 // --- Plugin Hooks (Fetch & Art Extract) ---
 
+function validId(value: unknown) {
+  return (
+    typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)
+  );
+}
+
 export function runFetchHook(
   pack: DiscoveredPack,
+  registry: WorkspaceRegistry,
   jobManager: JobManager,
   input: {
     sets?: string[];
@@ -534,6 +587,7 @@ export function runFetchHook(
     fromFile?: string;
   },
 ): JobRecord {
+  registry.assertPackTrusted(pack, "fetch");
   const fetchHook = pack.studioConfig?.hooks?.fetch;
   if (!fetchHook || !fetchHook.command) {
     throw new StudioError(
@@ -544,14 +598,23 @@ export function runFetchHook(
   }
 
   const extraArgs: string[] = [];
-  if (Array.isArray(input.sets) && input.sets.length > 0) {
-    const cleanSets = input.sets
-      .map((s) => s.trim())
-      .filter((s) => /^[A-Za-z0-9._-]+$/.test(s));
-    if (cleanSets.length > 0) {
-      extraArgs.push("--sets", cleanSets.join(","));
-    }
+  if (input.sets !== undefined) {
+    if (!Array.isArray(input.sets) || !input.sets.every(validId))
+      throw new StudioError(400, "INVALID_SET_ID", "Invalid set ID");
+    const supported = fetchHook.supportedSets;
+    if (supported?.length && input.sets.some((id) => !supported.includes(id)))
+      throw new StudioError(400, "UNSUPPORTED_SET", "Unsupported set");
+    if (input.sets.length) extraArgs.push("--sets", input.sets.join(","));
   }
+  if (
+    (input.withArt && fetchHook.supportsWithArt === false) ||
+    (input.checkUpdates && fetchHook.supportsCheckUpdates === false)
+  )
+    throw new StudioError(
+      400,
+      "HOOK_OPTION_UNSUPPORTED",
+      "Unsupported fetch option",
+    );
   if (input.withArt) {
     extraArgs.push("--with-art");
   }
@@ -589,9 +652,11 @@ export function runFetchHook(
 
 export function runArtExtractHook(
   pack: DiscoveredPack,
+  registry: WorkspaceRegistry,
   jobManager: JobManager,
   input: { fromFile?: string },
 ): JobRecord {
+  registry.assertPackTrusted(pack, "artExtract");
   const artHook = pack.studioConfig?.hooks?.artExtract;
   if (!artHook || !artHook.command) {
     throw new StudioError(
@@ -641,23 +706,15 @@ function buildFallbackDeclarativeSpec(card: CardMetadata): {
   const triggers: Array<{ timing: string; rawText: string }> = [];
   const unparsedClauses: string[] = [];
 
-  if (text) {
-    const bracketMatches = text.match(/\[[^\]]+\][^[\n]*/g);
-    if (bracketMatches && bracketMatches.length > 0) {
-      for (const clause of bracketMatches) {
-        const tagMatch = clause.match(/^\[([^\]]+)\]\s*(.*)$/);
-        if (tagMatch && tagMatch[1]) {
-          triggers.push({
-            timing: tagMatch[1].trim(),
-            rawText: (tagMatch[2] ?? "").trim(),
-          });
-        }
-      }
-    } else if (!text.startsWith("<")) {
-      unparsedClauses.push(text);
-    }
+  // Trigger extraction is descriptive only. Every clause still needs executable rules.
+  for (const part of text.split(/(?=\[[^\]\n]+\])|\n/)) {
+    const clause = part.trim();
+    if (!clause) continue;
+    unparsedClauses.push(clause);
+    const match = clause.match(/^\[([^\]]+)\](.*)$/);
+    if (match)
+      triggers.push({ timing: match[1]!.trim(), rawText: match[2]!.trim() });
   }
-
   return {
     declarativeSpec: {
       cardId: card.cardId,
@@ -673,221 +730,271 @@ function buildFallbackDeclarativeSpec(card: CardMetadata): {
 
 export async function compilePackCards(
   pack: DiscoveredPack,
+  registry: WorkspaceRegistry,
   input: { cardIds?: string[]; setId?: string },
 ): Promise<CompileResult> {
-  const manifest = readPackManifest(pack);
-  const records = loadPackCardRecords(pack, manifest);
-  const selected = records.filter((r) => {
-    if (input.cardIds && input.cardIds.length > 0) {
-      return input.cardIds.includes(r.card.cardId);
-    }
-    if (input.setId && input.setId.trim() !== "") {
-      return r.card.setId === input.setId.trim();
-    }
-    return true;
-  });
-
+  if (
+    input.cardIds !== undefined &&
+    (!Array.isArray(input.cardIds) || !input.cardIds.every(validId))
+  )
+    throw new StudioError(400, "INVALID_CARD_ID", "Invalid card ID");
+  if (input.setId !== undefined && input.setId !== "" && !validId(input.setId))
+    throw new StudioError(400, "INVALID_SET_ID", "Invalid set ID");
   const compileHook = pack.studioConfig?.hooks?.compile;
-  const beforeStore = loadAuthoringStore(pack);
-
-  if (compileHook && compileHook.command) {
-    // Snapshot ALL locked drafts across the entire store (not just selected) before running hook
-    const lockedSnapshots = new Map<string, AuthoringCardDraft>();
-    for (const [id, draft] of Object.entries(beforeStore.drafts)) {
-      if (draft.manualOverrides.lockedFields.length > 0) {
-        lockedSnapshots.set(id, structuredClone(draft));
+  if (compileHook?.command) registry.assertPackTrusted(pack, "compile");
+  return packMutex.withLock(packLockKey(pack.packDir), async () => {
+    const manifest = readPackManifest(pack);
+    const records = loadPackCardRecords(pack, manifest);
+    const selected = records.filter((r) => {
+      if (input.cardIds && input.cardIds.length > 0) {
+        return input.cardIds.includes(r.card.cardId);
       }
-    }
-
-    const extraArgs: string[] = [];
-    if (input.cardIds && input.cardIds.length > 0) {
-      const cleanIds = input.cardIds.filter((id) =>
-        /^[A-Za-z0-9._-]+$/.test(id),
-      );
-      if (cleanIds.length > 0) {
-        extraArgs.push("--cards", cleanIds.join(","));
+      if (input.setId && input.setId.trim() !== "") {
+        return r.card.setId === input.setId.trim();
       }
-    } else if (input.setId && /^[A-Za-z0-9._-]+$/.test(input.setId)) {
-      extraArgs.push("--set", input.setId);
-    }
-
-    const parsed = appendCommandArgs(
-      parseCommandString(compileHook.command),
-      extraArgs,
-    );
-    const proc = await runSubprocess(parsed.executable, parsed.args, {
-      cwd: pack.packDir,
-      timeoutMs: 120_000,
+      return true;
     });
 
-    // Reconcile drafts.json across ALL locked drafts so hooks can never delete drafts,
-    // strip manualOverrides.lockedFields, or overwrite locked spec/script/status/engineMode.
-    const afterStore = loadAuthoringStore(pack);
-    const selectedIds = new Set(selected.map((r) => r.card.cardId));
-    const resultsMap = new Map<string, CompileOutcomeItem>();
+    const beforeStore = loadAuthoringStore(pack);
+
+    if (compileHook && compileHook.command) {
+      // Snapshot ALL locked drafts across the entire store (not just selected) before running hook
+      const lockedSnapshots = new Map<string, AuthoringCardDraft>();
+      for (const [id, draft] of Object.entries(beforeStore.drafts)) {
+        if (draft.manualOverrides.lockedFields.length > 0) {
+          lockedSnapshots.set(id, structuredClone(draft));
+        }
+      }
+
+      const extraArgs: string[] = [];
+      if (input.cardIds && input.cardIds.length > 0) {
+        extraArgs.push("--cards", input.cardIds.join(","));
+      } else if (input.setId) {
+        extraArgs.push("--set", input.setId);
+      }
+
+      const parsed = appendCommandArgs(
+        parseCommandString(compileHook.command),
+        extraArgs,
+      );
+      const draftsPath = resolveInsideDirForWrite(
+        getAuthoringDir(pack),
+        "drafts.json",
+      );
+      const beforeRaw = fs.existsSync(draftsPath)
+        ? fs.readFileSync(draftsPath)
+        : null;
+      function restoreBefore() {
+        if (beforeRaw === null) fs.rmSync(draftsPath, { force: true });
+        else atomicWriteFileSync(draftsPath, beforeRaw);
+      }
+      try {
+        const proc = await runSubprocess(parsed.executable, parsed.args, {
+          cwd: pack.packDir,
+          timeoutMs: 120_000,
+        });
+
+        const command = [parsed.executable, ...parsed.args].join(" ");
+        if (proc.exitCode !== 0 || proc.timedOut) {
+          restoreBefore();
+          return {
+            packId: pack.packId,
+            mode: "hook" as const,
+            command,
+            exitCode: proc.exitCode,
+            stdout: proc.stdout,
+            stderr: proc.stderr,
+            results: [],
+            updatedCount: 0,
+            proposedCount: 0,
+          };
+        }
+        // Reconcile drafts.json across ALL locked drafts so hooks can never delete drafts,
+        // strip manualOverrides.lockedFields, or overwrite locked spec/script/status/engineMode.
+        const afterStore = loadAuthoringStore(pack);
+        afterStore.revision = beforeStore.revision ?? 0;
+        const selectedIds = new Set(selected.map((r) => r.card.cardId));
+        const resultsMap = new Map<string, CompileOutcomeItem>();
+        let updatedCount = 0;
+        let proposedCount = 0;
+
+        for (const [id, lockedPrev] of lockedSnapshots.entries()) {
+          const afterDraft = afterStore.drafts[id];
+          const lockedFields = lockedPrev.manualOverrides.lockedFields;
+
+          // 1. Hook deleted a locked draft -> restore it completely
+          if (!afterDraft) {
+            afterStore.drafts[id] = structuredClone(lockedPrev);
+
+            if (selectedIds.has(id)) {
+              resultsMap.set(id, {
+                cardId: id,
+                action: "unchanged",
+                reason: "Restored locked draft removed by compiler hook",
+              });
+            }
+            continue;
+          }
+
+          // 2. Check every locked field for unauthorized hook modification
+          const specChanged =
+            lockedFields.includes("declarativeSpec") &&
+            JSON.stringify(afterDraft.declarativeSpec ?? null) !==
+              JSON.stringify(lockedPrev.declarativeSpec ?? null);
+          const scriptChanged =
+            lockedFields.includes("scriptSnippet") &&
+            (afterDraft.scriptSnippet ?? "") !==
+              (lockedPrev.scriptSnippet ?? "");
+          const statusChanged =
+            lockedFields.includes("status") &&
+            afterDraft.status !== lockedPrev.status;
+          const engineModeChanged =
+            lockedFields.includes("engineMode") &&
+            afterDraft.engineMode !== lockedPrev.engineMode;
+
+          const afterLocks = new Set(
+            afterDraft.manualOverrides?.lockedFields ?? [],
+          );
+          if (
+            specChanged ||
+            scriptChanged ||
+            statusChanged ||
+            engineModeChanged
+          ) {
+            const proposal: AuthoringProposal = {
+              source: "compiler",
+              createdAt: new Date().toISOString(),
+              status: afterDraft.status,
+              engineMode: afterDraft.engineMode,
+              sourceDigest: afterDraft.sourceDigest ?? lockedPrev.sourceDigest,
+              ...(afterDraft.unparsedClauses !== undefined
+                ? { unparsedClauses: afterDraft.unparsedClauses }
+                : {}),
+              ...(afterDraft.declarativeSpec !== undefined
+                ? { declarativeSpec: afterDraft.declarativeSpec }
+                : {}),
+              ...(afterDraft.scriptSnippet !== undefined
+                ? { scriptSnippet: afterDraft.scriptSnippet }
+                : {}),
+              notes:
+                afterDraft.reviewNotes ||
+                "Compiler attempted to change locked fields",
+            };
+            afterStore.drafts[id] = {
+              ...lockedPrev,
+              pendingProposals: [
+                ...(lockedPrev.pendingProposals ?? []),
+                proposal,
+              ],
+            };
+
+            proposedCount++;
+            resultsMap.set(id, {
+              cardId: id,
+              action: "proposed",
+              reason: "Manual override lock preserved",
+            });
+          } else {
+            // Hook stripped lockedFields without changing values -> restore lock metadata
+            afterStore.drafts[id] = {
+              ...afterDraft,
+              ...(lockedPrev.pendingProposals
+                ? { pendingProposals: lockedPrev.pendingProposals }
+                : {}),
+              ...(lockedPrev.reviewNotes
+                ? { reviewNotes: lockedPrev.reviewNotes }
+                : {}),
+              manualOverrides: {
+                ...lockedPrev.manualOverrides,
+                lockedFields: Array.from(
+                  new Set([...lockedFields, ...Array.from(afterLocks)]),
+                ),
+              },
+            };
+          }
+        }
+
+        for (const rec of selected) {
+          const id = rec.card.cardId;
+          if (resultsMap.has(id)) continue;
+          const afterDraft = afterStore.drafts[id];
+          if (
+            afterDraft &&
+            JSON.stringify(afterDraft) !==
+              JSON.stringify(beforeStore.drafts[id] ?? null)
+          ) {
+            updatedCount++;
+            resultsMap.set(id, { cardId: id, action: "updated" });
+          } else {
+            resultsMap.set(id, { cardId: id, action: "unchanged" });
+          }
+        }
+
+        saveAuthoringStore(pack, afterStore);
+
+        return {
+          packId: pack.packId,
+          mode: "hook" as const,
+          command,
+          exitCode: proc.exitCode,
+          stdout: proc.stdout,
+          stderr: proc.stderr,
+          results: Array.from(resultsMap.values()),
+          updatedCount,
+          proposedCount,
+        };
+      } catch (error) {
+        restoreBefore();
+        throw new StudioError(
+          502,
+          "INVALID_COMPILER_OUTPUT",
+          `Invalid compiler output: ${String(error)}`,
+        );
+      }
+    }
+
+    // Built-in deterministic IP-free fallback compiler scaffold
+    const results: CompileOutcomeItem[] = [];
     let updatedCount = 0;
     let proposedCount = 0;
-    let storeModifiedByReconcile = false;
-
-    for (const [id, lockedPrev] of lockedSnapshots.entries()) {
-      const afterDraft = afterStore.drafts[id];
-      const lockedFields = lockedPrev.manualOverrides.lockedFields;
-
-      // 1. Hook deleted a locked draft -> restore it completely
-      if (!afterDraft) {
-        afterStore.drafts[id] = structuredClone(lockedPrev);
-        storeModifiedByReconcile = true;
-        if (selectedIds.has(id)) {
-          resultsMap.set(id, {
-            cardId: id,
-            action: "unchanged",
-            reason: "Restored locked draft removed by compiler hook",
-          });
-        }
-        continue;
-      }
-
-      // 2. Check every locked field for unauthorized hook modification
-      const specChanged =
-        lockedFields.includes("declarativeSpec") &&
-        JSON.stringify(afterDraft.declarativeSpec ?? null) !==
-          JSON.stringify(lockedPrev.declarativeSpec ?? null);
-      const scriptChanged =
-        lockedFields.includes("scriptSnippet") &&
-        (afterDraft.scriptSnippet ?? "") !== (lockedPrev.scriptSnippet ?? "");
-      const statusChanged =
-        lockedFields.includes("status") &&
-        afterDraft.status !== lockedPrev.status;
-      const engineModeChanged =
-        lockedFields.includes("engineMode") &&
-        afterDraft.engineMode !== lockedPrev.engineMode;
-
-      const afterLocks = new Set(
-        afterDraft.manualOverrides?.lockedFields ?? [],
-      );
-      const locksStripped = lockedFields.some((f) => !afterLocks.has(f));
-
-      if (specChanged || scriptChanged || statusChanged || engineModeChanged) {
-        const noteParts: string[] = [
-          `Compiler attempted update on locked fields [${lockedFields.join(", ")}]`,
-        ];
-        if (engineModeChanged) {
-          noteParts.push(`Suggested engineMode=${afterDraft.engineMode}`);
-        }
-        if (statusChanged) {
-          noteParts.push(`Suggested status=${afterDraft.status}`);
-        }
-        const proposal: AuthoringProposal = {
-          source: "compiler",
-          createdAt: new Date().toISOString(),
-          ...(afterDraft.declarativeSpec !== undefined
-            ? { declarativeSpec: afterDraft.declarativeSpec }
-            : {}),
-          ...(afterDraft.scriptSnippet !== undefined
-            ? { scriptSnippet: afterDraft.scriptSnippet }
-            : {}),
-          notes: noteParts.join(" | "),
-        };
-        afterStore.drafts[id] = {
-          ...lockedPrev,
-          pendingProposals: [...(lockedPrev.pendingProposals ?? []), proposal],
-        };
-        storeModifiedByReconcile = true;
-        proposedCount++;
-        resultsMap.set(id, {
-          cardId: id,
-          action: "proposed",
-          reason: "Manual override lock preserved",
-        });
-      } else if (locksStripped) {
-        // Hook stripped lockedFields without changing values -> restore lock metadata
-        afterStore.drafts[id] = {
-          ...afterDraft,
-          manualOverrides: {
-            ...lockedPrev.manualOverrides,
-            lockedFields: Array.from(
-              new Set([...lockedFields, ...Array.from(afterLocks)]),
-            ),
-          },
-        };
-        storeModifiedByReconcile = true;
-      }
-    }
 
     for (const rec of selected) {
-      const id = rec.card.cardId;
-      if (resultsMap.has(id)) continue;
-      const afterDraft = afterStore.drafts[id];
-      if (
-        afterDraft &&
-        JSON.stringify(afterDraft) !==
-          JSON.stringify(beforeStore.drafts[id] ?? null)
-      ) {
-        updatedCount++;
-        resultsMap.set(id, { cardId: id, action: "updated" });
+      const { declarativeSpec, unparsedClauses } = buildFallbackDeclarativeSpec(
+        rec.card,
+      );
+      const applied = applyGeneratedProposalToStore(beforeStore, rec.card, {
+        source: "compiler",
+        engineMode: "declarative",
+        declarativeSpec,
+        unparsedClauses,
+        notes: "Generated by built-in deterministic studio scaffold",
+      });
+      if (applied.action === "proposed") {
+        proposedCount++;
+        results.push({
+          cardId: rec.card.cardId,
+          action: "proposed",
+          ...(applied.reason ? { reason: applied.reason } : {}),
+        });
       } else {
-        resultsMap.set(id, { cardId: id, action: "unchanged" });
+        updatedCount++;
+        results.push({ cardId: rec.card.cardId, action: "updated" });
       }
     }
 
-    if (storeModifiedByReconcile) {
-      saveAuthoringStore(pack, afterStore);
-    }
+    saveAuthoringStore(pack, beforeStore);
 
     return {
       packId: pack.packId,
-      mode: "hook",
-      command: [parsed.executable, ...parsed.args].join(" "),
-      exitCode: proc.exitCode,
-      stdout: proc.stdout,
-      stderr: proc.stderr,
-      results: Array.from(resultsMap.values()),
+      mode: "fallback" as const,
+      exitCode: 0,
+      stdout: `Compiled ${selected.length} card(s) with deterministic fallback (${updatedCount} updated, ${proposedCount} proposed).`,
+      stderr: "",
+      results,
       updatedCount,
       proposedCount,
     };
-  }
-
-  // Built-in deterministic IP-free fallback compiler scaffold
-  const results: CompileOutcomeItem[] = [];
-  let updatedCount = 0;
-  let proposedCount = 0;
-
-  for (const rec of selected) {
-    const { declarativeSpec, unparsedClauses } = buildFallbackDeclarativeSpec(
-      rec.card,
-    );
-    const applied = applyGeneratedProposalToStore(beforeStore, rec.card, {
-      source: "compiler",
-      engineMode: "declarative",
-      declarativeSpec,
-      unparsedClauses,
-      notes: "Generated by built-in deterministic studio scaffold",
-    });
-    if (applied.action === "proposed") {
-      proposedCount++;
-      results.push({
-        cardId: rec.card.cardId,
-        action: "proposed",
-        ...(applied.reason ? { reason: applied.reason } : {}),
-      });
-    } else {
-      updatedCount++;
-      results.push({ cardId: rec.card.cardId, action: "updated" });
-    }
-  }
-
-  saveAuthoringStore(pack, beforeStore);
-
-  return {
-    packId: pack.packId,
-    mode: "fallback",
-    exitCode: 0,
-    stdout: `Compiled ${selected.length} card(s) with deterministic fallback (${updatedCount} updated, ${proposedCount} proposed).`,
-    stderr: "",
-    results,
-    updatedCount,
-    proposedCount,
-  };
+  });
 }
 
 // --- Dual-Entry Generation: 2) LLM API Generation ---
@@ -914,11 +1021,9 @@ export async function generatePackCardsWithLlm(
   const board = readPackBoard(pack, manifest);
   const records = loadPackCardRecords(pack, manifest);
   const recordMap = new Map(records.map((r) => [r.card.cardId, r]));
-  const store = loadAuthoringStore(pack);
   const dryRun = input.dryRun === true;
 
   const outcomes: LlmCardGenerationOutcome[] = [];
-  let dirty = false;
 
   for (const cardId of input.cardIds) {
     const rec = recordMap.get(cardId);
@@ -943,6 +1048,9 @@ export async function generatePackCardsWithLlm(
 
     const proposal: AuthoringProposal = {
       source: "llm",
+      sourceDigest: rec.sourceDigest,
+      engineMode: generated.engineMode,
+      unparsedClauses: generated.unparsedClauses,
       createdAt: new Date().toISOString(),
       declarativeSpec: generated.declarativeSpec,
       ...(generated.scriptSnippet !== undefined
@@ -951,41 +1059,38 @@ export async function generatePackCardsWithLlm(
       ...(generated.notes !== undefined ? { notes: generated.notes } : {}),
     };
 
-    if (dryRun) {
-      outcomes.push({
-        cardId,
-        action: "preview",
-        proposal,
-        engineMode: generated.engineMode,
-        unparsedClauses: generated.unparsedClauses,
-      });
-      continue;
-    }
-
-    const res = applyGeneratedProposalToStore(store, rec.card, {
-      source: "llm",
-      engineMode: generated.engineMode,
-      declarativeSpec: generated.declarativeSpec,
-      ...(generated.scriptSnippet !== undefined
-        ? { scriptSnippet: generated.scriptSnippet }
-        : {}),
-      unparsedClauses: generated.unparsedClauses,
-      ...(generated.notes !== undefined ? { notes: generated.notes } : {}),
-    });
-    dirty = true;
     outcomes.push({
       cardId,
-      action: res.action,
+      action: "preview",
       proposal,
       engineMode: generated.engineMode,
       unparsedClauses: generated.unparsedClauses,
     });
   }
-
-  if (dirty) {
-    saveAuthoringStore(pack, store);
-  }
-
+  if (!dryRun)
+    await packMutex.withLock(packLockKey(pack.packDir), () => {
+      const store = loadAuthoringStore(pack);
+      const live = new Map(
+        loadPackCardRecords(pack).map((r) => [r.card.cardId, r.card]),
+      );
+      let dirty = false;
+      for (const outcome of outcomes) {
+        if (!outcome.proposal) continue;
+        const card = live.get(outcome.cardId);
+        if (!card) {
+          outcome.action = "error";
+          outcome.error = "Card removed during generation";
+          continue;
+        }
+        outcome.action = applyGeneratedProposalToStore(
+          store,
+          card,
+          outcome.proposal,
+        ).action;
+        dirty = true;
+      }
+      if (dirty) saveAuthoringStore(pack, store);
+    });
   return {
     packId: pack.packId,
     provider: settings.llm.provider,
@@ -1017,6 +1122,7 @@ function renderAgentBatchMarkdown(bundle: AgentBatchBundle): string {
         items: [
           {
             cardId: "CARD-001",
+            sourceDigest: "Copy sourceDigest from the exported item",
             engineMode: "declarative",
             status: "needs_review",
             declarativeSpec: {},
@@ -1123,11 +1229,11 @@ export function exportAgentBatch(
 
   const batchesDir = getAgentBatchesDir(pack);
   fs.mkdirSync(batchesDir, { recursive: true });
-  const jsonPath = resolveInsideDir(batchesDir, `${batchId}.json`);
-  const markdownPath = resolveInsideDir(batchesDir, `${batchId}.md`);
+  const jsonPath = resolveInsideDirForWrite(batchesDir, `${batchId}.json`);
+  const markdownPath = resolveInsideDirForWrite(batchesDir, `${batchId}.md`);
 
-  fs.writeFileSync(jsonPath, JSON.stringify(bundle, null, 2) + "\n", "utf8");
-  fs.writeFileSync(markdownPath, renderAgentBatchMarkdown(bundle), "utf8");
+  atomicWriteFileSync(jsonPath, JSON.stringify(bundle, null, 2) + "\n");
+  atomicWriteFileSync(markdownPath, renderAgentBatchMarkdown(bundle));
 
   return {
     batchId,
@@ -1179,167 +1285,179 @@ export function listAgentBatches(pack: DiscoveredPack): AgentBatchSummary[] {
   return list;
 }
 
-export function importAgentBatch(
+export async function importAgentBatch(
   pack: DiscoveredPack,
   input: {
     batchId?: string;
     items?: AgentBatchImportEntry[];
   },
-): AgentBatchImportResult {
-  let entries: AgentBatchImportEntry[] | undefined = input.items;
-  if (!entries && input.batchId) {
-    const safeId = sanitizeFilename(input.batchId).replace(/\.json$/, "");
-    const batchesDir = getAgentBatchesDir(pack);
-    const filePath = resolveInsideDir(batchesDir, `${safeId}.json`);
-    if (!fs.existsSync(filePath)) {
+): Promise<AgentBatchImportResult> {
+  return packMutex.withLock(packLockKey(pack.packDir), () => {
+    let entries: AgentBatchImportEntry[] | undefined = input.items;
+    const digests = new Map<string, string>();
+    if (input.batchId) {
+      const safeId = sanitizeFilename(input.batchId).replace(/\.json$/, "");
+      const batchesDir = getAgentBatchesDir(pack);
+      const filePath = resolveInsideDir(batchesDir, `${safeId}.json`);
+      if (!fs.existsSync(filePath)) {
+        throw new StudioError(
+          404,
+          "BATCH_NOT_FOUND",
+          `Agent batch '${safeId}' not found`,
+        );
+      }
+      const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
+        items?: AgentBatchImportEntry[];
+      };
+      for (const item of raw.items ?? [])
+        if (item?.sourceDigest) digests.set(item.cardId, item.sourceDigest);
+      entries ??= raw.items;
+    }
+
+    if (!Array.isArray(entries) || entries.length === 0) {
       throw new StudioError(
-        404,
-        "BATCH_NOT_FOUND",
-        `Agent batch '${safeId}' not found`,
+        400,
+        "INVALID_BATCH_PAYLOAD",
+        "Provide a non-empty items array or valid batchId to import",
       );
     }
-    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
-      items?: AgentBatchImportEntry[];
-    };
-    entries = raw.items;
-  }
 
-  if (!Array.isArray(entries) || entries.length === 0) {
-    throw new StudioError(
-      400,
-      "INVALID_BATCH_PAYLOAD",
-      "Provide a non-empty items array or valid batchId to import",
-    );
-  }
+    const manifest = readPackManifest(pack);
+    const records = loadPackCardRecords(pack, manifest);
+    const cardMap = new Map(records.map((r) => [r.card.cardId, r.card]));
+    const store = loadAuthoringStore(pack);
 
-  const manifest = readPackManifest(pack);
-  const records = loadPackCardRecords(pack, manifest);
-  const cardMap = new Map(records.map((r) => [r.card.cardId, r.card]));
-  const store = loadAuthoringStore(pack);
+    const applied: string[] = [];
+    const proposed: string[] = [];
+    const skipped: Array<{ cardId: string; reason: string }> = [];
 
-  const applied: string[] = [];
-  const proposed: string[] = [];
-  const skipped: Array<{ cardId: string; reason: string }> = [];
+    for (const item of entries) {
+      if (!item || typeof item.cardId !== "string") {
+        skipped.push({ cardId: "(unknown)", reason: "Missing cardId" });
+        continue;
+      }
+      const card = cardMap.get(item.cardId);
+      if (!card) {
+        skipped.push({
+          cardId: item.cardId,
+          reason: "Card not found in pack catalog",
+        });
+        continue;
+      }
 
-  for (const item of entries) {
-    if (!item || typeof item.cardId !== "string") {
-      skipped.push({ cardId: "(unknown)", reason: "Missing cardId" });
-      continue;
-    }
-    const card = cardMap.get(item.cardId);
-    if (!card) {
-      skipped.push({
-        cardId: item.cardId,
-        reason: "Card not found in pack catalog",
+      const sourceDigest = item.sourceDigest ?? digests.get(item.cardId);
+      const res = applyGeneratedProposalToStore(store, card, {
+        ...(sourceDigest !== undefined ? { sourceDigest } : {}),
+        source: "agent",
+        ...(item.engineMode !== undefined
+          ? { engineMode: item.engineMode }
+          : {}),
+        ...(item.status !== undefined ? { status: item.status } : {}),
+        ...(item.declarativeSpec !== undefined
+          ? { declarativeSpec: item.declarativeSpec }
+          : {}),
+        ...(item.scriptSnippet !== undefined
+          ? { scriptSnippet: item.scriptSnippet }
+          : {}),
+        ...(item.unparsedClauses !== undefined
+          ? { unparsedClauses: item.unparsedClauses }
+          : {}),
+        ...(item.notes !== undefined ? { notes: item.notes } : {}),
       });
-      continue;
+      if (res.action === "proposed") {
+        proposed.push(item.cardId);
+      } else {
+        applied.push(item.cardId);
+      }
     }
 
-    const res = applyGeneratedProposalToStore(store, card, {
-      source: "agent",
-      ...(item.engineMode !== undefined ? { engineMode: item.engineMode } : {}),
-      ...(item.status !== undefined ? { status: item.status } : {}),
-      ...(item.declarativeSpec !== undefined
-        ? { declarativeSpec: item.declarativeSpec }
-        : {}),
-      ...(item.scriptSnippet !== undefined
-        ? { scriptSnippet: item.scriptSnippet }
-        : {}),
-      ...(item.unparsedClauses !== undefined
-        ? { unparsedClauses: item.unparsedClauses }
-        : {}),
-      ...(item.notes !== undefined ? { notes: item.notes } : {}),
-    });
-    if (res.action === "proposed") {
-      proposed.push(item.cardId);
-    } else {
-      applied.push(item.cardId);
-    }
-  }
+    saveAuthoringStore(pack, store);
+    return {
+      packId: pack.packId,
+      applied,
+      proposed,
+      skipped,
+    };
+  });
+}
 
-  saveAuthoringStore(pack, store);
-  return {
-    packId: pack.packId,
-    applied,
-    proposed,
-    skipped,
-  };
+export async function batchVerifyDrafts(
+  pack: DiscoveredPack,
+  input: { cardIds: string[]; acknowledgeSourceChange?: boolean },
+) {
+  if (
+    !Array.isArray(input.cardIds) ||
+    !input.cardIds.length ||
+    !input.cardIds.every(validId)
+  )
+    throw new StudioError(400, "INVALID_CARD_ID", "Provide valid card IDs");
+  return packMutex.withLock(packLockKey(pack.packDir), () => {
+    const { cards, store } = getDraftCardViews(pack);
+    const views = new Map(cards.map((v) => [v.card.cardId, v]));
+    const verified: string[] = [];
+    const rejected: Array<{ cardId: string; reason: string }> = [];
+    for (const cardId of new Set(input.cardIds)) {
+      const view = views.get(cardId);
+      const draft = view?.draft;
+      if (!view || !draft) {
+        rejected.push({
+          cardId,
+          reason: view ? "Missing draft" : "Unknown card",
+        });
+        continue;
+      }
+      const spec = draft.declarativeSpec;
+      const hasSpec =
+        spec &&
+        typeof spec === "object" &&
+        !Array.isArray(spec) &&
+        Object.keys(spec).length > 0;
+      const hasScript =
+        typeof draft.scriptSnippet === "string" &&
+        draft.scriptSnippet.trim() !== "";
+      if (draft.status === "blocked")
+        rejected.push({ cardId, reason: "Blocked" });
+      else if (!hasSpec && !hasScript)
+        rejected.push({ cardId, reason: "Missing rules" });
+      else if (draft.unparsedClauses?.length)
+        rejected.push({ cardId, reason: "Unparsed clauses" });
+      else if (view.staleDigest && input.acknowledgeSourceChange !== true)
+        rejected.push({ cardId, reason: "Stale source digest" });
+      else {
+        draft.status = "verified";
+        if (input.acknowledgeSourceChange === true)
+          draft.sourceDigest = view.currentDigest;
+        const locks = draft.manualOverrides.lockedFields;
+        if (!locks.includes("status")) locks.push("status");
+        verified.push(cardId);
+      }
+    }
+    const revision =
+      (verified.length ? saveAuthoringStore(pack, store) : store).revision ?? 0;
+    return { packId: pack.packId, verified, rejected, revision };
+  });
 }
 
 // --- Emit Pack Code (Writes strictly into <authoringDir>/generated-cards.ts) ---
 
-export function emitPackCode(
+export async function emitPackCode(
   pack: DiscoveredPack,
   input?: {
     cardIds?: string[];
     includeDrafts?: boolean;
+    force?: boolean;
   },
-): EmitPackCodeResult {
-  const manifest = readPackManifest(pack);
-  const { cards } = getDraftCardViews(pack);
-  const requestedIds =
-    Array.isArray(input?.cardIds) && input.cardIds.length > 0
-      ? new Set(input.cardIds)
-      : null;
-  const includeDrafts = input?.includeDrafts === true;
+): Promise<EmitPackCodeResult> {
+  return packMutex.withLock(packLockKey(pack.packDir), () => {
+    const manifest = readPackManifest(pack);
+    const { cards } = getDraftCardViews(pack);
+    const requestedIds =
+      Array.isArray(input?.cardIds) && input.cardIds.length > 0
+        ? new Set(input.cardIds)
+        : null;
+    const includeDrafts = input?.includeDrafts === true;
 
-  const emitted: Array<{
-    cardId: string;
-    setId: string;
-    sourceDigest: string;
-    status: ReviewStatus;
-    engineMode: "declarative" | "script" | "hybrid";
-    lastGeneratedBy: string;
-    declarativeSpec: Record<string, unknown> | null;
-    scriptSnippet?: string;
-  }> = [];
-  const skippedCardIds: string[] = [];
-
-  for (const view of cards) {
-    const id = view.card.cardId;
-    if (requestedIds && !requestedIds.has(id)) continue;
-    const draft = view.draft;
-    if (!draft) {
-      skippedCardIds.push(id);
-      continue;
-    }
-    const eligible =
-      requestedIds !== null
-        ? true
-        : draft.status === "verified" ||
-          (includeDrafts &&
-            (draft.status === "draft" || draft.status === "needs_review"));
-    if (!eligible) {
-      skippedCardIds.push(id);
-      continue;
-    }
-    emitted.push({
-      cardId: draft.cardId,
-      setId: draft.setId,
-      sourceDigest: draft.sourceDigest,
-      status: draft.status,
-      engineMode: draft.engineMode,
-      lastGeneratedBy: draft.lastGeneratedBy ?? "manual",
-      declarativeSpec: draft.declarativeSpec ?? null,
-      ...(draft.scriptSnippet && draft.scriptSnippet.trim() !== ""
-        ? { scriptSnippet: draft.scriptSnippet }
-        : {}),
-    });
-  }
-
-  emitted.sort((a, b) => a.cardId.localeCompare(b.cardId));
-
-  if (emitted.length === 0) {
-    throw new StudioError(
-      400,
-      "NO_EMITTABLE_DRAFTS",
-      "No eligible drafts found to emit. Select cards with drafts or mark drafts as verified first.",
-    );
-  }
-
-  const specsRecord: Record<
-    string,
-    {
+    const emitted: Array<{
       cardId: string;
       setId: string;
       sourceDigest: string;
@@ -1347,67 +1465,130 @@ export function emitPackCode(
       engineMode: "declarative" | "script" | "hybrid";
       lastGeneratedBy: string;
       declarativeSpec: Record<string, unknown> | null;
-    }
-  > = {};
-  const snippetsRecord: Record<string, string> = {};
+      scriptSnippet?: string;
+    }> = [];
+    const skippedCardIds: string[] = [];
 
-  for (const item of emitted) {
-    specsRecord[item.cardId] = {
-      cardId: item.cardId,
-      setId: item.setId,
-      sourceDigest: item.sourceDigest,
-      status: item.status,
-      engineMode: item.engineMode,
-      lastGeneratedBy: item.lastGeneratedBy,
-      declarativeSpec: item.declarativeSpec,
+    for (const view of cards) {
+      const id = view.card.cardId;
+      if (requestedIds && !requestedIds.has(id)) continue;
+      const draft = view.draft;
+      if (!draft) {
+        skippedCardIds.push(id);
+        continue;
+      }
+      const eligible =
+        input?.force === true ||
+        (!view.staleDigest &&
+          !draft.unparsedClauses?.length &&
+          (draft.status === "verified" ||
+            (includeDrafts &&
+              (draft.status === "draft" || draft.status === "needs_review"))));
+      if (!eligible) {
+        skippedCardIds.push(id);
+        continue;
+      }
+      emitted.push({
+        cardId: draft.cardId,
+        setId: draft.setId,
+        sourceDigest: draft.sourceDigest,
+        status: draft.status,
+        engineMode: draft.engineMode,
+        lastGeneratedBy: draft.lastGeneratedBy ?? "manual",
+        declarativeSpec: draft.declarativeSpec ?? null,
+        ...(draft.scriptSnippet && draft.scriptSnippet.trim() !== ""
+          ? { scriptSnippet: draft.scriptSnippet }
+          : {}),
+      });
+    }
+
+    emitted.sort((a, b) => a.cardId.localeCompare(b.cardId));
+
+    if (emitted.length === 0) {
+      throw new StudioError(
+        400,
+        "NO_EMITTABLE_DRAFTS",
+        "No eligible drafts found to emit. Select cards with drafts or mark drafts as verified first.",
+      );
+    }
+
+    const specsRecord: Record<
+      string,
+      {
+        cardId: string;
+        setId: string;
+        sourceDigest: string;
+        status: ReviewStatus;
+        engineMode: "declarative" | "script" | "hybrid";
+        lastGeneratedBy: string;
+        declarativeSpec: Record<string, unknown> | null;
+      }
+    > = {};
+    const snippetsRecord: Record<string, string> = {};
+
+    for (const item of emitted) {
+      specsRecord[item.cardId] = {
+        cardId: item.cardId,
+        setId: item.setId,
+        sourceDigest: item.sourceDigest,
+        status: item.status,
+        engineMode: item.engineMode,
+        lastGeneratedBy: item.lastGeneratedBy,
+        declarativeSpec: item.declarativeSpec,
+      };
+      if (item.scriptSnippet !== undefined) {
+        snippetsRecord[item.cardId] = item.scriptSnippet;
+      }
+    }
+
+    const comment = (value: string) =>
+      value.replace(/\*\//g, "* /").replace(/[\r\n]+/g, " ");
+    const generatedAt = new Date().toISOString();
+    const lines: string[] = [
+      "/**",
+      ` * Auto-generated by Multi-TCG Pack Studio for pack '${comment(manifest.packId)}@${comment(manifest.packVersion)}'.`,
+      ` * Generated at: ${generatedAt}`,
+      ` * Cards emitted: ${emitted.length}`,
+      " * Source of truth: authoring/drafts.json (do not hand-edit this generated artifact).",
+      " */",
+      "",
+      "export type GeneratedCardSpecEntry = {",
+      "  readonly cardId: string;",
+      "  readonly setId: string;",
+      "  readonly sourceDigest: string;",
+      '  readonly status: "unparsed" | "draft" | "needs_review" | "verified" | "blocked";',
+      '  readonly engineMode: "declarative" | "script" | "hybrid";',
+      "  readonly lastGeneratedBy: string;",
+      "  readonly declarativeSpec: Record<string, unknown> | null;",
+      "};",
+      "",
+      `export const GENERATED_PACK_ID = ${JSON.stringify(manifest.packId)} as const;`,
+      `export const GENERATED_PACK_VERSION = ${JSON.stringify(manifest.packVersion)} as const;`,
+      "",
+      `export const GENERATED_CARD_SPECS: Readonly<Record<string, GeneratedCardSpecEntry>> = ${JSON.stringify(specsRecord, null, 2)};`,
+      "",
+      `export const GENERATED_CARD_SCRIPT_SNIPPETS: Readonly<Record<string, string>> = ${JSON.stringify(snippetsRecord, null, 2)};`,
+      "",
+    ];
+    const content = lines.join("\n");
+
+    const authoringDir = getAuthoringDir(pack);
+    fs.mkdirSync(authoringDir, { recursive: true });
+    const outputPath = resolveInsideDirForWrite(
+      authoringDir,
+      "generated-cards.ts",
+    );
+    atomicWriteFileSync(outputPath, content);
+
+    return {
+      packId: manifest.packId,
+      outputPath,
+      cardCount: emitted.length,
+      emittedCardIds: emitted.map((e) => e.cardId),
+      skippedCardIds,
+      preview: content.slice(0, 8000),
     };
-    if (item.scriptSnippet !== undefined) {
-      snippetsRecord[item.cardId] = item.scriptSnippet;
-    }
-  }
-
-  const generatedAt = new Date().toISOString();
-  const lines: string[] = [
-    "/**",
-    ` * Auto-generated by Multi-TCG Pack Studio for pack '${manifest.packId}@${manifest.packVersion}'.`,
-    ` * Generated at: ${generatedAt}`,
-    ` * Cards emitted: ${emitted.length}`,
-    " * Source of truth: authoring/drafts.json (do not hand-edit this generated artifact).",
-    " */",
-    "",
-    "export type GeneratedCardSpecEntry = {",
-    "  readonly cardId: string;",
-    "  readonly setId: string;",
-    "  readonly sourceDigest: string;",
-    '  readonly status: "unparsed" | "draft" | "needs_review" | "verified" | "blocked";',
-    '  readonly engineMode: "declarative" | "script" | "hybrid";',
-    "  readonly lastGeneratedBy: string;",
-    "  readonly declarativeSpec: Record<string, unknown> | null;",
-    "};",
-    "",
-    `export const GENERATED_PACK_ID = ${JSON.stringify(manifest.packId)} as const;`,
-    `export const GENERATED_PACK_VERSION = ${JSON.stringify(manifest.packVersion)} as const;`,
-    "",
-    `export const GENERATED_CARD_SPECS: Readonly<Record<string, GeneratedCardSpecEntry>> = ${JSON.stringify(specsRecord, null, 2)};`,
-    "",
-    `export const GENERATED_CARD_SCRIPT_SNIPPETS: Readonly<Record<string, string>> = ${JSON.stringify(snippetsRecord, null, 2)};`,
-    "",
-  ];
-  const content = lines.join("\n");
-
-  const authoringDir = getAuthoringDir(pack);
-  fs.mkdirSync(authoringDir, { recursive: true });
-  const outputPath = resolveInsideDir(authoringDir, "generated-cards.ts");
-  fs.writeFileSync(outputPath, content, "utf8");
-
-  return {
-    packId: manifest.packId,
-    outputPath,
-    cardCount: emitted.length,
-    emittedCardIds: emitted.map((e) => e.cardId),
-    skippedCardIds,
-    preview: content.slice(0, 8000),
-  };
+  });
 }
 
 // --- Targeted Card Test Runner ---
@@ -1432,12 +1613,14 @@ function discoverPackTestFiles(packDir: string): string[] {
 
 export async function runTargetedCardTest(
   pack: DiscoveredPack,
+  registry: WorkspaceRegistry,
   cardId: string,
 ): Promise<CardTestResult> {
   if (!cardId || !/^[A-Za-z0-9._-]+$/.test(cardId)) {
     throw new StudioError(400, "INVALID_CARD_ID", "Invalid cardId format");
   }
 
+  registry.assertPackTrusted(pack, "test");
   const pattern = escapeRegExp(cardId);
   const testFiles = discoverPackTestFiles(pack.packDir);
 
@@ -1476,8 +1659,57 @@ export async function runTargetedCardTest(
 
 // --- Pack Audit ---
 
+export function prepareAuditCommand(auditCommand: string) {
+  const parsed = parseCommandString(auditCommand);
+  const { executable, args } = parsed;
+  const exeName = path.basename(executable.replace(/\\/g, "/")).toLowerCase();
+  const isNpm = exeName === "npm" || exeName === "npm.cmd";
+  if (!isNpm || (args[0] !== "run" && args[0] !== "run-script")) {
+    return args.includes("--json")
+      ? parsed
+      : appendCommandArgs(parsed, ["--json"]);
+  }
+
+  const separator = args.indexOf("--");
+  const npmArgs = separator < 0 ? args : args.slice(0, separator);
+  const scriptArgs = separator < 0 ? [] : args.slice(separator + 1);
+  if (
+    !npmArgs.some((arg) =>
+      ["--silent", "-s", "--loglevel=silent"].includes(arg),
+    )
+  ) {
+    npmArgs.splice(1, 0, "--silent");
+  }
+  if (!scriptArgs.includes("--json")) scriptArgs.push("--json");
+  return { executable, args: [...npmArgs, "--", ...scriptArgs] };
+}
+
+function parseAuditJsonOutput(
+  stdout: string,
+): { ok: true; value: unknown } | { ok: false } {
+  const text = stdout.trim();
+  if (!text) return { ok: false };
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    // Skip banner lines only if the entire remaining output is an object or array.
+    for (const match of text.matchAll(/\n[ \t]*(?=[{\[])/g)) {
+      try {
+        return { ok: true, value: JSON.parse(text.slice(match.index + 1)) };
+      } catch {
+        // A banner itself may start with a bracket.
+      }
+    }
+    return { ok: false };
+  }
+}
+
 export async function runPackAudit(
   pack: DiscoveredPack,
+  options: {
+    executeCustomCommand?: boolean;
+    registry?: WorkspaceRegistry;
+  } = {},
 ): Promise<PackAuditReport> {
   const manifest = readPackManifest(pack);
   const { cards } = getDraftCardViews(pack);
@@ -1532,18 +1764,28 @@ export async function runPackAudit(
   let rawOutput: unknown;
   let source: "custom_command" | "builtin" = "builtin";
 
-  if (auditCommand) {
-    const parsed = appendCommandArgs(parseCommandString(auditCommand), [
-      "--json",
-    ]);
+  let customAudit: PackAuditReport["customAudit"];
+  if (auditCommand && options.executeCustomCommand === true) {
+    if (!options.registry)
+      throw new StudioError(403, "PACK_NOT_TRUSTED", "Audit requires approval");
+    options.registry.assertPackTrusted(pack, "audit");
+    const parsed = prepareAuditCommand(auditCommand);
     const proc = await runSubprocess(parsed.executable, parsed.args, {
       cwd: pack.packDir,
       timeoutMs: 60_000,
     });
     source = "custom_command";
-    try {
-      rawOutput = JSON.parse(proc.stdout.trim());
-    } catch {
+    customAudit = {
+      command: auditCommand,
+      ok: proc.exitCode === 0 && !proc.timedOut,
+      exitCode: proc.exitCode,
+      timedOut: proc.timedOut,
+      stderr: proc.stderr,
+    };
+    const output = parseAuditJsonOutput(proc.stdout);
+    if (output.ok) {
+      customAudit.parsed = rawOutput = output.value;
+    } else {
       rawOutput = {
         exitCode: proc.exitCode,
         stdout: proc.stdout,
@@ -1568,6 +1810,8 @@ export async function runPackAudit(
       zh: missingZh,
     },
     illegalPresets,
+    hasCustomAuditCommand: Boolean(auditCommand),
+    ...(customAudit ? { customAudit } : {}),
     ...(rawOutput !== undefined ? { rawOutput } : {}),
   };
 }

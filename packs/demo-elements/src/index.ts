@@ -2,6 +2,10 @@ import {
   PLATFORM_PROTOCOL_VERSION,
   clone,
   fail,
+  isEntityRef,
+  isPlainObject,
+  sameEntityRef,
+  nextActiveSeat,
   isSameTeam,
   nextGeneration,
   nextTurnSeats,
@@ -9,6 +13,7 @@ import {
   orderedPriorityRing,
   teamOfSeat,
   validateDeckAgainstFormat,
+  validateSeatRing,
   type BadgeView,
   type BoardTopologySpec,
   type CardCatalog,
@@ -198,7 +203,7 @@ export const DEMO_TOPOLOGY: BoardTopologySpec = {
     },
     {
       zoneId: "mana",
-      label: { en: "Mana", ja: "マナ", zh: "魔力" },
+      label: { en: "Mana Crystals", ja: "マナ結晶", zh: "魔力晶石" },
       owner: "seat",
       visibility: "public",
       kind: "row",
@@ -224,8 +229,57 @@ export const DEMO_TOPOLOGY: BoardTopologySpec = {
   ],
 };
 
+function isEntityRefArray(value: unknown): value is EntityRef[] {
+  if (!Array.isArray(value)) return false;
+  for (const ref of value) if (!isEntityRef(ref)) return false;
+  return true;
+}
+
+function validIntent(intent: unknown): intent is DemoIntent {
+  if (!isPlainObject(intent) || typeof intent.kind !== "string") return false;
+  switch (intent.kind) {
+    case "end_turn":
+      return true;
+    case "prompt_response":
+      return (
+        typeof intent.promptId === "string" &&
+        (intent.optionId === undefined ||
+          typeof intent.optionId === "string") &&
+        (intent.selectedRefs === undefined ||
+          isEntityRefArray(intent.selectedRefs))
+      );
+    case "deploy":
+    case "cast_spell":
+    case "attach":
+      return (
+        isEntityRef(intent.sourceRef) &&
+        (intent.kind !== "attach" || isEntityRef(intent.targetRef)) &&
+        (intent.paymentRefs === undefined ||
+          isEntityRefArray(intent.paymentRefs))
+      );
+    case "support":
+      return isEntityRef(intent.sourceRef) && isEntityRef(intent.targetRef);
+    case "attack":
+      return (
+        isEntityRef(intent.sourceRef) &&
+        (intent.targetRef === undefined || isEntityRef(intent.targetRef)) &&
+        (intent.targetTeamId === undefined ||
+          typeof intent.targetTeamId === "string")
+      );
+    default:
+      return false;
+  }
+}
+
+function seatAlive(state: DemoState, index: number): boolean {
+  return state.seats.some((s) => s.seatIndex === index && !s.eliminated);
+}
+
 function teamIdForSeat(state: DemoState, seatIndex: number): string {
-  return state.seats[seatIndex]?.teamId ?? `seat-${seatIndex}`;
+  return (
+    state.seats.find((s) => s.seatIndex === seatIndex)?.teamId ??
+    `seat-${seatIndex}`
+  );
 }
 
 function getEffectiveAp(
@@ -275,18 +329,28 @@ function isLinked(unit: DemoUnit, catalog: CardCatalog): boolean {
   return aMeta.traits.some((t) => uMeta.traits.indexOf(t) >= 0);
 }
 
+// Object spread emits an assignment helper in the ES5 bundle.
+function moveCard(card: DemoCardInstance): DemoCardInstance {
+  return {
+    cardId: card.cardId,
+    ownerSeat: card.ownerSeat,
+    ref: nextGeneration(card.ref),
+  };
+}
+
 function drawCard(
   state: DemoState,
   seatIndex: number,
+  ctx: DispatchContext,
   events: MatchEvent[],
 ): boolean {
   const deck = state.decks[seatIndex]!;
   if (deck.length === 0) {
-    eliminateSeatOrTeam(state, seatIndex, "deck_empty", events);
+    eliminateSeatOrTeam(state, seatIndex, "deck_empty", ctx, events);
     return false;
   }
   const card = deck.shift()!;
-  const moved: DemoCardInstance = { ...card, ref: nextGeneration(card.ref) };
+  const moved: DemoCardInstance = moveCard(card);
   state.hands[seatIndex]!.push(moved);
   events.push({
     seq: 0,
@@ -302,6 +366,7 @@ function eliminateSeatOrTeam(
   state: DemoState,
   losingSeat: number,
   reason: string,
+  ctx: DispatchContext,
   events: MatchEvent[],
 ): void {
   const teamId = teamIdForSeat(state, losingSeat);
@@ -309,7 +374,7 @@ function eliminateSeatOrTeam(
   const affectedSeats = team ? team.seats : [losingSeat];
 
   for (const sIdx of affectedSeats) {
-    const s = state.seats[sIdx];
+    const s = state.seats.find((seat) => seat.seatIndex === sIdx);
     if (s) s.eliminated = true;
   }
   // Remove eliminated units & bastion
@@ -324,20 +389,120 @@ function eliminateSeatOrTeam(
   });
 
   const aliveTeams = state.teams.filter((t) =>
-    t.seats.some((sIdx) => !state.seats[sIdx]!.eliminated),
+    t.seats.some((sIdx) => seatAlive(state, sIdx)),
   );
   if (aliveTeams.length <= 1) {
     const winnerTeam = aliveTeams[0];
     state.phase = "terminal";
+    state.pending = null;
+    state.activeSeats = [];
+    state.readyToEndSeats = [];
     state.gameOver = {
       reason,
       winningSeats: winnerTeam ? winnerTeam.seats.slice() : [],
-      ...(winnerTeam ? { winningTeamId: winnerTeam.teamId } : {}),
       losingSeats: state.seats
         .filter((s) => s.eliminated)
         .map((s) => s.seatIndex),
     };
+    if (winnerTeam) state.gameOver.winningTeamId = winnerTeam.teamId;
+    return;
   }
+  state.activeSeats = state.activeSeats.filter((i) => seatAlive(state, i));
+  state.readyToEndSeats = state.readyToEndSeats.filter((i) =>
+    seatAlive(state, i),
+  );
+  const p = state.pending;
+  if (p?.kind === "choose_direction" && !seatAlive(state, p.seatIndex)) {
+    const next = nextActiveSeat(state.seats, p.seatIndex, state.turnDirection);
+    if (next !== null) {
+      p.seatIndex = next;
+      state.activeSeats = [next];
+      state.activeTeamId = teamIdForSeat(state, next);
+    }
+  } else if (p?.kind === "select_damage_target") {
+    p.candidateRefs = p.candidateRefs.filter((ref) =>
+      state.units.some((u) => sameEntityRef(u.ref, ref)),
+    );
+    if (!seatAlive(state, p.seatIndex) || !p.candidateRefs.length)
+      state.pending = null;
+  } else if (p?.kind === "choose_guard") {
+    const attacker = state.units.find((u) =>
+      sameEntityRef(u.ref, p.attackerRef),
+    );
+    const defending = defenderTeam(state, p.defender);
+    if (
+      !attacker ||
+      !defending ||
+      !aliveTeams.some((t) => t.teamId === defending)
+    )
+      state.pending = null;
+    else if (!seatAlive(state, p.seatIndex)) {
+      const guards = availableGuards(
+        state,
+        p.defender,
+        defending,
+        ctx.catalog,
+        p.guardRefs,
+      );
+      p.guardRefs = guards.map((u) => clone(u.ref));
+      if (guards.length) p.seatIndex = guards[0]!.controllerSeat;
+      else {
+        state.pending = null;
+        resolveCombat(state, attacker, p.defender, ctx, events);
+      }
+    }
+  }
+  // Each nested deck-out removes a team, bounding recursion by the seat count.
+  if (!state.gameOver && state.phase === "main" && !state.activeSeats.length)
+    advanceTurn(state, affectedSeats, ctx, events);
+}
+
+type GuardPrompt = Extract<DemoPendingPrompt, { kind: "choose_guard" }>;
+function defenderTeam(state: DemoState, defender: GuardPrompt["defender"]) {
+  return defender.kind === "team"
+    ? defender.teamId
+    : state.units.find((u) => sameEntityRef(u.ref, defender.ref))?.teamId;
+}
+function availableGuards(
+  state: DemoState,
+  defender: GuardPrompt["defender"],
+  teamId: string,
+  catalog: CardCatalog,
+  offered?: EntityRef[],
+) {
+  return state.units.filter(
+    (u) =>
+      (!offered || offered.some((ref) => sameEntityRef(ref, u.ref))) &&
+      seatAlive(state, u.controllerSeat) &&
+      u.teamId === teamId &&
+      u.orientation === "active" &&
+      hasKeyword(u, catalog, "Guard") &&
+      (defender.kind !== "entity" || !sameEntityRef(u.ref, defender.ref)),
+  );
+}
+
+function advanceTurn(
+  state: DemoState,
+  currentActiveSeats: number[],
+  ctx: DispatchContext,
+  events: MatchEvent[],
+) {
+  state.modifiers = pruneModifiersByTurn(state.modifiers, state.turnNumber);
+  const next = nextTurnSeats({
+    seats: state.seats,
+    teams: state.teams,
+    schedule: ctx.format.turnSchedule,
+    currentActiveSeats,
+    direction: state.turnDirection,
+  });
+  state.turnNumber++;
+  beginTurn(
+    state,
+    next.activeSeats,
+    next.activeTeamId ?? teamIdForSeat(state, next.activeSeats[0]!),
+    ctx,
+    events,
+  );
 }
 
 function destroyUnit(
@@ -345,7 +510,7 @@ function destroyUnit(
   unit: DemoUnit,
   events: MatchEvent[],
 ): void {
-  state.units = state.units.filter((u) => u.ref.entityId !== unit.ref.entityId);
+  state.units = state.units.filter((u) => !sameEntityRef(u.ref, unit.ref));
   state.graves[unit.ownerSeat]!.push({
     ref: nextGeneration(unit.ref),
     cardId: unit.cardId,
@@ -389,13 +554,14 @@ function beginTurn(
   state: DemoState,
   activeSeats: number[],
   activeTeamId: string,
+  ctx: DispatchContext,
   events: MatchEvent[],
 ): void {
-  state.activeSeats = activeSeats.slice();
+  state.activeSeats = activeSeats.filter((i) => seatAlive(state, i));
   state.activeTeamId = activeTeamId;
   state.readyToEndSeats = [];
 
-  for (const sIdx of activeSeats) {
+  for (const sIdx of state.activeSeats) {
     // Ready units and mana
     for (const u of state.units) {
       if (u.controllerSeat === sIdx) u.orientation = "active";
@@ -411,12 +577,16 @@ function beginTurn(
         consumable: false,
       });
     }
-    drawCard(state, sIdx, events);
+    if (!drawCard(state, sIdx, ctx, events) || state.gameOver) return;
   }
   events.push({
     seq: 0,
     kind: "turn_started",
-    payload: { turnNumber: state.turnNumber, activeSeats, activeTeamId },
+    payload: {
+      turnNumber: state.turnNumber,
+      activeSeats: state.activeSeats.slice(),
+      activeTeamId,
+    },
     visibility: { kind: "public" },
   });
 }
@@ -426,21 +596,20 @@ function resolveCombat(
   attacker: DemoUnit,
   defender:
     { kind: "entity"; ref: EntityRef } | { kind: "team"; teamId: string },
-  catalog: CardCatalog,
+  ctx: DispatchContext,
   events: MatchEvent[],
 ): void {
+  const { catalog } = ctx;
   const atkAp = getEffectiveAp(state, attacker, catalog);
   if (defender.kind === "entity") {
-    const defUnit = state.units.find(
-      (u) => u.ref.entityId === defender.ref.entityId,
-    );
+    const defUnit = state.units.find((u) => sameEntityRef(u.ref, defender.ref));
     if (!defUnit) return;
     const defAp = getEffectiveAp(state, defUnit, catalog);
     const firstStrike = hasKeyword(attacker, catalog, "FirstStrike");
     if (firstStrike) {
       dealDamageToUnit(state, defUnit, atkAp, catalog, events);
-      const stillAlive = state.units.some(
-        (u) => u.ref.entityId === defUnit.ref.entityId,
+      const stillAlive = state.units.some((u) =>
+        sameEntityRef(u.ref, defUnit.ref),
       );
       if (stillAlive) {
         dealDamageToUnit(state, attacker, defAp, catalog, events);
@@ -534,10 +703,7 @@ function resolveCombat(
         return;
       }
       if (broken.cardId === "EL-012") {
-        state.hands[broken.ownerSeat]!.push({
-          ...broken,
-          ref: nextGeneration(broken.ref),
-        });
+        state.hands[broken.ownerSeat]!.push(moveCard(broken));
         events.push({
           seq: 0,
           kind: "burst_triggered",
@@ -547,7 +713,7 @@ function resolveCombat(
         return;
       }
       if (broken.cardId === "EL-010") {
-        drawCard(state, broken.ownerSeat, events);
+        drawCard(state, broken.ownerSeat, ctx, events);
         events.push({
           seq: 0,
           kind: "burst_triggered",
@@ -556,17 +722,20 @@ function resolveCombat(
         });
       }
     }
-    state.graves[broken.ownerSeat]!.push({
-      ...broken,
-      ref: nextGeneration(broken.ref),
-    });
+    state.graves[broken.ownerSeat]!.push(moveCard(broken));
     return;
   }
 
   // Zero shields & zero bastion -> direct defeat!
   const targetTeam = state.teams.find((t) => t.teamId === targetTeamId);
   if (targetTeam && targetTeam.seats[0] !== undefined) {
-    eliminateSeatOrTeam(state, targetTeam.seats[0], "direct_damage", events);
+    eliminateSeatOrTeam(
+      state,
+      targetTeam.seats[0],
+      "direct_damage",
+      ctx,
+      events,
+    );
   }
 }
 
@@ -585,12 +754,15 @@ function payMana(
   if (!refs || !validateResourcePayment(pool, refs, cost)) {
     return fail("INSUFFICIENT_MANA", `Cannot pay cost ${cost}`);
   }
-  const toConsume = new Set<string>();
-  for (const r of refs) toConsume.add(r.entityId);
+  const toConsume: Record<string, boolean> = Object.create(null);
+  for (const r of refs) toConsume[`${r.entityId}@${r.generation}`] = true;
   const nextList: DemoResource[] = [];
   for (const r of state.resources[seatIndex]!) {
-    if (toConsume.has(r.ref.entityId)) {
-      if (!r.consumable) nextList.push({ ...r, active: false });
+    if (toConsume[`${r.ref.entityId}@${r.ref.generation}`]) {
+      if (!r.consumable) {
+        r.active = false;
+        nextList.push(r);
+      }
     } else {
       nextList.push(r);
     }
@@ -631,15 +803,18 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
             leaderSeat: s.seatIndex,
           }));
 
+    if (!validateSeatRing(seed.seats, teams).ok)
+      return fail("INVALID_SEATS", "Invalid team or seat assignment");
     const seats: SeatStatus[] = seed.seats.map((s) => {
       const team = teamOfSeat(teams, s.seatIndex);
-      return {
+      const seat: SeatStatus = {
         seatIndex: s.seatIndex,
         playerId: s.playerId,
-        ...(s.displayName ? { displayName: s.displayName } : {}),
         teamId: team ? team.teamId : `seat-${s.seatIndex}`,
         eliminated: false,
       };
+      if (s.displayName) seat.displayName = s.displayName;
+      return seat;
     });
 
     let seq = 1;
@@ -666,8 +841,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       // Opening hand of 5
       for (let i = 0; i < 5; i++) {
         const card = decks[s.seatIndex]!.shift();
-        if (card)
-          hands[s.seatIndex]!.push({ ...card, ref: nextGeneration(card.ref) });
+        if (card) hands[s.seatIndex]!.push(moveCard(card));
       }
       // Non-first team / seat gets 1 consumable EX Crystal
       const firstTeam = teams[0]!;
@@ -688,7 +862,10 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         format.params?.shieldsPerPlayer ?? format.params?.startingShields ?? 4,
       );
       const memberDecks = team.seats.map((idx) => decks[idx]!);
-      shields[team.teamId] = buildInterleavedTeamStack(memberDecks, perPlayer);
+      shields[team.teamId] = buildInterleavedTeamStack(
+        memberDecks,
+        perPlayer,
+      ).map(moveCard);
       bastions[team.teamId] = {
         ref: { entityId: `ex-bastion-${team.teamId}`, generation: 0 },
         cardId: "EX-BASTION",
@@ -722,14 +899,24 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       units: [],
       modifiers: [],
       pending: isFfaMulti
-        ? { kind: "choose_direction", promptId: `dir-${seq++}`, seatIndex: 0 }
+        ? {
+            kind: "choose_direction",
+            promptId: `dir-${seq++}`,
+            seatIndex: firstTeam.leaderSeat,
+          }
         : null,
       nextSeq: seq,
       gameOver: null,
     };
 
     if (!isFfaMulti) {
-      beginTurn(state, firstTeam.seats, firstTeam.teamId, []);
+      beginTurn(
+        state,
+        firstTeam.seats,
+        firstTeam.teamId,
+        { format, catalog },
+        [],
+      );
     }
 
     return ok(state);
@@ -742,6 +929,11 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
     ctx: DispatchContext,
   ): Outcome<DispatchTransition<DemoState>> {
     if (prevState.gameOver) return fail("TERMINAL", "Match already ended");
+    if (!seatAlive(prevState, seatIndex))
+      return fail("SEAT_ELIMINATED", "Eliminated seat cannot act");
+    if (!validIntent(intent)) return fail("INVALID_INTENT", "Malformed intent");
+    if (prevState.readyToEndSeats.indexOf(seatIndex) >= 0)
+      return fail("ALREADY_READY", "Seat has already ended its turn");
     const state = clone(prevState);
     const events: MatchEvent[] = [];
 
@@ -766,19 +958,24 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         state.turnDirection = intent.optionId;
         state.pending = null;
         state.phase = "main";
-        beginTurn(state, state.activeSeats, state.activeTeamId, events);
+        beginTurn(state, state.activeSeats, state.activeTeamId, ctx, events);
         return ok({ state, events, gameOver: state.gameOver });
       }
 
       if (state.pending.kind === "select_damage_target") {
-        const chosen = intent.selectedRefs?.[0];
-        if (!chosen) return fail("MISSING_TARGET", "Must pick target unit");
-        const target = state.units.find(
-          (u) =>
-            u.ref.entityId === chosen.entityId &&
-            u.ref.generation === chosen.generation,
-        );
-        if (!target) return fail("INVALID_TARGET", "Target not found");
+        if (intent.selectedRefs?.length !== 1)
+          return fail("INVALID_TARGET", "Select exactly one target");
+        const chosen = intent.selectedRefs[0]!;
+        if (
+          !state.pending.candidateRefs.some((ref) => sameEntityRef(ref, chosen))
+        )
+          return fail("INVALID_TARGET", "Target was not offered");
+        const target = state.units.find((u) => sameEntityRef(u.ref, chosen));
+        if (
+          !target ||
+          isSameTeam(state.teams, target.controllerSeat, seatIndex)
+        )
+          return fail("INVALID_TARGET", "Expected an enemy unit");
         const amt = state.pending.amount;
         state.pending = null;
         dealDamageToUnit(state, target, amt, ctx.catalog, events);
@@ -787,20 +984,25 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
 
       if (state.pending.kind === "choose_guard") {
         const p = state.pending;
-        state.pending = null;
-        const attacker = state.units.find(
-          (u) => u.ref.entityId === p.attackerRef.entityId,
+        if ((intent.selectedRefs?.length ?? 0) > 1)
+          return fail("INVALID_GUARD", "Select at most one guard");
+        const attacker = state.units.find((u) =>
+          sameEntityRef(u.ref, p.attackerRef),
         );
-        if (!attacker) return ok({ state, events, gameOver: state.gameOver });
+        const teamId = defenderTeam(state, p.defender);
+        if (!attacker || !teamId)
+          return fail("INVALID_TARGET", "Combat participants missing");
         const guardRef = intent.selectedRefs?.[0];
+        state.pending = null;
         if (guardRef) {
-          const guard = state.units.find(
-            (u) =>
-              u.ref.entityId === guardRef.entityId &&
-              u.orientation === "active",
-          );
-          if (!guard)
-            return fail("INVALID_GUARD", "Selected guard is not active");
+          const guard = availableGuards(
+            state,
+            p.defender,
+            teamId,
+            ctx.catalog,
+            p.guardRefs,
+          ).find((u) => sameEntityRef(u.ref, guardRef));
+          if (!guard) return fail("INVALID_GUARD", "Guard is not eligible");
           guard.orientation = "rested";
           events.push({
             seq: 0,
@@ -813,11 +1015,11 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
             state,
             attacker,
             { kind: "entity", ref: guard.ref },
-            ctx.catalog,
+            ctx,
             events,
           );
         } else {
-          resolveCombat(state, attacker, p.defender, ctx.catalog, events);
+          resolveCombat(state, attacker, p.defender, ctx, events);
         }
         return ok({ state, events, gameOver: state.gameOver });
       }
@@ -828,9 +1030,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
     }
 
     if (intent.kind === "end_turn") {
-      if (state.readyToEndSeats.indexOf(seatIndex) < 0) {
-        state.readyToEndSeats.push(seatIndex);
-      }
+      state.readyToEndSeats.push(seatIndex);
       const activeTeam = state.teams.find(
         (t) => t.teamId === state.activeTeamId,
       );
@@ -857,35 +1057,14 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
             }
           }
         }
-        state.modifiers = pruneModifiersByTurn(
-          state.modifiers,
-          state.turnNumber,
-        );
-        const next = nextTurnSeats({
-          seats: state.seats,
-          teams: state.teams,
-          schedule: ctx.format.turnSchedule,
-          currentActiveSeats: state.activeSeats,
-          direction: state.turnDirection,
-        });
-        state.turnNumber++;
-        beginTurn(
-          state,
-          next.activeSeats,
-          next.activeTeamId ?? teamIdForSeat(state, next.activeSeats[0] ?? 0),
-          events,
-        );
+        advanceTurn(state, state.activeSeats, ctx, events);
       }
       return ok({ state, events, gameOver: state.gameOver });
     }
 
     if (intent.kind === "deploy") {
       const hand = state.hands[seatIndex]!;
-      const idx = hand.findIndex(
-        (c) =>
-          c.ref.entityId === intent.sourceRef.entityId &&
-          c.ref.generation === intent.sourceRef.generation,
-      );
+      const idx = hand.findIndex((c) => sameEntityRef(c.ref, intent.sourceRef));
       if (idx < 0) return fail("NOT_IN_HAND", "Card not in hand");
       const card = hand[idx]!;
       const meta = ctx.catalog.cards[card.cardId]!;
@@ -918,10 +1097,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         // Deploy: add top shield to hand
         const topShield = state.shields[tId]!.shift();
         if (topShield) {
-          state.hands[topShield.ownerSeat]!.push({
-            ...topShield,
-            ref: nextGeneration(topShield.ref),
-          });
+          state.hands[topShield.ownerSeat]!.push(moveCard(topShield));
         }
         events.push({
           seq: 0,
@@ -965,7 +1141,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
 
       // Composable OnDeploy effects
       if (card.cardId === "EL-006") {
-        drawCard(state, seatIndex, events);
+        drawCard(state, seatIndex, ctx, events);
       } else if (card.cardId === "EL-002") {
         const enemies = state.units
           .filter((u) => !isSameTeam(state.teams, u.controllerSeat, seatIndex))
@@ -986,9 +1162,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
 
     if (intent.kind === "attach") {
       const hand = state.hands[seatIndex]!;
-      const idx = hand.findIndex(
-        (c) => c.ref.entityId === intent.sourceRef.entityId,
-      );
+      const idx = hand.findIndex((c) => sameEntityRef(c.ref, intent.sourceRef));
       if (idx < 0) return fail("NOT_IN_HAND", "Relic not in hand");
       const card = hand[idx]!;
       const meta = ctx.catalog.cards[card.cardId]!;
@@ -996,7 +1170,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         return fail("INVALID_TYPE", "Must be a relic");
       const target = state.units.find(
         (u) =>
-          u.ref.entityId === intent.targetRef.entityId &&
+          sameEntityRef(u.ref, intent.targetRef) &&
           u.controllerSeat === seatIndex &&
           !u.attachment,
       );
@@ -1013,7 +1187,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       );
       if (!paid.ok) return paid;
       hand.splice(idx, 1);
-      target.attachment = { ...card, ref: nextGeneration(card.ref) };
+      target.attachment = moveCard(card);
       events.push({
         seq: 0,
         kind: "relic_attached",
@@ -1026,16 +1200,14 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         visibility: { kind: "public" },
       });
       if (card.cardId === "EL-011") {
-        drawCard(state, seatIndex, events);
+        drawCard(state, seatIndex, ctx, events);
       }
       return ok({ state, events, gameOver: state.gameOver });
     }
 
     if (intent.kind === "cast_spell") {
       const hand = state.hands[seatIndex]!;
-      const idx = hand.findIndex(
-        (c) => c.ref.entityId === intent.sourceRef.entityId,
-      );
+      const idx = hand.findIndex((c) => sameEntityRef(c.ref, intent.sourceRef));
       if (idx < 0) return fail("NOT_IN_HAND", "Spell not in hand");
       const card = hand[idx]!;
       const meta = ctx.catalog.cards[card.cardId]!;
@@ -1049,7 +1221,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       );
       if (!paid.ok) return paid;
       hand.splice(idx, 1);
-      state.graves[seatIndex]!.push({ ...card, ref: nextGeneration(card.ref) });
+      state.graves[seatIndex]!.push(moveCard(card));
       events.push({
         seq: 0,
         kind: "spell_cast",
@@ -1058,8 +1230,8 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         visibility: { kind: "public" },
       });
       if (card.cardId === "EL-012") {
-        drawCard(state, seatIndex, events);
-        if (!state.gameOver) drawCard(state, seatIndex, events);
+        if (drawCard(state, seatIndex, ctx, events))
+          drawCard(state, seatIndex, ctx, events);
       } else if (card.cardId === "EL-010") {
         const enemies = state.units
           .filter((u) => !isSameTeam(state.teams, u.controllerSeat, seatIndex))
@@ -1081,7 +1253,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
     if (intent.kind === "support") {
       const src = state.units.find(
         (u) =>
-          u.ref.entityId === intent.sourceRef.entityId &&
+          sameEntityRef(u.ref, intent.sourceRef) &&
           u.controllerSeat === seatIndex &&
           u.orientation === "active",
       );
@@ -1089,8 +1261,8 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         return fail("INVALID_SOURCE", "Not an active support unit");
       const tgt = state.units.find(
         (u) =>
-          u.ref.entityId === intent.targetRef.entityId &&
-          u.ref.entityId !== src.ref.entityId &&
+          sameEntityRef(u.ref, intent.targetRef) &&
+          !sameEntityRef(u.ref, src.ref) &&
           isSameTeam(state.teams, u.controllerSeat, seatIndex),
       );
       if (!tgt) return fail("INVALID_TARGET", "Choose another friendly unit");
@@ -1098,10 +1270,10 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       src.usedSupportTurn = state.turnNumber;
       state.modifiers.push({
         id: `mod-${state.nextSeq++}`,
-        targetRef: { ...tgt.ref },
+        targetRef: clone(tgt.ref),
         stat: "ap",
         delta: 2,
-        sourceRef: { ...src.ref },
+        sourceRef: clone(src.ref),
         abilityId: "support",
         expiry: { kind: "turn", turnNumber: state.turnNumber },
       });
@@ -1118,7 +1290,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
     if (intent.kind === "attack") {
       const attacker = state.units.find(
         (u) =>
-          u.ref.entityId === intent.sourceRef.entityId &&
+          sameEntityRef(u.ref, intent.sourceRef) &&
           u.controllerSeat === seatIndex &&
           u.orientation === "active",
       );
@@ -1144,7 +1316,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       if (intent.targetRef) {
         const target = state.units.find(
           (u) =>
-            u.ref.entityId === intent.targetRef!.entityId &&
+            sameEntityRef(u.ref, intent.targetRef!) &&
             !isSameTeam(state.teams, u.controllerSeat, seatIndex) &&
             u.orientation === "rested",
         );
@@ -1159,7 +1331,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         const exists = state.teams.some(
           (t) =>
             t.teamId === intent.targetTeamId &&
-            t.seats.some((s) => !state.seats[s]!.eliminated),
+            t.seats.some((s) => seatAlive(state, s)),
         );
         if (!exists) return fail("INVALID_TARGET", "Target team not active");
         defender = { kind: "team", teamId: intent.targetTeamId };
@@ -1180,14 +1352,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       const unblockable = hasKeyword(attacker, ctx.catalog, "Unblockable");
       const guards = unblockable
         ? []
-        : state.units.filter(
-            (u) =>
-              u.teamId === defendingTeamId &&
-              u.orientation === "active" &&
-              hasKeyword(u, ctx.catalog, "Guard") &&
-              (defender.kind !== "entity" ||
-                u.ref.entityId !== defender.ref.entityId),
-          );
+        : availableGuards(state, defender, defendingTeamId, ctx.catalog);
 
       if (guards.length > 0) {
         const defTeam = state.teams.find((t) => t.teamId === defendingTeamId)!;
@@ -1196,14 +1361,14 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
           kind: "choose_guard",
           promptId: `guard-${state.nextSeq++}`,
           seatIndex: guardSeat,
-          attackerRef: { ...attacker.ref },
+          attackerRef: clone(attacker.ref),
           defender,
-          guardRefs: guards.map((g) => ({ ...g.ref })),
+          guardRefs: guards.map((g) => clone(g.ref)),
         };
         return ok({ state, events, gameOver: state.gameOver });
       }
 
-      resolveCombat(state, attacker, defender, ctx.catalog, events);
+      resolveCombat(state, attacker, defender, ctx, events);
       return ok({ state, events, gameOver: state.gameOver });
     }
 
@@ -1213,10 +1378,14 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
   concede(
     state: DemoState,
     seatIndex: number,
+    ctx: DispatchContext,
   ): Outcome<DispatchTransition<DemoState>> {
+    if (state.gameOver) return fail("TERMINAL", "Match already ended");
+    if (!seatAlive(state, seatIndex))
+      return fail("SEAT_ELIMINATED", "Eliminated seat cannot act");
     const next = clone(state);
     const events: MatchEvent[] = [];
-    eliminateSeatOrTeam(next, seatIndex, "concession", events);
+    eliminateSeatOrTeam(next, seatIndex, "concession", ctx, events);
     return ok({ state: next, events, gameOver: next.gameOver });
   },
 
@@ -1225,7 +1394,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
     seatIndex: number,
     ctx: DispatchContext,
   ): LegalActionSet {
-    if (state.gameOver || state.seats[seatIndex]?.eliminated) {
+    if (state.gameOver || !seatAlive(state, seatIndex)) {
       return {
         seatIndex,
         revision: 0,
@@ -1235,6 +1404,14 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       };
     }
 
+    if (state.readyToEndSeats.indexOf(seatIndex) >= 0)
+      return {
+        seatIndex,
+        revision: 0,
+        actions: [],
+        prompt: null,
+        canConcede: true,
+      };
     if (state.pending) {
       if (state.pending.seatIndex !== seatIndex) {
         return {
@@ -1426,8 +1603,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       .map((u) => u.ref);
     const enemyTeams = state.teams
       .filter(
-        (t) =>
-          t.teamId !== tId && t.seats.some((s) => !state.seats[s]!.eliminated),
+        (t) => t.teamId !== tId && t.seats.some((s) => seatAlive(state, s)),
       )
       .map((t) => t.teamId);
 
@@ -1451,7 +1627,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         const allies = state.units
           .filter(
             (a) =>
-              a.ref.entityId !== u.ref.entityId &&
+              !sameEntityRef(a.ref, u.ref) &&
               isSameTeam(state.teams, a.controllerSeat, seatIndex),
           )
           .map((a) => a.ref);
@@ -1505,7 +1681,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         count: handCards.length,
         entities: canSeeHand
           ? handCards.map((c) => ({
-              ref: c.ref,
+              ref: clone(c.ref),
               entityKind: "card",
               cardId: c.cardId,
               ownerSeat: c.ownerSeat,
@@ -1516,8 +1692,11 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
               badges: [],
               attachments: [],
             }))
-          : handCards.map((c) => ({
-              ref: { entityId: `hidden-${c.ref.entityId}`, generation: 0 },
+          : handCards.map((_, idx) => ({
+              ref: {
+                entityId: `hidden-hand-s${seat.seatIndex}-${idx}`,
+                generation: 0,
+              },
               entityKind: "card",
               ownerSeat: seat.seatIndex,
               controllerSeat: seat.seatIndex,
@@ -1538,7 +1717,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         visibility: "public",
         count: state.resources[seat.seatIndex]!.length,
         entities: state.resources[seat.seatIndex]!.map((r) => ({
-          ref: r.ref,
+          ref: clone(r.ref),
           entityKind: r.consumable ? "token" : "card",
           cardId: r.consumable ? "EX-CRYSTAL" : "MANA-CRYSTAL",
           ownerSeat: r.ownerSeat,
@@ -1570,7 +1749,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         visibility: "public",
         count: state.graves[seat.seatIndex]!.length,
         entities: state.graves[seat.seatIndex]!.map((c) => ({
-          ref: c.ref,
+          ref: clone(c.ref),
           entityKind: "card",
           cardId: c.cardId,
           ownerSeat: c.ownerSeat,
@@ -1605,7 +1784,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
             badges.push({ id: "fs", label: "1ST", tone: "warning" });
           }
           return {
-            ref: u.ref,
+            ref: clone(u.ref),
             entityKind: "card",
             cardId: u.cardId,
             ownerSeat: u.ownerSeat,
@@ -1620,7 +1799,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
             attachments: u.attachment
               ? [
                   {
-                    ref: u.attachment.ref,
+                    ref: clone(u.attachment.ref),
                     entityKind: "card",
                     cardId: u.attachment.cardId,
                     ownerSeat: u.attachment.ownerSeat,
@@ -1649,7 +1828,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         entities: bast
           ? [
               {
-                ref: bast.ref,
+                ref: clone(bast.ref),
                 entityKind: bast.cardId === "EX-BASTION" ? "token" : "card",
                 cardId: bast.cardId,
                 ownerSeat: bast.ownerSeat,
@@ -1722,20 +1901,20 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
               true,
             ),
       },
-      topology: { ...DEMO_TOPOLOGY, layoutMode },
+      topology: { cardZones: DEMO_TOPOLOGY.cardZones, layoutMode },
       zones,
       combat: null,
       recentEvents: [],
       legalActions:
         viewer.kind === "seat"
-          ? this.queryLegalActions(state, viewer.seatIndex, ctx)
+          ? clone(this.queryLegalActions(state, viewer.seatIndex, ctx))
           : null,
       gameOver: state.gameOver ? clone(state.gameOver) : null,
     };
   },
 
   extractClockFacts(state: DemoState): ClockFacts {
-    return {
+    const facts: ClockFacts = {
       terminal: state.gameOver !== null,
       turnNumber: state.turnNumber,
       turnOwnerSeats: state.activeSeats.slice(),
@@ -1743,6 +1922,8 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       turnClockRunning: !state.gameOver && state.pending === null,
       decisionClockRunning: !state.gameOver && state.pending !== null,
     };
+    if (state.pending) facts.decisionId = state.pending.promptId;
+    return facts;
   },
 };
 

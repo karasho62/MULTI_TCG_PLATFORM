@@ -16,13 +16,20 @@ function findGodotBinary() {
     "godot",
   ].filter(Boolean);
 
+  const skipped = [];
   for (const bin of candidates) {
     if (bin.includes("/") && !fs.existsSync(bin)) continue;
-    const probe = spawnSync(bin, ["--version"], { encoding: "utf8" });
-    if (probe.status === 0) {
-      return { bin, version: probe.stdout.trim() };
-    }
+    const probe = spawnSync(bin, ["--version"], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    const version = probe.stdout?.trim() || "";
+    if (probe.status === 0 && /^4\.3(?:\.|-|$)/.test(version))
+      return { bin, version };
+    if (probe.status === 0) skipped.push(bin + " (" + version + ")");
   }
+  if (skipped.length)
+    console.error("Skipped incompatible Godot versions:", skipped.join(", "));
   return null;
 }
 
@@ -37,11 +44,32 @@ if (!found) {
 console.log(`Using Godot: ${found.bin} (${found.version})`);
 
 // Ensure class_name global script cache is imported on fresh checkouts
-spawnSync(
+const imp = spawnSync(
   found.bin,
-  ["--headless", "--import", "--quit", "--path", GODOT_PROJECT],
-  { stdio: "pipe", encoding: "utf8" },
+  [
+    "--headless",
+    "--import",
+    "--quit",
+    "--path",
+    GODOT_PROJECT,
+    // Avoid macOS font lookup flooding the import pipe in headless environments.
+    ...(process.platform === "darwin" ? ["--text-driver", "Dummy"] : []),
+  ],
+  {
+    stdio: "pipe",
+    encoding: "utf8",
+    timeout: 60_000,
+  },
 );
+if (imp.error || imp.status !== 0) {
+  process.stdout.write(imp.stdout || "");
+  process.stderr.write(imp.stderr || "");
+  console.error(
+    "Godot import failed:",
+    imp.error?.message || imp.signal || imp.status,
+  );
+  process.exit(imp.status || 1);
+}
 
 const run = spawnSync(
   found.bin,
@@ -52,14 +80,16 @@ const run = spawnSync(
     "--script",
     "res://tests/run_live_e2e.gd",
   ],
-  { encoding: "utf8", timeout: 120000 },
+  { encoding: "utf8", timeout: 120_000 },
 );
 
 process.stdout.write(run.stdout || "");
 process.stderr.write(run.stderr || "");
 
+if (run.error) console.error(run.error.message);
 const combined = `${run.stdout || ""}\n${run.stderr || ""}`;
 if (
+  run.error ||
   run.status !== 0 ||
   combined.includes("SCRIPT ERROR:") ||
   combined.includes("Parse Error:")

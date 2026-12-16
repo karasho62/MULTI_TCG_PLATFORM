@@ -14,6 +14,7 @@ export type PriorityWindowState = {
   order: number[];
   currentIndex: number;
   consecutivePasses: number;
+  closed?: boolean;
 };
 
 export function openPriorityWindow(params: {
@@ -34,13 +35,22 @@ export function openPriorityWindow(params: {
     order,
     currentIndex: 0,
     consecutivePasses: 0,
+    closed: order.length === 0,
   };
+}
+
+function isClosed(window: PriorityWindowState): boolean {
+  return (
+    window.closed === true ||
+    window.order.length === 0 ||
+    window.consecutivePasses >= window.order.length
+  );
 }
 
 export function currentPrioritySeat(
   window: PriorityWindowState,
 ): number | null {
-  if (window.order.length === 0) return null;
+  if (isClosed(window)) return null;
   return window.order[window.currentIndex % window.order.length] ?? null;
 }
 
@@ -48,8 +58,9 @@ export function recordPriorityPass(window: PriorityWindowState): {
   closed: boolean;
   nextSeat: number | null;
 } {
-  window.consecutivePasses++;
-  if (window.consecutivePasses >= window.order.length) {
+  if (!isClosed(window)) window.consecutivePasses++;
+  if (isClosed(window)) {
+    window.closed = true;
     return { closed: true, nextSeat: null };
   }
   window.currentIndex = (window.currentIndex + 1) % window.order.length;
@@ -59,6 +70,10 @@ export function recordPriorityPass(window: PriorityWindowState): {
 export function recordPriorityAction(window: PriorityWindowState): {
   nextSeat: number | null;
 } {
+  if (isClosed(window)) {
+    window.closed = true;
+    return { nextSeat: null };
+  }
   window.consecutivePasses = 0;
   window.currentIndex = (window.currentIndex + 1) % window.order.length;
   return { nextSeat: currentPrioritySeat(window) };

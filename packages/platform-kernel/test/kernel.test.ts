@@ -2,6 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   AuthorityOwner,
+  clone,
+  canonicalJson,
+  isEntityRef,
+  validateBoundedJsonValue,
+  parseWireIntentEnvelope,
+  validateSeatRing,
+  chooseDefaultBotAction,
+  MAX_REJECTED_LEDGER_RECORDS,
+  type ReplayRecord,
+  type WireIntentEnvelope,
+  type ClockFacts,
   LifecycleClockManager,
   PLATFORM_PROTOCOL_VERSION,
   adjacentActiveSeats,
@@ -131,7 +142,7 @@ test("SeatRing supports CW/CCW direction, elimination skipping, neighbor adjacen
   assert.deepEqual(n2.activeSeats, [1]);
 });
 
-test("FormatPolicy banlist + batch stat overrides validate and patch catalog cleanly", () => {
+function deckFixture() {
   const catalog: CardCatalog = {
     packId: "test-pack",
     packVersion: "1.0.0",
@@ -186,6 +197,10 @@ test("FormatPolicy banlist + batch stat overrides validate and patch catalog cle
     },
   };
 
+  return { catalog, format };
+}
+test("FormatPolicy banlist + batch stat overrides validate and patch catalog cleanly", () => {
+  const { catalog, format } = deckFixture();
   const patched = applyFormatOverrides(catalog, format.overrides);
   assert.equal(patched.cards["C-01"]!.cost, 3);
   assert.equal(patched.cards["C-01"]!.stats.ap, 4);
@@ -207,7 +222,7 @@ test("FormatPolicy banlist + batch stat overrides validate and patch catalog cle
   assert.equal(legalCheck.ok, true);
 });
 
-test("AuthorityOwner enforces idempotency, stale revision, hotseat seat-switching, and deterministic replay", () => {
+function miniFixture() {
   type MiniState = { turn: number; active: number; hp: [number, number] };
   type MiniIntent = { kind: "hit" | "end" };
 
@@ -250,7 +265,7 @@ test("AuthorityOwner enforces idempotency, stale revision, hotseat seat-switchin
         gameOver: null,
       });
     },
-    projectForSeat(state, viewer) {
+    projectForSeat(state, viewer, ctx) {
       return {
         protocolVersion: PLATFORM_PROTOCOL_VERSION,
         matchId: "m1",
@@ -274,7 +289,7 @@ test("AuthorityOwner enforces idempotency, stale revision, hotseat seat-switchin
         zones: [],
         combat: null,
         recentEvents: [],
-        legalActions: null,
+        legalActions: this.queryLegalActions(state, 0, ctx),
         gameOver: null,
       };
     },
@@ -321,6 +336,10 @@ test("AuthorityOwner enforces idempotency, stale revision, hotseat seat-switchin
     ],
   };
 
+  return { miniModule, seed, format, catalog };
+}
+test("AuthorityOwner enforces idempotency, stale revision, hotseat seat-switching, and deterministic replay", () => {
+  const { miniModule, seed, format, catalog } = miniFixture();
   const created = AuthorityOwner.create({
     module: miniModule,
     seed,
@@ -470,4 +489,505 @@ test("PromptSpec select_entities and pay_cost support optional candidateMeta", (
   assert.equal(selectPrompt.candidateMeta?.["e-1"]?.cardId, "DM-01");
   assert.equal(selectPrompt.candidateMeta?.["e-1"]?.stats?.ap, 3);
   assert.equal(payPrompt.candidateMeta?.["r-1"]?.zoneId, "resources");
+});
+
+test("JSON cloning preserves prototype keys and canonical encoding tracks ancestors", () => {
+  const copy = clone(JSON.parse('{"__proto__":{"x":1}}'));
+  assert.equal(Object.getPrototypeOf(copy), Object.prototype);
+  assert.equal(copy.x, undefined);
+  assert.deepEqual(copy.__proto__, { x: 1 });
+  const shared = { x: 1 };
+  assert.equal(
+    canonicalJson([
+      undefined,
+      () => 1,
+      Symbol(),
+      { x: undefined },
+      shared,
+      shared,
+    ]),
+    '[null,null,null,{},{"x":1},{"x":1}]',
+  );
+  const cycle: unknown[] = [];
+  cycle.push(cycle);
+  assert.throws(() => canonicalJson(cycle), TypeError);
+  for (const value of [cycle, Infinity, NaN, new Date(), () => 0, Symbol(), 1n])
+    assert.deepEqual(validateBoundedJsonValue(value), {
+      ok: false,
+      code: "INVALID_JSON",
+    });
+  assert.equal(validateBoundedJsonValue([shared, shared], 2, 5).ok, true);
+  assert.deepEqual(validateBoundedJsonValue([shared, shared], 2, 4), {
+    ok: false,
+    code: "INPUT_LIMIT",
+  });
+  assert.ok(isEntityRef({ entityId: "TST-01", generation: 0 }));
+  assert.ok(!isEntityRef({ entityId: "TST-01", generation: -1 }));
+});
+
+function request(
+  requestId: string,
+  expectedRevision = 0,
+  actingSeat = 0,
+): WireIntentEnvelope {
+  return {
+    protocolVersion: PLATFORM_PROTOCOL_VERSION,
+    matchId: "m1",
+    requestId,
+    expectedRevision,
+    actingSeat,
+    intent: { kind: "hit", optionId: "TST-01", payload: { private: true } },
+  };
+}
+
+test("undefined is omitted only for object properties", () => {
+  assert.deepEqual(clone({ ["__proto__"]: undefined }), {});
+  const parsed = parseWireIntentEnvelope({
+    ...request("optional"),
+    actingSeat: undefined,
+    intent: { kind: "hit", opt: undefined },
+  });
+  assert.ok(parsed.ok);
+  for (const value of [undefined, [undefined]]) {
+    assert.deepEqual(validateBoundedJsonValue(value), {
+      ok: false,
+      code: "INVALID_JSON",
+    });
+  }
+});
+
+test("pre-parsed envelopes enforce JSON, depth, value and UTF-8 bounds", () => {
+  const hidden = Object.defineProperty(request("hidden"), "intent", {
+    enumerable: false,
+    value: { payload: Infinity },
+  });
+  assert.equal(parseWireIntentEnvelope(hidden).ok, false);
+  let nested: unknown = 0;
+  for (let i = 0; i < 33; i++) nested = [nested];
+  for (const [payload, code] of [
+    [nested, "INPUT_LIMIT"],
+    ["界".repeat(50000), "INPUT_LIMIT"],
+    [Array(16384).fill(0), "INPUT_LIMIT"],
+    [Infinity, "INVALID_JSON"],
+  ] as const) {
+    const res = parseWireIntentEnvelope({
+      ...request("a"),
+      intent: { payload },
+    });
+    assert.ok(!res.ok);
+    assert.equal(res.code, code);
+  }
+});
+
+test("printed provenance survives overrides and inherited card keys are ignored", () => {
+  const { catalog, format } = deckFixture();
+  const cards = catalog.cards;
+  cards["TST-01"] = {
+    ...cards["C-01"]!,
+    cardId: "TST-01",
+    extra: { sourceDigest: "original" },
+  };
+  cards["TST-02"] = { ...cards["C-02"]!, cardId: "TST-02" };
+  const patched = applyFormatOverrides(catalog, {
+    "TST-01": { extra: { sourceDigest: "changed", x: 2 } },
+    "TST-02": { extra: { sourceDigest: "inject" } },
+    ["constructor"]: { cost: 9 },
+  });
+  assert.deepEqual(patched.cards["TST-01"]!.extra, {
+    sourceDigest: "original",
+    x: 2,
+  });
+  assert.equal(patched.cards["TST-02"]!.extra?.sourceDigest, undefined);
+  assert.equal(Object.hasOwn(patched.cards, "constructor"), false);
+  const section = format.deckRules.sections[0]!;
+  section.sectionId = "pool";
+  format.deckRules.minColors = 2;
+  const check = (id: string) =>
+    validateDeckAgainstFormat(
+      { sections: { pool: [id, "TST-02"] } },
+      format,
+      patched,
+    );
+  for (const types of [["unit"], []]) {
+    section.allowedCardTypes = types;
+    for (const key of ["constructor", "toString", "__proto__"]) {
+      const res = check(key);
+      assert.ok(!res.ok);
+      assert.equal(res.errors[0]!.code, "UNKNOWN_CARD");
+    }
+  }
+  assert.ok(check("TST-01").ok);
+  assert.ok(!check("TST-02").ok);
+});
+
+test("sparse seat positions, reverse team order and invalid rings", () => {
+  const seats = [8, 4, 6, 2].map((seatIndex) => ({
+    seatIndex,
+    eliminated: false,
+    playerId: String(seatIndex),
+  }));
+  const teams = [
+    { teamId: "a", seats: [4, 8], leaderSeat: 4 },
+    { teamId: "b", seats: [2, 6], leaderSeat: 6 },
+  ];
+  assert.ok(validateSeatRing(seats, teams).ok);
+  for (const ring of [[], [{ seatIndex: -1 }], [...seats, seats[0]!]])
+    assert.ok(!validateSeatRing(ring).ok);
+  for (const ids of [[], [4, 4], [4, 99], [8], [4, 2]])
+    assert.ok(
+      !validateSeatRing(seats, [{ ...teams[0]!, seats: ids }, teams[1]!]).ok,
+    );
+  assert.equal(nextActiveSeat(seats, 4), 6);
+  assert.deepEqual(orderedPriorityRing(seats, 6), [6, 2, 8, 4]);
+  assert.deepEqual(orderedPriorityRing(seats, 1), []);
+  assert.equal(nextActiveSeat([], 0), null);
+  const params = {
+    seats,
+    teams,
+    currentActiveSeats: [4],
+    direction: "counterclockwise",
+    schedule: "n_pattern_team",
+  } as const;
+  assert.deepEqual(nextTurnSeats(params).activeSeats, [6]);
+  assert.deepEqual(
+    nextTurnSeats({ ...params, schedule: "simultaneous_team" }).activeSeats,
+    [2, 6],
+  );
+  assert.deepEqual(nextTurnSeats({ ...params, teams: [] }).activeSeats, []);
+  seats.forEach((s) => (s.eliminated = true));
+  assert.deepEqual(nextTurnSeats(params).activeSeats, []);
+  assert.equal(nextActiveSeat(seats, 4), null);
+});
+
+function scenario() {
+  const { miniModule, seed, format, catalog } = miniFixture();
+  seed.seats[1]!.playerId = "u0";
+  return {
+    module: miniModule,
+    seed,
+    format,
+    catalog,
+    hotseatOwnerUserId: "u0",
+    membership: [{ userId: "u0", seatIndex: 0 }],
+  };
+}
+function start(
+  config: ReturnType<typeof scenario> & {
+    maxLedgerRecords?: number;
+    maxLedgerBytes?: number;
+  },
+) {
+  const result = AuthorityOwner.create(config);
+  assert.ok(result.ok);
+  return result.value;
+}
+const spectator = { kind: "spectator" } as const;
+test("ledger capacity failures leave state, outcome, events and replay intact", () => {
+  for (const limits of [{ maxLedgerRecords: 1 }, { maxLedgerBytes: 1 }]) {
+    const auth = start({ ...scenario(), ...limits });
+    if (limits.maxLedgerRecords)
+      assert.ok(auth.dispatch("u0", request("a")).changed);
+    const snapshot = () => [
+      auth.getRevision(),
+      auth.project(spectator),
+      auth.getActionLog(),
+      auth.getAllEvents(),
+      auth.getClockFacts(),
+      auth.getGameOver(),
+    ];
+    const before = snapshot();
+    const res = auth.dispatch("u0", request("b", auth.getRevision()));
+    assert.ok(res.receipt.result === "rejected");
+    assert.equal(res.receipt.code, "ADMISSION_CAPACITY_REACHED");
+    assert.equal(res.changed, false);
+    assert.deepEqual(res.events, []);
+    assert.deepEqual(snapshot(), before);
+  }
+});
+test("rejected requests are retryable, FIFO bounded and independent of accepted capacity", () => {
+  const auth = start({ ...scenario(), maxLedgerRecords: 1 });
+  const stale = request("stale", 2);
+  const receipt = auth.dispatch("u0", stale).receipt;
+  assert.ok(receipt.result === "rejected");
+  assert.equal(receipt.code, "STALE_REVISION");
+  receipt.code = "BUSY";
+  assert.ok(auth.dispatch("u0", stale).replayed);
+  const conflict = auth.dispatch("u0", request("stale")).receipt;
+  assert.ok(conflict.result === "rejected");
+  assert.equal(conflict.code, "REQUEST_ID_REUSE");
+  for (let i = 0; i < MAX_REJECTED_LEDGER_RECORDS; i++)
+    auth.dispatch("u0", request(String(i), 0, 1));
+  assert.ok(auth.dispatch("u0", request("stale")).changed);
+});
+test("module exceptions cannot mutate state, leak details or keep authority busy", () => {
+  const config = scenario();
+  const dispatch = config.module.dispatch;
+  config.module.dispatch = (state) => {
+    state.turn = 99;
+    throw new Error("secret");
+  };
+  config.module.concede = () => {
+    throw new Error("secret");
+  };
+  const auth = start(config);
+  for (const env of [request("a"), { ...request("b"), concede: true }]) {
+    const res = auth.dispatch("u0", env);
+    assert.ok(res.receipt.result === "rejected");
+    assert.equal(res.receipt.code, "RULE_REJECTED");
+    assert.ok(!res.receipt.message?.includes("secret"));
+    assert.ok(auth.dispatch("u0", env).replayed);
+  }
+  assert.equal(auth.getRevision(), 0);
+  assert.deepEqual(auth.getActionLog(), []);
+  assert.equal(auth.project(spectator).turnNumber, 1);
+  config.module.dispatch = dispatch;
+  assert.ok(auth.dispatch("u0", request("c")).changed);
+});
+
+test("receipts, terminal outcomes, events and nested projections are isolated", () => {
+  const auth = start(scenario());
+  const res = auth.dispatch("u0", request("a"));
+  assert.ok(res.receipt.result === "accepted");
+  res.receipt.revision = 9;
+  res.events[0]!.payload.opp = 9;
+  const proj = auth.project(spectator);
+  assert.equal(proj.legalActions?.revision, 1);
+  proj.topology.cardZones.length = 3;
+  assert.equal(auth.project(spectator).topology.cardZones.length, 0);
+  assert.equal(auth.getAllEvents()[0]!.payload.opp, 1);
+  const retry = auth.dispatch("u0", request("a")).receipt;
+  assert.ok(retry.result === "accepted");
+  assert.equal(retry.revision, 1);
+  auth.dispatch("u0", request("b", 1)).gameOver!.winningSeats.pop();
+  auth.dispatch("u0", request("c", 2)).gameOver!.winningSeats.pop();
+  assert.deepEqual(auth.getGameOver()?.winningSeats, [0]);
+});
+
+function replayOf(auth: ReturnType<typeof start>): ReplayRecord {
+  return {
+    schema: "tcg-replay-1",
+    replayId: "test",
+    recordedAtMs: 10,
+    seed: auth.seed,
+    packId: auth.packId,
+    packVersion: auth.packVersion,
+    formatId: auth.format.formatId,
+    actions: auth.getActionLog(),
+    gameOver: auth.getGameOver(),
+  };
+}
+test("forced termination is recorded once and overrides projections and clocks", () => {
+  const config = scenario(),
+    auth = start(config);
+  const summary = { reason: "timeout", winningSeats: [1], losingSeats: [0] };
+  const ev = auth.forceTerminal(summary, 10);
+  summary.winningSeats.pop();
+  ev.payload.reason = "changed";
+  assert.deepEqual(
+    auth.forceTerminal({ ...summary, reason: "other" }, 20),
+    auth.getAllEvents()[0],
+  );
+  assert.equal(auth.getRevision(), 1);
+  assert.equal(auth.getActionLog().length, 1);
+  assert.equal(auth.getAllEvents().length, 1);
+  const proj = auth.project(spectator);
+  assert.equal(proj.phase, "terminal");
+  assert.equal(proj.legalActions, null);
+  assert.deepEqual(proj.gameOver?.winningSeats, [1]);
+  const facts = auth.getClockFacts();
+  assert.ok(
+    facts.terminal && !facts.turnClockRunning && !facts.decisionClockRunning,
+  );
+  assert.deepEqual(facts.decisionSeats, []);
+  const frames = buildReplayTimeline({
+    ...config,
+    replay: replayOf(auth),
+    viewer: spectator,
+  });
+  assert.ok(frames.ok);
+  assert.deepEqual(frames.value[1]!.projection, proj);
+});
+
+test("hotseat shared identity, private draws, team visibility and replay divergence", () => {
+  const config = scenario();
+  const original = config.module.dispatch;
+  config.module.dispatch = (...args) => {
+    const result = original(...args);
+    if (result.ok)
+      result.value.events.push(
+        {
+          seq: 0,
+          kind: "card_drawn",
+          payload: { cardId: "TST-01" },
+          visibility: { kind: "seat", seatIndex: args[1] },
+        },
+        {
+          seq: 0,
+          kind: "team_draw",
+          payload: {},
+          visibility: { kind: "team", teamId: "a" },
+        },
+      );
+    return result;
+  };
+  const project = config.module.projectForSeat;
+  config.module.projectForSeat = function (...args) {
+    const proj = project.apply(this, args);
+    proj.recentEvents = [
+      {
+        kind: "card_drawn",
+        seq: 1,
+        payload: { cardId: "TST-02" },
+        visibility: { kind: "seat", seatIndex: 1 },
+      },
+    ];
+    proj.teams = [{ teamId: "a", seats: [1, 2], leaderSeat: 1 }];
+    return proj;
+  };
+  const auth = start(config);
+  const bad = auth.dispatch("u0", request("bad", 0, 3)).receipt;
+  assert.ok(bad.result === "rejected");
+  assert.equal(bad.code, "INVALID_REQUEST");
+  assert.ok(
+    auth.dispatch("u0", { ...request("a"), intent: { kind: "end" } }).changed,
+  );
+  assert.ok(auth.dispatch("u0", request("b", 1, 1)).changed);
+  const replay = replayOf(auth);
+  const params = { ...config, replay, viewer: spectator };
+  for (const seatIndex of [-1, 0, 1, 2]) {
+    const viewer =
+      seatIndex < 0 ? spectator : { kind: "seat" as const, seatIndex };
+    const frames = buildReplayTimeline({ ...params, viewer });
+    assert.ok(frames.ok);
+    assert.equal(
+      frames.value[0]!.projection.recentEvents.length,
+      seatIndex === 1 ? 1 : 0,
+    );
+    const act = frames.value[2]!.action!;
+    assert.equal(
+      act.events.length,
+      seatIndex === 1 ? 3 : seatIndex === 2 ? 2 : 1,
+    );
+    assert.deepEqual(
+      act.intent,
+      seatIndex > 0 ? request("b").intent : { kind: "hit" },
+    );
+  }
+  const full = buildReplayTimeline({ ...params, redactForViewer: false });
+  assert.ok(full.ok);
+  assert.deepEqual(full.value[2]!.action, replay.actions[1]);
+  for (const field of ["packId", "packVersion", "formatId"]) {
+    const res = buildReplayTimeline({
+      ...params,
+      replay: { ...replay, [field]: "wrong" },
+    });
+    assert.ok(!res.ok);
+    assert.equal(res.errors[0]!.code, "REPLAY_MISMATCH");
+  }
+  for (const patch of [
+    { revision: 9 },
+    { events: [] },
+    { seatIndex: 99 },
+    null,
+  ]) {
+    const altered = clone(replay);
+    if (patch) Object.assign(altered.actions[0]!, patch);
+    else
+      altered.gameOver = { reason: "wrong", winningSeats: [], losingSeats: [] };
+    const res = buildReplayTimeline({ ...params, replay: altered });
+    assert.ok(!res.ok);
+    assert.equal(res.errors[0]!.code, "REPLAY_DIVERGENCE");
+  }
+});
+test("seat membership uses sparse IDs during hotseat viewing and replay", () => {
+  const config = scenario();
+  config.seed.seats[0]!.seatIndex = 8;
+  config.seed.seats[1]!.seatIndex = 8;
+  assert.ok(!AuthorityOwner.create(config).ok);
+  config.seed.seats[1]!.seatIndex = 4;
+  config.module.createInitialState = () =>
+    ok({ turn: 1, active: 8, hp: [2, 2] });
+  const auth = start(config);
+  assert.deepEqual(auth.projectForUser("u0", 4).viewer, {
+    kind: "seat",
+    seatIndex: 4,
+  });
+  const env = request("a");
+  delete env.actingSeat;
+  assert.ok(auth.dispatch("u0", env).changed);
+  assert.ok(
+    buildReplayTimeline({
+      ...config,
+      replay: replayOf(auth),
+      viewer: spectator,
+    }).ok,
+  );
+});
+test("empty option prompt yields no bot decision", () => {
+  const proj = start(scenario()).project(spectator);
+  const legal = proj.legalActions!;
+  legal.prompt = {
+    kind: "choose_option",
+    options: [],
+    promptId: "p",
+    seatIndex: 0,
+    label: { en: "Choose" },
+    cancelable: false,
+  };
+  assert.equal(chooseDefaultBotAction(proj, legal, "seed"), null);
+});
+
+const turnFacts: ClockFacts = {
+  turnNumber: 1,
+  turnOwnerSeats: [0],
+  turnClockRunning: true,
+  decisionSeats: [],
+  decisionClockRunning: false,
+  terminal: false,
+};
+test("delayed ticks arbitrate actual turn and disconnect times including ties", () => {
+  for (const reconnectBudgetMs of [100, 200]) {
+    const clock = new LifecycleClockManager(2, 0, {
+      turnBudgetMs: 100,
+      reconnectBudgetMs,
+    });
+    clock.markDisconnected(1, 0);
+    clock.setPhase("playing", 0);
+    clock.syncFacts(turnFacts, 0);
+    clock.markConnected(0, 30);
+    clock.syncFacts(turnFacts, 60);
+    assert.equal(clock.snapshot(turnFacts, 60).seats[0]!.turnRemainingMs, 40);
+    assert.deepEqual(clock.tick(turnFacts, 300), [
+      ...(reconnectBudgetMs === 100
+        ? [{ kind: "disconnect", expiredAtMs: 100, seatIndex: 1 }]
+        : []),
+      { kind: "turn", expiredAtMs: 100, seatIndex: 0 },
+    ]);
+  }
+});
+test("phase changes settle time and distinct decision IDs renew same-seat prompts", () => {
+  const clock = new LifecycleClockManager(1, 0, {
+    decisionBudgetMs: 100,
+    turnBudgetMs: 100,
+  });
+  clock.setPhase("playing", 0);
+  clock.syncFacts(turnFacts, 0);
+  clock.setPhase("opening", 25);
+  clock.setPhase("playing", 50);
+  const facts = {
+    ...turnFacts,
+    decisionClockRunning: true,
+    decisionSeats: [0],
+    decisionId: "a",
+  };
+  clock.syncFacts(facts, 60);
+  assert.equal(clock.snapshot(facts, 60).seats[0]!.turnRemainingMs, 65);
+  clock.markDisconnected(0, 90);
+  assert.equal(clock.snapshot(facts, 90).seats[0]!.decisionRemainingMs, 70);
+  facts.decisionId = "b";
+  clock.syncFacts(facts, 100);
+  assert.deepEqual(clock.tick(facts, 199), []);
+  assert.deepEqual(clock.tick(facts, 300), [
+    { kind: "decision", expiredAtMs: 200, seatIndex: 0 },
+  ]);
 });

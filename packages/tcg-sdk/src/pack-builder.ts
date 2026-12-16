@@ -17,7 +17,12 @@ import {
   type CardMetadata,
   type PackManifest,
 } from "@tcg/platform-kernel";
-import { checkEngineCompat, SDK_API_VERSION } from "./index.js";
+import {
+  createRuntimeSdk,
+  isValidSemver,
+  checkEngineCompat,
+  SDK_API_VERSION,
+} from "./index.js";
 
 export type BuildPackOptions = {
   packDir: string;
@@ -34,21 +39,94 @@ export type BuiltPackSummary = {
   clientPackBytes: number;
 };
 
+function inside(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return (
+    relative !== "" &&
+    relative !== ".." &&
+    !relative.startsWith(".." + path.sep) &&
+    !path.isAbsolute(relative)
+  );
+}
+
+function packFile(root: string, file: string): string {
+  if (
+    typeof file !== "string" ||
+    path.isAbsolute(file) ||
+    !inside(root, path.resolve(root, file))
+  )
+    throw new Error(`Invalid pack path: ${file}`);
+  const real = fs.realpathSync(path.resolve(root, file));
+  if (!inside(root, real) || !fs.statSync(real).isFile())
+    throw new Error(`Invalid pack path: ${file}`);
+  return real;
+}
+
+function validateOutput(packDir: string, outDir: string) {
+  if (
+    outDir === path.parse(outDir).root ||
+    outDir === packDir ||
+    inside(outDir, packDir)
+  )
+    throw new Error("Unsafe outDir");
+}
+
+function nonempty(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+// Like the host, the builder executes trusted pack code.
+function checkExports(code: string, packId: string) {
+  const mod: { exports: Record<string, unknown> } = { exports: {} };
+  new Function("exports", "module", "sdk", code)(
+    mod.exports,
+    mod,
+    createRuntimeSdk(),
+  );
+  const game = (mod.exports?.default ?? mod.exports) as Record<string, unknown>;
+  if (game?.packId !== packId) throw new Error("GameModule packId mismatch");
+  for (const method of [
+    "validateDeck",
+    "createInitialState",
+    "dispatch",
+    "projectForSeat",
+    "queryLegalActions",
+    "extractClockFacts",
+  ]) {
+    if (typeof game[method] !== "function")
+      throw new Error(`Missing GameModule method: ${method}`);
+  }
+}
+
 export async function buildGamePack(
   opts: BuildPackOptions,
 ): Promise<BuiltPackSummary> {
-  const { packDir, outDir } = opts;
+  const packDir = fs.realpathSync(opts.packDir);
+  const outDir = path.resolve(opts.outDir);
+  validateOutput(path.resolve(opts.packDir), outDir);
+  validateOutput(packDir, outDir);
   const manifestPath = path.join(packDir, "manifest.json");
   if (!fs.existsSync(manifestPath)) {
     throw new Error(`Missing manifest.json in ${packDir}`);
   }
   const manifest = JSON.parse(
-    fs.readFileSync(manifestPath, "utf8"),
+    fs.readFileSync(packFile(packDir, "manifest.json"), "utf8"),
   ) as PackManifest;
 
-  if (manifest.schema !== PACK_MANIFEST_SCHEMA || !manifest.packId) {
+  if (manifest?.schema !== PACK_MANIFEST_SCHEMA) {
     throw new Error(`Invalid pack manifest schema in ${manifestPath}`);
   }
+  if (
+    typeof manifest.packId !== "string" ||
+    !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(manifest.packId)
+  )
+    throw new Error("Invalid packId");
+  if (!isValidSemver(manifest.packVersion))
+    throw new Error("Invalid packVersion");
+  if (!Array.isArray(manifest.formats) || !manifest.formats.length)
+    throw new Error("Missing formats");
+  if (!Array.isArray(manifest.cardFiles) || !manifest.cardFiles.length)
+    throw new Error("Missing cardFiles");
   const compat = checkEngineCompat(manifest.engineCompat);
   if (!compat.ok) {
     throw new Error(
@@ -56,18 +134,29 @@ export async function buildGamePack(
     );
   }
 
-  const boardPath = path.join(packDir, manifest.boardFile);
+  const boardPath = packFile(packDir, manifest.boardFile);
   const board = JSON.parse(
     fs.readFileSync(boardPath, "utf8"),
   ) as BoardTopologySpec;
 
-  const mergedCards: Record<string, CardMetadata> = {};
+  if (!Array.isArray(board?.cardZones))
+    throw new Error("Invalid board.cardZones");
+  const mergedCards: Record<string, CardMetadata> = Object.create(null);
   for (const relCardFile of manifest.cardFiles) {
-    const full = path.join(packDir, relCardFile);
+    const full = packFile(packDir, relCardFile);
     const raw = JSON.parse(fs.readFileSync(full, "utf8")) as
       CardMetadata[] | { cards: CardMetadata[] };
-    const list = Array.isArray(raw) ? raw : raw.cards;
+    const list = Array.isArray(raw) ? raw : raw?.cards;
+    if (!Array.isArray(list) || !list.length) throw new Error("Missing cards");
     for (const card of list) {
+      if (
+        ![card?.cardId, card?.setId, card?.cardType, card?.name?.en].every(
+          nonempty,
+        )
+      )
+        throw new Error("Invalid card metadata");
+      if (mergedCards[card.cardId])
+        throw new Error(`Duplicate cardId: ${card.cardId}`);
       mergedCards[card.cardId] = card;
     }
   }
@@ -78,15 +167,15 @@ export async function buildGamePack(
     cards: mergedCards,
   };
 
-  // Bundle pack TS rules -> IIFE -> ES5 CommonJS export (imports @tcg/platform-kernel & @tcg/sdk from injected `sdk` arg!)
-  const entryPath = path.join(packDir, manifest.rulesEntry);
+  // Bundle pack TS rules -> ES5 CommonJS export (imports @tcg/platform-kernel & @tcg/sdk from injected `sdk` arg!)
+  const entryPath = packFile(packDir, manifest.rulesEntry);
   const bundled = await esbuild.build({
     entryPoints: [entryPath],
     bundle: true,
     write: false,
     format: "cjs",
     platform: "browser",
-    target: "es2015",
+    target: "es2018",
     plugins: [
       {
         name: "inject-tcg-sdk",
@@ -104,8 +193,31 @@ export async function buildGamePack(
               return { contents: "module.exports = sdk.kernel;", loader: "js" };
             }
             return {
-              contents:
-                "module.exports = Object.assign({}, sdk.rng, sdk.continuous, sdk.scheduler, sdk.continuation, { fx: sdk.fx, SDK_API_VERSION: sdk.SDK_API_VERSION, isValidSemver: sdk.isValidSemver, compareSemver: sdk.compareSemver, checkEngineCompat: sdk.checkEngineCompat }, sdk.resourceShieldKit, sdk.stackKit);",
+              contents: `
+                function merge() {
+                  var result = {};
+                  for (var i = 0; i < arguments.length; i++) {
+                    var source = arguments[i];
+                    for (var key in source) {
+                      if (Object.prototype.hasOwnProperty.call(source, key)) {
+                        result[key] = source[key];
+                      }
+                    }
+                  }
+                  return result;
+                }
+                module.exports = merge(
+                  sdk.rng, sdk.continuous, sdk.scheduler, sdk.continuation,
+                  {
+                    fx: sdk.fx,
+                    SDK_API_VERSION: sdk.SDK_API_VERSION,
+                    isValidSemver: sdk.isValidSemver,
+                    compareSemver: sdk.compareSemver,
+                    checkEngineCompat: sdk.checkEngineCompat
+                  },
+                  sdk.resourceShieldKit, sdk.stackKit
+                );
+              `,
               loader: "js",
             };
           });
@@ -114,8 +226,8 @@ export async function buildGamePack(
     ],
   });
 
-  const es2015Code = bundled.outputFiles[0]!.text;
-  const transpiled = ts.transpileModule(es2015Code, {
+  const bundledCode = bundled.outputFiles[0]!.text;
+  const transpiled = ts.transpileModule(bundledCode, {
     compilerOptions: {
       target: ts.ScriptTarget.ES5,
       module: ts.ModuleKind.None,
@@ -133,6 +245,9 @@ export async function buildGamePack(
   // Verify strict ES5 syntax parseability for Nakama Goja
   acorn.parse(finalRules, { ecmaVersion: 5, sourceType: "script" });
 
+  checkExports(finalRules, manifest.packId);
+  // Resolve existing symlink aliases before recursively replacing output.
+  if (fs.existsSync(outDir)) validateOutput(packDir, fs.realpathSync(outDir));
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
 

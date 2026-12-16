@@ -7,11 +7,26 @@ extends Control
 ## Col 3: Multi-Table Team Series (2on2 / 3on3 parallel 1v1 boards + cross-table spectate)
 
 signal enter_match(match_id: String, spectate: bool, hotseat: bool, room_code: String)
+signal series_banner_updated(text: String)
 signal pack_selected(pack_id: String)
 
 var session: TcgSession
 var i18n: TcgI18n
 var assets: PackAssetLoader
+
+var _room_poll_timer := Timer.new()
+var _room_poll_token := 0
+var _waiting_room_code := ""
+var _waiting_room_mode := ""
+var _leave_room_btn := Button.new()
+var _pack_req_token := 0
+var _deck_req_token := 0
+var _series_board_count_opt := OptionButton.new()
+var _series_team_opt := OptionButton.new()
+var _series_board_idx_opt := OptionButton.new()
+var _join_series_btn := Button.new()
+var _series_boards_box := VBoxContainer.new()
+var _localized_buttons := {}
 
 var _endpoint_edit: LineEdit
 var _key_edit: LineEdit
@@ -136,6 +151,7 @@ func _build_ui() -> void:
 	spec_btn.pressed.connect(func() -> void:
 		var mid := _spectate_match_edit.text.strip_edges()
 		if mid != "":
+			series_banner_updated.emit("")
 			enter_match.emit(mid, true, false, "")
 	)
 	spec_row.add_child(spec_btn)
@@ -145,14 +161,28 @@ func _build_ui() -> void:
 	_room_info_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_room_info_label.add_theme_color_override("font_color", Color("#93c5fd"))
 	v2.add_child(_room_info_label)
+	_room_poll_timer.wait_time = 2.0
+	_room_poll_timer.timeout.connect(_poll_room)
+	add_child(_room_poll_timer)
+	_leave_room_btn.hide()
+	_leave_room_btn.pressed.connect(func() -> void:
+		cancel_room_polling()
+		_room_info_label.text = "Left waiting room."
+	)
+	v2.add_child(_leave_room_btn)
 
 	# Column 3: Multi-Table Team Series (2on2 / 3on3 Parallel 1v1 Boards)
 	var col3 := _make_card_panel("3. TEAM SERIES (2on2 / 3on3)")
 	cols.add_child(col3)
 	var v3 := col3.get_child(0) as VBoxContainer
 
+	for count in [2, 3]:
+		_series_board_count_opt.add_item("%don%d (%d Boards)" % [count, count, count])
+		_series_board_count_opt.set_item_metadata(count - 2, count)
+	_series_board_count_opt.select(1)
+	v3.add_child(_series_board_count_opt)
 	var create_s_btn := Button.new()
-	create_s_btn.text = "Create 3on3 Team Series"
+	create_s_btn.text = "Create Team Series"
 	TcgThemeFactory.style_button(create_s_btn, false)
 	create_s_btn.pressed.connect(_on_create_series)
 	v3.add_child(create_s_btn)
@@ -170,9 +200,33 @@ func _build_ui() -> void:
 	v3.add_child(s_row)
 
 	_series_info_label = Label.new()
+	_series_info_label.text = "Create a Team Series, or enter a code and click Join Team Series first (Inspect requires membership)."
 	_series_info_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_series_info_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
+	for team in ["A", "B"]:
+		_series_team_opt.add_item("Team " + team)
+		_series_team_opt.set_item_metadata(_series_team_opt.item_count - 1, team)
+	for idx in range(3):
+		_series_board_idx_opt.add_item("Board %d" % (idx + 1))
+		_series_board_idx_opt.set_item_metadata(idx, idx)
+	var signup := HBoxContainer.new()
+	signup.add_child(_series_team_opt)
+	signup.add_child(_series_board_idx_opt)
+	v3.add_child(signup)
+	_join_series_btn.pressed.connect(_on_join_series)
+	v3.add_child(_join_series_btn)
 	v3.add_child(_series_info_label)
+	v3.add_child(_series_boards_box)
+	_localized_buttons = {
+		"connect": _connect_btn, "hotseat": hotseat_btn, "practice_bot": bot_btn,
+		"create_room": create_priv_btn, "join_room": join_btn, "spectate": spec_btn,
+		"team_series": create_s_btn, "leave_room": _leave_room_btn, "join_series": _join_series_btn,
+	}
+
+func refresh_locale() -> void:
+	if i18n:
+		for key in _localized_buttons:
+			_localized_buttons[key].text = i18n.tr_key("lobby." + key)
 
 func _make_card_panel(title: String) -> PanelContainer:
 	var p := PanelContainer.new()
@@ -196,6 +250,7 @@ func bind_services(p_session: TcgSession, p_i18n: TcgI18n, p_assets: PackAssetLo
 	session = p_session
 	i18n = p_i18n
 	assets = p_assets
+	refresh_locale()
 	session.authenticated.connect(func(_uid: String, uname: String) -> void:
 		_status_label.text = "Connected as %s" % uname
 		_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
@@ -207,6 +262,8 @@ func bind_services(p_session: TcgSession, p_i18n: TcgI18n, p_assets: PackAssetLo
 	)
 	session.rpc_error.connect(func(rpc_id: String, msg: String) -> void:
 		_room_info_label.text = "[%s] %s" % [rpc_id, msg]
+		if rpc_id == "tcg_series_status":
+			_series_info_label.text = "[%s] %s — Join Team Series first if you are not yet a member." % [rpc_id, msg]
 	)
 
 func _on_connect() -> void:
@@ -217,7 +274,7 @@ func refresh_packs() -> void:
 	session.call_rpc("tcg_list_packs", {}, func(val: Variant) -> void:
 		if not (val is Dictionary):
 			return
-		_packs_summary = val.get("packs", [])
+		_packs_summary = TcgUtils.as_array(val.get("packs")).filter(func(p): return p is Dictionary)
 		_pack_opt.clear()
 		for p in _packs_summary:
 			_pack_opt.add_item(i18n.resolve_text(p.get("name", p.get("packId", ""))))
@@ -229,22 +286,32 @@ func _on_pack_changed(idx: int) -> void:
 	if idx < 0 or idx >= _packs_summary.size():
 		return
 	var p: Dictionary = _packs_summary[idx]
-	_selected_pack_id = str(p.get("packId", ""))
+	_pack_req_token += 1
+	_deck_req_token += 1
+	var pack_token := _pack_req_token
+	var deck_token := _deck_req_token
+	var captured_pack_id := TcgUtils.as_nonempty_string(p.get("packId"))
+	_selected_pack_id = captured_pack_id
+	_selected_format_id = ""
+	_saved_decks = []
+	_deck_opt.clear()
 	_format_opt.clear()
-	var formats: Array = p.get("formats", [])
-	for f in formats:
+	var formats := TcgUtils.as_array(p.get("formats"))
+	for item in formats:
+		var f := TcgUtils.as_dict(item)
 		_format_opt.add_item(i18n.resolve_text(f.get("name", f.get("formatId", ""))))
 	if formats.size() > 0:
-		_selected_format_id = str(formats[0].get("formatId", ""))
+		_selected_format_id = TcgUtils.as_nonempty_string(TcgUtils.as_dict(formats[0]).get("formatId"))
 
 	# Fetch client-safe presentation pack JSON + user's saved decks
 	session.call_rpc("tcg_get_pack", {"packId": _selected_pack_id}, func(pack_val: Variant) -> void:
-		if pack_val is Dictionary:
-			assets.register_client_pack(pack_val)
-			pack_selected.emit(_selected_pack_id)
+		if pack_token == _pack_req_token and pack_val is Dictionary and assets.register_client_pack(pack_val):
+			pack_selected.emit(captured_pack_id)
 	)
 	session.call_rpc("tcg_deck_list", {"packId": _selected_pack_id}, func(dval: Variant) -> void:
-		_saved_decks = dval.get("decks", []) if dval is Dictionary else []
+		if deck_token != _deck_req_token:
+			return
+		_saved_decks = TcgUtils.as_array(TcgUtils.as_dict(dval).get("decks"))
 		_rebuild_deck_options(p)
 	)
 
@@ -252,19 +319,28 @@ func _on_format_changed(idx: int) -> void:
 	var p_idx := _pack_opt.selected
 	if p_idx < 0 or p_idx >= _packs_summary.size():
 		return
-	var formats: Array = _packs_summary[p_idx].get("formats", [])
+	var formats := TcgUtils.as_array(_packs_summary[p_idx].get("formats"))
 	if idx >= 0 and idx < formats.size():
-		_selected_format_id = str(formats[idx].get("formatId", ""))
+		_selected_format_id = TcgUtils.as_nonempty_string(TcgUtils.as_dict(formats[idx]).get("formatId"))
+		_rebuild_deck_options(_packs_summary[p_idx])
 
 func _rebuild_deck_options(pack_summary: Dictionary) -> void:
 	_deck_opt.clear()
-	for preset in pack_summary.get("presets", []):
+	for preset in TcgUtils.as_array(pack_summary.get("presets")):
+		if not preset is Dictionary:
+			continue
+		var ids := TcgUtils.as_array(preset.get("formatIds"))
+		if not ids.is_empty() and not ids.has(_selected_format_id):
+			continue
 		_deck_opt.add_item("[Preset] " + i18n.resolve_text(preset.get("name", preset.get("id", ""))))
-		_deck_opt.set_item_metadata(_deck_opt.item_count - 1, {"kind": "preset", "id": str(preset.get("id", ""))})
+		_deck_opt.set_item_metadata(_deck_opt.item_count - 1, {"kind": "preset", "id": TcgUtils.as_string(preset.get("id", ""))})
 	for d in _saved_decks:
-		if bool(d.get("legal", false)):
-			_deck_opt.add_item("[My Deck] " + str(d.get("name", "")))
-			_deck_opt.set_item_metadata(_deck_opt.item_count - 1, {"kind": "deck", "id": str(d.get("deckId", ""))})
+		if not d is Dictionary:
+			continue
+		var format_id := TcgUtils.as_nonempty_string(d.get("formatId"))
+		if TcgUtils.as_bool(d.get("legal")) and format_id in ["", _selected_format_id]:
+			_deck_opt.add_item("[My Deck] " + TcgUtils.as_string(d.get("name", "")))
+			_deck_opt.set_item_metadata(_deck_opt.item_count - 1, {"kind": "deck", "id": TcgUtils.as_string(d.get("deckId", ""))})
 
 func _selected_deck_payload() -> Dictionary:
 	var idx := _deck_opt.selected
@@ -272,9 +348,9 @@ func _selected_deck_payload() -> Dictionary:
 		return {}
 	var meta: Variant = _deck_opt.get_item_metadata(idx)
 	if meta is Dictionary:
-		if str(meta.get("kind", "")) == "deck":
-			return {"deckId": str(meta["id"])}
-		return {"presetId": str(meta["id"])}
+		if TcgUtils.as_string(meta.get("kind", "")) == "deck":
+			return {"deckId": TcgUtils.as_string(meta["id"])}
+		return {"presetId": TcgUtils.as_string(meta["id"])}
 	return {}
 
 func _create_room(mode: String) -> void:
@@ -283,50 +359,151 @@ func _create_room(mode: String) -> void:
 		return
 	var req := {"packId": _selected_pack_id, "formatId": _selected_format_id, "roomMode": mode}
 	req.merge(_selected_deck_payload())
-	session.call_rpc("tcg_room_create", req, func(val: Variant) -> void:
-		if not (val is Dictionary):
-			return
-		var code := str(val.get("roomCode", ""))
-		var mid := str(val.get("matchId", ""))
-		_room_info_label.text = "Room Code: %s\nMode: %s\nMatch ID: %s" % [code, mode, mid]
-		if mid != "":
-			enter_match.emit(mid, false, mode == "hotseat", code)
-	)
+	_request_room("tcg_room_create", req, mode, "")
 
 func _on_join_room() -> void:
 	var code := _room_code_edit.text.strip_edges().to_upper()
-	if code == "":
-		return
-	var req := {"roomCode": code}
-	req.merge(_selected_deck_payload())
-	session.call_rpc("tcg_room_join", req, func(val: Variant) -> void:
-		if not (val is Dictionary):
-			return
-		var mid := str(val.get("matchId", ""))
-		_room_info_label.text = "Joined Room %s\nMatch ID: %s" % [code, mid]
-		if mid != "":
-			enter_match.emit(mid, false, false, code)
+	if code != "":
+		var req := {"roomCode": code}
+		req.merge(_selected_deck_payload())
+		_request_room("tcg_room_join", req, "multiplayer", code)
+
+func _request_room(rpc: String, req: Dictionary, mode: String, code: String) -> void:
+	cancel_room_polling()
+	var token := _room_poll_token
+	session.call_rpc(rpc, req, func(val: Variant) -> void:
+		if token == _room_poll_token:
+			_handle_room_response(val, mode, code)
 	)
+
+func cancel_room_polling() -> void:
+	_room_poll_timer.stop()
+	if _waiting_room_code != "":
+		_room_info_label.text = ""
+	_room_poll_token += 1
+	_waiting_room_code = ""
+	_waiting_room_mode = ""
+	_leave_room_btn.hide()
+
+func _poll_room() -> void:
+	if _waiting_room_code == "" or not session:
+		return
+	var token := _room_poll_token
+	session.call_rpc("tcg_room_status", {"roomCode": _waiting_room_code}, func(val: Variant) -> void:
+		if token == _room_poll_token:
+			_handle_room_response(val, _waiting_room_mode, _waiting_room_code)
+	)
+
+func _handle_room_response(val: Variant, fallback_mode: String, fallback_code: String) -> void:
+	if not val is Dictionary:
+		return
+	var mid := TcgUtils.as_nonempty_string(val.get("matchId"))
+	var code := TcgUtils.as_string(val.get("roomCode"), fallback_code)
+	var mode := TcgUtils.as_string(val.get("roomMode"), fallback_mode)
+	if mid != "":
+		cancel_room_polling()
+		_room_info_label.text = "Room Code: %s\nMatch ID: %s" % [code, mid]
+		series_banner_updated.emit("")
+		enter_match.emit(mid, false, mode == "hotseat", code)
+	elif code != "":
+		_room_poll_token += 1
+		_waiting_room_code = code
+		_waiting_room_mode = mode
+		var seats := TcgUtils.as_array(val.get("seats"))
+		var ready_count := 0
+		for seat in seats:
+			if TcgUtils.as_bool(TcgUtils.as_dict(seat).get("ready")):
+				ready_count += 1
+		_room_info_label.text = "Room Code: %s\nSeats: %d/%d ready" % [code, ready_count, seats.size()]
+		_leave_room_btn.show()
+		if is_inside_tree():
+			_room_poll_timer.start()
+
+func _resolve_series_format_id(board_count: int) -> String:
+	var idx := _pack_opt.selected
+	var pack := TcgUtils.as_dict(_packs_summary[idx]) if idx >= 0 and idx < _packs_summary.size() else {}
+	if pack.get("packId") != _selected_pack_id:
+		pack = {}
+		for candidate in _packs_summary:
+			if TcgUtils.as_dict(candidate).get("packId") == _selected_pack_id:
+				pack = candidate
+				break
+
+	var formats := TcgUtils.as_array(pack.get("formats"))
+	var first := ""
+	var matching := ""
+	for value in formats:
+		var f := TcgUtils.as_dict(value)
+		if TcgUtils.as_string(f.get("roomKind")) != "team_series":
+			continue
+		var format_id := TcgUtils.as_string(f.get("formatId"))
+		if format_id == _selected_format_id:
+			return _selected_format_id
+		if first == "":
+			first = format_id
+		if matching == "" and TcgUtils.as_int(f.get("parallelBoards")) == board_count:
+			matching = format_id
+	if matching != "":
+		return matching
+	return first if first != "" else _selected_format_id
 
 func _on_create_series() -> void:
 	if _selected_pack_id == "":
 		return
-	var req := {"packId": _selected_pack_id, "formatId": _selected_format_id, "boardCount": 3}
+	var board_count := TcgUtils.as_int(_series_board_count_opt.get_selected_metadata(), 3)
+	var req := {"packId": _selected_pack_id, "formatId": _resolve_series_format_id(board_count),
+		"boardCount": board_count}
 	req.merge(_selected_deck_payload())
-	session.call_rpc("tcg_series_create", req, func(val: Variant) -> void:
-		if val is Dictionary:
-			var sc := str(val.get("seriesCode", ""))
-			_series_code_edit.text = sc
-			_series_info_label.text = "Created 3on3 Team Series: %s\nShare code for Board 1-3 signups." % sc
-	)
+	session.call_rpc("tcg_series_create", req, _on_series_response)
+
+func _on_join_series() -> void:
+	var code := _series_code_edit.text.strip_edges().to_upper()
+	if code != "":
+		var req := {"seriesCode": code, "team": _series_team_opt.get_selected_metadata(),
+			"boardIndex": _series_board_idx_opt.get_selected_metadata()}
+		req.merge(_selected_deck_payload())
+		session.call_rpc("tcg_series_join", req, _on_series_response)
 
 func _on_inspect_series() -> void:
-	var sc := _series_code_edit.text.strip_edges().to_upper()
-	if sc == "":
-		return
-	session.call_rpc("tcg_series_status", {"seriesCode": sc}, func(val: Variant) -> void:
-		if val is Dictionary:
-			_series_info_label.text = "Series %s (%s)\nScore Team A %d - %d Team B" % [
-				sc, str(val.get("status", "")), int(val.get("scoreA", 0)), int(val.get("scoreB", 0))
-			]
-	)
+	var code := _series_code_edit.text.strip_edges().to_upper()
+	if code != "":
+		session.call_rpc("tcg_series_status", {"seriesCode": code}, _on_series_response)
+
+func _on_series_response(val: Variant) -> void:
+	if val is Dictionary:
+		_render_series_status(val)
+
+func _render_series_status(val: Dictionary) -> void:
+	var code := TcgUtils.as_nonempty_string(val.get("seriesCode"))
+	_series_code_edit.text = code
+	var count := TcgUtils.as_int(val.get("boardCount"), 3)
+	_series_board_idx_opt.set_item_disabled(2, count == 2)
+	if count == 2 and _series_board_idx_opt.selected == 2:
+		_series_board_idx_opt.select(0)
+	var banner := "Series %s (%s) · A %d - %d B" % [code, TcgUtils.as_string(val.get("status")),
+		TcgUtils.as_int(val.get("scoreA")), TcgUtils.as_int(val.get("scoreB"))]
+	_series_info_label.text = banner
+	for child in _series_boards_box.get_children():
+		child.free()
+	for board in TcgUtils.as_array(val.get("boards")):
+		if not board is Dictionary:
+			continue
+		var a := TcgUtils.as_nonempty_string(board.get("teamAUserId"))
+		var b := TcgUtils.as_nonempty_string(board.get("teamBUserId"))
+		var number := TcgUtils.as_int(board.get("boardIndex")) + 1
+		var row := HBoxContainer.new()
+		_series_boards_box.add_child(row)
+		var label := Label.new()
+		label.text = "Board %d · A: %s · B: %s · Winner: %s" % [number,
+			"taken" if a else "open", "taken" if b else "open", TcgUtils.as_string(board.get("winnerTeam"), "-")]
+		row.add_child(label)
+		var mid := TcgUtils.as_nonempty_string(board.get("matchId"))
+		if mid != "":
+			var spectate := session == null or session.user_id == "" or session.user_id not in [a, b]
+			var btn := Button.new()
+			btn.text = "Spectate" if spectate else "Join"
+			btn.pressed.connect(func() -> void:
+				enter_match.emit(mid, spectate, false, "")
+				series_banner_updated.emit(banner + " · Board %d" % number)
+			)
+			row.add_child(btn)

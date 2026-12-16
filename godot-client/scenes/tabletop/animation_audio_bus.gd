@@ -5,6 +5,7 @@ extends Control
 ## lightweight procedural tabletop SFX with mute toggle.
 
 var cosmetics: CosmeticsManager
+var _banner_tween: Tween
 var _banner: PanelContainer
 var _banner_label: Label
 var _sfx_player: AudioStreamPlayer
@@ -38,14 +39,16 @@ func show_banner(text: String, accent: Color = TcgThemeFactory.BORDER_ACCENT) ->
 		"panel",
 		TcgThemeFactory.make_panel_style(Color(0.06, 0.09, 0.16, 0.92), accent, 10, 2, 10),
 	)
+	if _banner_tween != null and _banner_tween.is_valid():
+		_banner_tween.kill()
 	_banner.visible = true
 	_banner.modulate = Color(1, 1, 1, 0)
 	if is_inside_tree():
-		var tw := create_tween()
-		tw.tween_property(_banner, "modulate:a", 1.0, 0.14)
-		tw.tween_interval(0.75)
-		tw.tween_property(_banner, "modulate:a", 0.0, 0.25)
-		tw.tween_callback(func() -> void: _banner.visible = false)
+		_banner_tween = create_tween()
+		_banner_tween.tween_property(_banner, "modulate:a", 1.0, 0.14)
+		_banner_tween.tween_interval(0.75)
+		_banner_tween.tween_property(_banner, "modulate:a", 0.0, 0.25)
+		_banner_tween.tween_callback(func() -> void: _banner.visible = false)
 
 func play_tone(freq_hz: float = 520.0, duration_sec: float = 0.07) -> void:
 	if cosmetics != null and cosmetics.sfx_muted:

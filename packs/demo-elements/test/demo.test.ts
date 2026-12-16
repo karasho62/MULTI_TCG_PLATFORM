@@ -5,12 +5,21 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   AuthorityOwner,
+  buildReplayTimeline,
+  type Outcome,
+  type EntityRef,
   PLATFORM_PROTOCOL_VERSION,
   chooseDefaultBotAction,
   type CardCatalog,
   type PackManifest,
 } from "@tcg/platform-kernel";
-import demoElementsModule from "../src/index.js";
+import { createRuntimeSdk } from "@tcg/sdk";
+import demoElementsModule, {
+  type DemoUnit,
+  type DemoState,
+  type DemoIntent,
+  DEMO_TOPOLOGY,
+} from "../src/index.js";
 
 const DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const manifest = JSON.parse(
@@ -25,76 +34,104 @@ const catalog: CardCatalog = {
   cards: Object.fromEntries(rawCards.cards.map((c) => [c.cardId, c])),
 };
 
-test("demo-elements 1v1 bot-vs-bot completes cleanly under AuthorityOwner with hidden-info projection", () => {
-  const format = manifest.formats.find((f) => f.formatId === "demo-1v1")!;
-  const p0Deck = manifest.presets[0]!.deck;
-  const p1Deck = manifest.presets[1]!.deck;
+const rules = demoElementsModule;
+function unwrap<T>(result: Outcome<T>): T {
+  assert.ok(result.ok, JSON.stringify(result.ok ? null : result.errors));
+  return result.value;
+}
+function rejected(result: Outcome<unknown>, code: string) {
+  assert.equal(result.ok, false);
+  assert.equal(result.errors[0]?.code, code);
+}
+function fixture(mode = "1v1", count = mode === "1v1" ? 2 : 4) {
+  const format = manifest.formats.find((f) => f.formatId === "demo-" + mode)!;
+  const seats = Array.from({ length: count }, (_, seatIndex) => ({
+    seatIndex,
+    playerId: "bot-" + seatIndex,
+    deck: manifest.presets[seatIndex % 2]!.deck,
+  }));
+  const seed = {
+    matchId: "demo-m1",
+    packId: manifest.packId,
+    packVersion: manifest.packVersion,
+    formatId: format.formatId,
+    randomSeed: "demo-seed-1",
+    seats,
+  };
+  const ctx = { format, catalog };
+  const state = unwrap(rules.createInitialState(seed, format, catalog));
+  const owner = () =>
+    unwrap(
+      AuthorityOwner.create({
+        module: rules,
+        seed,
+        ...ctx,
+        membership: seats.map((s) => ({
+          seatIndex: s.seatIndex,
+          userId: s.playerId,
+        })),
+      }),
+    );
+  return { state, ctx, owner, seed };
+}
 
-  const created = AuthorityOwner.create({
-    module: demoElementsModule,
-    format,
-    catalog,
-    seed: {
-      matchId: "demo-m1",
-      packId: manifest.packId,
-      packVersion: manifest.packVersion,
-      formatId: format.formatId,
-      randomSeed: "demo-seed-1",
-      seats: [
-        { seatIndex: 0, playerId: "bot-0", deck: p0Deck },
-        { seatIndex: 1, playerId: "bot-1", deck: p1Deck },
-      ],
-    },
-    membership: [
-      { userId: "bot-0", seatIndex: 0 },
-      { userId: "bot-1", seatIndex: 1 },
-    ],
-  });
-  assert.equal(created.ok, true);
-  if (!created.ok) return;
-  const auth = created.value;
+for (const mode of ["1v1", "2v2", "ffa"])
+  test(
+    mode + " first eligible bot reaches terminal under AuthorityOwner",
+    () => {
+      const { owner, seed } = fixture(mode);
+      const auth = owner();
+      // Check non-leaders first so both teammates can declare readiness.
+      const order = seed.seats.map((s) => s.seatIndex);
+      // Verify spectator sees zero unmasked hand cards
+      const spec = auth.project({ kind: "spectator" });
+      for (const z of spec.zones) {
+        if (z.zoneId === "hand") {
+          for (const e of z.entities) assert.equal(e.hidden, true);
+        }
+      }
 
-  // Verify spectator sees zero unmasked hand cards
-  const spec = auth.project({ kind: "spectator" });
-  for (const z of spec.zones) {
-    if (z.zoneId === "hand") {
-      for (const e of z.entities) assert.equal(e.hidden, true);
-    }
-  }
-
-  let steps = 0;
-  while (!auth.getGameOver() && steps < 300) {
-    let acted = false;
-    for (const seat of [0, 1]) {
-      const proj = auth.project({ kind: "seat", seatIndex: seat });
-      if (!proj.legalActions) continue;
-      if (!proj.legalActions.prompt && proj.legalActions.actions.length === 0)
-        continue;
-      const decision = chooseDefaultBotAction(
-        proj,
-        proj.legalActions,
-        `s${seat}:${steps}`,
+      let steps = 0;
+      while (!auth.getGameOver() && steps < 1000) {
+        let acted = false;
+        for (const seat of order) {
+          const proj = auth.project({ kind: "seat", seatIndex: seat });
+          if (!proj.legalActions) continue;
+          if (
+            !proj.legalActions.prompt &&
+            proj.legalActions.actions.length === 0
+          )
+            continue;
+          const decision = chooseDefaultBotAction(
+            proj,
+            proj.legalActions,
+            `s${seat}:${steps}`,
+          );
+          if (!decision) continue;
+          const res = auth.dispatch(`bot-${seat}`, {
+            protocolVersion: PLATFORM_PROTOCOL_VERSION,
+            matchId: "demo-m1",
+            requestId: `req-${steps}`,
+            expectedRevision: auth.getRevision(),
+            intent: decision.intent,
+          });
+          assert.equal(
+            res.receipt.result,
+            "accepted",
+            JSON.stringify(res.receipt),
+          );
+          acted = true;
+          break;
+        }
+        assert.ok(acted, `Stuck at step ${steps}`);
+        steps++;
+      }
+      assert.ok(
+        auth.getGameOver() !== null,
+        "Expected demo match to reach terminal state",
       );
-      if (!decision) continue;
-      const res = auth.dispatch(`bot-${seat}`, {
-        protocolVersion: PLATFORM_PROTOCOL_VERSION,
-        matchId: "demo-m1",
-        requestId: `req-${steps}`,
-        expectedRevision: auth.getRevision(),
-        intent: decision.intent,
-      });
-      assert.equal(res.receipt.result, "accepted", JSON.stringify(res.receipt));
-      acted = true;
-      break;
-    }
-    assert.ok(acted, `Stuck at step ${steps}`);
-    steps++;
-  }
-  assert.ok(
-    auth.getGameOver() !== null,
-    "Expected demo match to reach terminal state",
+    },
   );
-});
 
 test("demo-elements 2v2 shares team shields/bastion and grants team-only hand visibility", () => {
   const format = manifest.formats.find((f) => f.formatId === "demo-2v2")!;
@@ -191,4 +228,401 @@ test("demo-elements 3-4P FFA opens with clockwise/counterclockwise direction cho
     auth.project({ kind: "seat", seatIndex: 0 }).turn.turnDirection,
     "counterclockwise",
   );
+});
+
+function unit(state: DemoState, seat: number, cardId = "EL-001") {
+  const u: DemoUnit = {
+    ref: { entityId: "unit-" + state.units.length, generation: 2 },
+    cardId,
+    ownerSeat: seat,
+    controllerSeat: seat,
+    teamId: state.seats[seat]!.teamId!,
+    orientation: "active",
+    deployedTurn: 0,
+    damage: 0,
+    attachment: null,
+    usedSupportTurn: 0,
+  };
+  state.units.push(u);
+  return u;
+}
+function stale(ref: EntityRef) {
+  return { ...ref, generation: ref.generation - 1 };
+}
+function play(state: DemoState, seat: number, intent: DemoIntent) {
+  const format = manifest.formats.find((f) => f.formatId === state.formatId)!;
+  return rules.dispatch(state, seat, intent, { format, catalog });
+}
+function respond(state: DemoState, selectedRefs?: EntityRef[]) {
+  return play(state, state.pending!.seatIndex, {
+    kind: "prompt_response",
+    promptId: state.pending!.promptId,
+    ...(selectedRefs ? { selectedRefs } : {}),
+  });
+}
+function give(state: DemoState, cardId: string) {
+  const card = state.hands[0]![0]!;
+  card.cardId = cardId;
+  state.resources[0]!.push({
+    ref: { entityId: "extra", generation: 1 },
+    active: true,
+    consumable: false,
+    ownerSeat: 0,
+  });
+  return card.ref;
+}
+
+test("guard checks offered refs, current eligibility, cardinality and voluntary decline", () => {
+  const { state } = fixture();
+  const attacker = unit(state, 0);
+  const ally = unit(state, 0, "EL-003");
+  const ordinary = unit(state, 1);
+  const guard = unit(state, 1, "EL-003");
+  const pending = unwrap(
+    play(state, 0, {
+      kind: "attack",
+      sourceRef: attacker.ref,
+      targetTeamId: guard.teamId,
+    }),
+  ).state;
+  const late = unit(pending, 1, "EL-003");
+  for (const refs of [
+    [ally.ref],
+    [ordinary.ref],
+    [late.ref],
+    [stale(guard.ref)],
+    [guard.ref, guard.ref],
+  ])
+    rejected(respond(pending, refs), "INVALID_GUARD");
+  assert.ok(
+    unwrap(respond(pending, [guard.ref])).events.some(
+      (e) => e.kind === "attack_guarded",
+    ),
+  );
+  for (const refs of [[], undefined])
+    assert.ok(
+      unwrap(respond(pending, refs)).events.some(
+        (e) => e.kind === "bastion_damaged",
+      ),
+    );
+  assert.equal(pending.pending?.kind, "choose_guard");
+  pending.pending.guardRefs.push(ordinary.ref, ally.ref);
+  pending.units.find(
+    (u) => u.cardId === "EL-003" && u.ownerSeat === 1,
+  )!.orientation = "rested";
+  for (const ref of [ordinary.ref, ally.ref, guard.ref])
+    rejected(respond(pending, [ref]), "INVALID_GUARD");
+  pending.pending.attackerRef = stale(attacker.ref);
+  rejected(respond(pending), "INVALID_TARGET");
+});
+
+test("damage requires exactly one offered, current enemy", () => {
+  const { state } = fixture();
+  const friendly = unit(state, 0);
+  const enemy = unit(state, 1);
+  const pending = unwrap(
+    play(state, 0, { kind: "cast_spell", sourceRef: give(state, "EL-010") }),
+  ).state;
+  const late = unit(pending, 1);
+  for (const refs of [
+    undefined,
+    [],
+    [friendly.ref],
+    [late.ref],
+    [stale(enemy.ref)],
+    [enemy.ref, enemy.ref],
+  ])
+    rejected(respond(pending, refs), "INVALID_TARGET");
+  assert.ok(
+    unwrap(respond(pending, [enemy.ref])).events.some(
+      (e) => e.kind === "unit_damaged",
+    ),
+  );
+  assert.equal(pending.pending?.kind, "select_damage_target");
+  pending.pending.candidateRefs.push(friendly.ref);
+  rejected(respond(pending, [friendly.ref]), "INVALID_TARGET");
+});
+
+test("every play checks source, target and payment generations", () => {
+  const { state } = fixture();
+  const sourceRef = give(state, "EL-001");
+  const support = unit(state, 0, "EL-015");
+  const ally = unit(state, 0);
+  const enemy = unit(state, 1);
+  enemy.orientation = "rested";
+  for (const intent of [
+    { kind: "deploy", sourceRef },
+    { kind: "attach", sourceRef, targetRef: ally.ref },
+    { kind: "cast_spell", sourceRef },
+    { kind: "support", sourceRef: support.ref, targetRef: ally.ref },
+    { kind: "attack", sourceRef: ally.ref, targetRef: enemy.ref },
+  ] as const) {
+    if (intent.kind === "attach") state.hands[0]![0]!.cardId = "EL-009";
+    if (intent.kind === "cast_spell") state.hands[0]![0]!.cardId = "EL-010";
+    unwrap(play(state, 0, intent));
+    assert.equal(
+      play(state, 0, { ...intent, sourceRef: stale(intent.sourceRef) }).ok,
+      false,
+    );
+    if (intent.kind !== "deploy" && intent.kind !== "cast_spell")
+      assert.equal(
+        play(state, 0, { ...intent, targetRef: stale(intent.targetRef) }).ok,
+        false,
+      );
+  }
+  const payments = state.resources[0]!.map((r) => r.ref);
+  rejected(
+    play(state, 0, {
+      kind: "cast_spell",
+      sourceRef,
+      paymentRefs: [payments[0]!, stale(payments[1]!)],
+    }),
+    "INSUFFICIENT_MANA",
+  );
+  for (const stack of Object.values(state.shields))
+    assert.ok(stack.length && stack.every((c) => c.ref.generation === 1));
+});
+
+test("authority rejects malformed wire fields without advancing revision", () => {
+  const { state, owner } = fixture();
+  const auth = owner();
+  const sourceRef = state.hands[0]![0]!.ref;
+  const malformed = [
+    { kind: "deploy" },
+    { kind: "attack", sourceRef: null },
+    { kind: "attach", sourceRef: "bad" },
+    { kind: "attach", sourceRef, targetRef: null },
+    { kind: "support", sourceRef, targetRef: {} },
+    { kind: "cast_spell", sourceRef, paymentRefs: [null] },
+    { kind: "deploy", sourceRef, paymentRefs: "bad" },
+    { kind: "attack", sourceRef, targetTeamId: 1 },
+    { kind: "attack", sourceRef, targetRef: false },
+    { kind: "prompt_response", promptId: 1 },
+    { kind: "prompt_response", promptId: "x", selectedRefs: [{}] },
+    { kind: "prompt_response", promptId: "x", optionId: 2 },
+  ];
+  for (const [i, intent] of malformed.entries()) {
+    const { receipt } = auth.dispatch("bot-0", {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: state.matchId,
+      requestId: "bad-" + i,
+      expectedRevision: 0,
+      intent,
+    });
+    assert.equal(receipt.result, "rejected");
+    assert.equal(receipt.code, "RULE_REJECTED");
+    rejected(play(state, 0, intent as DemoIntent), "INVALID_INTENT");
+  }
+  for (const intent of [null, [], {}, { kind: 4 }])
+    rejected(play(state, 0, intent as DemoIntent), "INVALID_INTENT");
+  assert.equal(auth.getRevision(), 0);
+});
+
+function ccw(state: DemoState) {
+  return unwrap(
+    play(state, state.pending!.seatIndex, {
+      kind: "prompt_response",
+      promptId: state.pending!.promptId,
+      optionId: "counterclockwise",
+    }),
+  ).state;
+}
+test("FFA setup concession transfers prompt, clocks and active turn", () => {
+  const { state, ctx } = fixture("ffa");
+  const next = unwrap(rules.concede!(state, 0, ctx)).state;
+  assert.equal(next.pending?.seatIndex, 1);
+  assert.deepEqual(next.activeSeats, [1]);
+  assert.equal(
+    rules.extractClockFacts(next).decisionId,
+    next.pending!.promptId,
+  );
+  rejected(play(next, 0, { kind: "end_turn" }), "SEAT_ELIMINATED");
+  rejected(rules.concede!(next, 0, ctx), "SEAT_ELIMINATED");
+  rejected(rules.concede!(next, 99, ctx), "SEAT_ELIMINATED");
+  const main = ccw(next);
+  assert.equal(rules.extractClockFacts(main).decisionId, undefined);
+  const advanced = unwrap(rules.concede!(main, 1, ctx)).state;
+  assert.deepEqual(advanced.activeSeats, [3]);
+  const final = unwrap(rules.concede!(advanced, 3, ctx)).state;
+  assert.equal(final.phase, "terminal");
+  assert.deepEqual(final.activeSeats, []);
+  assert.deepEqual(final.readyToEndSeats, []);
+  assert.equal(final.pending, null);
+  rejected(rules.concede!(final, 2, ctx), "TERMINAL");
+});
+
+test("CCW cycles 0 to 2 to 1 and skips consecutive deck-outs", () => {
+  let main = ccw(fixture("ffa", 3).state);
+  for (const seat of [0, 2, 1]) {
+    assert.deepEqual(main.activeSeats, [seat]);
+    main = unwrap(play(main, seat, { kind: "end_turn" })).state;
+  }
+  for (const n of [3, 4]) {
+    const initial = fixture("ffa", n).state;
+    initial.decks[0] = [];
+    if (n === 4) initial.decks[3] = [];
+    const live = ccw(initial);
+    assert.deepEqual(live.activeSeats, [2]);
+    assert.equal(live.turnNumber, n - 1);
+    live.decks[1] = [];
+    const final = unwrap(play(live, 2, { kind: "end_turn" })).state;
+    assert.deepEqual(final.gameOver?.winningSeats, [2]);
+  }
+});
+
+test("FFA removes dead damage candidates and cancels combat on concession", () => {
+  const { state, ctx } = fixture("ffa");
+  const main = ccw(state);
+  const a = unit(main, 0);
+  const guard = unit(main, 1, "EL-003");
+  unit(main, 2);
+  const attack = unwrap(
+    play(main, 0, {
+      kind: "attack",
+      sourceRef: a.ref,
+      targetTeamId: guard.teamId,
+    }),
+  ).state;
+  for (const seat of [0, 1])
+    assert.equal(unwrap(rules.concede!(attack, seat, ctx)).state.pending, null);
+  const damage = unwrap(
+    play(main, 0, { kind: "cast_spell", sourceRef: give(main, "EL-010") }),
+  ).state;
+  const filtered = unwrap(rules.concede!(damage, 2, ctx)).state;
+  assert.equal(filtered.pending?.kind, "select_damage_target");
+  assert.deepEqual(filtered.pending.candidateRefs, [guard.ref]);
+  assert.equal(unwrap(rules.concede!(filtered, 1, ctx)).state.pending, null);
+});
+
+test("team readiness locks plays and missing member decks fail cleanly", () => {
+  const { state, ctx, seed } = fixture("2v2");
+  const ready = unwrap(play(state, 0, { kind: "end_turn" })).state;
+  rejected(play(ready, 0, { kind: "end_turn" }), "ALREADY_READY");
+  rejected(
+    play(ready, 0, { kind: "deploy", sourceRef: ready.hands[0]![0]!.ref }),
+    "ALREADY_READY",
+  );
+  assert.deepEqual(rules.queryLegalActions(ready, 0, ctx), {
+    seatIndex: 0,
+    revision: 0,
+    actions: [],
+    prompt: null,
+    canConcede: true,
+  });
+  seed.seats.pop();
+  rejected(
+    rules.createInitialState(seed, ctx.format, catalog),
+    "INVALID_SEATS",
+  );
+});
+
+test("hidden hands use positions and projected refs cannot mutate the match", () => {
+  const { state, ctx } = fixture();
+  const view = rules.projectForSeat(state, { kind: "seat", seatIndex: 0 }, ctx);
+  const hands = view.zones.filter((z) => z.zoneId === "hand");
+  const enemy = hands.find((z) => z.ownerSeat === 1)!;
+  assert.ok(enemy.entities.length);
+  enemy.entities.forEach((e, i) =>
+    assert.deepEqual(e.ref, { entityId: "hidden-hand-s1-" + i, generation: 0 }),
+  );
+  const original = structuredClone(state);
+  for (const z of view.zones) for (const e of z.entities) e.ref.generation++;
+  for (const action of view.legalActions!.actions)
+    if ("sourceRef" in action && action.sourceRef)
+      action.sourceRef.generation++;
+  assert.deepEqual(state, original);
+});
+
+test("spectator replay filters private draws and retains turn events", () => {
+  const { seed, ctx, owner } = fixture();
+  const auth = owner();
+  const { receipt } = auth.dispatch("bot-0", {
+    protocolVersion: PLATFORM_PROTOCOL_VERSION,
+    matchId: seed.matchId,
+    requestId: "turn",
+    expectedRevision: 0,
+    intent: { kind: "end_turn" },
+  });
+  assert.equal(receipt.result, "accepted");
+  const actions = auth.getActionLog();
+  assert.ok(actions[0]!.events.some((e) => e.kind === "card_drawn"));
+  const frames = unwrap(
+    buildReplayTimeline({
+      module: rules,
+      ...ctx,
+      viewer: { kind: "spectator" },
+      replay: {
+        schema: "tcg-replay-1",
+        replayId: "demo",
+        recordedAtMs: 1,
+        seed,
+        actions,
+        gameOver: null,
+        packId: seed.packId,
+        packVersion: seed.packVersion,
+        formatId: seed.formatId,
+      },
+    }),
+  );
+  const events = frames[1]!.action!.events;
+  assert.ok(events.some((e) => e.kind === "turn_started"));
+  assert.ok(!events.some((e) => e.kind === "card_drawn"));
+  assert.ok(
+    !frames[1]!.projection.recentEvents.some((e) => e.kind === "card_drawn"),
+  );
+});
+
+test("localized metadata and executable ES5 bundle agree with pack sources", () => {
+  const board = JSON.parse(
+    fs.readFileSync(path.join(DIR, "board.json"), "utf8"),
+  ) as typeof DEMO_TOPOLOGY;
+  for (const zone of board.cardZones)
+    assert.deepEqual(
+      DEMO_TOPOLOGY.cardZones.find((z) => z.zoneId === zone.zoneId)?.label,
+      zone.label,
+    );
+  const built = JSON.parse(
+    fs.readFileSync(path.join(DIR, "dist/catalog.json"), "utf8"),
+  ) as CardCatalog;
+  assert.deepEqual(built.cards, catalog.cards);
+  assert.equal(catalog.cards["EL-001"]!.name.ja, "エンバースカウト");
+  const code = fs.readFileSync(path.join(DIR, "dist/rules.es5.js"), "utf8");
+  assert.doesNotMatch(
+    code,
+    /getOwnPropertyDescriptors|Object\.assign|new Set\(/,
+  );
+  const module = { exports: {} as { default: typeof rules } };
+  new Function("exports", "module", "sdk", code)(
+    module.exports,
+    module,
+    createRuntimeSdk(),
+  );
+  const pack = module.exports.default;
+  const { seed, ctx, state } = fixture("ffa");
+  const loaded = unwrap(pack.createInitialState(seed, ctx.format, built));
+  assert.deepEqual(loaded, state);
+  assert.equal(
+    pack.extractClockFacts(loaded).decisionId,
+    loaded.pending!.promptId,
+  );
+  assert.deepEqual(pack.boardTopology, DEMO_TOPOLOGY);
+});
+
+test("deck-out interrupts a multi-draw spell and simultaneous turn startup", () => {
+  const main = ccw(fixture("ffa", 3).state);
+  main.decks[0] = [];
+  const result = unwrap(
+    play(main, 0, { kind: "cast_spell", sourceRef: give(main, "EL-012") }),
+  );
+  assert.equal(
+    result.events.filter((e) => e.kind === "team_eliminated").length,
+    1,
+  );
+  assert.deepEqual(result.state.activeSeats, [2]);
+  const { state } = fixture("2v2");
+  state.decks[2] = [];
+  const ended = unwrap(play(state, 1, { kind: "end_turn" }));
+  assert.equal(ended.state.phase, "terminal");
+  assert.deepEqual(ended.state.hands[3], state.hands[3]);
+  assert.ok(!ended.events.some((e) => e.kind === "turn_started"));
 });

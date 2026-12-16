@@ -1,5 +1,9 @@
+import { canonicalJson, utf8ByteLength } from "./facilities.js";
 import {
   decodeBoundedJson,
+  validateBoundedJsonValue,
+  hasOwn,
+  MAX_INPUT_BYTES,
   isIdentifier,
   isPlainObject,
   isSafeNonNegativeInt,
@@ -46,6 +50,11 @@ export function parseWireIntentEnvelope(
       };
     }
     obj = decoded.value;
+  } else {
+    const res = validateBoundedJsonValue(raw);
+    if (!res.ok) return { ...res, message: "Invalid JSON envelope" };
+    if (utf8ByteLength(canonicalJson(raw)) > MAX_INPUT_BYTES)
+      return { ok: false, code: "INPUT_LIMIT", message: "Envelope too large" };
   }
   if (!isPlainObject(obj)) {
     return {
@@ -121,11 +130,16 @@ export function validateDeckAgainstFormat(
     return fail("INVALID_DECK", "Deck must contain a sections map");
   }
   const rules = format.deckRules;
-  const globalColors = new Set<string>();
+  const globalColors: Record<string, true> = Object.create(null);
+  const colorSection = rules.sections.some((s) => s.sectionId === "main")
+    ? "main"
+    : rules.sections[0]?.sectionId;
 
   for (let i = 0; i < rules.sections.length; i++) {
     const spec = rules.sections[i]!;
-    const cards = deck.sections[spec.sectionId];
+    const cards = hasOwn(deck.sections, spec.sectionId)
+      ? deck.sections[spec.sectionId]
+      : undefined;
     if (!Array.isArray(cards)) {
       return fail(
         "MISSING_SECTION",
@@ -140,13 +154,15 @@ export function validateDeckAgainstFormat(
         `/sections/${spec.sectionId}`,
       );
     }
-    const copies = new Map<string, number>();
+    const copies: Record<string, number> = Object.create(null);
     for (let j = 0; j < cards.length; j++) {
       const cardId = cards[j];
       if (typeof cardId !== "string") {
         return fail("INVALID_CARD_ID", "Card ID must be a string");
       }
-      const meta = catalog.cards[cardId];
+      const meta = hasOwn(catalog.cards, cardId)
+        ? catalog.cards[cardId]
+        : undefined;
       if (!meta) {
         return fail(
           "UNKNOWN_CARD",
@@ -164,9 +180,11 @@ export function validateDeckAgainstFormat(
           `/sections/${spec.sectionId}/${j}`,
         );
       }
-      const nextCount = (copies.get(cardId) ?? 0) + 1;
-      copies.set(cardId, nextCount);
-      const banLimit = format.banlist[cardId];
+      const nextCount = (copies[cardId] ?? 0) + 1;
+      copies[cardId] = nextCount;
+      const banLimit = hasOwn(format.banlist, cardId)
+        ? format.banlist[cardId]
+        : undefined;
       const maxAllowed =
         banLimit !== undefined
           ? Math.min(banLimit, spec.maxCopiesPerCard)
@@ -185,25 +203,26 @@ export function validateDeckAgainstFormat(
           `/sections/${spec.sectionId}/${j}`,
         );
       }
-      if (spec.sectionId === "main") {
+      if (spec.sectionId === colorSection) {
         for (let c = 0; c < meta.colors.length; c++) {
           const color = meta.colors[c]!;
-          if (color !== "colorless") globalColors.add(color);
+          if (color !== "colorless") globalColors[color] = true;
         }
       }
     }
   }
 
-  if (rules.minColors !== undefined && globalColors.size < rules.minColors) {
+  const colorCount = Object.keys(globalColors).length;
+  if (rules.minColors !== undefined && colorCount < rules.minColors) {
     return fail(
       "COLOR_COUNT_INVALID",
-      `Deck uses ${globalColors.size} colors; minimum is ${rules.minColors}`,
+      `Deck uses ${colorCount} colors; minimum is ${rules.minColors}`,
     );
   }
-  if (rules.maxColors !== undefined && globalColors.size > rules.maxColors) {
+  if (rules.maxColors !== undefined && colorCount > rules.maxColors) {
     return fail(
       "COLOR_COUNT_INVALID",
-      `Deck uses ${globalColors.size} colors; maximum is ${rules.maxColors}`,
+      `Deck uses ${colorCount} colors; maximum is ${rules.maxColors}`,
     );
   }
   return ok(true);

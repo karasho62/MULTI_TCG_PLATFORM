@@ -1,6 +1,8 @@
+import { isPlainObject, type DeckSubmission } from "@tcg/platform-kernel";
 import {
   deleteUserDeck,
   listUserDecks,
+  listUserDecksPage,
   resolveDeckSelection,
   saveUserDeck,
 } from "./deck-service.js";
@@ -13,17 +15,23 @@ import {
   matchSignal,
   matchTerminate,
 } from "./match-handler.js";
-import { listInstalledPacksSummary, loadPack } from "./pack-registry.js";
+import {
+  getFormatOrThrow,
+  listInstalledPacksSummary,
+  loadPack,
+} from "./pack-registry.js";
 import {
   buildMatchReplayFrames,
-  getMatchReplay,
-  listUserReplays,
+  getRedactedMatchReplay,
+  listUserReplaysPage,
 } from "./replay-service.js";
 import {
   createPrivateRoom,
   createTeamSeries,
-  getPrivateRoom,
-  getTeamSeries,
+  getPrivateRoomForViewer,
+  redactPrivateRoomForViewer,
+  getTeamSeriesForViewer,
+  redactTeamSeriesForViewer,
   joinPrivateRoom,
   joinTeamSeries,
   rematchPrivateRoom,
@@ -36,21 +44,129 @@ function requireUserId(ctx: nkruntime.Context): string {
 
 function parseJsonPayload(payload: string): Record<string, unknown> {
   if (!payload || payload.trim() === "") return {};
-  return JSON.parse(payload) as Record<string, unknown>;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    throw new Error("INVALID_JSON");
+  }
+  if (!isPlainObject(parsed)) throw new Error("INVALID_PAYLOAD");
+  return parsed;
+}
+
+type Body = Record<string, unknown>;
+function invalid(key: string): never {
+  throw new Error("INVALID_" + key.replace(/([A-Z])/g, "_$1").toUpperCase());
+}
+
+function requireString(body: Body, key: string) {
+  const value = body[key];
+  if (typeof value !== "string" || !value.trim()) invalid(key);
+  return value;
+}
+
+function optionalString(body: Body, key: string) {
+  return body[key] === undefined ? undefined : requireString(body, key);
+}
+
+function optionalDeckText(body: Body, key: string) {
+  const value = body[key];
+  if (value !== undefined && typeof value !== "string") invalid(key);
+  return value;
+}
+
+function optionalBoolean(body: Body, key: string) {
+  const value = body[key];
+  if (value !== undefined && typeof value !== "boolean") invalid(key);
+  return value;
+}
+
+function optionalInteger(body: Body, key: string, min = 0) {
+  const value = body[key];
+  if (
+    value !== undefined &&
+    (typeof value !== "number" || !Number.isInteger(value) || value < min)
+  )
+    invalid(key);
+  return value;
+}
+
+function optionalDeck(body: Body): DeckSubmission | undefined {
+  const deck = body.deck;
+  if (deck === undefined) return;
+  if (!isPlainObject(deck) || !isPlainObject(deck.sections)) invalid("deck");
+  for (const key of Object.keys(deck.sections)) {
+    const cards = deck.sections[key];
+    if (!Array.isArray(cards) || !cards.every((c) => typeof c === "string"))
+      invalid("deck");
+  }
+  optionalDeckText(deck, "deckId");
+  optionalDeckText(deck, "name");
+  const cosmetics = deck.cosmetics;
+  if (cosmetics !== undefined) {
+    if (!isPlainObject(cosmetics)) invalid("deck");
+    for (const key of ["sleeveId", "playmatId", "resourceSkinId"])
+      optionalDeckText(cosmetics, key);
+    const arts = cosmetics.altArts;
+    if (
+      arts !== undefined &&
+      (!isPlainObject(arts) ||
+        Object.keys(arts).some((k) => typeof arts[k] !== "string"))
+    )
+      invalid("deck");
+  }
+  return deck as DeckSubmission;
+}
+
+function selection(body: Body) {
+  const presetId = optionalString(body, "presetId"),
+    deckId = optionalString(body, "deckId"),
+    deck = optionalDeck(body);
+  return {
+    ...(presetId ? { presetId } : {}),
+    ...(deckId ? { deckId } : {}),
+    ...(deck ? { deck } : {}),
+  };
+}
+
+function creation(body: Body) {
+  const allowSpectators = optionalBoolean(body, "allowSpectators");
+  return {
+    packId: requireString(body, "packId"),
+    formatId: requireString(body, "formatId"),
+    ...(allowSpectators !== undefined ? { allowSpectators } : {}),
+    ...selection(body),
+  };
+}
+
+function pagination(body: Body) {
+  const limit = optionalInteger(body, "limit", 1),
+    cursor = optionalString(body, "cursor");
+  return { ...(limit ? { limit } : {}), ...(cursor ? { cursor } : {}) };
 }
 
 function rpcOk(value: unknown): string {
   return JSON.stringify({ ok: true, value });
 }
 
-function rpcErr(error: unknown): string {
+function rpcErr(error: unknown, logger?: nkruntime.Logger): string {
   const message = error instanceof Error ? error.message : String(error);
-  return JSON.stringify({ ok: false, error: message });
+  if (/version check failed/i.test(message))
+    return JSON.stringify({ ok: false, error: "VERSION_CONFLICT" });
+  const code = message.split(":")[0]!;
+  if (
+    /^(?:(?:INVALID|ROOM|SERIES|REPLAY)_[A-Z0-9_]+|UNAUTHENTICATED|PACK_NOT_FOUND|PACK_VERSION_MISMATCH|INCOMPATIBLE_PACK|FORMAT_NOT_FOUND|DECK_NOT_FOUND|PRESET_NOT_FOUND|SEAT_UNAVAILABLE|ALREADY_SEATED|NOT_ROOM_MEMBER|NOT_SERIES_MEMBER|MATCH_STILL_ACTIVE|REMATCH_IN_PROGRESS|VERSION_CONFLICT)$/.test(
+      code,
+    )
+  )
+    return JSON.stringify({ ok: false, error: message });
+  logger?.error("RPC error: %s", message);
+  return JSON.stringify({ ok: false, error: "INTERNAL_ERROR" });
 }
 
 export const rpcHealth: nkruntime.RpcFunction = (_ctx, _logger, nk) => {
   try {
-    const packs = listInstalledPacksSummary(nk);
+    const packs = listInstalledPacksSummary(nk, _logger);
     return rpcOk({
       service: "multi-tcg-platform",
       protocolVersion: "tcg-platform-v1",
@@ -58,15 +174,15 @@ export const rpcHealth: nkruntime.RpcFunction = (_ctx, _logger, nk) => {
       packs: packs.map((p) => `${p.packId}@${p.packVersion}`),
     });
   } catch (err) {
-    return rpcErr(err);
+    return rpcErr(err, _logger);
   }
 };
 
 export const rpcListPacks: nkruntime.RpcFunction = (_ctx, _logger, nk) => {
   try {
-    return rpcOk({ packs: listInstalledPacksSummary(nk) });
+    return rpcOk({ packs: listInstalledPacksSummary(nk, _logger) });
   } catch (err) {
-    return rpcErr(err);
+    return rpcErr(err, _logger);
   }
 };
 
@@ -78,230 +194,162 @@ export const rpcGetPack: nkruntime.RpcFunction = (
 ) => {
   try {
     const body = parseJsonPayload(payload);
-    const packId = String(body.packId ?? "");
+    const packId = requireString(body, "packId");
     const pack = loadPack(nk, packId);
     return rpcOk(JSON.parse(pack.clientPackJson));
   } catch (err) {
-    return rpcErr(err);
+    return rpcErr(err, _logger);
   }
 };
 
-export const rpcRoomCreate: nkruntime.RpcFunction = (
-  ctx,
-  _logger,
-  nk,
-  payload,
-) => {
-  try {
-    const body = parseJsonPayload(payload);
-    const room = createPrivateRoom(
-      nk,
-      requireUserId(ctx),
-      ctx.username || "Player 1",
-      body as never,
-    );
-    return rpcOk(room);
-  } catch (err) {
-    return rpcErr(err);
-  }
-};
+function authenticated(
+  handler: (
+    nk: nkruntime.Nakama,
+    userId: string,
+    body: Body,
+    ctx: nkruntime.Context,
+  ) => unknown,
+): nkruntime.RpcFunction {
+  return (ctx, logger, nk, payload) => {
+    try {
+      return rpcOk(
+        handler(nk, requireUserId(ctx), parseJsonPayload(payload), ctx),
+      );
+    } catch (error) {
+      return rpcErr(error, logger);
+    }
+  };
+}
+export const rpcRoomCreate = authenticated((nk, userId, body, ctx) => {
+  const roomMode = optionalString(body, "roomMode");
+  if (
+    roomMode !== undefined &&
+    roomMode !== "hotseat" &&
+    roomMode !== "bot" &&
+    roomMode !== "multiplayer"
+  )
+    invalid("roomMode");
+  const seatCount = optionalInteger(body, "seatCount", 1),
+    botPresetId = optionalString(body, "botPresetId");
+  const room = createPrivateRoom(nk, userId, ctx.username || "Player 1", {
+    ...creation(body),
+    ...(roomMode ? { roomMode } : {}),
+    ...(seatCount ? { seatCount } : {}),
+    ...(botPresetId ? { botPresetId } : {}),
+  });
+  return redactPrivateRoomForViewer(room, userId);
+});
 
-export const rpcRoomJoin: nkruntime.RpcFunction = (
-  ctx,
-  _logger,
-  nk,
-  payload,
-) => {
-  try {
-    const body = parseJsonPayload(payload);
-    const room = joinPrivateRoom(
-      nk,
-      requireUserId(ctx),
-      ctx.username || "Player",
-      body as never,
-    );
-    return rpcOk(room);
-  } catch (err) {
-    return rpcErr(err);
-  }
-};
+export const rpcRoomJoin = authenticated((nk, userId, body, ctx) => {
+  const seatIndex = optionalInteger(body, "seatIndex");
+  const room = joinPrivateRoom(nk, userId, ctx.username || "Player", {
+    roomCode: requireString(body, "roomCode"),
+    ...(seatIndex !== undefined ? { seatIndex } : {}),
+    ...selection(body),
+  });
+  return redactPrivateRoomForViewer(room, userId);
+});
 
-export const rpcRoomStatus: nkruntime.RpcFunction = (
-  _ctx,
-  _logger,
-  nk,
-  payload,
-) => {
-  try {
-    const body = parseJsonPayload(payload);
-    return rpcOk(getPrivateRoom(nk, String(body.roomCode ?? "")));
-  } catch (err) {
-    return rpcErr(err);
-  }
-};
+export const rpcRoomStatus = authenticated((nk, userId, body) =>
+  getPrivateRoomForViewer(nk, userId, requireString(body, "roomCode")),
+);
 
-export const rpcRoomRematch: nkruntime.RpcFunction = (
-  ctx,
-  _logger,
-  nk,
-  payload,
-) => {
-  try {
-    const body = parseJsonPayload(payload);
-    return rpcOk(
-      rematchPrivateRoom(nk, requireUserId(ctx), String(body.roomCode ?? "")),
-    );
-  } catch (err) {
-    return rpcErr(err);
-  }
-};
+export const rpcRoomRematch = authenticated((nk, userId, body) =>
+  redactPrivateRoomForViewer(
+    rematchPrivateRoom(nk, userId, requireString(body, "roomCode")),
+    userId,
+  ),
+);
 
-export const rpcSeriesCreate: nkruntime.RpcFunction = (
-  ctx,
-  _logger,
-  nk,
-  payload,
-) => {
-  try {
-    const body = parseJsonPayload(payload);
-    return rpcOk(createTeamSeries(nk, requireUserId(ctx), body as never));
-  } catch (err) {
-    return rpcErr(err);
-  }
-};
+export const rpcSeriesCreate = authenticated((nk, userId, body) => {
+  const boardCount = optionalInteger(body, "boardCount", 1);
+  return redactTeamSeriesForViewer(
+    createTeamSeries(nk, userId, {
+      ...creation(body),
+      ...(boardCount ? { boardCount } : {}),
+    }),
+    userId,
+  );
+});
 
-export const rpcSeriesJoin: nkruntime.RpcFunction = (
-  ctx,
-  _logger,
-  nk,
-  payload,
-) => {
-  try {
-    const body = parseJsonPayload(payload);
-    return rpcOk(joinTeamSeries(nk, requireUserId(ctx), body as never));
-  } catch (err) {
-    return rpcErr(err);
-  }
-};
+export const rpcSeriesJoin = authenticated((nk, userId, body) => {
+  const team = body.team,
+    boardIndex = optionalInteger(body, "boardIndex");
+  if (team !== "A" && team !== "B") invalid("team");
+  if (boardIndex === undefined) invalid("boardIndex");
+  return redactTeamSeriesForViewer(
+    joinTeamSeries(nk, userId, {
+      seriesCode: requireString(body, "seriesCode"),
+      team,
+      boardIndex,
+      ...selection(body),
+    }),
+    userId,
+  );
+});
 
-export const rpcSeriesStatus: nkruntime.RpcFunction = (
-  _ctx,
-  _logger,
-  nk,
-  payload,
-) => {
-  try {
-    const body = parseJsonPayload(payload);
-    return rpcOk(getTeamSeries(nk, String(body.seriesCode ?? "")));
-  } catch (err) {
-    return rpcErr(err);
-  }
-};
+export const rpcSeriesStatus = authenticated((nk, userId, body) =>
+  getTeamSeriesForViewer(nk, userId, requireString(body, "seriesCode")),
+);
 
-export const rpcDeckSave: nkruntime.RpcFunction = (
-  ctx,
-  _logger,
-  nk,
-  payload,
-) => {
-  try {
-    const body = parseJsonPayload(payload);
-    return rpcOk(saveUserDeck(nk, requireUserId(ctx), body as never));
-  } catch (err) {
-    return rpcErr(err);
-  }
-};
+export const rpcDeckSave = authenticated((nk, userId, body) => {
+  const deck = optionalDeck(body);
+  if (!deck) invalid("deck");
+  const name = optionalDeckText(body, "name"),
+    deckId = optionalString(body, "deckId"),
+    expectedVersion = optionalString(body, "expectedVersion");
+  return saveUserDeck(nk, userId, {
+    packId: requireString(body, "packId"),
+    formatId: requireString(body, "formatId"),
+    deck,
+    ...(name ? { name } : {}),
+    ...(deckId ? { deckId } : {}),
+    ...(expectedVersion ? { expectedVersion } : {}),
+  });
+});
 
-export const rpcDeckList: nkruntime.RpcFunction = (
-  ctx,
-  _logger,
-  nk,
-  payload,
-) => {
-  try {
-    const body = parseJsonPayload(payload);
-    const packId = typeof body.packId === "string" ? body.packId : undefined;
-    return rpcOk({ decks: listUserDecks(nk, requireUserId(ctx), packId) });
-  } catch (err) {
-    return rpcErr(err);
-  }
-};
+export const rpcDeckList = authenticated((nk, userId, body) => {
+  const packId = optionalString(body, "packId"),
+    page = pagination(body);
+  return page.limit || page.cursor
+    ? listUserDecksPage(nk, userId, { ...page, ...(packId ? { packId } : {}) })
+    : { decks: listUserDecks(nk, userId, packId) };
+});
 
-export const rpcDeckDelete: nkruntime.RpcFunction = (
-  ctx,
-  _logger,
-  nk,
-  payload,
-) => {
-  try {
-    const body = parseJsonPayload(payload);
-    return rpcOk(
-      deleteUserDeck(
-        nk,
-        requireUserId(ctx),
-        String(body.packId ?? ""),
-        String(body.deckId ?? ""),
-      ),
-    );
-  } catch (err) {
-    return rpcErr(err);
-  }
-};
+export const rpcDeckDelete = authenticated((nk, userId, body) =>
+  deleteUserDeck(
+    nk,
+    userId,
+    requireString(body, "packId"),
+    requireString(body, "deckId"),
+    optionalString(body, "expectedVersion"),
+  ),
+);
 
-export const rpcReplayList: nkruntime.RpcFunction = (ctx, _logger, nk) => {
-  try {
-    return rpcOk({ replays: listUserReplays(nk, requireUserId(ctx)) });
-  } catch (err) {
-    return rpcErr(err);
-  }
-};
+export const rpcReplayList = authenticated((nk, userId, body) =>
+  listUserReplaysPage(nk, userId, pagination(body)),
+);
 
-export const rpcReplayGet: nkruntime.RpcFunction = (
-  ctx,
-  _logger,
-  nk,
-  payload,
-) => {
-  try {
-    const body = parseJsonPayload(payload);
-    const replay = getMatchReplay(
-      nk,
-      requireUserId(ctx),
-      String(body.replayId ?? ""),
-    );
-    if (!replay) return rpcErr("REPLAY_NOT_FOUND");
-    return rpcOk(replay);
-  } catch (err) {
-    return rpcErr(err);
-  }
-};
+export const rpcReplayGet = authenticated((nk, userId, body) => {
+  const replay = getRedactedMatchReplay(
+    nk,
+    userId,
+    requireString(body, "replayId"),
+  );
+  if (!replay) throw new Error("REPLAY_NOT_FOUND");
+  return replay;
+});
 
-export const rpcReplayFrames: nkruntime.RpcFunction = (
-  ctx,
-  _logger,
-  nk,
-  payload,
-) => {
-  try {
-    const body = parseJsonPayload(payload);
-    const replayId = String(body.replayId ?? "");
-    const seatIdx =
-      typeof body.viewerSeat === "number" &&
-      Number.isInteger(body.viewerSeat) &&
-      body.viewerSeat >= 0
-        ? body.viewerSeat
-        : -1;
-    const viewer =
-      seatIdx >= 0
-        ? ({ kind: "seat", seatIndex: seatIdx } as const)
-        : ({ kind: "spectator" } as const);
-    return rpcOk(
-      buildMatchReplayFrames(nk, requireUserId(ctx), replayId, viewer),
-    );
-  } catch (err) {
-    return rpcErr(err);
-  }
-};
+export const rpcReplayFrames = authenticated((nk, userId, body) => {
+  const replayId = requireString(body, "replayId"),
+    seat = optionalInteger(body, "viewerSeat", -1) ?? -1;
+  return buildMatchReplayFrames(
+    nk,
+    userId,
+    replayId,
+    seat < 0 ? { kind: "spectator" } : { kind: "seat", seatIndex: seat },
+  );
+});
 
 export const matchmakerMatched: nkruntime.MatchmakerMatchedFunction = (
   _ctx,
@@ -309,10 +357,24 @@ export const matchmakerMatched: nkruntime.MatchmakerMatchedFunction = (
   nk,
   matches,
 ) => {
+  if (!matches.length) invalid("seatCount");
   const firstProps = matches[0]?.properties ?? {};
   const packId = String(firstProps.packId ?? "demo-elements");
   const formatId = String(firstProps.formatId ?? "demo-1v1");
+  const { format } = getFormatOrThrow(loadPack(nk, packId), formatId);
+  if (
+    matches.length < (format.minSeats ?? format.seatCount) ||
+    matches.length > format.seatCount
+  )
+    invalid("seatCount");
+  for (const { properties } of matches) {
+    if (properties?.packId !== undefined && properties.packId !== packId)
+      invalid("packId");
+    if (properties?.formatId !== undefined && properties.formatId !== formatId)
+      invalid("formatId");
+  }
   const seats = matches.map((m, idx) => {
+    const team = format.teams?.find((t) => t.seats.indexOf(idx) >= 0);
     const props = m.properties ?? {};
     const presetId =
       typeof props.presetId === "string" ? props.presetId : undefined;
@@ -323,6 +385,7 @@ export const matchmakerMatched: nkruntime.MatchmakerMatchedFunction = (
     });
     return {
       seatIndex: idx,
+      ...(team ? { teamId: team.teamId } : {}),
       userId: m.presence.userId,
       displayName: m.presence.username || `Player ${idx + 1}`,
       isBot: false,
@@ -335,6 +398,7 @@ export const matchmakerMatched: nkruntime.MatchmakerMatchedFunction = (
     packId,
     formatId,
     roomCode: "",
+    allowSpectators: false,
     roomMode: "multiplayer",
     hostUserId: seats[0]?.userId ?? "",
     randomSeed: entropy,

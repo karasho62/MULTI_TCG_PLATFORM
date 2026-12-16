@@ -42,6 +42,10 @@ export type ReviewStatus =
   "unparsed" | "draft" | "needs_review" | "verified" | "blocked";
 
 export type AuthoringProposal = {
+  status?: ReviewStatus;
+  engineMode?: AuthoringCardDraft["engineMode"];
+  unparsedClauses?: string[];
+  sourceDigest?: string;
   source: "compiler" | "llm" | "agent";
   createdAt: string;
   declarativeSpec?: Record<string, unknown> | null;
@@ -70,6 +74,7 @@ export type AuthoringCardDraft = {
 };
 
 export type AuthoringStore = {
+  revision?: number;
   schema: "tcg-authoring-drafts-1";
   packId: string;
   updatedAt: string;
@@ -110,16 +115,33 @@ export type StudioLocalSettings = {
   llm: LlmProviderConfig;
 };
 
+export type PublicNakamaConnectionConfig = Omit<
+  NakamaConnectionConfig,
+  "serverKey"
+> & { hasServerKey: boolean };
+export type TrustedPackEntry = { configDigest: string; trustedAt: string };
+export type PackTrustInfo = {
+  trusted: boolean;
+  configDigest: string;
+  trustedAt?: string;
+  reason?: string;
+};
+export type StudioConfigDiagnostic = {
+  config: PackStudioPluginConfig | null;
+  error?: string;
+};
 export type PublicStudioSettings = {
   mountedPackPaths: string[];
   godotAssetDir: string;
-  nakama: NakamaConnectionConfig;
+  nakama: PublicNakamaConnectionConfig;
   llm: PublicLlmProviderConfig;
 };
 
 export type PackSourceKind = "builtin" | "external" | "mounted";
 
 export type DiscoveredPack = {
+  studioConfigError?: string;
+  configDigest?: string;
   packId: string;
   packDir: string;
   source: PackSourceKind;
@@ -130,6 +152,9 @@ export type DiscoveredPack = {
 export type DistFreshness = "fresh" | "stale" | "missing";
 
 export type PackSummary = {
+  trust: PackTrustInfo;
+  studioConfigError?: string;
+  loadError?: string;
   packId: string;
   packVersion: string;
   name: PackManifest["name"];
@@ -267,6 +292,7 @@ export type AgentBatchSummary = {
 };
 
 export type AgentBatchImportEntry = {
+  sourceDigest?: string;
   cardId: string;
   engineMode?: "declarative" | "script" | "hybrid";
   status?: ReviewStatus;
@@ -304,6 +330,15 @@ export type EmitPackCodeResult = {
 };
 
 export type PackAuditReport = {
+  hasCustomAuditCommand: boolean;
+  customAudit?: {
+    command: string;
+    ok: boolean;
+    exitCode: number;
+    timedOut: boolean;
+    stderr: string;
+    parsed?: unknown;
+  };
   packId: string;
   packVersion: string;
   source: "custom_command" | "builtin";
@@ -337,6 +372,8 @@ export type DoctorCheckItem = {
 export type StagingFreshness = "fresh" | "stale" | "unstaged";
 
 export type DoctorPackCheck = {
+  trust: PackTrustInfo;
+  studioConfigError?: string;
   packId: string;
   packVersion: string;
   source: PackSourceKind;

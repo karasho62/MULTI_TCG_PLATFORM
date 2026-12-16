@@ -3,7 +3,18 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PACK_MANIFEST_SCHEMA, type PackManifest } from "@tcg/platform-kernel";
-import { StudioError } from "./command-utils.js";
+import crypto from "node:crypto";
+import type {
+  TrustedPackEntry,
+  PackTrustInfo,
+  StudioConfigDiagnostic,
+} from "./studio-types.js";
+import {
+  StudioError,
+  atomicWriteFileSync,
+  validateHttpUrl,
+  resolveInsideDir,
+} from "./command-utils.js";
 import type {
   DiscoveredPack,
   LlmProviderConfig,
@@ -24,6 +35,7 @@ const DEFAULT_EXTERNAL_PACKS_ROOT = path.resolve(
 const DEFAULT_SETTINGS_FILE = path.join(PORTAL_ROOT, ".studio.local.json");
 
 type PersistedStudioSettings = {
+  trustedPacks?: Record<string, TrustedPackEntry>;
   mountedPackPaths?: string[];
   godotAssetDir?: string;
   nakama?: Partial<StudioLocalSettings["nakama"]>;
@@ -126,31 +138,126 @@ export type WorkspaceRegistryOptions = {
   settingsFile?: string;
 };
 
-function readStudioConfig(packDir: string): PackStudioPluginConfig | null {
-  const configPath = path.join(packDir, "studio.config.json");
-  if (!fs.existsSync(configPath)) return null;
+export const VALID_PACK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const allowedKeys = new Set([
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "OPENROUTER_API_KEY",
+  "STUDIO_LLM_API_KEY",
+]);
+export function isAllowedApiKeyEnv(name: string) {
+  return allowedKeys.has(name) || /^TCG_LLM_[A-Z0-9_]+$/.test(name);
+}
+
+function safeUrl(value: string, fallback: string) {
   try {
-    const raw = JSON.parse(
-      fs.readFileSync(configPath, "utf8"),
-    ) as Partial<PackStudioPluginConfig>;
-    if (raw.schema !== "tcg-pack-studio-1" || typeof raw.packId !== "string") {
-      return null;
-    }
-    return raw as PackStudioPluginConfig;
+    return validateHttpUrl(value, "URL");
   } catch {
-    return null;
+    return fallback;
+  }
+}
+
+function configBytes(dir: string) {
+  const file = resolveInsideDir(dir, "studio.config.json");
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return null;
+  if (!fs.statSync(file).isFile()) throw new Error("Expected a regular file");
+  return fs.readFileSync(file);
+}
+
+function digest(bytes: Buffer | null) {
+  return bytes
+    ? crypto.createHash("sha256").update(bytes).digest("hex")
+    : "<no-studio-config>";
+}
+
+function validateConfig(
+  bytes: Buffer | null,
+  id: string,
+): StudioConfigDiagnostic {
+  if (!bytes) return { config: null };
+  const raw = JSON.parse(bytes.toString("utf8")) as PackStudioPluginConfig;
+  const object = (v: unknown) =>
+    v !== null && typeof v === "object" && !Array.isArray(v);
+  const command = (v: unknown) => typeof v === "string" && v.trim() !== "";
+  const invalid = (field: string) => ({
+    config: null,
+    error: "Invalid studio.config.json " + field,
+  });
+  if (raw?.schema !== "tcg-pack-studio-1") return invalid("schema");
+  if (raw.packId !== id) return invalid("packId");
+  for (const key of [
+    "inboxDir",
+    "authoringDir",
+    "assetNamespace",
+    "godotAssetSubdir",
+  ] as const)
+    if (key in raw && typeof raw[key] !== "string") return invalid(key);
+  if (raw.commands !== undefined) {
+    if (!object(raw.commands)) return invalid("commands");
+    for (const [key, value] of Object.entries(raw.commands))
+      if (!command(value)) return invalid("commands." + key);
+  }
+  if (raw.hooks !== undefined) {
+    if (!object(raw.hooks)) return invalid("hooks");
+    for (const [key, hook] of Object.entries(raw.hooks)) {
+      const prefix = "hooks." + key + ".";
+      if (!object(hook) || !command(hook.command))
+        return invalid(prefix + "command");
+      const options = hook as Record<string, unknown>;
+      const sets = options.supportedSets;
+      if (
+        sets !== undefined &&
+        (!Array.isArray(sets) || sets.some((x) => typeof x !== "string"))
+      )
+        return invalid(prefix + "supportedSets");
+      for (const flag of ["supportsWithArt", "supportsCheckUpdates"])
+        if (flag in options && typeof options[flag] !== "boolean")
+          return invalid(prefix + flag);
+    }
+  }
+  return { config: raw };
+}
+
+function readStudioConfig(dir: string, id: string) {
+  try {
+    const bytes = configBytes(dir);
+    const result = validateConfig(bytes, id);
+    return {
+      studioConfig: result.config,
+      configDigest: digest(bytes),
+      ...(result.error ? { studioConfigError: result.error } : {}),
+    };
+  } catch {
+    return {
+      studioConfig: null,
+      studioConfigError: "Unreadable or invalid studio.config.json",
+    };
+  }
+}
+
+function canonical(dir: string) {
+  try {
+    return fs.realpathSync(dir);
+  } catch {
+    return path.resolve(dir);
   }
 }
 
 function readManifestPackId(manifestPath: string): string | null {
   try {
     const raw = JSON.parse(
-      fs.readFileSync(manifestPath, "utf8"),
+      fs.readFileSync(
+        resolveInsideDir(path.dirname(manifestPath), "manifest.json"),
+        "utf8",
+      ),
     ) as Partial<PackManifest>;
     if (
       raw.schema !== PACK_MANIFEST_SCHEMA ||
       typeof raw.packId !== "string" ||
-      raw.packId.trim() === ""
+      !VALID_PACK_ID_RE.test(raw.packId)
     ) {
       return null;
     }
@@ -180,6 +287,7 @@ export function resolveEffectiveLlmApiKey(
     return studioEnvKey;
   }
   const envName = llm.apiKeyEnv?.trim() || defaultEnvForProvider(llm.provider);
+  if (!isAllowedApiKeyEnv(envName)) return null;
   const fromEnv = process.env[envName];
   if (fromEnv && fromEnv.trim() !== "") {
     return fromEnv.trim();
@@ -227,17 +335,85 @@ export class WorkspaceRegistry {
   }
 
   private writePersistedSettings(data: PersistedStudioSettings): void {
-    fs.mkdirSync(path.dirname(this.settingsFile), { recursive: true });
-    fs.writeFileSync(
+    atomicWriteFileSync(
       this.settingsFile,
       JSON.stringify(data, null, 2) + "\n",
-      "utf8",
+      { mode: 0o600 },
     );
+  }
+
+  getPackTrustInfo(pack: DiscoveredPack): PackTrustInfo {
+    const entry =
+      this.readPersistedSettings().trustedPacks?.[canonical(pack.packDir)];
+    let configDigest: string;
+    try {
+      configDigest = digest(configBytes(pack.packDir));
+    } catch {
+      return {
+        trusted: false,
+        configDigest: "<unreadable>",
+        reason: "Cannot read studio.config.json",
+      };
+    }
+    if (pack.studioConfigError)
+      return { trusted: false, configDigest, reason: pack.studioConfigError };
+    if (!entry)
+      return { trusted: false, configDigest, reason: "Pack approval required" };
+    if (
+      entry.configDigest !== configDigest ||
+      pack.configDigest !== configDigest
+    )
+      return {
+        trusted: false,
+        configDigest,
+        reason: "studio.config.json changed since approval",
+      };
+    return { trusted: true, configDigest, trustedAt: entry.trustedAt };
+  }
+
+  setPackTrust(pack: DiscoveredPack, trusted: boolean): PackTrustInfo {
+    const data = this.readPersistedSettings();
+    const key = canonical(pack.packDir);
+    const entries = (data.trustedPacks ??= {});
+    if (trusted) {
+      const { configDigest } = this.getPackTrustInfo(pack);
+      if (pack.studioConfigError || configDigest !== pack.configDigest)
+        throw new StudioError(
+          422,
+          "INVALID_STUDIO_CONFIG",
+          pack.studioConfigError ?? "Configuration changed, reload the pack",
+        );
+      entries[key] = { configDigest, trustedAt: new Date().toISOString() };
+    } else delete entries[key];
+    this.writePersistedSettings(data);
+    return this.getPackTrustInfo(pack);
+  }
+
+  assertPackTrusted(pack: DiscoveredPack, label: string) {
+    const info = this.getPackTrustInfo(pack);
+    if (!info.trusted)
+      throw new StudioError(
+        403,
+        "PACK_NOT_TRUSTED",
+        label + " requires pack approval. " + info.reason,
+      );
   }
 
   getSettings(): StudioLocalSettings {
     const defaults = createDefaultSettings();
     const raw = this.readPersistedSettings();
+    defaults.llm.baseUrl = safeUrl(
+      defaults.llm.baseUrl,
+      defaultBaseUrlForProvider(defaults.llm.provider),
+    );
+    defaults.nakama.httpUrl = safeUrl(
+      defaults.nakama.httpUrl,
+      "http://127.0.0.1:7350",
+    );
+    defaults.nakama.consoleUrl = safeUrl(
+      defaults.nakama.consoleUrl,
+      "http://127.0.0.1:7351",
+    );
 
     const mountedPackPaths = Array.isArray(raw.mountedPackPaths)
       ? raw.mountedPackPaths.filter(
@@ -251,7 +427,7 @@ export class WorkspaceRegistry {
       provider: llmProvider,
       baseUrl:
         typeof raw.llm?.baseUrl === "string" && raw.llm.baseUrl.trim() !== ""
-          ? raw.llm.baseUrl.trim().replace(/\/+$/, "")
+          ? safeUrl(raw.llm.baseUrl, defaults.llm.baseUrl)
           : defaults.llm.baseUrl,
       model:
         typeof raw.llm?.model === "string" && raw.llm.model.trim() !== ""
@@ -280,16 +456,15 @@ export class WorkspaceRegistry {
         httpUrl:
           typeof raw.nakama?.httpUrl === "string" &&
           raw.nakama.httpUrl.trim() !== ""
-            ? raw.nakama.httpUrl.trim().replace(/\/+$/, "")
+            ? safeUrl(raw.nakama.httpUrl, defaults.nakama.httpUrl)
             : defaults.nakama.httpUrl,
         consoleUrl:
           typeof raw.nakama?.consoleUrl === "string" &&
           raw.nakama.consoleUrl.trim() !== ""
-            ? raw.nakama.consoleUrl.trim().replace(/\/+$/, "")
+            ? safeUrl(raw.nakama.consoleUrl, defaults.nakama.consoleUrl)
             : defaults.nakama.consoleUrl,
         serverKey:
-          typeof raw.nakama?.serverKey === "string" &&
-          raw.nakama.serverKey.trim() !== ""
+          typeof raw.nakama?.serverKey === "string"
             ? raw.nakama.serverKey.trim()
             : defaults.nakama.serverKey,
       },
@@ -303,7 +478,11 @@ export class WorkspaceRegistry {
     return {
       mountedPackPaths: s.mountedPackPaths,
       godotAssetDir: s.godotAssetDir,
-      nakama: s.nakama,
+      nakama: {
+        httpUrl: s.nakama.httpUrl,
+        consoleUrl: s.nakama.consoleUrl,
+        hasServerKey: Boolean(s.nakama.serverKey.trim()),
+      },
       llm: {
         provider: s.llm.provider,
         baseUrl: s.llm.baseUrl,
@@ -318,12 +497,18 @@ export class WorkspaceRegistry {
   }
 
   saveSettings(settings: StudioLocalSettings): void {
-    this.writePersistedSettings(settings);
+    const { trustedPacks } = this.readPersistedSettings();
+    this.writePersistedSettings({
+      ...settings,
+      ...(trustedPacks ? { trustedPacks } : {}),
+    });
   }
 
   updateSettings(patch: {
     godotAssetDir?: string;
-    nakama?: Partial<StudioLocalSettings["nakama"]>;
+    nakama?: Partial<StudioLocalSettings["nakama"]> & {
+      clearServerKey?: boolean;
+    };
     llm?: Partial<LlmProviderConfig> & { clearLocalApiKey?: boolean };
   }): PublicStudioSettings {
     const persisted = this.readPersistedSettings();
@@ -339,19 +524,17 @@ export class WorkspaceRegistry {
       const nextNakama: Partial<StudioLocalSettings["nakama"]> = {
         ...(persisted.nakama ?? {}),
       };
-      if (
-        typeof patch.nakama.httpUrl === "string" &&
-        patch.nakama.httpUrl.trim() !== ""
-      ) {
-        nextNakama.httpUrl = patch.nakama.httpUrl.trim().replace(/\/+$/, "");
+      if (patch.nakama.httpUrl !== undefined) {
+        nextNakama.httpUrl = validateHttpUrl(
+          patch.nakama.httpUrl,
+          "nakama.httpUrl",
+        );
       }
-      if (
-        typeof patch.nakama.consoleUrl === "string" &&
-        patch.nakama.consoleUrl.trim() !== ""
-      ) {
-        nextNakama.consoleUrl = patch.nakama.consoleUrl
-          .trim()
-          .replace(/\/+$/, "");
+      if (patch.nakama.consoleUrl !== undefined) {
+        nextNakama.consoleUrl = validateHttpUrl(
+          patch.nakama.consoleUrl,
+          "nakama.consoleUrl",
+        );
       }
       if (
         typeof patch.nakama.serverKey === "string" &&
@@ -359,6 +542,7 @@ export class WorkspaceRegistry {
       ) {
         nextNakama.serverKey = patch.nakama.serverKey.trim();
       }
+      if (patch.nakama.clearServerKey === true) nextNakama.serverKey = "";
       persisted.nakama = nextNakama;
     }
 
@@ -368,11 +552,8 @@ export class WorkspaceRegistry {
       if (provider) {
         nextLlm.provider = provider;
       }
-      if (
-        typeof patch.llm.baseUrl === "string" &&
-        patch.llm.baseUrl.trim() !== ""
-      ) {
-        nextLlm.baseUrl = patch.llm.baseUrl.trim().replace(/\/+$/, "");
+      if (patch.llm.baseUrl !== undefined) {
+        nextLlm.baseUrl = validateHttpUrl(patch.llm.baseUrl, "llm.baseUrl");
       }
       if (
         typeof patch.llm.model === "string" &&
@@ -380,8 +561,20 @@ export class WorkspaceRegistry {
       ) {
         nextLlm.model = patch.llm.model.trim();
       }
-      if (typeof patch.llm.apiKeyEnv === "string") {
+      if (patch.llm.apiKeyEnv !== undefined) {
+        if (typeof patch.llm.apiKeyEnv !== "string")
+          throw new StudioError(
+            422,
+            "INVALID_API_KEY_ENV",
+            "Expected an environment variable name",
+          );
         const trimmed = patch.llm.apiKeyEnv.trim();
+        if (trimmed && !isAllowedApiKeyEnv(trimmed))
+          throw new StudioError(
+            422,
+            "INVALID_API_KEY_ENV",
+            "Unsupported API key environment variable",
+          );
         if (trimmed) nextLlm.apiKeyEnv = trimmed;
         else delete nextLlm.apiKeyEnv;
       }
@@ -442,7 +635,7 @@ export class WorkspaceRegistry {
       packDir: resolved,
       source: "mounted",
       manifestPath,
-      studioConfig: readStudioConfig(resolved),
+      ...readStudioConfig(resolved, packId),
     };
   }
 
@@ -482,7 +675,7 @@ export class WorkspaceRegistry {
         packDir: resolved,
         source,
         manifestPath,
-        studioConfig: readStudioConfig(resolved),
+        ...readStudioConfig(resolved, packId),
       });
     };
 

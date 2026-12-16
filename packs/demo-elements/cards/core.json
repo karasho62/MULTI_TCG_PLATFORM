@@ -2,7 +2,7 @@
   "cards": [
     {
       "cardId": "EL-001", "setId": "CORE",
-      "name": { "en": "Ember Scout", "ja": " embersカウト", "zh": "余烬斥候" },
+      "name": { "en": "Ember Scout", "ja": "エンバースカウト", "zh": "余烬斥候" },
       "cardType": "creature", "colors": ["crimson"], "cost": 1, "level": 1,
       "stats": { "ap": 2, "hp": 2 }, "traits": ["Flame"], "keywords": [],
       "text": { "en": "Swift vanguard of the volcanic border.", "ja": "火山の境界を駆ける斥候。", "zh": "火山边境的迅捷先锋。" }

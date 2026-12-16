@@ -44,6 +44,12 @@ var _sleeve_overlay: PanelContainer
 var _sleeve_crest: Label
 var _rest_applied: bool = false
 
+const DRAG_THRESHOLD := 8.0
+var _pointer_down := false
+var _press_pos := Vector2.ZERO
+var _drag_started := false
+var _hover_tween: Tween
+
 func _init() -> void:
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	clip_contents = false
@@ -193,15 +199,22 @@ func setup(
 	else:
 		custom_minimum_size = SIZE_STANDARD
 
-	var is_hidden: bool = bool(entity.get("hidden", false)) or str(entity.get("orientation", "")) == "face_down"
+	var is_hidden := TcgUtils.is_entity_hidden(entity)
 	_sleeve_overlay.visible = is_hidden
 	if is_hidden:
+		card_meta = {}
+		drag_actions = []
 		var slv := _cosmetics.get_sleeve()
+		var sleeve_border: Color = slv["border"]
+		if is_selected:
+			sleeve_border = TcgThemeFactory.BORDER_ACCENT
+		elif is_actionable:
+			sleeve_border = TcgThemeFactory.GLOW_LEGAL
 		_sleeve_overlay.add_theme_stylebox_override(
 			"panel",
-			TcgThemeFactory.make_panel_style(slv["bg"], slv["border"], 8, 2, 4),
+			TcgThemeFactory.make_panel_style(slv["bg"], sleeve_border, 8, 3 if is_selected else 2, 4),
 		)
-		_sleeve_crest.text = str(slv["crest"])
+		_sleeve_crest.text = TcgUtils.as_string(slv["crest"])
 		_sleeve_crest.add_theme_color_override("font_color", slv["border"])
 		add_theme_stylebox_override(
 			"panel",
@@ -209,14 +222,14 @@ func setup(
 		)
 		return
 
-	var card_id := str(entity.get("cardId", ""))
+	var card_id := TcgUtils.as_string(entity.get("cardId", ""))
 	card_meta = _assets.get_card_meta(pack_id, card_id)
-	var colors: Array = card_meta.get("colors", ["colorless"])
-	var primary_color: Color = TcgThemeFactory.faction_color(str(colors[0]) if colors.size() > 0 else "colorless")
+	var colors := TcgUtils.as_array(card_meta.get("colors"))
+	var primary_color: Color = TcgThemeFactory.faction_color(TcgUtils.as_string(colors[0]) if colors.size() > 0 else "colorless")
 
 	var has_link := false
-	for b in entity.get("badges", []):
-		if b is Dictionary and str(b.get("id", "")) == "link":
+	for b in TcgUtils.as_array(entity.get("badges", [])):
+		if b is Dictionary and TcgUtils.as_string(b.get("id", "")) == "link":
 			has_link = true
 
 	var border_col := TcgThemeFactory.BORDER_SUBTLE
@@ -244,14 +257,14 @@ func setup(
 	var cost: Variant = card_meta.get("cost")
 	if p_resource_size:
 		_cost_label.text = "EX" if card_id.begins_with("EX") else "RES"
-	elif lv != null and int(lv) > 0:
-		_cost_label.text = "L%d · C%d" % [int(lv), int(cost if cost != null else 0)]
+	elif lv != null and TcgUtils.as_int(lv) > 0:
+		_cost_label.text = "L%d · C%d" % [TcgUtils.as_int(lv), TcgUtils.as_int(cost if cost != null else 0)]
 	elif cost != null:
-		_cost_label.text = "C%d" % int(cost)
+		_cost_label.text = "C%d" % TcgUtils.as_int(cost)
 	else:
 		_cost_label.text = card_id
 
-	_seat_chip.text = "P%d" % (int(entity.get("controllerSeat", 0)) + 1) if p_show_seat_chip else ""
+	_seat_chip.text = "P%d" % (TcgUtils.as_int(entity.get("controllerSeat", 0)) + 1) if p_show_seat_chip else ""
 	_title_label.text = _i18n.resolve_text(card_meta.get("name", card_id))
 
 	var tex := _assets.get_card_texture(pack_id, card_id)
@@ -263,20 +276,20 @@ func setup(
 		_art_rect.texture = null
 		_art_rect.visible = false
 		_body_label.visible = not is_square_mode
-		var card_type := str(card_meta.get("cardType", entity.get("entityKind", ""))).to_upper()
+		var card_type := TcgUtils.as_string(card_meta.get("cardType", entity.get("entityKind", ""))).to_upper()
 		_body_label.text = card_type if p_resource_size else "%s\n%s" % [card_type, card_id]
 
 	# Badges
 	for c in _badges_box.get_children():
 		c.queue_free()
-	var badges: Array = entity.get("badges", [])
+	var badges := TcgUtils.as_array(entity.get("badges", []))
 	var max_badges := 2 if is_square_mode else 3
 	for i in range(min(badges.size(), max_badges)):
-		var b: Dictionary = badges[i]
+		var b := TcgUtils.as_dict(badges[i])
 		var pill := Label.new()
 		pill.text = _i18n.resolve_text(b.get("label", ""))
 		pill.add_theme_font_size_override("font_size", 9)
-		var tone := str(b.get("tone", "neutral"))
+		var tone := TcgUtils.as_string(b.get("tone", "neutral"))
 		var col := TcgThemeFactory.GLOW_LINK if tone == "link" else (
 			TcgThemeFactory.GLOW_SHIELD if tone == "shield" else (
 				TcgThemeFactory.GLOW_LEGAL if tone == "accent" else Color("#fbbf24")
@@ -286,26 +299,28 @@ func setup(
 		_badges_box.add_child(pill)
 
 	# Stats + Damage
-	var stats: Dictionary = entity.get("stats", {})
-	var counters: Dictionary = entity.get("counters", {})
-	var dmg := int(counters.get("damage", 0))
+	var stats := TcgUtils.as_dict(entity.get("stats", {}))
+	var counters := TcgUtils.as_dict(entity.get("counters", {}))
+	var dmg := TcgUtils.as_int(counters.get("damage", 0))
 	if stats.has("ap") and stats.has("hp"):
-		var rem_hp: int = maxi(0, int(stats["hp"]) - dmg)
-		_stats_label.text = "⚔%d  ♥%d/%d" % [int(stats["ap"]), rem_hp, int(stats["hp"])]
+		var rem_hp: int = maxi(0, TcgUtils.as_int(stats["hp"]) - dmg)
+		_stats_label.text = "⚔%d  ♥%d/%d" % [TcgUtils.as_int(stats["ap"]), rem_hp, TcgUtils.as_int(stats["hp"])]
 	elif stats.has("hp"):
-		var rem_b: int = maxi(0, int(stats["hp"]) - dmg)
-		_stats_label.text = "🛡 %d/%d" % [rem_b, int(stats["hp"])]
+		var rem_b: int = maxi(0, TcgUtils.as_int(stats["hp"]) - dmg)
+		_stats_label.text = "🛡 %d/%d" % [rem_b, TcgUtils.as_int(stats["hp"])]
 	elif stats.has("apBonus") or stats.has("hpBonus"):
-		_stats_label.text = "+%d / +%d" % [int(stats.get("apBonus", 0)), int(stats.get("hpBonus", 0))]
+		_stats_label.text = "+%d / +%d" % [TcgUtils.as_int(stats.get("apBonus", 0)), TcgUtils.as_int(stats.get("hpBonus", 0))]
 	else:
 		_stats_label.text = ""
 	_damage_badge.text = "-%d" % dmg if dmg > 0 else ""
 
 	# Attachment / Pilot strip
-	var attachments: Array = entity.get("attachments", [])
+	var attachments := TcgUtils.as_array(entity.get("attachments", []))
 	if attachments.size() > 0:
-		var first_att: Dictionary = attachments[0]
-		var att_meta := _assets.get_card_meta(pack_id, str(first_att.get("cardId", "")))
+		var first_att := TcgUtils.as_dict(attachments[0])
+		if TcgUtils.is_entity_hidden(first_att):
+			first_att = {"cardId": "Hidden"}
+		var att_meta := _assets.get_card_meta(pack_id, TcgUtils.as_string(first_att.get("cardId", "")))
 		_attach_strip.visible = true
 		_attach_strip.add_theme_stylebox_override(
 			"panel",
@@ -318,35 +333,57 @@ func setup(
 			),
 		)
 		_attach_label.text = ("⚡ " if has_link else "＋ ") + _i18n.resolve_text(att_meta.get("name", first_att.get("cardId", "")))
+		if attachments.size() > 1:
+			_attach_label.text += " (+%d)" % (attachments.size() - 1)
 	else:
 		_attach_strip.visible = false
 
 	# Rest orientation visual feedback (tilted cleanly without breaking container layout)
-	var rested := str(entity.get("orientation", "active")) == "rested"
+	var rested := TcgUtils.as_string(entity.get("orientation", "active")) == "rested"
 	modulate = Color(0.72, 0.78, 0.88, 0.92) if rested else Color.WHITE
 	pivot_offset = custom_minimum_size * 0.5
 	rotation_degrees = 14.0 if rested else 0.0
 	_rest_applied = rested
 
 func _on_hover_enter() -> void:
-	if not bool(entity.get("hidden", false)):
+	if not TcgUtils.is_entity_hidden(entity):
 		card_hovered.emit(entity, card_meta)
-	if is_inside_tree():
-		var tw := create_tween()
-		tw.tween_property(self, "scale", Vector2(1.06, 1.06), 0.10)
+	_scale_to(Vector2(1.06, 1.06))
 
 func _on_hover_exit() -> void:
+	_scale_to(Vector2.ONE)
+
+func _scale_to(target: Vector2) -> void:
+	if _hover_tween != null and _hover_tween.is_valid():
+		_hover_tween.kill()
 	if is_inside_tree():
-		var tw := create_tween()
-		tw.tween_property(self, "scale", Vector2.ONE, 0.10)
+		_hover_tween = create_tween()
+		_hover_tween.tween_property(self, "scale", target, 0.10)
 
 func _gui_input(event: InputEvent) -> void:
-	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
-		card_clicked.emit(entity, card_meta)
+	if not event is InputEventMouseButton or event.button_index != MOUSE_BUTTON_LEFT:
+		return
+	if event.pressed:
+		_pointer_down = true
+		_drag_started = false
+		_press_pos = event.position
+		return
+	var clicked := _pointer_down and not _drag_started
+	_pointer_down = false
+	if clicked and _press_pos.distance_to(event.position) <= DRAG_THRESHOLD and Rect2(Vector2.ZERO, size).has_point(event.position):
+		if TcgUtils.is_entity_hidden(entity):
+			card_clicked.emit(_hidden_target(), {})
+		else:
+			card_clicked.emit(entity, card_meta)
+
+func _hidden_target() -> Dictionary:
+	return {"ref": TcgUtils.as_dict(entity.get("ref")), "hidden": true, "orientation": "face_down"}
 
 func _get_drag_data(_at_position: Vector2) -> Variant:
-	if drag_actions.is_empty():
+	if drag_actions.is_empty() or TcgUtils.is_entity_hidden(entity):
 		return null
+	_drag_started = true
+	_pointer_down = false
 	var preview := Label.new()
 	preview.text = "🎴 " + _title_label.text
 	preview.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
@@ -359,14 +396,13 @@ func _can_drop_data(_at_position: Vector2, data: Variant) -> bool:
 	var my_ref: Variant = entity.get("ref")
 	if not (my_ref is Dictionary):
 		return false
-	var my_id := str(my_ref.get("entityId", ""))
-	for act in data["actions"]:
+	for act in TcgUtils.as_array(data.get("actions")):
 		if act is Dictionary:
-			for ref in act.get("validTargetRefs", []):
-				if ref is Dictionary and str(ref.get("entityId", "")) == my_id:
+			for ref in TcgUtils.as_array(act.get("validTargetRefs", [])):
+				if TcgUtils.same_entity_ref(ref, my_ref):
 					return true
 	return false
 
 func _drop_data(_at_position: Vector2, data: Variant) -> void:
 	if data is Dictionary:
-		card_dropped_on_entity.emit(data, entity)
+		card_dropped_on_entity.emit(data, _hidden_target() if TcgUtils.is_entity_hidden(entity) else entity)

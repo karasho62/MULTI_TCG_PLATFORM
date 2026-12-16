@@ -43,6 +43,9 @@ export class LifecycleClockManager {
   private readonly budgets: ClockBudgetConfig;
   private phase: RoomPhase = "waiting_for_players";
   private lastTickMs: number;
+  private lastFacts: ClockFacts | null = null;
+  private readonly turnExpiredAtMs: (number | null)[] = [];
+  private readonly decisionExpiredAtMs: (number | null)[] = [];
   private lastTurnNumber = -1;
   private lastDecisionKey = "";
   private readonly seats: SeatClockState[];
@@ -72,8 +75,13 @@ export class LifecycleClockManager {
   }
 
   setPhase(phase: RoomPhase, nowMs: number): void {
+    const safeNow = this.settleElapsed(this.lastFacts, nowMs);
     this.phase = phase;
-    this.lastTickMs = Math.max(this.lastTickMs, nowMs);
+    if (phase === "playing")
+      for (const seat of this.seats) {
+        if (!seat.connected && seat.reconnectDeadlineMs === null)
+          seat.reconnectDeadlineMs = safeNow + this.budgets.reconnectBudgetMs;
+      }
   }
 
   getPhase(): RoomPhase {
@@ -81,47 +89,86 @@ export class LifecycleClockManager {
   }
 
   markConnected(seatIndex: number, nowMs: number): void {
+    this.settleElapsed(this.lastFacts, nowMs);
     const s = this.seats[seatIndex];
     if (!s) return;
     s.connected = true;
     s.reconnectDeadlineMs = null;
-    this.lastTickMs = Math.max(this.lastTickMs, nowMs);
   }
 
   markDisconnected(seatIndex: number, nowMs: number): void {
+    const safeNow = this.settleElapsed(this.lastFacts, nowMs);
     const s = this.seats[seatIndex];
     if (!s) return;
     s.connected = false;
     if (this.phase === "playing" && s.reconnectDeadlineMs === null) {
-      s.reconnectDeadlineMs = nowMs + this.budgets.reconnectBudgetMs;
+      s.reconnectDeadlineMs = safeNow + this.budgets.reconnectBudgetMs;
     }
   }
 
   syncFacts(facts: ClockFacts, nowMs: number): void {
+    this.settleElapsed(this.lastFacts, nowMs);
     if (facts.turnNumber !== this.lastTurnNumber) {
       this.lastTurnNumber = facts.turnNumber;
       for (const s of this.seats) {
         s.turnRemainingMs = this.budgets.turnBudgetMs;
+        this.turnExpiredAtMs[s.seatIndex] = null;
       }
     }
-    const decisionKey = `${facts.turnNumber}:${facts.decisionSeats.join(",")}`;
+    const decisionKey = `${facts.turnNumber}:${facts.decisionClockRunning ? "1" : "0"}:${facts.decisionSeats.join(",")}:${facts.decisionId ?? ""}`;
     if (decisionKey !== this.lastDecisionKey) {
       this.lastDecisionKey = decisionKey;
       for (const seatIdx of facts.decisionSeats) {
         const s = this.seats[seatIdx];
-        if (s) s.decisionRemainingMs = this.budgets.decisionBudgetMs;
+        if (s) {
+          s.decisionRemainingMs = this.budgets.decisionBudgetMs;
+          this.decisionExpiredAtMs[seatIdx] = null;
+        }
       }
     }
-    this.lastTickMs = Math.max(this.lastTickMs, nowMs);
+    this.saveFacts(facts);
+  }
+  private saveFacts(facts: ClockFacts) {
+    this.lastFacts = {
+      ...facts,
+      decisionSeats: facts.decisionSeats.slice(),
+      turnOwnerSeats: facts.turnOwnerSeats.slice(),
+    };
+  }
+  private settleElapsed(facts: ClockFacts | null, nowMs: number): number {
+    const prev = this.lastTickMs;
+    const safeNow = Math.max(prev, nowMs);
+    const delta = safeNow - prev;
+    this.lastTickMs = safeNow;
+    if (delta > 0 && this.phase === "playing" && facts && !facts.terminal) {
+      const decision =
+        facts.decisionClockRunning && facts.decisionSeats.length > 0;
+      const indices = decision
+        ? facts.decisionSeats
+        : facts.turnClockRunning
+          ? facts.turnOwnerSeats
+          : [];
+      const field = decision ? "decisionRemainingMs" : "turnRemainingMs";
+      const expired = decision
+        ? this.decisionExpiredAtMs
+        : this.turnExpiredAtMs;
+      for (const idx of indices) {
+        const seat = this.seats[idx];
+        if (!seat || seat[field] <= 0) continue;
+        const remaining = seat[field];
+        seat[field] = Math.max(0, remaining - delta);
+        if (!seat[field]) expired[idx] = prev + remaining;
+      }
+    }
+    return safeNow;
   }
 
   /**
    * Advances clocks by elapsed ms and returns any earliest-due expiries (supports simultaneous expiries).
    */
   tick(facts: ClockFacts, nowMs: number): ClockExpiry[] {
-    const safeNow = Math.max(this.lastTickMs, nowMs);
-    const delta = safeNow - this.lastTickMs;
-    this.lastTickMs = safeNow;
+    this.saveFacts(facts);
+    const safeNow = this.settleElapsed(facts, nowMs);
 
     if (this.phase !== "playing" || facts.terminal) return [];
 
@@ -143,12 +190,12 @@ export class LifecycleClockManager {
       for (const idx of facts.decisionSeats) {
         const s = this.seats[idx];
         if (!s) continue;
-        s.decisionRemainingMs = Math.max(0, s.decisionRemainingMs - delta);
+
         if (s.decisionRemainingMs === 0) {
           expiries.push({
             kind: "decision",
             seatIndex: s.seatIndex,
-            expiredAtMs: safeNow,
+            expiredAtMs: this.decisionExpiredAtMs[idx] ?? safeNow,
           });
         }
       }
@@ -156,12 +203,12 @@ export class LifecycleClockManager {
       for (const idx of facts.turnOwnerSeats) {
         const s = this.seats[idx];
         if (!s) continue;
-        s.turnRemainingMs = Math.max(0, s.turnRemainingMs - delta);
+
         if (s.turnRemainingMs === 0) {
           expiries.push({
             kind: "turn",
             seatIndex: s.seatIndex,
-            expiredAtMs: safeNow,
+            expiredAtMs: this.turnExpiredAtMs[idx] ?? safeNow,
           });
         }
       }

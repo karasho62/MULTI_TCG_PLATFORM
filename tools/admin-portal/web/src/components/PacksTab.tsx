@@ -9,7 +9,12 @@ import type {
   PackDetail,
   PackSummary,
 } from "../../../server/studio-types.js";
-import { studioApi, subscribeToJobStream } from "../api.js";
+import {
+  appendBoundedLog,
+  isAbortError,
+  studioApi,
+  subscribeToJobStream,
+} from "../api.js";
 
 type Props = {
   packs: PackSummary[];
@@ -26,6 +31,7 @@ export function PacksTab({
   onSelectPack,
   onRefreshPacks,
 }: Props) {
+  const [saving, setSaving] = useState(false);
   const [detail, setDetail] = useState<PackDetail | null>(null);
   const [subView, setSubView] = useState<SubView>("formats");
   const [selectedFormatId, setSelectedFormatId] = useState<string>("");
@@ -39,44 +45,41 @@ export function PacksTab({
     legal: boolean;
     errors: Array<{ code: string; message: string; path?: string }>;
   } | null>(null);
-  const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string } | null>(
-    null,
-  );
+  const [message, setMessage] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
   const [jobLog, setJobLog] = useState<string>("");
   const [activeJob, setActiveJob] = useState<JobRecord | null>(null);
   const jobUnsubRef = useRef<(() => void) | null>(null);
 
-  useEffect(() => {
-    return () => {
-      jobUnsubRef.current?.();
-      jobUnsubRef.current = null;
-    };
-  }, []);
-
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const loadGenRef = useRef(0);
+  const jobGenRef = useRef(0);
+  const activePackRef = useRef(activePackId);
+  activePackRef.current = activePackId;
+  const syncedPackRef = useRef<string | null>(null);
+  const formatDirty = useRef(false);
+  const presetDirty = useRef(false);
+  const boardDirty = useRef(false);
   const loadDetail = async (packId: string) => {
+    if (activePackRef.current !== packId) return;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const gen = ++loadGenRef.current;
+    const stale = () =>
+      controller.signal.aborted ||
+      gen !== loadGenRef.current ||
+      activePackRef.current !== packId;
     setMessage(null);
     setValidateResult(null);
     try {
-      const d = await studioApi.getPackDetail(packId);
+      const d = await studioApi.getPackDetail(packId, controller.signal);
+      if (stale()) return;
       setDetail(d);
-      const firstFmt = d.manifest.formats[0];
-      if (firstFmt) {
-        setSelectedFormatId(firstFmt.formatId);
-        setFormatJson(JSON.stringify(firstFmt, null, 2));
-      } else {
-        setSelectedFormatId("");
-        setFormatJson("");
-      }
-      const firstPreset = d.manifest.presets[0];
-      if (firstPreset) {
-        setSelectedPresetId(firstPreset.id);
-        setPresetJson(JSON.stringify(firstPreset, null, 2));
-      } else {
-        setSelectedPresetId("");
-        setPresetJson("");
-      }
-      setBoardJson(JSON.stringify(d.board, null, 2));
     } catch (err) {
+      if (stale() || isAbortError(err)) return;
       setMessage({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
@@ -85,25 +88,70 @@ export function PacksTab({
   };
 
   useEffect(() => {
-    if (activePackId) {
-      void loadDetail(activePackId);
-    } else {
-      setDetail(null);
-    }
+    activePackRef.current = activePackId;
+    setDetail(null);
+    setActiveJob(null);
+    setJobLog("");
+    if (activePackId) void loadDetail(activePackId);
+    return () => {
+      activePackRef.current = null;
+      loadGenRef.current++;
+      jobGenRef.current++;
+      loadAbortRef.current?.abort();
+      jobUnsubRef.current?.();
+      jobUnsubRef.current = null;
+    };
   }, [activePackId]);
 
+  useEffect(() => {
+    if (!detail || detail.summary.packId !== activePackId) return;
+    const same = syncedPackRef.current === activePackId;
+    syncedPackRef.current = activePackId;
+    const { formats, presets } = detail.manifest;
+    const format = same
+      ? formats.find((f) => f.formatId === selectedFormatId)
+      : undefined;
+    const preset = same
+      ? presets.find((p) => p.id === selectedPresetId)
+      : undefined;
+    if (!format || !formatDirty.current) {
+      const next = format ?? formats[0];
+      setSelectedFormatId(next?.formatId ?? "");
+      setFormatJson(next ? JSON.stringify(next, null, 2) : "");
+      formatDirty.current = false;
+    }
+    if (!preset || !presetDirty.current) {
+      const next = preset ?? presets[0];
+      setSelectedPresetId(next?.id ?? "");
+      setPresetJson(next ? JSON.stringify(next, null, 2) : "");
+      presetDirty.current = false;
+    }
+    if (!same || !boardDirty.current) {
+      setBoardJson(JSON.stringify(detail.board, null, 2));
+      boardDirty.current = false;
+    }
+  }, [detail, activePackId]);
+
   const runPackJob = async (task: string, packId?: string) => {
+    const gen = ++jobGenRef.current;
+    const stale = () =>
+      gen !== jobGenRef.current || activePackRef.current !== activePackId;
     setMessage(null);
     try {
       jobUnsubRef.current?.();
       jobUnsubRef.current = null;
       const job = await studioApi.runDoctorTask(task, packId);
+      if (stale()) return;
       setActiveJob(job);
-      setJobLog(job.output);
+      setJobLog(appendBoundedLog("", job.output));
       jobUnsubRef.current = subscribeToJobStream(job.jobId, {
-        onSnapshot: (snap) => setJobLog(snap.output),
-        onChunk: (chunk) => setJobLog((prev) => prev + chunk),
+        onSnapshot: (snap) => setJobLog(appendBoundedLog("", snap.output)),
+        onChunk: (chunk) => setJobLog((prev) => appendBoundedLog(prev, chunk)),
+        onError: (err) => {
+          if (!stale()) setMessage({ kind: "error", text: err.message });
+        },
         onDone: (done) => {
+          if (stale()) return;
           setActiveJob((prev) =>
             prev
               ? { ...prev, status: done.status, exitCode: done.exitCode }
@@ -114,14 +162,11 @@ export function PacksTab({
         },
       });
     } catch (err) {
-      setMessage({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      if (!stale()) setMessage({ kind: "error", text: String(err) });
     }
   };
-
   const handleSelectFormat = (formatId: string) => {
+    formatDirty.current = false;
     setSelectedFormatId(formatId);
     const found = detail?.manifest.formats.find((f) => f.formatId === formatId);
     setFormatJson(found ? JSON.stringify(found, null, 2) : "");
@@ -139,6 +184,7 @@ export function PacksTab({
         nextBanlist[banCardId.trim()] = limit;
       }
       parsed.banlist = nextBanlist;
+      formatDirty.current = true;
       setFormatJson(JSON.stringify(parsed, null, 2));
       setBanCardId("");
     } catch (err) {
@@ -151,6 +197,7 @@ export function PacksTab({
 
   const handleSaveFormat = async () => {
     if (!detail) return;
+    setSaving(true);
     setMessage(null);
     try {
       const edited = JSON.parse(formatJson) as FormatPolicy;
@@ -163,7 +210,9 @@ export function PacksTab({
       const updated = await studioApi.updateManifest(detail.summary.packId, {
         formats: nextFormats,
       });
+      loadAbortRef.current?.abort();
       setDetail(updated);
+      formatDirty.current = false;
       setSelectedFormatId(edited.formatId);
       setFormatJson(JSON.stringify(edited, null, 2));
       setMessage({
@@ -176,10 +225,13 @@ export function PacksTab({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleSelectPreset = (presetId: string) => {
+    presetDirty.current = false;
     setSelectedPresetId(presetId);
     setValidateResult(null);
     const found = detail?.manifest.presets.find((p) => p.id === presetId);
@@ -188,6 +240,7 @@ export function PacksTab({
 
   const handleSavePreset = async () => {
     if (!detail) return;
+    setSaving(true);
     setMessage(null);
     try {
       const edited = JSON.parse(presetJson) as PresetDeckSpec;
@@ -200,7 +253,9 @@ export function PacksTab({
       const updated = await studioApi.updateManifest(detail.summary.packId, {
         presets: nextPresets,
       });
+      loadAbortRef.current?.abort();
       setDetail(updated);
+      presetDirty.current = false;
       setSelectedPresetId(edited.id);
       setPresetJson(JSON.stringify(edited, null, 2));
       setMessage({
@@ -213,6 +268,8 @@ export function PacksTab({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -239,11 +296,17 @@ export function PacksTab({
 
   const handleSaveBoard = async () => {
     if (!detail) return;
+    setSaving(true);
     setMessage(null);
     try {
       const parsed = JSON.parse(boardJson) as Record<string, unknown>;
-      const updated = await studioApi.updateBoard(detail.summary.packId, parsed);
+      const updated = await studioApi.updateBoard(
+        detail.summary.packId,
+        parsed,
+      );
+      loadAbortRef.current?.abort();
       setDetail(updated);
+      boardDirty.current = false;
       setBoardJson(JSON.stringify(updated.board, null, 2));
       setMessage({
         kind: "ok",
@@ -255,6 +318,8 @@ export function PacksTab({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -316,13 +381,39 @@ export function PacksTab({
                       <span className="muted mono">({p.packId})</span>
                     </div>
                     <div className="muted mono">v{p.packVersion}</div>
+                    <span className={p.trust.trusted ? "pill ok" : "pill warn"}>
+                      {p.trust.trusted ? "Trusted" : "Untrusted"}
+                    </span>
+                    <button
+                      className="sm"
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        try {
+                          await studioApi.setPackTrust(
+                            p.packId,
+                            !p.trust.trusted,
+                          );
+                          onRefreshPacks();
+                        } catch (err) {
+                          setMessage({ kind: "error", text: String(err) });
+                        }
+                      }}
+                    >
+                      {p.trust.trusted ? "Revoke Trust" : "Trust Pack Scripts"}
+                    </button>
+                    {p.studioConfigError && (
+                      <div className="banner warn">{p.studioConfigError}</div>
+                    )}
+                    {p.loadError && (
+                      <div className="banner error">{p.loadError}</div>
+                    )}
                   </td>
                   <td>
                     <span className="pill">{p.source}</span>
                   </td>
                   <td>
-                    {p.cardCount} cards &middot; {p.formatCount} formats &middot;{" "}
-                    {p.presetCount} presets
+                    {p.cardCount} cards &middot; {p.formatCount} formats
+                    &middot; {p.presetCount} presets
                   </td>
                   <td>
                     <span className={`pill ${p.compat.ok ? "ok" : "error"}`}>
@@ -376,6 +467,24 @@ export function PacksTab({
           <div style={{ marginTop: 12 }}>
             <div className="row-between" style={{ marginBottom: 6 }}>
               <span className="mono">{activeJob.label}</span>
+              {activeJob.status === "running" && (
+                <button
+                  onClick={async () => {
+                    try {
+                      const job = await studioApi.cancelJob(activeJob.jobId);
+                      setActiveJob((prev) =>
+                        prev?.jobId === job.jobId && prev.status === "running"
+                          ? job
+                          : prev,
+                      );
+                    } catch (err) {
+                      setMessage({ kind: "error", text: String(err) });
+                    }
+                  }}
+                >
+                  Cancel Job
+                </button>
+              )}
               <span
                 className={`pill ${
                   activeJob.status === "succeeded"
@@ -394,7 +503,11 @@ export function PacksTab({
       </div>
 
       {detail && (
-        <div className="panel">
+        <fieldset
+          disabled={saving}
+          className="panel"
+          style={{ minWidth: 0, margin: 0 }}
+        >
           <div className="panel-header">
             <div>
               <h3 className="panel-title">
@@ -418,7 +531,8 @@ export function PacksTab({
               className={`subtab ${subView === "formats" ? "active" : ""}`}
               onClick={() => setSubView("formats")}
             >
-              Formats, Banlists &amp; Overrides ({detail.manifest.formats.length})
+              Formats, Banlists &amp; Overrides (
+              {detail.manifest.formats.length})
             </button>
             <button
               className={`subtab ${subView === "presets" ? "active" : ""}`}
@@ -478,7 +592,10 @@ export function PacksTab({
                 className="code"
                 rows={18}
                 value={formatJson}
-                onChange={(e) => setFormatJson(e.target.value)}
+                onChange={(e) => {
+                  formatDirty.current = true;
+                  setFormatJson(e.target.value);
+                }}
               />
             </div>
           )}
@@ -572,7 +689,10 @@ export function PacksTab({
                 className="code"
                 rows={14}
                 value={presetJson}
-                onChange={(e) => setPresetJson(e.target.value)}
+                onChange={(e) => {
+                  presetDirty.current = true;
+                  setPresetJson(e.target.value);
+                }}
               />
             </div>
           )}
@@ -622,7 +742,9 @@ export function PacksTab({
                         <td>
                           <div>{z.label.en}</div>
                           <div className="muted" style={{ fontSize: 11.5 }}>
-                            {[z.label.ja, z.label.zh].filter(Boolean).join(" / ")}
+                            {[z.label.ja, z.label.zh]
+                              .filter(Boolean)
+                              .join(" / ")}
                           </div>
                         </td>
                         <td>
@@ -634,7 +756,9 @@ export function PacksTab({
                         <td className="mono">{z.kind}</td>
                         <td className="mono">{z.anchor}</td>
                         <td>
-                          {z.maxSlots !== undefined ? `max ${z.maxSlots}` : "unbounded"}
+                          {z.maxSlots !== undefined
+                            ? `max ${z.maxSlots}`
+                            : "unbounded"}
                           {z.ordered ? " · ordered" : ""}
                         </td>
                       </tr>
@@ -643,17 +767,22 @@ export function PacksTab({
                 </table>
               </div>
               <div className="field">
-                <label>Edit Board Topology JSON ({detail.manifest.boardFile})</label>
+                <label>
+                  Edit Board Topology JSON ({detail.manifest.boardFile})
+                </label>
                 <textarea
                   className="code"
                   rows={16}
                   value={boardJson}
-                  onChange={(e) => setBoardJson(e.target.value)}
+                  onChange={(e) => {
+                    boardDirty.current = true;
+                    setBoardJson(e.target.value);
+                  }}
                 />
               </div>
             </div>
           )}
-        </div>
+        </fieldset>
       )}
     </div>
   );

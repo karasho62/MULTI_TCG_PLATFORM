@@ -1,9 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import type {
-  DoctorReport,
-  JobRecord,
-} from "../../../server/studio-types.js";
-import { studioApi, subscribeToJobStream } from "../api.js";
+import type { DoctorReport, JobRecord } from "../../../server/studio-types.js";
+import { appendBoundedLog, studioApi, subscribeToJobStream } from "../api.js";
 
 type Props = {
   activePackId: string | null;
@@ -22,46 +19,64 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
   const [error, setError] = useState<string | null>(null);
   const consoleRef = useRef<HTMLDivElement | null>(null);
 
+  const mountedRef = useRef(false);
+  const loadRef = useRef<AbortController | null>(null);
+  const jobRef = useRef(activeJobId);
+  jobRef.current = activeJobId;
   const loadDoctor = async () => {
+    loadRef.current?.abort();
+    const controller = new AbortController();
+    loadRef.current = controller;
+    const { signal } = controller;
     setLoading(true);
     setError(null);
     try {
       const [doc, jobList] = await Promise.all([
-        studioApi.getDoctor(),
-        studioApi.listJobs(),
+        studioApi.getDoctor(signal),
+        studioApi.listJobs(signal),
       ]);
+      if (signal.aborted) return;
       setReport(doc);
       setJobs(jobList.jobs);
-      if (!activeJobId && jobList.jobs[0]) {
+      if (!jobRef.current && jobList.jobs[0]) {
         setActiveJobId(jobList.jobs[0].jobId);
-        setStreamOutput(jobList.jobs[0].output);
+        setStreamOutput(appendBoundedLog("", jobList.jobs[0].output));
         setStreamStatus(jobList.jobs[0].status);
       }
     } catch (err) {
+      if (signal.aborted) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadDoctor();
+    return () => {
+      mountedRef.current = false;
+      loadRef.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
     if (!activeJobId) return;
     const unsub = subscribeToJobStream(activeJobId, {
       onSnapshot: (snap) => {
-        setStreamOutput(snap.output);
+        setStreamOutput(appendBoundedLog("", snap.output));
         setStreamStatus(snap.status);
       },
       onChunk: (chunk) => {
-        setStreamOutput((prev) => prev + chunk);
+        setStreamOutput((prev) => appendBoundedLog(prev, chunk));
+      },
+      onError: (err) => {
+        if (mountedRef.current) setError(err.message);
       },
       onDone: (done) => {
+        if (!mountedRef.current) return;
         setStreamStatus(done.status);
-        void studioApi.listJobs().then((r) => setJobs(r.jobs));
-        void studioApi.getDoctor().then((r) => setReport(r));
+        void loadDoctor();
         onPacksChanged();
       },
     });
@@ -78,11 +93,13 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
     setError(null);
     try {
       const job = await studioApi.runDoctorTask(task, packId);
+      if (!mountedRef.current) return;
       setJobs((prev) => [job, ...prev.filter((j) => j.jobId !== job.jobId)]);
       setActiveJobId(job.jobId);
-      setStreamOutput(job.output);
+      setStreamOutput(appendBoundedLog("", job.output));
       setStreamStatus(job.status);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -127,7 +144,11 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                 {chk.details && (
                   <div
                     className="muted"
-                    style={{ fontSize: 11.5, marginTop: 4, wordBreak: "break-word" }}
+                    style={{
+                      fontSize: 11.5,
+                      marginTop: 4,
+                      wordBreak: "break-word",
+                    }}
                   >
                     {chk.details}
                   </div>
@@ -160,7 +181,10 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
           <button onClick={() => void triggerTask("build:server")}>
             build:server
           </button>
-          <button className="ok" onClick={() => void triggerTask("stage:packs")}>
+          <button
+            className="ok"
+            onClick={() => void triggerTask("stage:packs")}
+          >
             stage:packs (All Built Packs)
           </button>
           <button onClick={() => void triggerTask("test:godot")}>
@@ -200,6 +224,32 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                   <td>
                     <div style={{ fontWeight: 600 }}>{p.packId}</div>
                     <div className="muted mono">v{p.packVersion}</div>
+                    <span className={p.trust.trusted ? "pill ok" : "pill warn"}>
+                      {p.trust.trusted ? "Trusted" : "Untrusted"}
+                    </span>
+                    <button
+                      className="sm"
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        try {
+                          await studioApi.setPackTrust(
+                            p.packId,
+                            !p.trust.trusted,
+                          );
+                          if (mountedRef.current) {
+                            onPacksChanged();
+                            void loadDoctor();
+                          }
+                        } catch (err) {
+                          if (mountedRef.current) setError(String(err));
+                        }
+                      }}
+                    >
+                      {p.trust.trusted ? "Revoke Trust" : "Trust Pack Scripts"}
+                    </button>
+                    {p.studioConfigError && (
+                      <div className="banner warn">{p.studioConfigError}</div>
+                    )}
                   </td>
                   <td>
                     <span className="pill">{p.source}</span>
@@ -239,12 +289,18 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                   </td>
                   <td style={{ maxWidth: 340 }}>
                     {p.compat.errors.map((e, i) => (
-                      <div key={i} style={{ color: "var(--err)", fontSize: 12 }}>
+                      <div
+                        key={i}
+                        style={{ color: "var(--err)", fontSize: 12 }}
+                      >
                         {e}
                       </div>
                     ))}
                     {p.compat.warnings.map((w, i) => (
-                      <div key={i} style={{ color: "var(--warn)", fontSize: 12 }}>
+                      <div
+                        key={i}
+                        style={{ color: "var(--warn)", fontSize: 12 }}
+                      >
                         {w}
                       </div>
                     ))}
@@ -266,7 +322,9 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                     <div className="row">
                       <button
                         className="sm"
-                        onClick={() => void triggerTask("pack:typecheck", p.packId)}
+                        onClick={() =>
+                          void triggerTask("pack:typecheck", p.packId)
+                        }
                       >
                         typecheck
                       </button>
@@ -303,6 +361,25 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
         <div className="panel-header">
           <div className="row">
             <h3 className="panel-title">Live Job Console</h3>
+            {activeJobId && streamStatus === "running" && (
+              <button
+                onClick={async () => {
+                  try {
+                    const job = await studioApi.cancelJob(activeJobId);
+                    if (
+                      mountedRef.current &&
+                      jobRef.current === job.jobId &&
+                      job.status !== "running"
+                    )
+                      setStreamStatus(job.status);
+                  } catch (err) {
+                    if (mountedRef.current) setError(String(err));
+                  }
+                }}
+              >
+                Cancel Job
+              </button>
+            )}
             {streamStatus && (
               <span
                 className={`pill ${
@@ -326,7 +403,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                 setActiveJobId(id);
                 const found = jobs.find((j) => j.jobId === id);
                 if (found) {
-                  setStreamOutput(found.output);
+                  setStreamOutput(appendBoundedLog("", found.output));
                   setStreamStatus(found.status);
                 }
               }}
@@ -346,7 +423,8 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
           </div>
         )}
         <div className="console" ref={consoleRef}>
-          {streamOutput || "Run any check or pack task above to stream live stdout/stderr here."}
+          {streamOutput ||
+            "Run any check or pack task above to stream live stdout/stderr here."}
         </div>
       </div>
     </div>
