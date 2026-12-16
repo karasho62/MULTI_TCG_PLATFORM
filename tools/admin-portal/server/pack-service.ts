@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  PLATFORM_PROTOCOL_VERSION,
   PACK_MANIFEST_SCHEMA,
   applyFormatOverrides,
   computeCardSourceDigest,
@@ -19,8 +20,13 @@ import {
   type ZoneSpec,
   type ZoneVisibility,
 } from "@tcg/platform-kernel";
-import { checkEngineCompat } from "@tcg/sdk";
-import { StudioError, resolveInsideDir } from "./command-utils.js";
+import { checkEngineCompat, SDK_API_VERSION } from "@tcg/sdk";
+import {
+  atomicWriteFileSync,
+  resolveInsideDirForWrite,
+  StudioError,
+  resolveInsideDir,
+} from "./command-utils.js";
 import type {
   CardRecordWithSource,
   DiscoveredPack,
@@ -105,13 +111,13 @@ export { computeCardSourceDigest };
 
 export function readPackManifest(pack: DiscoveredPack): PackManifest {
   const raw = JSON.parse(
-    fs.readFileSync(pack.manifestPath, "utf8"),
+    fs.readFileSync(resolveInsideDir(pack.packDir, "manifest.json"), "utf8"),
   ) as PackManifest;
-  if (raw.schema !== PACK_MANIFEST_SCHEMA) {
+  if (raw.schema !== PACK_MANIFEST_SCHEMA || raw.packId !== pack.packId) {
     throw new StudioError(
       422,
       "INVALID_MANIFEST",
-      `Unsupported manifest schema in ${pack.manifestPath}`,
+      `Invalid manifest schema or packId in ${pack.manifestPath}`,
     );
   }
   return raw;
@@ -135,6 +141,7 @@ export function readPackBoard(
 export function updatePackBoard(
   pack: DiscoveredPack,
   input: unknown,
+  registry: WorkspaceRegistry,
 ): PackDetail {
   if (!isPlainObject(input)) {
     throw new StudioError(
@@ -303,13 +310,9 @@ export function updatePackBoard(
   }
 
   const manifest = readPackManifest(pack);
-  const boardPath = resolveInsideDir(pack.packDir, manifest.boardFile);
-  fs.writeFileSync(
-    boardPath,
-    JSON.stringify(nextBoard, null, 2) + "\n",
-    "utf8",
-  );
-  return getPackDetail(pack);
+  const boardPath = resolveInsideDirForWrite(pack.packDir, manifest.boardFile);
+  atomicWriteFileSync(boardPath, JSON.stringify(nextBoard, null, 2) + "\n");
+  return getPackDetail(pack, registry);
 }
 
 type CardFileEnvelope =
@@ -393,8 +396,8 @@ export function computeDistFreshness(
   pack: DiscoveredPack,
   manifest: PackManifest,
 ): { hasDist: boolean; distFreshness: DistFreshness } {
-  const distManifest = path.join(pack.packDir, "dist", "manifest.json");
-  const distRules = path.join(pack.packDir, "dist", "rules.es5.js");
+  const distManifest = resolveInsideDir(pack.packDir, "dist", "manifest.json");
+  const distRules = resolveInsideDir(pack.packDir, "dist", "rules.es5.js");
   if (!fs.existsSync(distManifest) || !fs.existsSync(distRules)) {
     return { hasDist: false, distFreshness: "missing" };
   }
@@ -408,14 +411,37 @@ export function computeDistFreshness(
     resolveInsideDir(pack.packDir, manifest.rulesEntry),
     ...manifest.cardFiles.map((f) => resolveInsideDir(pack.packDir, f)),
   ];
+  const visited = new Set<string>();
+  function scan(relative: string) {
+    let file: string;
+    try {
+      file = resolveInsideDir(pack.packDir, relative);
+    } catch (err) {
+      if (err instanceof StudioError && err.code === "PATH_TRAVERSAL") return;
+      throw err;
+    }
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    if (stat?.isFile()) sourcePaths.push(file);
+    if (!stat?.isDirectory()) return;
+    const real = fs.realpathSync(file);
+    if (visited.has(real)) return;
+    visited.add(real);
+    for (const name of fs.readdirSync(file))
+      if (name !== "node_modules" && name !== "dist")
+        scan(path.join(relative, name));
+  }
+  scan("src");
   const srcTime = getLatestMtimeMs(sourcePaths);
   return {
     hasDist: true,
-    distFreshness: srcTime > distTime + 1000 ? "stale" : "fresh",
+    distFreshness: srcTime > distTime ? "stale" : "fresh",
   };
 }
 
-export function buildPackSummary(pack: DiscoveredPack): PackSummary {
+export function buildPackSummary(
+  pack: DiscoveredPack,
+  registry: WorkspaceRegistry,
+): PackSummary {
   const manifest = readPackManifest(pack);
   const records = loadPackCardRecords(pack, manifest);
   const compat = checkEngineCompat(manifest.engineCompat);
@@ -440,6 +466,10 @@ export function buildPackSummary(pack: DiscoveredPack): PackSummary {
     distFreshness,
     hasDist,
     studioConfig: pack.studioConfig,
+    trust: registry.getPackTrustInfo(pack),
+    ...(pack.studioConfigError
+      ? { studioConfigError: pack.studioConfigError }
+      : {}),
   };
   if (manifest.description !== undefined) {
     summary.description = manifest.description;
@@ -448,7 +478,40 @@ export function buildPackSummary(pack: DiscoveredPack): PackSummary {
 }
 
 export function listPackSummaries(registry: WorkspaceRegistry): PackSummary[] {
-  return registry.listDiscoveredPacks().map((pack) => buildPackSummary(pack));
+  return registry.listDiscoveredPacks().map((pack): PackSummary => {
+    try {
+      return buildPackSummary(pack, registry);
+    } catch (err) {
+      const loadError = err instanceof Error ? err.message : String(err);
+      return {
+        loadError,
+        packId: pack.packId,
+        packVersion: "unknown",
+        name: { en: pack.packId },
+        source: pack.source,
+        packDir: pack.packDir,
+        cardCount: 0,
+        formatCount: 0,
+        presetCount: 0,
+        locales: [],
+        assetNamespace: pack.packId,
+        compat: {
+          ok: false,
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          sdkApiVersion: SDK_API_VERSION,
+          errors: [loadError],
+          warnings: [],
+        },
+        distFreshness: "missing",
+        hasDist: false,
+        studioConfig: pack.studioConfig,
+        trust: registry.getPackTrustInfo(pack),
+        ...(pack.studioConfigError
+          ? { studioConfigError: pack.studioConfigError }
+          : {}),
+      };
+    }
+  });
 }
 
 export function validateAllPresets(
@@ -499,12 +562,15 @@ export function validateAllPresets(
   return results;
 }
 
-export function getPackDetail(pack: DiscoveredPack): PackDetail {
+export function getPackDetail(
+  pack: DiscoveredPack,
+  registry: WorkspaceRegistry,
+): PackDetail {
   const manifest = readPackManifest(pack);
   const board = readPackBoard(pack, manifest);
   const records = loadPackCardRecords(pack, manifest);
   const catalog = buildCardCatalog(manifest, records);
-  const summary = buildPackSummary(pack);
+  const summary = buildPackSummary(pack, registry);
   const presetValidations = validateAllPresets(manifest, catalog);
 
   const setIds = new Set<string>();
@@ -538,6 +604,7 @@ export function updatePackManifest(
     formats?: FormatPolicy[];
     presets?: PresetDeckSpec[];
   },
+  registry: WorkspaceRegistry,
 ): PackDetail {
   const current = readPackManifest(pack);
   const next: PackManifest = {
@@ -625,12 +692,11 @@ export function updatePackManifest(
     next.presets = patch.presets;
   }
 
-  fs.writeFileSync(
-    pack.manifestPath,
+  atomicWriteFileSync(
+    resolveInsideDirForWrite(pack.packDir, "manifest.json"),
     JSON.stringify(next, null, 2) + "\n",
-    "utf8",
   );
-  return getPackDetail(pack);
+  return getPackDetail(pack, registry);
 }
 
 export function validateDeckForPack(
@@ -834,7 +900,10 @@ export function updatePackCard(
         ? JSON.stringify(envelope.cards, null, 2) + "\n"
         : JSON.stringify({ ...envelope.raw, cards: envelope.cards }, null, 2) +
           "\n";
-    fs.writeFileSync(full, serialized, "utf8");
+    atomicWriteFileSync(
+      resolveInsideDirForWrite(pack.packDir, relFile),
+      serialized,
+    );
 
     return {
       card: updated,
@@ -900,10 +969,13 @@ export function resolveCardArtFile(
   const baseDir = path.resolve(settings.godotAssetDir);
   const namespaceDir = resolveInsideDir(baseDir, assetNamespace);
 
-  const candidateBases: string[] = [];
+  const candidateBases: { rootDir: string; candidate: string }[] = [];
   const tryPush = (dir: string, ...segs: string[]): void => {
     try {
-      candidateBases.push(resolveInsideDir(dir, ...segs));
+      candidateBases.push({
+        rootDir: dir,
+        candidate: resolveInsideDir(dir, ...segs),
+      });
     } catch {
       // ignore untrusted artKey/setId segments that attempt traversal
     }
@@ -925,7 +997,12 @@ export function resolveCardArtFile(
   }
 
   // Optional pack-local assets directory
-  const localAssetsDir = path.join(pack.packDir, "assets");
+  let localAssetsDir: string;
+  try {
+    localAssetsDir = resolveInsideDir(pack.packDir, "assets");
+  } catch {
+    localAssetsDir = "";
+  }
   if (fs.existsSync(localAssetsDir)) {
     if (setId) {
       tryPush(localAssetsDir, setId, artKey);
@@ -933,16 +1010,25 @@ export function resolveCardArtFile(
     tryPush(localAssetsDir, artKey);
   }
 
-  for (const base of candidateBases) {
+  for (const { rootDir, candidate: base } of candidateBases) {
+    const safeFile = (file: string) => {
+      try {
+        return isRegularFile(
+          resolveInsideDir(rootDir, path.relative(rootDir, file)),
+        );
+      } catch {
+        return false;
+      }
+    };
     const lower = base.toLowerCase();
     for (const item of IMAGE_EXTENSIONS) {
-      if (lower.endsWith(item.ext) && isRegularFile(base)) {
+      if (lower.endsWith(item.ext) && safeFile(base)) {
         return { filePath: base, mimeType: item.mime };
       }
     }
     for (const item of IMAGE_EXTENSIONS) {
       const full = `${base}${item.ext}`;
-      if (isRegularFile(full)) {
+      if (safeFile(full)) {
         return { filePath: full, mimeType: item.mime };
       }
     }

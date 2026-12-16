@@ -70,7 +70,7 @@ export function App() {
       setGodotAssetDir(settings.godotAssetDir);
       setNakamaUrl(settings.nakama.httpUrl);
       setNakamaConsoleUrl(settings.nakama.consoleUrl);
-      setNakamaServerKey(settings.nakama.serverKey);
+      setNakamaServerKey("");
       setLlmProvider(settings.llm.provider);
       setLlmBaseUrl(settings.llm.baseUrl);
       setLlmModel(settings.llm.model);
@@ -89,7 +89,7 @@ export function App() {
         nakama: {
           httpUrl: nakamaUrl,
           consoleUrl: nakamaConsoleUrl,
-          serverKey: nakamaServerKey,
+          ...(nakamaServerKey.trim() ? { serverKey: nakamaServerKey } : {}),
         },
         llm: {
           provider: llmProvider,

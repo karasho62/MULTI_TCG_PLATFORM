@@ -1,3 +1,11 @@
+import {
+  resolveInsideDir,
+  resolveInsideDirForWrite,
+  JobManager,
+  runSubprocess,
+  readBoundedResponseText,
+  parseUpstreamJson,
+} from "../server/command-utils.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -212,6 +220,68 @@ async function fetchJson<T>(
   return { status: res.status, data };
 }
 
+test("rejects escaping dangling links and symlink write components", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-path-"));
+  try {
+    fs.mkdirSync(path.join(root, "nested"));
+    fs.symlinkSync("nested", path.join(root, "alias"));
+    fs.symlinkSync("../missing", path.join(root, "escape"));
+    fs.symlinkSync("escape", path.join(root, "chain"));
+    assert.throws(() => resolveInsideDir(root, "chain", "file"), {
+      code: "PATH_TRAVERSAL",
+    });
+    assert.throws(() => resolveInsideDirForWrite(root, "alias", "file"), {
+      code: "PATH_TRAVERSAL",
+    });
+    assert.equal(
+      resolveInsideDir(root, "alias", "file"),
+      path.join(root, "alias", "file"),
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("bounds child output and settles cancelled jobs once", async () => {
+  const cwd = process.cwd();
+  const result = await runSubprocess(
+    process.execPath,
+    ["-e", "console.log('abcdef');console.error('uvwxyz')"],
+    { cwd, maxOutputBytes: 3, timeoutMs: 5000 },
+  );
+  assert.equal(result.stdout, "abc\n[output truncated]");
+  assert.equal(result.stderr, "uvw\n[output truncated]");
+  assert.equal(result.timedOut, false);
+  const jobs = new JobManager();
+  const params = {
+    cwd,
+    task: "wait",
+    label: "wait",
+    executable: process.execPath,
+    args: ["-e", "setTimeout(()=>{},30000)"],
+  };
+  const first = jobs.startJob(params);
+  const second = jobs.startJob(params);
+  const statuses: string[] = [];
+  for (const job of [first, second])
+    jobs.subscribe(job.jobId, (event) => {
+      if (event.type === "done") statuses.push(event.status);
+    });
+  jobs.cancelJob(first.jobId);
+  jobs.shutdown();
+  assert.deepEqual(statuses, ["failed", "failed"]);
+});
+
+test("bounds response streams and maps malformed upstream JSON", async () => {
+  await assert.rejects(readBoundedResponseText(new Response("abcdef"), 5), {
+    statusCode: 502,
+  });
+  assert.throws(() => parseUpstreamJson("{", "LLM_INVALID_JSON"), {
+    code: "LLM_INVALID_JSON",
+    statusCode: 502,
+  });
+});
+
 describe("Multi-TCG Pack Studio API Integration Suite", () => {
   let tmpRoot: string;
   let platformRoot: string;
@@ -279,6 +349,61 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     });
   });
 
+  test("rejects foreign hosts and incorrect ports before routing", async () => {
+    for (const route of ["/", "/api/settings", "/api/jobs/x/stream"]) {
+      for (const host of [
+        "foreign.invalid:" + new URL(baseUrl).port,
+        "localhost:1",
+      ]) {
+        const status = await new Promise<number | undefined>(
+          (resolve, reject) => {
+            http
+              .get(baseUrl + route, { headers: { Host: host } }, (res) => {
+                res.resume();
+                resolve(res.statusCode);
+              })
+              .on("error", reject);
+          },
+        );
+        assert.equal(status, 403);
+      }
+    }
+  });
+  test("keeps the Nakama key write-only and validates outbound settings", async () => {
+    for (const serverKey of ["private-test-value", ""]) {
+      const result = await fetchJson<PublicStudioSettings>(
+        baseUrl,
+        "/api/settings",
+        { method: "PUT", body: JSON.stringify({ nakama: { serverKey } }) },
+      );
+      assert.equal(result.data.nakama.hasServerKey, true);
+      assert.equal("serverKey" in result.data.nakama, false);
+      assert.equal(
+        app.registry.getSettings().nakama.serverKey,
+        "private-test-value",
+      );
+    }
+    assert.equal(fs.statSync(app.registry.settingsFile).mode & 0o777, 0o600);
+    const settings = await fetchJson<PublicStudioSettings>(
+      baseUrl,
+      "/api/settings",
+    );
+    assert.equal("serverKey" in settings.data.nakama, false);
+    for (const patch of [
+      { llm: { apiKeyEnv: "PATH" } },
+      { nakama: { httpUrl: "file:///tmp" } },
+    ]) {
+      assert.equal(
+        (
+          await fetchJson(baseUrl, "/api/settings", {
+            method: "PUT",
+            body: JSON.stringify(patch),
+          })
+        ).status,
+        422,
+      );
+    }
+  });
   after(async () => {
     await app.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -384,6 +509,10 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     assert.equal(artOk.status, 200);
     assert.equal(artOk.headers.get("content-type"), "image/png");
 
+    fs.symlinkSync(
+      app.registry.settingsFile,
+      path.join(godotAssetDir, "fixture-core", "FX-002.png"),
+    );
     const artMissing = await fetch(
       `${baseUrl}/api/packs/fixture-core/art/FX-002`,
     );
@@ -594,7 +723,7 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
           provider: "openai-compatible",
           baseUrl: "http://127.0.0.1:1/v1",
           model: "mock-model",
-          apiKeyEnv: "UNSET_STUDIO_TEST_API_KEY_999",
+          apiKeyEnv: "TCG_LLM_UNSET_TEST_KEY_999",
           clearLocalApiKey: true,
         },
       }),
@@ -1009,6 +1138,7 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
         {
           schema: "tcg-pack-studio-1",
           packId: "fixture-hook",
+          commands: { audit: "node audit.mjs" },
           hooks: { compile: { command: "node bad-compile.mjs" } },
         },
         null,
@@ -1037,6 +1167,31 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
       }),
     });
 
+    const root = "/api/packs/fixture-hook";
+    const post = { method: "POST", body: "{}" };
+    assert.equal(
+      (await fetchJson(baseUrl, root + "/authoring/compile", post)).status,
+      403,
+    );
+    assert.equal((await fetchJson(baseUrl, root + "/audit", post)).status, 403);
+    assert.equal((await fetchJson(baseUrl, root + "/trust", post)).status, 200);
+    fs.writeFileSync(
+      path.join(hookPackDir, "audit.mjs"),
+      "import fs from 'node:fs';fs.writeFileSync('ran','1');console.log('{}')",
+    );
+    const preview = await fetchJson<PackAuditReport>(baseUrl, root + "/audit");
+    assert.equal(preview.data.hasCustomAuditCommand, true);
+    assert.equal(fs.existsSync(path.join(hookPackDir, "ran")), false);
+    const audit = await fetchJson<PackAuditReport>(
+      baseUrl,
+      root + "/audit",
+      post,
+    );
+    assert.equal(audit.data.customAudit?.ok, true);
+    assert.ok(fs.existsSync(path.join(hookPackDir, "ran")));
+    fs.appendFileSync(path.join(hookPackDir, "studio.config.json"), " ");
+    assert.equal((await fetchJson(baseUrl, root + "/audit", post)).status, 403);
+    assert.equal((await fetchJson(baseUrl, root + "/trust", post)).status, 200);
     // Compile ONLY FX-002 while bad hook deletes FX-001 and mutates FX-002
     const hookCompile = await fetchJson<CompileResult>(
       baseUrl,

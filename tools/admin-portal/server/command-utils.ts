@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -27,59 +27,170 @@ export class StudioError extends Error {
   }
 }
 
-function resolveRealTargetPath(targetPath: string): string {
-  let probe = targetPath;
-  const trailingSegments: string[] = [];
-
-  while (!fs.existsSync(probe)) {
-    const parent = path.dirname(probe);
-    if (parent === probe) {
-      return targetPath;
-    }
-    trailingSegments.unshift(path.basename(probe));
-    probe = parent;
-  }
-
-  const realExisting = fs.realpathSync(probe);
-  return trailingSegments.length > 0
-    ? path.join(realExisting, ...trailingSegments)
-    : realExisting;
+function traversal(
+  message = "Path escapes the permitted workspace directory",
+): never {
+  throw new StudioError(400, "PATH_TRAVERSAL", message);
 }
 
-/**
- * Ensures `targetPath` resolves strictly inside `baseDir` (or equals `baseDir`),
- * checking both lexical path resolution and filesystem symlinks (`realpathSync`).
- * Throws StudioError(400, "PATH_TRAVERSAL") on escape attempts.
- */
-export function resolveInsideDir(
-  baseDir: string,
-  ...segments: string[]
-): string {
-  const resolvedBase = path.resolve(baseDir);
-  const resolvedTarget = path.resolve(resolvedBase, ...segments);
-  const lexicalRel = path.relative(resolvedBase, resolvedTarget);
-  if (lexicalRel.startsWith("..") || path.isAbsolute(lexicalRel)) {
-    throw new StudioError(
-      400,
-      "PATH_TRAVERSAL",
-      "Path escapes the permitted workspace directory",
-    );
-  }
+function inside(base: string, target: string) {
+  const rel = path.relative(base, target);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) traversal();
+  return rel;
+}
 
-  const realBase = fs.existsSync(resolvedBase)
-    ? fs.realpathSync(resolvedBase)
-    : resolveRealTargetPath(resolvedBase);
-  const realTarget = resolveRealTargetPath(resolvedTarget);
-  const realRel = path.relative(realBase, realTarget);
-  if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
-    throw new StudioError(
-      400,
-      "PATH_TRAVERSAL",
-      "Symlink target escapes the permitted workspace directory",
-    );
+function resolveRealTargetPath(
+  base: string,
+  segments: string[],
+  write: boolean,
+) {
+  const root = path.resolve(base);
+  const target = path.resolve(root, ...segments);
+  const relative = inside(root, target);
+  let ancestor = root;
+  while (!fs.lstatSync(ancestor, { throwIfNoEntry: false })) {
+    if (path.dirname(ancestor) === ancestor) traversal();
+    ancestor = path.dirname(ancestor);
   }
+  const realBase = path.resolve(
+    fs.realpathSync(ancestor),
+    path.relative(ancestor, root),
+  );
+  let current = realBase;
+  let pending = relative.split(path.sep);
+  let hops = 0;
+  while (pending.length) {
+    const next = path.resolve(current, pending.shift()!);
+    inside(realBase, next);
+    if (!fs.lstatSync(next, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      current = next;
+      continue;
+    }
+    if (write) traversal("Symlink write targets are not permitted");
+    if (++hops > 40) traversal("Too many symbolic links");
+    const link = fs.readlinkSync(next);
+    // Preserve '..' until preceding links have been followed.
+    if (path.isAbsolute(link)) {
+      const prefix = [realBase, root].find(
+        (dir) => link === dir || link.startsWith(dir + path.sep),
+      );
+      if (!prefix) traversal();
+      current = realBase;
+      pending = link.slice(prefix.length).split(path.sep).concat(pending);
+    } else pending = link.split(path.sep).concat(pending);
+  }
+  return target;
+}
 
-  return resolvedTarget;
+export function resolveInsideDir(base: string, ...segments: string[]) {
+  return resolveRealTargetPath(base, segments, false);
+}
+
+export function resolveInsideDirForWrite(base: string, ...segments: string[]) {
+  return resolveRealTargetPath(base, segments, true);
+}
+
+export function atomicWriteFileSync(
+  target: string,
+  content: string | Buffer,
+  options?: { mode?: number },
+) {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  if (fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink())
+    traversal("Symlink write targets are not permitted");
+  const tmp =
+    target +
+    "." +
+    process.pid +
+    "." +
+    crypto.randomBytes(6).toString("hex") +
+    ".tmp";
+  const fd = fs.openSync(tmp, "wx", options?.mode ?? 0o644);
+  try {
+    try {
+      fs.writeFileSync(fd, content);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, target);
+  } catch (error) {
+    fs.rmSync(tmp, { force: true });
+    throw error;
+  }
+}
+
+export class KeyedAsyncMutex {
+  private readonly tails = new Map<string, Promise<void>>();
+  async withLock<T>(key: string, fn: () => Promise<T> | T): Promise<T> {
+    const previous = this.tails.get(key);
+    let release!: () => void;
+    const tail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.tails.set(key, tail);
+    try {
+      await previous;
+      return await fn();
+    } finally {
+      release();
+      if (this.tails.get(key) === tail) this.tails.delete(key);
+    }
+  }
+}
+
+export function validateHttpUrl(raw: string, field: string) {
+  try {
+    const url = new URL(raw);
+    if (["http:", "https:"].includes(url.protocol) && url.hostname)
+      return raw.trim().replace(/\/+$/, "");
+  } catch {}
+  throw new StudioError(
+    422,
+    "INVALID_URL",
+    field + " requires an HTTP or HTTPS URL",
+  );
+}
+
+export async function readBoundedResponseText(res: Response, maxBytes: number) {
+  const reader = res.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks).toString("utf8");
+      size += value.byteLength;
+      if (size > maxBytes) {
+        void reader.cancel().catch(() => {});
+        throw new StudioError(
+          502,
+          "UPSTREAM_TOO_LARGE",
+          "Upstream response exceeds size limit",
+        );
+      }
+      chunks.push(value);
+    }
+  } catch (err) {
+    if (err instanceof StudioError) throw err;
+    throw new StudioError(
+      502,
+      "UPSTREAM_READ_FAILED",
+      "Unable to read upstream response",
+    );
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export function parseUpstreamJson(text: string, code: string): unknown {
+  try {
+    const value: unknown = JSON.parse(text);
+    if (value && typeof value === "object" && !Array.isArray(value))
+      return value;
+  } catch {}
+  throw new StudioError(502, code, "Expected a JSON object from upstream");
 }
 
 /**
@@ -205,7 +316,34 @@ export function appendCommandArgs(
   };
 }
 
+const detached = process.platform !== "win32";
+function signalChild(child: ChildProcess, signal: NodeJS.Signals) {
+  try {
+    if (detached && child.pid) process.kill(-child.pid, signal);
+    else child.kill(signal);
+  } catch {
+    /* already exited */
+  }
+}
+
+function capture(limit: number) {
+  const chunks: Buffer[] = [];
+  let remaining = limit;
+  return {
+    append(chunk: Buffer) {
+      if (remaining < 0) return;
+      chunks.push(chunk.subarray(0, remaining));
+      remaining -= chunk.length;
+      if (remaining < 0) chunks.push(Buffer.from("\n[output truncated]"));
+    },
+    toString() {
+      return Buffer.concat(chunks).toString("utf8");
+    },
+  };
+}
+
 export type SubprocessResult = {
+  timedOut: boolean;
   exitCode: number;
   stdout: string;
   stderr: string;
@@ -219,6 +357,7 @@ export function runSubprocess(
     cwd: string;
     env?: NodeJS.ProcessEnv;
     timeoutMs?: number;
+    maxOutputBytes?: number;
   },
 ): Promise<SubprocessResult> {
   const started = Date.now();
@@ -227,51 +366,43 @@ export function runSubprocess(
       cwd: options.cwd,
       env: options.env ? { ...process.env, ...options.env } : process.env,
       shell: false,
+      detached,
       stdio: ["ignore", "pipe", "pipe"],
     });
 
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let settled = false;
-
-    const finish = (result: SubprocessResult): void => {
+    const limit = options.maxOutputBytes ?? 2 * 1024 * 1024;
+    const stdout = capture(limit),
+      stderr = capture(limit);
+    let timedOut = false,
+      settled = false;
+    const finish = (exitCode: number, tail = "") => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      resolve(result);
+      resolve({
+        exitCode: timedOut ? 124 : exitCode,
+        timedOut,
+        stdout: stdout.toString(),
+        stderr: stderr.toString() + (timedOut ? "\n[process timed out]" : tail),
+        durationMs: Date.now() - started,
+      });
     };
-
     const timer =
-      options.timeoutMs !== undefined && options.timeoutMs > 0
+      options.timeoutMs && options.timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
-            child.kill("SIGTERM");
+            signalChild(child, "SIGTERM");
+            // Descendants may outlive the leader even after its pipes close.
+            setTimeout(() => {
+              signalChild(child, "SIGKILL");
+              finish(124);
+            }, 2000);
           }, options.timeoutMs)
         : null;
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
-    });
-    child.on("error", (err) => {
-      finish({
-        exitCode: 127,
-        stdout,
-        stderr: stderr ? `${stderr}\n${err.message}` : err.message,
-        durationMs: Date.now() - started,
-      });
-    });
-    child.on("close", (code) => {
-      finish({
-        exitCode: timedOut ? 124 : (code ?? 1),
-        stdout,
-        stderr: timedOut ? `${stderr}\n[process timed out]` : stderr,
-        durationMs: Date.now() - started,
-      });
-    });
+    child.stdout.on("data", stdout.append);
+    child.stderr.on("data", stderr.append);
+    child.on("error", (err) => finish(127, err.message));
+    child.on("close", (code) => finish(code ?? 1));
   });
 }
 
@@ -289,6 +420,29 @@ export class JobManager {
   private readonly order: string[] = [];
   private readonly listeners = new Map<string, Set<JobListener>>();
 
+  private readonly children = new Map<string, ChildProcess>();
+  private readonly stops = new Map<string, (reason: string) => void>();
+  private closed = false;
+  cancelJob(id: string) {
+    const record = this.getJob(id);
+    this.stops.get(id)?.("cancelled");
+    return record;
+  }
+  shutdown() {
+    this.closed = true;
+    for (const stop of this.stops.values()) stop("shutdown");
+  }
+  private trimHistory() {
+    while (this.order.length > MAX_JOB_HISTORY) {
+      const index = this.order.findIndex(
+        (id) => this.jobs.get(id)?.status !== "running",
+      );
+      if (index < 0) break;
+      const id = this.order.splice(index, 1)[0]!;
+      this.jobs.delete(id);
+      this.listeners.delete(id);
+    }
+  }
   listJobs(): JobRecord[] {
     return this.order
       .slice()
@@ -317,6 +471,7 @@ export class JobManager {
   }
 
   startJob(params: {
+    timeoutMs?: number;
     task: string;
     label: string;
     executable: string;
@@ -335,19 +490,11 @@ export class JobManager {
       status: "running",
       exitCode: null,
       startedAt: new Date().toISOString(),
-      output: `$ ${command}\n`,
+      output: `$ ${command}\n`.slice(0, MAX_OUTPUT_CHARS),
     };
 
-    this.jobs.set(jobId, record);
-    this.order.push(jobId);
-    while (this.order.length > MAX_JOB_HISTORY) {
-      const oldest = this.order.shift();
-      if (oldest) {
-        this.jobs.delete(oldest);
-        this.listeners.delete(oldest);
-      }
-    }
-
+    if (this.closed)
+      throw new StudioError(503, "SHUTDOWN", "Job manager closed");
     const emit = (event: JobEvent): void => {
       const subs = this.listeners.get(jobId);
       if (!subs) return;
@@ -356,36 +503,62 @@ export class JobManager {
       }
     };
 
-    const append = (chunk: string): void => {
-      if (record.output.length < MAX_OUTPUT_CHARS) {
-        const remaining = MAX_OUTPUT_CHARS - record.output.length;
-        record.output += chunk.slice(0, remaining);
+    let truncated = false,
+      settled = false;
+    const append = (chunk: string) => {
+      if (settled || truncated) return;
+      const allowed = chunk.slice(
+        0,
+        Math.max(0, MAX_OUTPUT_CHARS - record.output.length),
+      );
+      record.output += allowed;
+      if (allowed) emit({ type: "chunk", chunk: allowed });
+      if (allowed.length < chunk.length) {
+        truncated = true;
+        emit({ type: "chunk", chunk: "\n[output truncated]\n" });
       }
-      emit({ type: "chunk", chunk });
     };
-
-    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
     const settle = (
       status: JobRecord["status"],
       exitCode: number,
       tail?: string,
     ): void => {
       if (settled) return;
-      settled = true;
       if (tail) append(tail);
+      settled = true;
+      clearTimeout(timer);
+      this.children.delete(jobId);
+      this.stops.delete(jobId);
       record.exitCode = exitCode;
       record.status = status;
       record.finishedAt = new Date().toISOString();
       emit({ type: "done", status, exitCode });
+      this.listeners.delete(jobId);
+      this.trimHistory();
     };
 
     const child = spawn(params.executable, params.args, {
       cwd: params.cwd,
       env: params.env ? { ...process.env, ...params.env } : process.env,
       shell: false,
+      detached,
       stdio: ["ignore", "pipe", "pipe"],
     });
 
+    this.jobs.set(jobId, record);
+    this.order.push(jobId);
+    this.trimHistory();
+    this.children.set(jobId, child);
+    const stop = (reason: string) => {
+      const active = this.children.get(jobId);
+      if (!active) return;
+      signalChild(active, "SIGKILL");
+      settle("failed", reason === "timeout" ? 124 : 1, "\n[" + reason + "]\n");
+    };
+    this.stops.set(jobId, stop);
+    const timeout = params.timeoutMs ?? 600000;
+    if (timeout > 0) timer = setTimeout(() => stop("timeout"), timeout);
     child.stdout.on("data", (buf: Buffer) => append(buf.toString("utf8")));
     child.stderr.on("data", (buf: Buffer) => append(buf.toString("utf8")));
 

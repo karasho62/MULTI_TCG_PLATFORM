@@ -526,6 +526,7 @@ export function uploadInboxFile(
 
 export function runFetchHook(
   pack: DiscoveredPack,
+  registry: WorkspaceRegistry,
   jobManager: JobManager,
   input: {
     sets?: string[];
@@ -534,6 +535,7 @@ export function runFetchHook(
     fromFile?: string;
   },
 ): JobRecord {
+  registry.assertPackTrusted(pack, "fetch");
   const fetchHook = pack.studioConfig?.hooks?.fetch;
   if (!fetchHook || !fetchHook.command) {
     throw new StudioError(
@@ -589,9 +591,11 @@ export function runFetchHook(
 
 export function runArtExtractHook(
   pack: DiscoveredPack,
+  registry: WorkspaceRegistry,
   jobManager: JobManager,
   input: { fromFile?: string },
 ): JobRecord {
+  registry.assertPackTrusted(pack, "artExtract");
   const artHook = pack.studioConfig?.hooks?.artExtract;
   if (!artHook || !artHook.command) {
     throw new StudioError(
@@ -673,6 +677,7 @@ function buildFallbackDeclarativeSpec(card: CardMetadata): {
 
 export async function compilePackCards(
   pack: DiscoveredPack,
+  registry: WorkspaceRegistry,
   input: { cardIds?: string[]; setId?: string },
 ): Promise<CompileResult> {
   const manifest = readPackManifest(pack);
@@ -691,6 +696,7 @@ export async function compilePackCards(
   const beforeStore = loadAuthoringStore(pack);
 
   if (compileHook && compileHook.command) {
+    registry.assertPackTrusted(pack, "compile");
     // Snapshot ALL locked drafts across the entire store (not just selected) before running hook
     const lockedSnapshots = new Map<string, AuthoringCardDraft>();
     for (const [id, draft] of Object.entries(beforeStore.drafts)) {
@@ -1432,12 +1438,14 @@ function discoverPackTestFiles(packDir: string): string[] {
 
 export async function runTargetedCardTest(
   pack: DiscoveredPack,
+  registry: WorkspaceRegistry,
   cardId: string,
 ): Promise<CardTestResult> {
   if (!cardId || !/^[A-Za-z0-9._-]+$/.test(cardId)) {
     throw new StudioError(400, "INVALID_CARD_ID", "Invalid cardId format");
   }
 
+  registry.assertPackTrusted(pack, "test");
   const pattern = escapeRegExp(cardId);
   const testFiles = discoverPackTestFiles(pack.packDir);
 
@@ -1478,6 +1486,10 @@ export async function runTargetedCardTest(
 
 export async function runPackAudit(
   pack: DiscoveredPack,
+  options: {
+    executeCustomCommand?: boolean;
+    registry?: WorkspaceRegistry;
+  } = {},
 ): Promise<PackAuditReport> {
   const manifest = readPackManifest(pack);
   const { cards } = getDraftCardViews(pack);
@@ -1532,7 +1544,11 @@ export async function runPackAudit(
   let rawOutput: unknown;
   let source: "custom_command" | "builtin" = "builtin";
 
-  if (auditCommand) {
+  let customAudit: PackAuditReport["customAudit"];
+  if (auditCommand && options.executeCustomCommand === true) {
+    if (!options.registry)
+      throw new StudioError(403, "PACK_NOT_TRUSTED", "Audit requires approval");
+    options.registry.assertPackTrusted(pack, "audit");
     const parsed = appendCommandArgs(parseCommandString(auditCommand), [
       "--json",
     ]);
@@ -1541,8 +1557,15 @@ export async function runPackAudit(
       timeoutMs: 60_000,
     });
     source = "custom_command";
+    customAudit = {
+      command: auditCommand,
+      ok: proc.exitCode === 0 && !proc.timedOut,
+      exitCode: proc.exitCode,
+      timedOut: proc.timedOut,
+      stderr: proc.stderr,
+    };
     try {
-      rawOutput = JSON.parse(proc.stdout.trim());
+      customAudit.parsed = rawOutput = JSON.parse(proc.stdout.trim());
     } catch {
       rawOutput = {
         exitCode: proc.exitCode,
@@ -1568,6 +1591,8 @@ export async function runPackAudit(
       zh: missingZh,
     },
     illegalPresets,
+    hasCustomAuditCommand: Boolean(auditCommand),
+    ...(customAudit ? { customAudit } : {}),
     ...(rawOutput !== undefined ? { rawOutput } : {}),
   };
 }

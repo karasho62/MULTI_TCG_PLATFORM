@@ -1,4 +1,9 @@
-import { StudioError } from "./command-utils.js";
+import {
+  StudioError,
+  validateHttpUrl,
+  parseUpstreamJson,
+  readBoundedResponseText,
+} from "./command-utils.js";
 import type {
   NakamaConnectionConfig,
   NakamaPackSummary,
@@ -49,6 +54,7 @@ async function authenticateStudioDevice(
   cfg: NakamaConnectionConfig,
   forceRefresh = false,
 ): Promise<string> {
+  validateHttpUrl(cfg.httpUrl, "nakama.httpUrl");
   const endpointKey = `${cfg.httpUrl}|${cfg.serverKey}`;
   if (
     !forceRefresh &&
@@ -71,7 +77,7 @@ async function authenticateStudioDevice(
       body: JSON.stringify({ id: STUDIO_DEVICE_ID }),
     },
   );
-  const raw = await res.text();
+  const raw = await readBoundedResponseText(res, 8 * 1024 * 1024);
   if (!res.ok) {
     throw new StudioError(
       502,
@@ -79,7 +85,9 @@ async function authenticateStudioDevice(
       `Nakama device auth failed (HTTP ${res.status}): ${raw.slice(0, 300)}`,
     );
   }
-  const parsed = JSON.parse(raw) as { token?: string };
+  const parsed = parseUpstreamJson(raw, "NAKAMA_RPC_MALFORMED") as {
+    token?: string;
+  };
   if (!parsed.token) {
     throw new StudioError(
       502,
@@ -125,7 +133,7 @@ export async function callNakamaRpc<T>(
     return callNakamaRpc<T>(cfg, rpcId, body, false);
   }
 
-  const rawText = await res.text();
+  const rawText = await readBoundedResponseText(res, 8 * 1024 * 1024);
   if (!res.ok) {
     throw new StudioError(
       502,
@@ -134,7 +142,9 @@ export async function callNakamaRpc<T>(
     );
   }
 
-  const outer = JSON.parse(rawText) as { payload?: string };
+  const outer = parseUpstreamJson(rawText, "NAKAMA_RPC_MALFORMED") as {
+    payload?: string;
+  };
   if (typeof outer.payload !== "string") {
     throw new StudioError(
       502,
@@ -143,7 +153,10 @@ export async function callNakamaRpc<T>(
     );
   }
 
-  const inner = JSON.parse(outer.payload) as RpcEnvelope<T>;
+  const inner = parseUpstreamJson(
+    outer.payload,
+    "NAKAMA_RPC_MALFORMED",
+  ) as RpcEnvelope<T>;
   if (!inner.ok) {
     throw new StudioError(
       400,
