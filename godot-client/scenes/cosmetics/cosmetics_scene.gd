@@ -130,7 +130,13 @@ func bind_services(p_cosmetics: CosmeticsManager, p_assets: PackAssetLoader, p_i
 	cosmetics = p_cosmetics
 	assets = p_assets
 	i18n = p_i18n
+	refresh_locale()
 	_sync_from_state()
+
+func refresh_locale() -> void:
+	if i18n:
+		_square_check.text = i18n.tr_key("table.square_cards")
+		_autopay_check.text = i18n.tr_key("table.auto_pay")
 
 func _sync_from_state() -> void:
 	if cosmetics == null:
@@ -160,8 +166,15 @@ func _on_sleeve_selected(idx: int) -> void:
 
 func _on_reload_art() -> void:
 	if cosmetics and assets:
-		cosmetics.custom_asset_root = _asset_root_edit.text.strip_edges()
+		var path := _asset_root_edit.text.strip_edges()
+		while path.length() > 1 and path.ends_with("/") and not path.ends_with("://"):
+			path = path.trim_suffix("/")
+		cosmetics.custom_asset_root = path if path != "" else "user://asset-packs"
+		_asset_root_edit.text = cosmetics.custom_asset_root
 		cosmetics.save_settings()
+		if cosmetics.last_save_error != OK:
+			_feedback_label.text = "Settings save failed: " + error_string(cosmetics.last_save_error)
+			return
 		assets.asset_root = cosmetics.custom_asset_root
 		assets.clear_texture_cache()
 		_feedback_label.text = "Cleared texture cache; loading art from: " + assets.asset_root
