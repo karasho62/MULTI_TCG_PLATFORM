@@ -23,6 +23,7 @@ var _interaction_locked := false
 var _spectator := true
 var _standalone_actions := false
 var _game_over := false
+var _can_rematch := false
 var _has_prompt := false
 var _can_end := false
 var _can_pass := false
@@ -216,8 +217,8 @@ func _update_controls() -> void:
 	_end_btn.disabled = inactive or not _can_end
 	_pass_btn.disabled = inactive or not _can_pass
 	_concede_btn.disabled = blocked or _game_over or not _can_concede
-	_rematch_btn.visible = _game_over and not _read_only and not _spectator
-	_rematch_btn.disabled = blocked or not _game_over
+	_rematch_btn.visible = _game_over and _can_rematch and not _read_only and not _spectator
+	_rematch_btn.disabled = blocked or not _game_over or not _can_rematch
 	_hotseat_box.visible = _show_hotseat and not _read_only and not _spectator
 	_quick_actions_box.get_parent().visible = not _read_only and not _interaction_locked
 	for button in _quick_actions_box.get_children():
@@ -280,7 +281,8 @@ func inspect_card(pack_id: String, entity: Dictionary, meta: Dictionary) -> void
 		stat_summary += "\n[color=#fde68a][b]Attached:[/b] %s[/color]" % TcgUtils.escape_bbcode(att_name)
 	_card_text.text = TcgUtils.escape_bbcode(body) + stat_summary
 
-func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: int) -> void:
+func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: int, can_rematch: bool = false) -> void:
+	_can_rematch = can_rematch
 	var game_over: Variant = projection.get("gameOver")
 	var viewer := TcgUtils.as_dict(projection.get("viewer"))
 	# Standalone action lists can omit viewer information. Concede always requires a seat.
