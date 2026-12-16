@@ -695,18 +695,34 @@ func _test_replay_player(assets: PackAssetLoader) -> void:
 	player.bind_services(service, i18n, assets, cos)
 	player.refresh_replays()
 	player.refresh_replays()
-	service.reply(1, {"replays": [{"replayId": "new"}]})
+	service.reply(1, {"replays": [
+		{"replayId": "new", "seatCount": 2},
+		{"replayId": "four", "seatCount": 4},
+		{"replayId": "pair", "participants": [{}, {}]},
+		{"replayId": "unknown"},
+	]})
 	service.reply(0, {"replays": []})
-	_assert(player._replays.size() == 1, "Ignore stale replay list")
-	player._viewer_opt.select(2)
+	_assert(player._replays.size() == 4, "Ignore stale replay list")
+	player._viewer_opt.select(4)
 	player._on_replay_selected(0)
-	player._fetch_replay_frames("new")
+	_assert(player._viewer_opt.selected == 0 and service.requests.back().payload.viewerSeat == -1, "P4 switches to spectator before fetching two-seat replay")
+	player._viewer_opt.select(2)
+	player._viewer_opt.item_selected.emit(2)
+	_assert(service.requests.back().payload.viewerSeat == 1, "Direct P2 selection requests seat index one")
 	service.reply(2, {"frames": frames})
 	_assert(player._frames.is_empty(), "Ignore stale frames")
 	service.reply(3, {"frames": [null, frames[0]], "seatCount": 2})
 	_assert(player._viewer_opt.item_count == 3 and player._viewer_opt.selected == 2 and player._frames.size() == 1, "Filter frames and retain valid perspective")
 	_assert(player._inspector._read_only, "Replay inspector read-only")
-	player._fetch_replay_frames("new")
+	for idx in [2, 3]:
+		player._on_replay_selected(1)
+		service.reply(-1, {"frames": frames, "seatCount": 4})
+		player._viewer_opt.select(4)
+		player._on_replay_selected(idx)
+		var request: Dictionary = service.requests.back()
+		_assert(player._viewer_opt.selected == 0 and request.id == "tcg_replay_frames"
+			and request.payload == {"replayId": player._replays[idx].replayId, "viewerSeat": -1},
+			"P4 switches to spectator for replay " + player._replays[idx].replayId)
 	service.reply(-1, {"frames": null})
 	_assert(player._frames.is_empty() and "Replay error" in player._action_label.text, "Malformed frame response clears loading")
 	player.load_frames(frames)
@@ -879,6 +895,13 @@ func _test_table_prompts(assets: PackAssetLoader) -> void:
 	_assert(service.sent.back().opcode == TcgSession.OP_SYNC, "Stale revision resyncs")
 	table._on_receipt({"result": "unexpected"})
 	_assert("Unknown receipt result" in table._inspector._log_box.get_parsed_text(), "Unknown receipt logs warning")
+	table._last_projection.gameOver = {"reason": "complete"}
+	table._rerender()
+	var rematch := table._inspector._rematch_btn
+	_assert(not rematch.visible and rematch.disabled, "Series boards hide and disable rematch")
+	service.active_room_code = "ABC"
+	table._rerender()
+	_assert(rematch.visible and not rematch.disabled, "Private rooms enable rematch after game over")
 	table.queue_free()
 	service.queue_free()
 
@@ -918,6 +941,7 @@ func _test_lobby(assets: PackAssetLoader) -> void:
 	_assert(lobby._deck_opt.item_count == 2 and lobby._deck_opt.get_item_metadata(1).id == "y", "Format change filters presets and saved decks")
 	lobby._on_create_series()
 	_assert(service.requests.back().payload.boardCount == 3, "Series defaults to three boards")
+	_assert(service.requests.back().payload.formatId == "y", "Missing series metadata preserves selection")
 	service.reply(-1, {"seriesCode": "CODE", "boards": [{"teamAUserId": "me", "matchId": "a"}, {"boardIndex": 1, "teamBUserId": "other", "matchId": "b"}]})
 	lobby._series_team_opt.select(1)
 	lobby._series_board_idx_opt.select(1)
@@ -926,6 +950,26 @@ func _test_lobby(assets: PackAssetLoader) -> void:
 	_assert(req.team == "B" and req.boardIndex == 1 and req.seriesCode == "CODE" and req.presetId == "all", "Join selected board with deck")
 	for row in lobby._series_boards_box.get_children():
 		row.get_child(1).pressed.emit()
-	_assert(joins.slice(1) == [["a", false, false, "CODE"], ["b", true, false, "CODE"]] and "Board 2" in banners.back(), "Join own board and spectate other board with banner")
+	_assert(joins.slice(1) == [["a", false, false, ""], ["b", true, false, ""]] and "Board 2" in banners.back(), "Join own board and spectate other board with banner")
+	service.rpc_error.emit("tcg_series_status", "NOT_SERIES_MEMBER")
+	_assert("Join Team Series first" in lobby._series_info_label.text, "Inspect failure explains membership")
+	lobby._packs_summary[1].formats = [
+		{"formatId": "y", "roomKind": "single_table"},
+		{"formatId": "pair", "roomKind": "team_series", "parallelBoards": 2},
+		{"formatId": "trio", "roomKind": "team_series", "parallelBoards": 3},
+	]
+	lobby._on_create_series()
+	_assert(service.requests.back().payload.formatId == "trio", "Three boards select 3on3")
+	lobby._series_board_count_opt.select(0)
+	lobby._on_create_series()
+	_assert(service.requests.back().payload.formatId == "pair" and service.requests.back().payload.boardCount == 2, "Two boards select 2on2")
+	lobby._selected_format_id = "trio"
+	lobby._on_create_series()
+	_assert(service.requests.back().payload.formatId == "trio", "Explicit series selection takes priority")
+	lobby._selected_format_id = "y"
+	lobby._pack_opt.select(0)
+	lobby._packs_summary[1].formats[1].parallelBoards = 3
+	lobby._on_create_series()
+	_assert(service.requests.back().payload.formatId == "pair", "Stale pack index and unmatched count use first series format")
 	lobby.queue_free()
 	service.queue_free()

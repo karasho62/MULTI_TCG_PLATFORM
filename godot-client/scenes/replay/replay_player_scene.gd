@@ -233,9 +233,18 @@ func refresh_replays() -> void:
 func _on_replay_selected(idx: int) -> void:
 	if idx < 0 or idx >= _replays.size():
 		return
-	_active_replay_id = TcgUtils.as_string(_replays[idx].get("replayId", ""))
-	if _active_replay_id != "":
-		_fetch_replay_frames(_active_replay_id)
+	var entry := TcgUtils.as_dict(_replays[idx])
+	_active_replay_id = TcgUtils.as_string(entry.get("replayId", ""))
+	if _active_replay_id == "":
+		return
+	var summary_seats := TcgUtils.as_int(entry.get("seatCount"), 0)
+	if summary_seats <= 0:
+		summary_seats = TcgUtils.as_array(entry.get("participants")).size()
+	if summary_seats > 0:
+		_rebuild_viewer_options(summary_seats)
+	else:
+		_viewer_opt.select(0)
+	_fetch_replay_frames(_active_replay_id)
 
 func _fetch_replay_frames(replay_id: String) -> void:
 	if session == null:

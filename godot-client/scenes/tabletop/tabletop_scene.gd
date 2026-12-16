@@ -179,7 +179,8 @@ func _rerender() -> void:
 		_prompt_overlay.get_candidate_id_map(),
 		_prompt_overlay.visible,
 	)
-	_inspector.update_match_state(_last_projection, is_hotseat, hotseat_seat)
+	var can_rematch := session != null and session.active_room_code != ""
+	_inspector.update_match_state(_last_projection, is_hotseat, hotseat_seat, can_rematch)
 
 func refresh_locale() -> void:
 	_inspector.refresh_locale()
