@@ -22,6 +22,8 @@ export type PrivateRoomRecord = {
   roomCode: string;
   packId: string;
   formatId: string;
+  allowSpectators?: boolean;
+  launchState?: "idle" | "launching" | "launched";
   roomMode: RoomMode;
   hostUserId: string;
   seats: RoomSeatSlot[];
@@ -48,7 +50,8 @@ export type TeamSeriesRecord = {
   hostUserId: string;
   boardCount: number; // 2 for 2on2, 3 for 3on3
   boards: TeamSeriesBoard[];
-  status: "recruiting" | "running" | "finished";
+  allowSpectators?: boolean;
+  status: "launching" | "recruiting" | "running" | "finished";
   scoreA: number;
   scoreB: number;
   winnerTeam: "A" | "B" | "draw" | null;
@@ -66,31 +69,108 @@ function generateRoomCode(nk: nkruntime.Nakama): string {
   return code;
 }
 
-function readRoom(
-  nk: nkruntime.Nakama,
-  roomCode: string,
-): PrivateRoomRecord | null {
-  const rows = nk.storageRead([
-    {
-      collection: ROOM_COLLECTION,
-      key: roomCode.toUpperCase(),
-      userId: SYSTEM_USER_ID,
-    },
-  ]);
-  return (rows[0]?.value as PrivateRoomRecord | undefined) ?? null;
+const MAX_CAS_RETRIES = 6;
+function isVersionConflictError(err: unknown) {
+  return /version check failed|VERSION_CONFLICT/i.test(String(err));
+}
+// Retry only storage transitions. Match creation must never run inside this callback.
+function retryCas<T>(attempt: () => T, limit = MAX_CAS_RETRIES): T {
+  for (let i = 1; ; i++) {
+    try {
+      return attempt();
+    } catch (error) {
+      if (i >= limit || !isVersionConflictError(error)) throw error;
+    }
+  }
 }
 
-function writeRoom(nk: nkruntime.Nakama, room: PrivateRoomRecord): void {
-  nk.storageWrite([
+function readEntry<T>(nk: nkruntime.Nakama, collection: string, code: string) {
+  const row = nk.storageRead([
+    { collection, key: code.toUpperCase(), userId: SYSTEM_USER_ID },
+  ])[0];
+  return row ? { value: row.value as T, version: row.version } : null;
+}
+
+function readRoomEntry(nk: nkruntime.Nakama, code: string) {
+  return readEntry<PrivateRoomRecord>(nk, ROOM_COLLECTION, code);
+}
+
+function readSeriesEntry(nk: nkruntime.Nakama, code: string) {
+  return readEntry<TeamSeriesRecord>(nk, SERIES_COLLECTION, code);
+}
+
+function writeEntry(
+  nk: nkruntime.Nakama,
+  collection: string,
+  key: string,
+  value: PrivateRoomRecord | TeamSeriesRecord,
+  version: string,
+) {
+  return nk.storageWrite([
     {
-      collection: ROOM_COLLECTION,
-      key: room.roomCode,
+      collection,
+      key,
+      value,
+      version,
       userId: SYSTEM_USER_ID,
-      value: room,
       permissionRead: 0,
       permissionWrite: 0,
     },
-  ]);
+  ])[0]!.version;
+}
+
+function writeRoom(
+  nk: nkruntime.Nakama,
+  room: PrivateRoomRecord,
+  version: string,
+) {
+  return writeEntry(nk, ROOM_COLLECTION, room.roomCode, room, version);
+}
+
+function writeSeries(
+  nk: nkruntime.Nakama,
+  series: TeamSeriesRecord,
+  version: string,
+) {
+  return writeEntry(nk, SERIES_COLLECTION, series.seriesCode, series, version);
+}
+
+function ready(room: PrivateRoomRecord) {
+  return room.seats.every(
+    (s) => s.userId !== null && s.ready && s.deck !== null,
+  );
+}
+
+function finishLaunch(
+  nk: nkruntime.Nakama,
+  room: PrivateRoomRecord,
+  version: string,
+) {
+  let matchId: string;
+  try {
+    matchId = launchMatchFromRoom(nk, room);
+  } catch (error) {
+    room.launchState = "idle";
+    try {
+      writeRoom(nk, room, version);
+    } catch {
+      /* Preserve the original launch failure. */
+    }
+    throw error;
+  }
+  return retryCas(() => {
+    const entry = readRoomEntry(nk, room.roomCode);
+    if (
+      !entry ||
+      entry.value.launchState !== "launching" ||
+      entry.value.matchId !== room.matchId
+    )
+      throw new Error("ROOM_LAUNCH_CHANGED");
+    entry.value.matchId = matchId;
+    entry.value.launchState = "launched";
+    writeRoom(nk, entry.value, entry.version);
+    return entry.value;
+  });
 }
 
 export function createPrivateRoom(
@@ -98,6 +178,7 @@ export function createPrivateRoom(
   userId: string,
   displayName: string,
   input: {
+    allowSpectators?: boolean;
     packId: string;
     formatId: string;
     roomMode?: RoomMode;
@@ -109,8 +190,13 @@ export function createPrivateRoom(
   },
 ): PrivateRoomRecord {
   const pack = loadPack(nk, input.packId);
-  const { format } = getFormatOrThrow(pack, input.formatId);
-  const mode: RoomMode = input.roomMode ?? "multiplayer";
+  const { format, effectiveCatalog } = getFormatOrThrow(pack, input.formatId);
+  if (format.roomKind === "team_series") throw new Error("INVALID_FORMAT_KIND");
+  const mode = input.roomMode === undefined ? "multiplayer" : input.roomMode;
+  if (mode !== "multiplayer" && mode !== "hotseat" && mode !== "bot")
+    throw new Error("INVALID_ROOM_MODE");
+  if (input.seatCount !== undefined && !Number.isInteger(input.seatCount))
+    throw new Error("INVALID_SEAT_COUNT");
   const requestedSeats = input.seatCount ?? format.seatCount;
   const seatCount = Math.max(
     format.minSeats ?? format.seatCount,
@@ -122,15 +208,17 @@ export function createPrivateRoom(
     userId,
     input.packId,
     input.formatId,
-    {
-      ...(input.presetId ? { presetId: input.presetId } : {}),
-      ...(input.deckId ? { deckId: input.deckId } : {}),
-      ...(input.deck ? { deck: input.deck } : {}),
-    },
+    input,
   );
-  const secondPreset = pack.manifest.presets[1] ?? pack.manifest.presets[0];
-  const fallbackDeck = secondPreset ? secondPreset.deck : hostDeck;
-
+  const presets = pack.manifest.presets.filter(
+    (p) => !p.formatIds?.length || p.formatIds.indexOf(input.formatId) >= 0,
+  );
+  const candidate = (presets[1] ?? presets[0])?.deck;
+  const fallbackDeck =
+    candidate &&
+    pack.module.validateDeck(candidate, format, effectiveCatalog).ok
+      ? candidate
+      : hostDeck;
   const seats: RoomSeatSlot[] = [];
   for (let i = 0; i < seatCount; i++) {
     const team = format.teams?.find((t) => t.seats.indexOf(i) >= 0);
@@ -148,7 +236,7 @@ export function createPrivateRoom(
       seats.push({
         seatIndex: i,
         ...(team ? { teamId: team.teamId } : {}),
-        userId,
+        userId: `hotseat-seat-${i}`,
         displayName: `Seat ${i + 1} (Hotseat)`,
         isBot: false,
         ready: true,
@@ -183,7 +271,9 @@ export function createPrivateRoom(
   }
 
   const room: PrivateRoomRecord = {
-    roomCode: generateRoomCode(nk),
+    roomCode: "",
+    allowSpectators: input.allowSpectators === true,
+    launchState: mode === "multiplayer" ? "idle" : "launching",
     packId: input.packId,
     formatId: input.formatId,
     roomMode: mode,
@@ -193,12 +283,13 @@ export function createPrivateRoom(
     createdAtMs: Date.now(),
   };
 
-  // Auto-launch hotseat & bot rooms immediately
-  if (mode === "hotseat" || mode === "bot") {
-    room.matchId = launchMatchFromRoom(nk, room);
-  }
-  writeRoom(nk, room);
-  return room;
+  const version = retryCas(() => {
+    room.roomCode = generateRoomCode(nk);
+    return writeRoom(nk, room, "*");
+  }, 5);
+  return room.launchState === "launching"
+    ? finishLaunch(nk, room, version)
+    : room;
 }
 
 export function joinPrivateRoom(
@@ -213,47 +304,54 @@ export function joinPrivateRoom(
     deck?: DeckSubmission;
   },
 ): PrivateRoomRecord {
-  const room = readRoom(nk, input.roomCode);
-  if (!room) throw new Error("ROOM_NOT_FOUND");
-  if (room.matchId) return room;
+  const result = retryCas(() => {
+    const entry = readRoomEntry(nk, input.roomCode);
+    if (!entry) throw new Error("ROOM_NOT_FOUND");
+    const room = entry.value;
+    if (room.matchId !== null || room.launchState === "launching") {
+      if (!isRoomMember(room, userId)) throw new Error("ROOM_ALREADY_STARTED");
+      return { room };
+    }
+    if (input.seatIndex !== undefined && !Number.isInteger(input.seatIndex))
+      throw new Error("SEAT_UNAVAILABLE");
+    const deck = resolveDeckSelection(
+      nk,
+      userId,
+      room.packId,
+      room.formatId,
+      input,
+    );
+    const existing = room.seats.find((s) => s.userId === userId);
+    if (existing) {
+      existing.deck = deck;
+      existing.ready = true;
+      existing.displayName = displayName || existing.displayName;
+    } else {
+      const slot =
+        input.seatIndex !== undefined
+          ? room.seats[input.seatIndex]
+          : room.seats.find((s) => s.userId === null);
+      if (!slot || slot.userId !== null) throw new Error("SEAT_UNAVAILABLE");
+      slot.userId = userId;
+      slot.displayName = displayName || `Player ${slot.seatIndex + 1}`;
+      slot.deck = deck;
+      slot.ready = true;
+    }
 
-  const deck = resolveDeckSelection(nk, userId, room.packId, room.formatId, {
-    ...(input.presetId ? { presetId: input.presetId } : {}),
-    ...(input.deckId ? { deckId: input.deckId } : {}),
-    ...(input.deck ? { deck: input.deck } : {}),
+    if (ready(room)) room.launchState = "launching";
+    const version = writeRoom(nk, room, entry.version);
+    return { room, version };
   });
-
-  const existing = room.seats.find((s) => s.userId === userId);
-  if (existing) {
-    existing.deck = deck;
-    existing.ready = true;
-    existing.displayName = displayName || existing.displayName;
-  } else {
-    const slot =
-      input.seatIndex !== undefined
-        ? room.seats[input.seatIndex]
-        : room.seats.find((s) => s.userId === null);
-    if (!slot || slot.userId !== null) throw new Error("SEAT_UNAVAILABLE");
-    slot.userId = userId;
-    slot.displayName = displayName || `Player ${slot.seatIndex + 1}`;
-    slot.deck = deck;
-    slot.ready = true;
-  }
-
-  if (
-    room.seats.every((s) => s.userId !== null && s.ready && s.deck !== null)
-  ) {
-    room.matchId = launchMatchFromRoom(nk, room);
-  }
-  writeRoom(nk, room);
-  return room;
+  return result.version && result.room.launchState === "launching"
+    ? finishLaunch(nk, result.room, result.version)
+    : result.room;
 }
 
 export function getPrivateRoom(
   nk: nkruntime.Nakama,
   roomCode: string,
 ): PrivateRoomRecord {
-  const room = readRoom(nk, roomCode);
+  const room = readRoomEntry(nk, roomCode)?.value;
   if (!room) throw new Error("ROOM_NOT_FOUND");
   return room;
 }
@@ -263,22 +361,48 @@ export function rematchPrivateRoom(
   userId: string,
   roomCode: string,
 ): PrivateRoomRecord {
-  const room = readRoom(nk, roomCode);
-  if (!room) throw new Error("ROOM_NOT_FOUND");
-  if (
-    room.hostUserId !== userId &&
-    !room.seats.some((s) => s.userId === userId)
-  ) {
-    throw new Error("NOT_ROOM_MEMBER");
-  }
-  room.matchId = launchMatchFromRoom(nk, room);
-  writeRoom(nk, room);
-  return room;
+  let previous: string | null | undefined;
+  const { room, version } = retryCas(() => {
+    const entry = readRoomEntry(nk, roomCode);
+    if (!entry) throw new Error("ROOM_NOT_FOUND");
+    const room = entry.value;
+    if (!isRoomMember(room, userId)) throw new Error("NOT_ROOM_MEMBER");
+    if (!ready(room)) throw new Error("ROOM_NOT_READY");
+    if (
+      room.launchState === "launching" ||
+      (previous !== undefined && previous !== room.matchId)
+    )
+      throw new Error("REMATCH_IN_PROGRESS");
+    previous = room.matchId;
+    if (room.matchId && typeof nk.matchSignal === "function") {
+      let signal: string | undefined;
+      try {
+        signal = nk.matchSignal(room.matchId, "");
+      } catch {
+        /* Gone matches cannot respond. */
+      }
+      if (signal) {
+        const state = JSON.parse(signal);
+        if (state.revision >= 0 && state.gameOver === null)
+          throw new Error("MATCH_STILL_ACTIVE");
+      }
+    }
+    const pack = loadPack(nk, room.packId);
+    const { format, effectiveCatalog } = getFormatOrThrow(pack, room.formatId);
+    for (const seat of room.seats) {
+      if (!pack.module.validateDeck(seat.deck!, format, effectiveCatalog).ok)
+        throw new Error("INVALID_DECK");
+    }
+    room.launchState = "launching";
+    return { room, version: writeRoom(nk, room, entry.version) };
+  });
+  return finishLaunch(nk, room, version);
 }
 
 export function launchMatchFromRoom(
   nk: nkruntime.Nakama,
   room: PrivateRoomRecord,
+  authorizedSpectatorUserIds?: string[],
 ): string {
   const entropy = nk.sha256Hash(
     `${nk.uuidv4()}:${nk.uuidv4()}:${room.roomCode}:${Date.now()}`,
@@ -290,6 +414,8 @@ export function launchMatchFromRoom(
     roomMode: room.roomMode,
     hostUserId: room.hostUserId,
     randomSeed: entropy,
+    allowSpectators: room.allowSpectators === true,
+    ...(authorizedSpectatorUserIds ? { authorizedSpectatorUserIds } : {}),
     seriesCode: room.seriesCode ?? "",
     boardIndex: room.boardIndex ?? -1,
     seats: room.seats.map((s) => ({
@@ -305,37 +431,11 @@ export function launchMatchFromRoom(
 
 // --- Multi-Table Parallel Team Series (2on2 / 3on3 parallel 1v1 boards) ---
 
-function readSeries(
-  nk: nkruntime.Nakama,
-  seriesCode: string,
-): TeamSeriesRecord | null {
-  const rows = nk.storageRead([
-    {
-      collection: SERIES_COLLECTION,
-      key: seriesCode.toUpperCase(),
-      userId: SYSTEM_USER_ID,
-    },
-  ]);
-  return (rows[0]?.value as TeamSeriesRecord | undefined) ?? null;
-}
-
-function writeSeries(nk: nkruntime.Nakama, series: TeamSeriesRecord): void {
-  nk.storageWrite([
-    {
-      collection: SERIES_COLLECTION,
-      key: series.seriesCode,
-      userId: SYSTEM_USER_ID,
-      value: series,
-      permissionRead: 0,
-      permissionWrite: 0,
-    },
-  ]);
-}
-
 export function createTeamSeries(
   nk: nkruntime.Nakama,
   userId: string,
   input: {
+    allowSpectators?: boolean;
     packId: string;
     formatId: string;
     boardCount?: number;
@@ -346,6 +446,10 @@ export function createTeamSeries(
 ): TeamSeriesRecord {
   const pack = loadPack(nk, input.packId);
   const { format } = getFormatOrThrow(pack, input.formatId);
+  if (format.roomKind !== "team_series" || format.seatCount !== 2)
+    throw new Error("INVALID_FORMAT_KIND");
+  if (input.boardCount !== undefined && !Number.isInteger(input.boardCount))
+    throw new Error("INVALID_BOARD_COUNT");
   const boardCount = Math.max(
     2,
     Math.min(5, input.boardCount ?? format.parallelBoards ?? 3),
@@ -355,13 +459,8 @@ export function createTeamSeries(
     userId,
     input.packId,
     input.formatId,
-    {
-      ...(input.presetId ? { presetId: input.presetId } : {}),
-      ...(input.deckId ? { deckId: input.deckId } : {}),
-      ...(input.deck ? { deck: input.deck } : {}),
-    },
+    input,
   );
-
   const boards: TeamSeriesBoard[] = [];
   for (let i = 0; i < boardCount; i++) {
     boards.push({
@@ -376,7 +475,8 @@ export function createTeamSeries(
   }
 
   const series: TeamSeriesRecord = {
-    seriesCode: generateRoomCode(nk),
+    seriesCode: "",
+    allowSpectators: input.allowSpectators === true,
     packId: input.packId,
     formatId: input.formatId,
     hostUserId: userId,
@@ -388,7 +488,10 @@ export function createTeamSeries(
     winnerTeam: null,
     createdAtMs: Date.now(),
   };
-  writeSeries(nk, series);
+  retryCas(() => {
+    series.seriesCode = generateRoomCode(nk);
+    writeSeries(nk, series, "*");
+  }, 5);
   return series;
 }
 
@@ -404,82 +507,122 @@ export function joinTeamSeries(
     deck?: DeckSubmission;
   },
 ): TeamSeriesRecord {
-  const series = readSeries(nk, input.seriesCode);
-  if (!series) throw new Error("SERIES_NOT_FOUND");
-  if (series.status !== "recruiting") return series;
-
-  const board = series.boards[input.boardIndex];
-  if (!board) throw new Error("INVALID_BOARD_INDEX");
-  const deck = resolveDeckSelection(
-    nk,
-    userId,
-    series.packId,
-    series.formatId,
-    {
-      ...(input.presetId ? { presetId: input.presetId } : {}),
-      ...(input.deckId ? { deckId: input.deckId } : {}),
-      ...(input.deck ? { deck: input.deck } : {}),
-    },
-  );
-
-  if (input.team === "A") {
-    board.teamAUserId = userId;
-    board.teamADeck = deck;
-  } else {
-    board.teamBUserId = userId;
-    board.teamBDeck = deck;
-  }
-
-  const readyToLaunch = series.boards.every(
-    (b) => b.teamAUserId && b.teamBUserId && b.teamADeck && b.teamBDeck,
-  );
-  if (readyToLaunch) {
-    series.status = "running";
-    for (const b of series.boards) {
-      const subRoom: PrivateRoomRecord = {
-        roomCode: `${series.seriesCode}-B${b.boardIndex + 1}`,
-        packId: series.packId,
-        formatId: series.formatId,
-        roomMode: "multiplayer",
-        hostUserId: series.hostUserId,
-        seriesCode: series.seriesCode,
-        boardIndex: b.boardIndex,
-        seats: [
-          {
-            seatIndex: 0,
-            teamId: "A",
-            userId: b.teamAUserId,
-            displayName: `Team A - Board ${b.boardIndex + 1}`,
-            isBot: false,
-            ready: true,
-            deck: b.teamADeck,
-          },
-          {
-            seatIndex: 1,
-            teamId: "B",
-            userId: b.teamBUserId,
-            displayName: `Team B - Board ${b.boardIndex + 1}`,
-            isBot: false,
-            ready: true,
-            deck: b.teamBDeck,
-          },
-        ],
-        matchId: null,
-        createdAtMs: Date.now(),
-      };
-      b.matchId = launchMatchFromRoom(nk, subRoom);
+  const result = retryCas(() => {
+    const entry = readSeriesEntry(nk, input.seriesCode);
+    if (!entry) throw new Error("SERIES_NOT_FOUND");
+    const series = entry.value;
+    if (series.status !== "recruiting") {
+      if (!isSeriesMember(series, userId))
+        throw new Error("SERIES_ALREADY_STARTED");
+      return { series, launch: false };
     }
-  }
+    if (input.team !== "A" && input.team !== "B")
+      throw new Error("INVALID_TEAM");
+    if (!Number.isInteger(input.boardIndex))
+      throw new Error("INVALID_BOARD_INDEX");
+    const board = series.boards[input.boardIndex];
+    if (!board) throw new Error("INVALID_BOARD_INDEX");
+    const occupant = input.team === "A" ? board.teamAUserId : board.teamBUserId;
+    if (occupant !== null && occupant !== userId)
+      throw new Error("SEAT_UNAVAILABLE");
+    if (
+      series.boards.some(
+        (b) =>
+          (b.teamAUserId === userId && (b !== board || input.team !== "A")) ||
+          (b.teamBUserId === userId && (b !== board || input.team !== "B")),
+      )
+    )
+      throw new Error("ALREADY_SEATED");
+    const deck = resolveDeckSelection(
+      nk,
+      userId,
+      series.packId,
+      series.formatId,
+      input,
+    );
+    if (input.team === "A") {
+      board.teamAUserId = userId;
+      board.teamADeck = deck;
+    } else {
+      board.teamBUserId = userId;
+      board.teamBDeck = deck;
+    }
 
-  writeSeries(nk, series);
-  return series;
+    const readyToLaunch = series.boards.every(
+      (b) => b.teamAUserId && b.teamBUserId && b.teamADeck && b.teamBDeck,
+    );
+    if (readyToLaunch) series.status = "launching";
+    writeSeries(nk, series, entry.version);
+    return { series, launch: readyToLaunch };
+  });
+  const { series } = result;
+  if (!result.launch) return series;
+  const participants: string[] = [];
+  for (const b of series.boards)
+    participants.push(b.teamAUserId!, b.teamBUserId!);
+  for (const b of series.boards) {
+    if (b.matchId) continue;
+    const subRoom: PrivateRoomRecord = {
+      roomCode: `${series.seriesCode}-B${b.boardIndex + 1}`,
+      packId: series.packId,
+      formatId: series.formatId,
+      roomMode: "multiplayer",
+      allowSpectators: series.allowSpectators === true,
+      hostUserId: series.hostUserId,
+      seriesCode: series.seriesCode,
+      boardIndex: b.boardIndex,
+      seats: [
+        {
+          seatIndex: 0,
+          teamId: "A",
+          userId: b.teamAUserId,
+          displayName: `Team A - Board ${b.boardIndex + 1}`,
+          isBot: false,
+          ready: true,
+          deck: b.teamADeck,
+        },
+        {
+          seatIndex: 1,
+          teamId: "B",
+          userId: b.teamBUserId,
+          displayName: `Team B - Board ${b.boardIndex + 1}`,
+          isBot: false,
+          ready: true,
+          deck: b.teamBDeck,
+        },
+      ],
+      matchId: null,
+      createdAtMs: Date.now(),
+    };
+    const matchId = launchMatchFromRoom(nk, subRoom, participants);
+    updateSeries(nk, series.seriesCode, (current) => {
+      current.boards[b.boardIndex]!.matchId = matchId;
+    });
+  }
+  return updateSeries(nk, series.seriesCode, (current) => {
+    if (current.status === "launching") current.status = "running";
+  });
+}
+// Board results may arrive while later boards are being created.
+function updateSeries(
+  nk: nkruntime.Nakama,
+  code: string,
+  update: (series: TeamSeriesRecord) => void,
+) {
+  return retryCas(() => {
+    const entry = readSeriesEntry(nk, code);
+    if (!entry) throw new Error("SERIES_NOT_FOUND");
+    update(entry.value);
+    writeSeries(nk, entry.value, entry.version);
+    return entry.value;
+  });
 }
 
 export function getTeamSeries(
   nk: nkruntime.Nakama,
   seriesCode: string,
 ): TeamSeriesRecord {
-  const series = readSeries(nk, seriesCode);
+  const series = readSeriesEntry(nk, seriesCode)?.value;
   if (!series) throw new Error("SERIES_NOT_FOUND");
   return series;
 }
@@ -489,35 +632,139 @@ export function reportTeamSeriesBoardResult(
   seriesCode: string,
   boardIndex: number,
   gameOver: GameOverSummary,
+  expectedMatchId?: string,
 ): void {
-  const series = readSeries(nk, seriesCode);
-  if (!series) return;
-  const board = series.boards[boardIndex];
-  if (!board || board.winnerTeam !== null) return;
+  retryCas(() => {
+    const entry = readSeriesEntry(nk, seriesCode);
+    if (!entry) return;
+    const series = entry.value;
+    const board = series.boards[boardIndex];
+    if (!board || board.winnerTeam !== null) return;
 
-  if (gameOver.winningSeats.indexOf(0) >= 0) board.winnerTeam = "A";
-  else if (gameOver.winningSeats.indexOf(1) >= 0) board.winnerTeam = "B";
-  else board.winnerTeam = "draw";
+    if (
+      expectedMatchId !== undefined &&
+      board.matchId &&
+      board.matchId !== expectedMatchId
+    )
+      return;
+    if (gameOver.winningSeats.indexOf(0) >= 0) board.winnerTeam = "A";
+    else if (gameOver.winningSeats.indexOf(1) >= 0) board.winnerTeam = "B";
+    else board.winnerTeam = "draw";
 
-  series.scoreA = series.boards.filter((b) => b.winnerTeam === "A").length;
-  series.scoreB = series.boards.filter((b) => b.winnerTeam === "B").length;
-  const majority = Math.floor(series.boardCount / 2) + 1;
-  const allDone = series.boards.every((b) => b.winnerTeam !== null);
+    series.scoreA = series.boards.filter((b) => b.winnerTeam === "A").length;
+    series.scoreB = series.boards.filter((b) => b.winnerTeam === "B").length;
+    const majority = Math.floor(series.boardCount / 2) + 1;
+    const allDone = series.boards.every((b) => b.winnerTeam !== null);
 
-  if (series.scoreA >= majority) {
-    series.status = "finished";
-    series.winnerTeam = "A";
-  } else if (series.scoreB >= majority) {
-    series.status = "finished";
-    series.winnerTeam = "B";
-  } else if (allDone) {
-    series.status = "finished";
-    series.winnerTeam =
-      series.scoreA > series.scoreB
-        ? "A"
-        : series.scoreB > series.scoreA
-          ? "B"
-          : "draw";
-  }
-  writeSeries(nk, series);
+    if (series.scoreA >= majority) {
+      series.status = "finished";
+      series.winnerTeam = "A";
+    } else if (series.scoreB >= majority) {
+      series.status = "finished";
+      series.winnerTeam = "B";
+    } else if (allDone) {
+      series.status = "finished";
+      series.winnerTeam =
+        series.scoreA > series.scoreB
+          ? "A"
+          : series.scoreB > series.scoreA
+            ? "B"
+            : "draw";
+    }
+    writeSeries(nk, series, entry.version);
+  });
+}
+
+export type RoomSeatView = Omit<RoomSeatSlot, "deck"> & {
+  deckReady: boolean;
+  deck?: DeckSubmission | null;
+};
+
+export type PrivateRoomView = Omit<PrivateRoomRecord, "seats"> & {
+  seats: RoomSeatView[];
+};
+
+export type TeamSeriesBoardView = Omit<
+  TeamSeriesBoard,
+  "teamADeck" | "teamBDeck"
+> & {
+  teamADeckReady: boolean;
+  teamBDeckReady: boolean;
+  teamADeck?: DeckSubmission | null;
+  teamBDeck?: DeckSubmission | null;
+};
+
+export type TeamSeriesView = Omit<TeamSeriesRecord, "boards"> & {
+  boards: TeamSeriesBoardView[];
+};
+
+export function isRoomMember(room: PrivateRoomRecord, userId: string) {
+  return (
+    !!userId &&
+    (room.hostUserId === userId || room.seats.some((s) => s.userId === userId))
+  );
+}
+
+export function isSeriesMember(series: TeamSeriesRecord, userId: string) {
+  return (
+    !!userId &&
+    (series.hostUserId === userId ||
+      series.boards.some(
+        (b) => b.teamAUserId === userId || b.teamBUserId === userId,
+      ))
+  );
+}
+
+export function redactPrivateRoomForViewer(
+  room: PrivateRoomRecord,
+  viewerUserId: string,
+): PrivateRoomView {
+  const hotseat =
+    room.roomMode === "hotseat" && room.hostUserId === viewerUserId;
+  return {
+    ...room,
+    seats: room.seats.map(({ deck, ...seat }) => ({
+      ...seat,
+      deckReady: !!deck,
+      ...(hotseat || seat.userId === viewerUserId ? { deck } : {}),
+    })),
+  };
+}
+
+export function redactTeamSeriesForViewer(
+  series: TeamSeriesRecord,
+  viewerUserId: string,
+): TeamSeriesView {
+  return {
+    ...series,
+    boards: series.boards.map(({ teamADeck, teamBDeck, ...board }) => ({
+      ...board,
+      teamADeckReady: !!teamADeck,
+      teamBDeckReady: !!teamBDeck,
+      ...(board.teamAUserId === viewerUserId ? { teamADeck } : {}),
+      ...(board.teamBUserId === viewerUserId ? { teamBDeck } : {}),
+    })),
+  };
+}
+
+export function getPrivateRoomForViewer(
+  nk: nkruntime.Nakama,
+  userId: string,
+  roomCode: string,
+) {
+  const room = getPrivateRoom(nk, roomCode);
+  if (!isRoomMember(room, userId) && room.allowSpectators !== true)
+    throw new Error("NOT_ROOM_MEMBER");
+  return redactPrivateRoomForViewer(room, userId);
+}
+
+export function getTeamSeriesForViewer(
+  nk: nkruntime.Nakama,
+  userId: string,
+  seriesCode: string,
+) {
+  const series = getTeamSeries(nk, seriesCode);
+  if (!isSeriesMember(series, userId) && series.allowSpectators !== true)
+    throw new Error("NOT_SERIES_MEMBER");
+  return redactTeamSeriesForViewer(series, userId);
 }

@@ -5,6 +5,8 @@ import {
   createPrivateRoom,
   createTeamSeries,
   getPrivateRoom,
+  getPrivateRoomForViewer,
+  getTeamSeriesForViewer,
   getTeamSeries,
   joinPrivateRoom,
   joinTeamSeries,
@@ -92,7 +94,12 @@ describe("room-service: private rooms", () => {
     assert.equal(harness.createdMatches[0]?.module, "tcg_authoritative_match");
     assert.equal(harness.createdMatches[0]?.params.roomMode, "hotseat");
     assert.equal(
-      hotseat.seats.every((s) => s.userId === "host-hs" && s.ready && !s.isBot),
+      hotseat.seats.every(
+        (s, i) =>
+          s.userId === (i === 0 ? "host-hs" : "hotseat-seat-1") &&
+          s.ready &&
+          !s.isBot,
+      ),
       true,
     );
     assert.deepEqual(hotseat.seats[0]?.deck, emberDeck);
@@ -181,7 +188,14 @@ describe("room-service: private rooms", () => {
     assert.equal(harness.createdMatches[0]?.matchId, launched.matchId);
 
     // Subsequent join on already-launched room is a no-op returning existing matchId
-    const repeat = joinPrivateRoom(harness.nk, "u3", "Latecomer", {
+    assert.throws(
+      () =>
+        joinPrivateRoom(harness.nk, "u3", "Latecomer", {
+          roomCode: room.roomCode,
+        }),
+      /ROOM_ALREADY_STARTED/,
+    );
+    const repeat = joinPrivateRoom(harness.nk, "u2", "Member", {
       roomCode: room.roomCode,
     });
     assert.equal(repeat.matchId, launched.matchId);
@@ -344,7 +358,16 @@ describe("room-service: parallel team series", () => {
     }
 
     // Joining after launch is ignored
-    const afterRunning = joinTeamSeries(harness.nk, "intruder", {
+    assert.throws(
+      () =>
+        joinTeamSeries(harness.nk, "intruder", {
+          seriesCode: series.seriesCode,
+          team: "A",
+          boardIndex: 0,
+        }),
+      /SERIES_ALREADY_STARTED/,
+    );
+    const afterRunning = joinTeamSeries(harness.nk, "a0", {
       seriesCode: series.seriesCode,
       team: "A",
       boardIndex: 0,
@@ -485,5 +508,279 @@ describe("room-service: parallel team series", () => {
     assert.equal(state2b.scoreA, 0);
     assert.equal(state2b.scoreB, 1);
     assert.equal(state2b.winnerTeam, "B");
+  });
+});
+
+describe("room and series safeguards", () => {
+  const duel = { packId: "demo-elements", formatId: "demo-1v1" };
+  const team = { ...duel, formatId: "demo-3on3", boardCount: 2 };
+  afterEach(() => clearPackCacheForTests());
+  it("validates format kinds, modes and integer counts", () => {
+    const { nk } = createMockNakama();
+    assert.throws(
+      () => createPrivateRoom(nk, "a", "", team),
+      /INVALID_FORMAT_KIND/,
+    );
+    assert.throws(() => createTeamSeries(nk, "a", duel), /INVALID_FORMAT_KIND/);
+    assert.throws(
+      () =>
+        createPrivateRoom(nk, "a", "", {
+          ...duel,
+          roomMode: "invalid" as never,
+        }),
+      /INVALID_ROOM_MODE/,
+    );
+    for (const n of [NaN, Infinity, 1.2, "2" as never]) {
+      assert.throws(
+        () => createPrivateRoom(nk, "a", "", { ...duel, seatCount: n }),
+        /INVALID_SEAT_COUNT/,
+      );
+      assert.throws(
+        () => createTeamSeries(nk, "a", { ...team, boardCount: n }),
+        /INVALID_BOARD_COUNT/,
+      );
+    }
+  });
+  it("limits views to authorized users and reveals only owned decks", () => {
+    const h = createMockNakama();
+    const { nk } = h;
+    const { roomCode } = createPrivateRoom(nk, "a", "", duel);
+    assert.throws(
+      () => getPrivateRoomForViewer(nk, "x", roomCode),
+      /NOT_ROOM_MEMBER/,
+    );
+    joinPrivateRoom(nk, "b", "", { roomCode });
+    const view = getPrivateRoomForViewer(nk, "b", roomCode);
+    assert.equal(view.seats[0]!.deckReady, true);
+    assert.ok(!("deck" in view.seats[0]!));
+    assert.ok(view.seats[1]!.deck);
+    assert.equal(h.createdMatches[0]!.params.allowSpectators, false);
+    const hot = createPrivateRoom(nk, "a", "", {
+      ...duel,
+      roomMode: "hotseat",
+      allowSpectators: true,
+    });
+    assert.ok(
+      getPrivateRoomForViewer(nk, "a", hot.roomCode).seats.every((s) => s.deck),
+    );
+    assert.ok(
+      getPrivateRoomForViewer(nk, "x", hot.roomCode).seats.every(
+        (s) => !("deck" in s),
+      ),
+    );
+    assert.equal(h.createdMatches[1]!.params.allowSpectators, true);
+  });
+  it("retries collisions and overlapping joins without losing seats or duplicating launches", () => {
+    const h = createMockNakama();
+    const { nk } = h;
+    const hash = nk.sha256Hash;
+    let calls = 0;
+    nk.sha256Hash = (value) => (++calls <= 2 ? "0".repeat(64) : hash(value));
+    const original = createPrivateRoom(nk, "host", "", duel);
+    const { roomCode } = createPrivateRoom(nk, "a", "", {
+      ...duel,
+      formatId: "demo-ffa",
+      seatCount: 3,
+    });
+    assert.notEqual(roomCode, original.roomCode);
+    assert.equal(getPrivateRoom(nk, original.roomCode).hostUserId, "host");
+    assert.throws(
+      () => joinPrivateRoom(nk, "b", "", { roomCode, seatIndex: NaN }),
+      /SEAT_UNAVAILABLE/,
+    );
+    h.beforeStorageWrite = () => {
+      delete h.beforeStorageWrite;
+      joinPrivateRoom(nk, "c", "", { roomCode });
+    };
+    const launched = joinPrivateRoom(nk, "b", "", { roomCode });
+    assert.deepEqual(
+      launched.seats.map((s) => s.userId),
+      ["a", "c", "b"],
+    );
+    assert.equal(launched.launchState, "launched");
+    h.beforeStorageWrite = () => {
+      delete h.beforeStorageWrite;
+      joinPrivateRoom(nk, "b", "", original);
+    };
+    assert.ok(joinPrivateRoom(nk, "b", "", original).matchId);
+    assert.equal(h.createdMatches.length, 2);
+  });
+  it("resets failed launches and guards rematch readiness, live matches and deck validity", () => {
+    const h = createMockNakama();
+    const { nk } = h;
+    const { roomCode } = createPrivateRoom(nk, "a", "", duel);
+    const rematch = () => rematchPrivateRoom(nk, "a", roomCode);
+    assert.throws(rematch, /ROOM_NOT_READY/);
+    const create = nk.matchCreate;
+    nk.matchCreate = () => {
+      assert.throws(rematch, /REMATCH_IN_PROGRESS/);
+      throw new Error("launch failure");
+    };
+    assert.throws(
+      () => joinPrivateRoom(nk, "b", "", { roomCode }),
+      /launch failure/,
+    );
+    assert.equal(getPrivateRoom(nk, roomCode).launchState, "idle");
+    nk.matchCreate = create;
+    const match = joinPrivateRoom(nk, "b", "", { roomCode }).matchId!;
+    h.setMatchSignal(match, () =>
+      JSON.stringify({ revision: 0, gameOver: null }),
+    );
+    assert.throws(rematch, /MATCH_STILL_ACTIVE/);
+    h.setMatchSignal(match, () =>
+      JSON.stringify({ revision: 1, gameOver: {} }),
+    );
+    assert.notEqual(rematch().matchId, match);
+    const entry = Array.from(h.storage.values())[0]!;
+    const room = getPrivateRoom(nk, roomCode);
+    room.seats[1]!.deck = { sections: {} };
+    nk.storageWrite([{ ...entry, value: room }]);
+    assert.throws(rematch, /INVALID_DECK/);
+    assert.equal(h.createdMatches.length, 2);
+  });
+  it("falls back to the host deck when the second preset is invalid", () => {
+    const { nk } = createMockNakama();
+    loadPack(nk, duel.packId).manifest.presets[1]!.deck = { sections: {} };
+    const room = createPrivateRoom(nk, "a", "", { ...duel, roomMode: "bot" });
+    assert.deepEqual(room.seats[1]!.deck, room.seats[0]!.deck);
+  });
+  it("rejects team hijacks, duplicate slots and invalid coordinates", () => {
+    const { nk } = createMockNakama();
+    const { seriesCode } = createTeamSeries(nk, "a", team);
+    const join = (id: string, t: "A" | "B", boardIndex: number) =>
+      joinTeamSeries(nk, id, { seriesCode, team: t, boardIndex });
+    assert.throws(
+      () => getTeamSeriesForViewer(nk, "x", seriesCode),
+      /NOT_SERIES_MEMBER/,
+    );
+    assert.throws(() => join("x", "C" as never, 0), /INVALID_TEAM/);
+    for (const n of [NaN, -1, 0.5, 2, "0" as never])
+      assert.throws(() => join("x", "B", n), /INVALID_BOARD_INDEX/);
+    assert.throws(() => join("x", "A", 0), /SEAT_UNAVAILABLE/);
+    assert.throws(() => join("a", "B", 0), /ALREADY_SEATED/);
+    assert.throws(() => join("a", "A", 1), /ALREADY_SEATED/);
+    join("a", "A", 0);
+    join("b", "B", 0);
+    const board = getTeamSeriesForViewer(nk, "b", seriesCode).boards[0]!;
+    assert.ok(board.teamADeckReady && board.teamBDeckReady && board.teamBDeck);
+    assert.ok(!("teamADeck" in board));
+  });
+  it("merges concurrent joins and reports, ignores stale matches and authorizes all board participants", () => {
+    const h = createMockNakama();
+    const { nk } = h;
+    const { seriesCode } = createTeamSeries(nk, "a", {
+      ...team,
+      allowSpectators: true,
+    });
+    h.beforeStorageWrite = () => {
+      delete h.beforeStorageWrite;
+      joinTeamSeries(nk, "b", { seriesCode, team: "B", boardIndex: 0 });
+    };
+    joinTeamSeries(nk, "c", { seriesCode, team: "A", boardIndex: 1 });
+    const win = { reason: "ko", winningSeats: [0], losingSeats: [1] };
+    h.beforeStorageWrite = () => {
+      if (h.createdMatches.length === 2) {
+        delete h.beforeStorageWrite;
+        reportTeamSeriesBoardResult(
+          nk,
+          seriesCode,
+          0,
+          win,
+          h.createdMatches[0]!.matchId,
+        );
+      }
+    };
+    const result = joinTeamSeries(nk, "d", {
+      seriesCode,
+      team: "B",
+      boardIndex: 1,
+    });
+    assert.equal(result.scoreA, 1);
+    assert.equal(h.createdMatches.length, 2);
+    assert.ok(
+      getTeamSeriesForViewer(nk, "x", seriesCode).boards.every(
+        (b) => !("teamADeck" in b || "teamBDeck" in b),
+      ),
+    );
+    for (const m of h.createdMatches) {
+      assert.equal(m.params.allowSpectators, true);
+      assert.deepEqual(m.params.authorizedSpectatorUserIds, [
+        "a",
+        "b",
+        "c",
+        "d",
+      ]);
+    }
+    reportTeamSeriesBoardResult(nk, seriesCode, 1, win, "stale");
+    assert.equal(getTeamSeries(nk, seriesCode).scoreA, 1);
+    reportTeamSeriesBoardResult(
+      nk,
+      seriesCode,
+      1,
+      win,
+      result.boards[1]!.matchId!,
+    );
+    assert.equal(getTeamSeries(nk, seriesCode).winnerTeam, "A");
+  });
+  it("keeps simultaneous board completions", () => {
+    const h = createMockNakama();
+    const { nk } = h;
+    const { seriesCode } = createTeamSeries(nk, "a", team);
+    for (const [id, t, i] of [
+      ["b", "B", 0],
+      ["c", "A", 1],
+      ["d", "B", 1],
+    ] as const)
+      joinTeamSeries(nk, id, { seriesCode, team: t, boardIndex: i });
+    const win = { reason: "ko", winningSeats: [0], losingSeats: [1] };
+    h.beforeStorageWrite = () => {
+      delete h.beforeStorageWrite;
+      reportTeamSeriesBoardResult(nk, seriesCode, 1, win);
+    };
+    reportTeamSeriesBoardResult(nk, seriesCode, 0, win);
+    assert.equal(getTeamSeries(nk, seriesCode).scoreA, 2);
+  });
+  it("bounds reservation and join retries and propagates unrelated failures immediately", () => {
+    const h = createMockNakama();
+    const { nk } = h;
+    const room = createPrivateRoom(nk, "host", "", duel);
+    let attempts = 0;
+    h.beforeStorageWrite = () => {
+      attempts++;
+      throw new Error("VERSION_CONFLICT");
+    };
+    assert.throws(() => createTeamSeries(nk, "a", team), /VERSION_CONFLICT/);
+    assert.equal(attempts, 5);
+    attempts = 0;
+    assert.throws(() => joinPrivateRoom(nk, "b", "", room), /VERSION_CONFLICT/);
+    assert.equal(attempts, 6);
+    attempts = 0;
+    h.beforeStorageWrite = () => {
+      attempts++;
+      throw new Error("storage offline");
+    };
+    assert.throws(() => joinPrivateRoom(nk, "b", "", room), /storage offline/);
+    assert.equal(attempts, 1);
+    assert.equal(h.createdMatches.length, 0);
+  });
+  it("preserves completed launches when a later board fails and prevents duplicate creates", () => {
+    const h = createMockNakama();
+    const { nk } = h;
+    const { seriesCode } = createTeamSeries(nk, "a", team);
+    joinTeamSeries(nk, "b", { seriesCode, team: "B", boardIndex: 0 });
+    joinTeamSeries(nk, "c", { seriesCode, team: "A", boardIndex: 1 });
+    const create = nk.matchCreate;
+    nk.matchCreate = (name, params) => {
+      if (h.createdMatches.length) throw new Error("board launch failed");
+      return create(name, params);
+    };
+    const join = () =>
+      joinTeamSeries(nk, "d", { seriesCode, team: "B", boardIndex: 1 });
+    assert.throws(join, /board launch failed/);
+    const series = join();
+    assert.equal(series.status, "launching");
+    assert.equal(series.boards[0]!.matchId, h.createdMatches[0]!.matchId);
+    assert.equal(series.boards[1]!.matchId, null);
+    assert.equal(h.createdMatches.length, 1);
   });
 });

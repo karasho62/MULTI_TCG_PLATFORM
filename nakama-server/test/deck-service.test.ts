@@ -9,6 +9,7 @@ import type {
 import {
   deleteUserDeck,
   listUserDecks,
+  listUserDecksPage,
   resolveDeckSelection,
   saveUserDeck,
 } from "../src/deck-service.js";
@@ -464,5 +465,105 @@ describe("deck-service", () => {
         ),
       /INVALID_DECK:SECTION_SIZE_INVALID/,
     );
+  });
+});
+
+describe("deck versions and paging", () => {
+  afterEach(() => clearPackCacheForTests());
+  it("pages unique generated IDs and guards stale saves and deletes", () => {
+    const h = createMockNakama();
+    const input = {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      deck: getPresetDecks(h).ember,
+    };
+    for (let i = 0; i < 105; i++) saveUserDeck(h.nk, "u", input);
+    const all = listUserDecks(h.nk, "u");
+    assert.equal(new Set(all.map((d) => d.deckId)).size, 105);
+    const first = listUserDecksPage(h.nk, "u");
+    assert.ok(first.cursor);
+    assert.equal(
+      listUserDecksPage(h.nk, "u", { cursor: first.cursor }).decks.length,
+      5,
+    );
+    const { deckId, version } = all[0]!;
+    assert.ok(version);
+    const updated = saveUserDeck(h.nk, "u", {
+      ...input,
+      deckId,
+      expectedVersion: version,
+      name: "New",
+    });
+    assert.ok(updated.version && updated.version !== version);
+    assert.throws(
+      () =>
+        saveUserDeck(h.nk, "u", { ...input, deckId, expectedVersion: version }),
+      /version check failed/,
+    );
+    assert.throws(
+      () => deleteUserDeck(h.nk, "u", input.packId, deckId, version),
+      /VERSION_CONFLICT/,
+    );
+    assert.ok(
+      deleteUserDeck(h.nk, "u", input.packId, deckId, updated.version).deleted,
+    );
+    assert.equal(
+      deleteUserDeck(h.nk, "u", input.packId, deckId).deleted,
+      false,
+    );
+    assert.throws(
+      () => deleteUserDeck(h.nk, "u", input.packId, ""),
+      /INVALID_DECK_ID/,
+    );
+  });
+  it("validates runtime payloads and skips incompatible presets", () => {
+    const h = createMockNakama();
+    const { ember, tide } = getPresetDecks(h);
+    const input = {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      deck: ember,
+    };
+    for (const bad of [
+      { packId: "" },
+      { formatId: " " },
+      { deck: [] },
+      { name: 3 },
+    ])
+      assert.throws(
+        () => saveUserDeck(h.nk, "u", { ...input, ...bad } as typeof input),
+        /INVALID_/,
+      );
+    const presets = loadPack(h.nk, input.packId).manifest.presets;
+    presets[0]!.formatIds = ["other"];
+    presets[1]!.formatIds = [];
+    assert.deepEqual(
+      resolveDeckSelection(h.nk, "u", input.packId, input.formatId, {}),
+      tide,
+    );
+  });
+  it("rejects entire stale batches and invalid UTF-8", () => {
+    const { nk } = createMockNakama();
+    const key = { collection: "c", userId: "u", key: "a" };
+    nk.storageWrite([{ ...key, value: { x: 1 } }]);
+    assert.throws(
+      () =>
+        nk.storageWrite([
+          { ...key, key: "b", value: {} },
+          { ...key, value: {}, version: "*" },
+        ]),
+      /version check/,
+    );
+    assert.equal(nk.storageList("u", "c").objects?.length, 1);
+    assert.throws(
+      () => nk.storageDelete([key, { ...key, key: "b", version: "old" }]),
+      /version check/,
+    );
+    assert.equal(nk.storageRead([key]).length, 1);
+    assert.throws(
+      () => nk.binaryToString(new Uint8Array([255]).buffer),
+      /UTF-8/,
+    );
+    assert.throws(() => nk.binaryToString(null as never), /ArrayBuffer/);
   });
 });

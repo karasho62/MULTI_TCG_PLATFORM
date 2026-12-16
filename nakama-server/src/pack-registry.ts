@@ -23,10 +23,18 @@ export type LoadedPack = {
   clientPackJson: string;
 };
 
-const packCache: Record<string, LoadedPack> = {};
+const packCache: Record<string, LoadedPack> = Object.create(null);
 const runtimeSdk = createRuntimeSdk();
 
 export function clearPackCacheForTests(): void {
+  invalidatePackCache();
+}
+
+export function invalidatePackCache(packId?: string): void {
+  if (packId !== undefined) {
+    delete packCache[packId];
+    return;
+  }
   const keys = Object.keys(packCache);
   for (let i = 0; i < keys.length; i++) {
     delete packCache[keys[i]!];
@@ -39,20 +47,67 @@ export function readPackIndex(nk: nkruntime.Nakama): PackIndexEntry[] {
   return Array.isArray(parsed.packs) ? parsed.packs : [];
 }
 
-export function loadPack(nk: nkruntime.Nakama, packId: string): LoadedPack {
+function isSafePackId(id: string) {
+  return typeof id === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(id);
+}
+
+function isSafePackRelPath(id: string, path: string) {
+  return (
+    typeof path === "string" &&
+    path.indexOf(`packs/${id}/`) === 0 &&
+    path.indexOf("..") < 0 &&
+    !/[\\\0]/.test(path)
+  );
+}
+
+function checkVersion(manifest: PackManifest, expected?: string) {
+  if (expected !== undefined && manifest.packVersion !== expected)
+    throw new Error(
+      `PACK_VERSION_MISMATCH:${manifest.packId}:${expected}:${manifest.packVersion}`,
+    );
+}
+
+function readManifest(
+  nk: nkruntime.Nakama,
+  entry: PackIndexEntry,
+  expected?: string,
+) {
+  const { packId } = entry;
+  if (
+    !isSafePackId(packId) ||
+    !isSafePackRelPath(packId, entry.manifestPath) ||
+    !isSafePackRelPath(packId, entry.rulesPath)
+  )
+    throw new Error(`INVALID_PACK_PATH:${packId}`);
+  const manifest = JSON.parse(nk.fileRead(entry.manifestPath)) as PackManifest;
+  if (
+    manifest?.packId !== packId ||
+    !manifest.packVersion ||
+    manifest.packVersion !== entry.packVersion
+  )
+    throw new Error(`INVALID_PACK_MANIFEST:${packId}`);
+  checkVersion(manifest, expected);
+  const compat = runtimeSdk.checkEngineCompat(manifest.engineCompat);
+  if (!compat.ok)
+    throw new Error(`INCOMPATIBLE_PACK:${packId}:${compat.errors.join("; ")}`);
+  return manifest;
+}
+
+export function loadPack(
+  nk: nkruntime.Nakama,
+  packId: string,
+  expectedVersion?: string,
+): LoadedPack {
+  if (!isSafePackId(packId)) throw new Error(`PACK_NOT_FOUND:${packId}`);
   const cached = packCache[packId];
-  if (cached) return cached;
-
-  const entries = readPackIndex(nk);
-  const entry = entries.find((e) => e.packId === packId);
-  if (!entry) {
-    throw new Error(`PACK_NOT_FOUND:${packId}`);
+  if (cached) {
+    checkVersion(cached.manifest, expectedVersion);
+    return cached;
   }
-
+  const entry = readPackIndex(nk).find((e) => e?.packId === packId);
+  if (!entry) throw new Error(`PACK_NOT_FOUND:${packId}`);
+  const manifest = readManifest(nk, entry, expectedVersion);
   const baseDir = `packs/${packId}`;
-  const manifest = JSON.parse(
-    nk.fileRead(`${baseDir}/manifest.json`),
-  ) as PackManifest;
   const board = JSON.parse(
     nk.fileRead(`${baseDir}/board.json`),
   ) as BoardTopologySpec;
@@ -69,8 +124,16 @@ export function loadPack(nk: nkruntime.Nakama, packId: string): LoadedPack {
   const exported = mod.exports as {
     default?: GameModule<unknown, unknown>;
   } & GameModule<unknown, unknown>;
-  const gameModule = exported.default ?? exported;
-  if (!gameModule || typeof gameModule.createInitialState !== "function") {
+  const gameModule = exported?.default ?? exported;
+  if (
+    !gameModule ||
+    typeof gameModule.createInitialState !== "function" ||
+    typeof gameModule.validateDeck !== "function" ||
+    typeof gameModule.dispatch !== "function" ||
+    typeof gameModule.projectForSeat !== "function" ||
+    typeof gameModule.queryLegalActions !== "function" ||
+    typeof gameModule.extractClockFacts !== "function"
+  ) {
     throw new Error(`INVALID_PACK_MODULE:${packId}`);
   }
 
@@ -99,33 +162,48 @@ export function getFormatOrThrow(
   };
 }
 
-export function listInstalledPacksSummary(nk: nkruntime.Nakama) {
-  const entries = readPackIndex(nk);
-  return entries.map((e) => {
-    const manifest = JSON.parse(nk.fileRead(e.manifestPath)) as PackManifest;
-    return {
-      packId: manifest.packId,
-      packVersion: manifest.packVersion,
-      name: manifest.name,
-      description: manifest.description ?? null,
-      locales: manifest.locales,
-      defaultLocale: manifest.defaultLocale,
-      formats: manifest.formats.map((f) => ({
-        formatId: f.formatId,
-        name: f.name,
-        seatCount: f.seatCount,
-        minSeats: f.minSeats ?? f.seatCount,
-        turnSchedule: f.turnSchedule,
-        roomKind: f.roomKind,
-        parallelBoards: f.parallelBoards ?? 1,
-        teams: f.teams ?? [],
-      })),
-      presets: manifest.presets.map((p) => ({
-        id: p.id,
-        name: p.name,
-        colors: p.colors,
-        formatIds: p.formatIds,
-      })),
-    };
-  });
+export function listInstalledPacksSummary(
+  nk: nkruntime.Nakama,
+  logger?: nkruntime.Logger,
+) {
+  const summaries = [];
+  for (const entry of readPackIndex(nk)) {
+    try {
+      summaries.push(summarize(readManifest(nk, entry)));
+    } catch (error) {
+      logger?.warn(
+        "Skipping invalid pack %s: %s",
+        entry?.packId,
+        String(error),
+      );
+    }
+  }
+  return summaries;
+}
+
+function summarize(manifest: PackManifest) {
+  return {
+    packId: manifest.packId,
+    packVersion: manifest.packVersion,
+    name: manifest.name,
+    description: manifest.description ?? null,
+    locales: manifest.locales,
+    defaultLocale: manifest.defaultLocale,
+    formats: manifest.formats.map((f) => ({
+      formatId: f.formatId,
+      name: f.name,
+      seatCount: f.seatCount,
+      minSeats: f.minSeats ?? f.seatCount,
+      turnSchedule: f.turnSchedule,
+      roomKind: f.roomKind,
+      parallelBoards: f.parallelBoards ?? 1,
+      teams: f.teams ?? [],
+    })),
+    presets: manifest.presets.map((p) => ({
+      id: p.id,
+      name: p.name,
+      colors: p.colors,
+      formatIds: p.formatIds,
+    })),
+  };
 }
