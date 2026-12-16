@@ -35,7 +35,8 @@ function traversal(
 
 function inside(base: string, target: string) {
   const rel = path.relative(base, target);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) traversal();
+  if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel))
+    traversal();
   return rel;
 }
 
@@ -136,6 +137,15 @@ export class KeyedAsyncMutex {
       release();
       if (this.tails.get(key) === tail) this.tails.delete(key);
     }
+  }
+}
+
+export const packMutex = new KeyedAsyncMutex();
+export function packLockKey(packDir: string): string {
+  try {
+    return fs.realpathSync(packDir);
+  } catch {
+    return path.resolve(packDir);
   }
 }
 
@@ -373,12 +383,14 @@ export function runSubprocess(
     const limit = options.maxOutputBytes ?? 2 * 1024 * 1024;
     const stdout = capture(limit),
       stderr = capture(limit);
+    let killTimer: NodeJS.Timeout | null = null;
     let timedOut = false,
       settled = false;
     const finish = (exitCode: number, tail = "") => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       resolve({
         exitCode: timedOut ? 124 : exitCode,
         timedOut,
@@ -392,11 +404,11 @@ export function runSubprocess(
         ? setTimeout(() => {
             timedOut = true;
             signalChild(child, "SIGTERM");
-            // Descendants may outlive the leader even after its pipes close.
-            setTimeout(() => {
+            killTimer = setTimeout(() => {
               signalChild(child, "SIGKILL");
               finish(124);
             }, 2000);
+            killTimer.unref();
           }, options.timeoutMs)
         : null;
     child.stdout.on("data", stdout.append);

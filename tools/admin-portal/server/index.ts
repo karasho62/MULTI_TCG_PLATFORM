@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { DeckSubmission } from "@tcg/platform-kernel";
 import {
   compilePackCards,
+  batchVerifyDrafts,
   emitPackCode,
   exportAgentBatch,
   generatePackCardsWithLlm,
@@ -481,7 +482,7 @@ export function createStudioApp(
       // PUT /api/packs/:packId/manifest
       if (method === "PUT" && sub.length === 1 && sub[0] === "manifest") {
         const body = await readJsonBody(req);
-        const detail = updatePackManifest(
+        const detail = await updatePackManifest(
           pack,
           body as Parameters<typeof updatePackManifest>[1],
           registry,
@@ -493,7 +494,7 @@ export function createStudioApp(
       // PUT /api/packs/:packId/board
       if (method === "PUT" && sub.length === 1 && sub[0] === "board") {
         const body = await readJsonBody(req);
-        const detail = updatePackBoard(pack, body, registry);
+        const detail = await updatePackBoard(pack, body, registry);
         sendJson(res, 200, detail);
         return;
       }
@@ -551,7 +552,7 @@ export function createStudioApp(
       if (method === "PUT" && sub.length === 2 && sub[0] === "cards") {
         const cardId = sub[1]!;
         const body = await readJsonBody(req);
-        const updated = updatePackCard(pack, cardId, body);
+        const updated = await updatePackCard(pack, cardId, body);
         sendJson(res, 200, updated);
         return;
       }
@@ -604,7 +605,7 @@ export function createStudioApp(
         if (typeof body.contentBase64 === "string") {
           uploadInput.contentBase64 = body.contentBase64;
         }
-        const result = uploadInboxFile(pack, uploadInput);
+        const result = await uploadInboxFile(pack, uploadInput);
         sendJson(res, 201, result);
         return;
       }
@@ -623,11 +624,7 @@ export function createStudioApp(
           checkUpdates?: boolean;
           fromFile?: string;
         } = {};
-        if (Array.isArray(body.sets)) {
-          fetchInput.sets = body.sets.filter(
-            (s): s is string => typeof s === "string",
-          );
-        }
+        if (body.sets !== undefined) fetchInput.sets = body.sets as string[];
         if (typeof body.withArt === "boolean")
           fetchInput.withArt = body.withArt;
         if (typeof body.checkUpdates === "boolean") {
@@ -664,11 +661,32 @@ export function createStudioApp(
         return;
       }
 
+      if (
+        method === "POST" &&
+        sub.length === 2 &&
+        sub[0] === "drafts" &&
+        sub[1] === "batch-verify"
+      ) {
+        const body = await readJsonBody(req);
+        sendJson(
+          res,
+          200,
+          await batchVerifyDrafts(pack, {
+            cardIds: body.cardIds as string[],
+            acknowledgeSourceChange: body.acknowledgeSourceChange === true,
+          }),
+        );
+        return;
+      }
       // PUT /api/packs/:packId/drafts/:cardId
       if (method === "PUT" && sub.length === 2 && sub[0] === "drafts") {
         const cardId = sub[1]!;
         const body = await readJsonBody(req);
-        const draft = upsertCardDraft(pack, cardId, body as UpsertDraftInput);
+        const draft = await upsertCardDraft(
+          pack,
+          cardId,
+          body as UpsertDraftInput,
+        );
         sendJson(res, 200, draft);
         return;
       }
@@ -681,16 +699,7 @@ export function createStudioApp(
         sub[1] === "compile"
       ) {
         const body = await readJsonBody(req);
-        const compileInput: { cardIds?: string[]; setId?: string } = {};
-        if (Array.isArray(body.cardIds)) {
-          compileInput.cardIds = body.cardIds.filter(
-            (id): id is string => typeof id === "string",
-          );
-        }
-        if (typeof body.setId === "string" && body.setId.trim() !== "") {
-          compileInput.setId = body.setId.trim();
-        }
-        const result = await compilePackCards(pack, registry, compileInput);
+        const result = await compilePackCards(pack, registry, body);
         sendJson(res, 200, result);
         return;
       }
@@ -703,16 +712,22 @@ export function createStudioApp(
         sub[1] === "emit"
       ) {
         const body = await readJsonBody(req);
-        const emitInput: { cardIds?: string[]; includeDrafts?: boolean } = {};
-        if (Array.isArray(body.cardIds)) {
-          emitInput.cardIds = body.cardIds.filter(
-            (id): id is string => typeof id === "string",
+        if (
+          body.cardIds !== undefined &&
+          (!Array.isArray(body.cardIds) ||
+            !body.cardIds.every((id) => typeof id === "string"))
+        ) {
+          throw new StudioError(
+            400,
+            "INVALID_CARD_ID",
+            "Expected an array of card IDs",
           );
         }
-        if (typeof body.includeDrafts === "boolean") {
-          emitInput.includeDrafts = body.includeDrafts;
-        }
-        const result = emitPackCode(pack, emitInput);
+        const result = await emitPackCode(pack, {
+          ...(body.cardIds !== undefined ? { cardIds: body.cardIds } : {}),
+          includeDrafts: body.includeDrafts === true,
+          force: body.force === true,
+        });
         sendJson(res, 200, result);
         return;
       }
@@ -812,7 +827,7 @@ export function createStudioApp(
         if (Array.isArray(body.items)) {
           importInput.items = body.items as AgentBatchImportEntry[];
         }
-        const result = importAgentBatch(pack, importInput);
+        const result = await importAgentBatch(pack, importInput);
         sendJson(res, 200, result);
         return;
       }

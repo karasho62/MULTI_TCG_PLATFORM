@@ -122,6 +122,14 @@ function normalizeLlmOutput(
   if (typeof obj.notes === "string" && obj.notes.trim() !== "") {
     result.notes = obj.notes;
   }
+  if (
+    result.declarativeSpec === null &&
+    !result.scriptSnippet &&
+    !result.unparsedClauses.length
+  )
+    result.unparsedClauses.push(
+      "LLM returned neither declarativeSpec nor scriptSnippet",
+    );
   return result;
 }
 
