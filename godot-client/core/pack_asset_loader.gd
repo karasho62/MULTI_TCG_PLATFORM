@@ -5,7 +5,10 @@ extends RefCounted
 ## and caches external local artwork textures from user://asset-packs/<namespace>/<artKey>.
 ## Zero hardcoded card IDs, zero hardcoded SHA-256 digests, zero client script execution.
 
+signal textures_cleared
+
 const MAX_IMAGE_DIM := 2048
+const TEXT_RENDER_PREFIX := "MultiTCG.local-render"
 
 var max_texture_cache_entries: int = 256
 var _cache_order: Array[String] = []
@@ -120,9 +123,41 @@ func _load_texture(root_abs: String, ns: String, art_key: String) -> Texture2D:
 			continue
 		if (img.get_width() > 0 and img.get_width() <= MAX_IMAGE_DIM
 				and img.get_height() > 0 and img.get_height() <= MAX_IMAGE_DIM):
-			return ImageTexture.create_from_image(img)
+			var texture := ImageTexture.create_from_image(img)
+			if ext == ".jpg" and _has_text_render_comment(candidate_abs):
+				texture.set_meta(&"text_render", true)
+			return texture
 	return null
+
+static func is_text_render(texture: Texture2D) -> bool:
+	return texture != null and texture.has_meta(&"text_render")
+
+# Inspect only JPEG header segments, never compressed data or arbitrary embedded strings.
+func _has_text_render_comment(path: String) -> bool:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return false
+	file.big_endian = true
+	if file.get_16() != 0xffd8:
+		return false
+	var length := file.get_length()
+	while file.get_position() + 4 <= length and file.get_8() == 0xff:
+		var marker := file.get_8()
+		while marker == 0xff and file.get_position() < length:
+			marker = file.get_8()
+		if marker == 0xda or marker == 0xd9: # Start of scan or end of image.
+			break
+		var size := file.get_16() - 2
+		var next := file.get_position() + size
+		if size < 0 or next > length:
+			break
+		if marker == 0xfe and size >= TEXT_RENDER_PREFIX.length():
+			if file.get_buffer(TEXT_RENDER_PREFIX.length()) == TEXT_RENDER_PREFIX.to_ascii_buffer():
+				return true
+		file.seek(next)
+	return false
 
 func clear_texture_cache() -> void:
 	_texture_cache.clear()
 	_cache_order.clear()
+	textures_cleared.emit()

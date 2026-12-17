@@ -165,7 +165,7 @@ func show_prompt(
 			cand_idx += 1
 			var cid := TcgUtils.as_string(cand.get("entityId", ""))
 			var c_meta := TcgUtils.as_dict(cand_meta_map.get(cid))
-			var proj_hit := _find_projection_entity(projection, cand)
+			var proj_hit := TcgUtils.find_projection_entity(projection, cand)
 			var zone_ent := TcgUtils.as_dict(proj_hit.get("entity", {}))
 
 			var card_id := TcgUtils.as_string(c_meta.get("cardId", zone_ent.get("cardId", "")))
@@ -258,20 +258,6 @@ func get_candidate_id_map() -> Dictionary:
 		if key != "":
 			result[key] = true
 	return result
-
-func _find_projection_entity(projection: Dictionary, ref: Dictionary) -> Dictionary:
-	for z in TcgUtils.as_array(projection.get("zones", [])):
-		if not (z is Dictionary):
-			continue
-		var z_id := TcgUtils.as_string(z.get("zoneId", ""))
-		for ent in TcgUtils.as_array(z.get("entities", [])):
-			if ent is Dictionary:
-				if TcgUtils.same_entity_ref(ent.get("ref"), ref):
-					return {"entity": ent, "zoneId": z_id}
-				for att in TcgUtils.as_array(ent.get("attachments", [])):
-					if att is Dictionary and TcgUtils.same_entity_ref(att.get("ref"), ref):
-						return {"entity": att, "zoneId": z_id}
-	return {}
 
 func _sync_checkboxes() -> void:
 	for c in _options_box.get_children():

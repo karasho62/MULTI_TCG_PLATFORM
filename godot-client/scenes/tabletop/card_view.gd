@@ -29,6 +29,7 @@ var _i18n: TcgI18n
 var _assets: PackAssetLoader
 var _cosmetics: CosmeticsManager
 
+var _face := VBoxContainer.new()
 var _art_rect: TextureRect
 var _header_bar: PanelContainer
 var _cost_label: Label
@@ -56,10 +57,9 @@ func _init() -> void:
 	_build_visual_tree()
 
 func _build_visual_tree() -> void:
-	var root := VBoxContainer.new()
-	root.add_theme_constant_override("separation", 3)
-	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	add_child(root)
+	_face.add_theme_constant_override("separation", 3)
+	_face.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_face)
 
 	# Header bar (Faction color + Cost/Lv + Seat ownership chip)
 	_header_bar = PanelContainer.new()
@@ -67,21 +67,19 @@ func _build_visual_tree() -> void:
 	var hbox := HBoxContainer.new()
 	hbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_cost_label = Label.new()
+	_cost_label.clip_text = true
+	_cost_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_cost_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_cost_label.add_theme_font_size_override("font_size", 11)
 	_cost_label.add_theme_color_override("font_color", Color.WHITE)
 	hbox.add_child(_cost_label)
-
-	var spacer := Control.new()
-	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	hbox.add_child(spacer)
 
 	_seat_chip = Label.new()
 	_seat_chip.add_theme_font_size_override("font_size", 10)
 	_seat_chip.add_theme_color_override("font_color", Color("#fef08a"))
 	hbox.add_child(_seat_chip)
 	_header_bar.add_child(hbox)
-	root.add_child(_header_bar)
+	_face.add_child(_header_bar)
 
 	# Artwork frame
 	var art_wrap := PanelContainer.new()
@@ -107,7 +105,7 @@ func _build_visual_tree() -> void:
 	_body_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 	_body_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	art_wrap.add_child(_body_label)
-	root.add_child(art_wrap)
+	_face.add_child(art_wrap)
 
 	# Card Title
 	_title_label = Label.new()
@@ -116,14 +114,14 @@ func _build_visual_tree() -> void:
 	_title_label.add_theme_font_size_override("font_size", 11)
 	_title_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
 	_title_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	root.add_child(_title_label)
+	_face.add_child(_title_label)
 
 	# Badges strip (LINK, Blocker, First Strike, Breach, Repair...)
 	_badges_box = HBoxContainer.new()
 	_badges_box.alignment = BoxContainer.ALIGNMENT_CENTER
 	_badges_box.add_theme_constant_override("separation", 3)
 	_badges_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	root.add_child(_badges_box)
+	_face.add_child(_badges_box)
 
 	# Footer stats (AP / HP + Damage)
 	var foot := HBoxContainer.new()
@@ -138,7 +136,7 @@ func _build_visual_tree() -> void:
 	_damage_badge.add_theme_font_size_override("font_size", 11)
 	_damage_badge.add_theme_color_override("font_color", Color("#fca5a5"))
 	foot.add_child(_damage_badge)
-	root.add_child(foot)
+	_face.add_child(foot)
 
 	# Attachment / Pilot sub-strip
 	_attach_strip = PanelContainer.new()
@@ -149,7 +147,7 @@ func _build_visual_tree() -> void:
 	_attach_label.add_theme_font_size_override("font_size", 10)
 	_attach_label.add_theme_color_override("font_color", Color("#fde68a"))
 	_attach_strip.add_child(_attach_label)
-	root.add_child(_attach_strip)
+	_face.add_child(_attach_strip)
 
 	# Face-down sleeve overlay
 	_sleeve_overlay = PanelContainer.new()
@@ -200,8 +198,13 @@ func setup(
 		custom_minimum_size = SIZE_STANDARD
 
 	var is_hidden := TcgUtils.is_entity_hidden(entity)
+	_face.visible = not is_hidden
 	_sleeve_overlay.visible = is_hidden
 	if is_hidden:
+		_art_rect.texture = null
+		modulate = Color.WHITE
+		rotation_degrees = 0.0
+		_rest_applied = false
 		card_meta = {}
 		drag_actions = []
 		var slv := _cosmetics.get_sleeve()
@@ -313,6 +316,7 @@ func setup(
 	else:
 		_stats_label.text = ""
 	_damage_badge.text = "-%d" % dmg if dmg > 0 else ""
+	_stats_label.get_parent().visible = _stats_label.text != "" or _damage_badge.text != ""
 
 	# Attachment / Pilot strip
 	var attachments := TcgUtils.as_array(entity.get("attachments", []))

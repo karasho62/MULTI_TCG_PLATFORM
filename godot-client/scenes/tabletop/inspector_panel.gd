@@ -30,6 +30,13 @@ var _can_pass := false
 var _can_concede := false
 var _show_hotseat := false
 var _art_preview: TextureRect
+var _art_status: Label
+var _enlarge := Button.new()
+var _art_dialog := AcceptDialog.new()
+var _large_art := TextureRect.new()
+var _hud := PanelContainer.new()
+var _inspection := {}
+var _viewer := {}
 var _card_name: Label
 var _card_meta_line: Label
 var _card_text: RichTextLabel
@@ -54,13 +61,18 @@ func _init() -> void:
 	_update_controls()
 
 func _build_ui() -> void:
+	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.follow_focus = true
+	add_child(scroll)
 	var vbox := VBoxContainer.new()
+	vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vbox.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	vbox.add_theme_constant_override("separation", 8)
-	add_child(vbox)
+	scroll.add_child(vbox)
 
 	# Match HUD & Clocks
-	var hud_panel := PanelContainer.new()
-	hud_panel.add_theme_stylebox_override(
+	_hud.add_theme_stylebox_override(
 		"panel",
 		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL_ELEVATED, TcgThemeFactory.BORDER_ACCENT, 6, 1, 8),
 	)
@@ -82,15 +94,22 @@ func _build_ui() -> void:
 	_hotseat_box.visible = false
 	_hotseat_box.add_theme_constant_override("separation", 4)
 	hud_v.add_child(_hotseat_box)
-	hud_panel.add_child(hud_v)
-	vbox.add_child(hud_panel)
+	_hud.add_child(hud_v)
+	vbox.add_child(_hud)
 
 	# Card Inspector
+	var heading := HBoxContainer.new()
 	_insp_title = Label.new()
 	_insp_title.text = "CARD INSPECTOR"
+	_insp_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_insp_title.add_theme_font_size_override("font_size", 11)
 	_insp_title.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
-	vbox.add_child(_insp_title)
+	heading.add_child(_insp_title)
+	_art_status = Label.new()
+	_art_status.add_theme_font_size_override("font_size", 11)
+	_art_status.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
+	heading.add_child(_art_status)
+	vbox.add_child(heading)
 
 	var art_box := PanelContainer.new()
 	art_box.custom_minimum_size = Vector2(0, 175)
@@ -104,15 +123,31 @@ func _build_ui() -> void:
 	_art_preview.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_art_preview.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	art_box.add_child(_art_preview)
+	_enlarge.flat = true
+	_enlarge.visible = false
+	_enlarge.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_enlarge.pressed.connect(_enlarge_art)
+	art_box.add_child(_enlarge)
 	vbox.add_child(art_box)
+	_large_art.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_large_art.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	_art_dialog.add_child(_large_art)
+	add_child(_art_dialog)
+	_art_dialog.visibility_changed.connect(func() -> void:
+		if not _art_dialog.visible:
+			_large_art.texture = null
+			_art_dialog.title = ""
+	)
 
 	_card_name = Label.new()
+	_card_name.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_card_name.add_theme_font_size_override("font_size", 15)
 	_card_name.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
 	_card_name.text = "Hover any card to inspect"
 	vbox.add_child(_card_name)
 
 	_card_meta_line = Label.new()
+	_card_meta_line.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_card_meta_line.add_theme_font_size_override("font_size", 11)
 	_card_meta_line.add_theme_color_override("font_color", Color("#93c5fd"))
 	vbox.add_child(_card_meta_line)
@@ -194,14 +229,22 @@ func refresh_locale() -> void:
 	if _i18n == null:
 		return
 	_insp_title.text = _i18n.tr_key("table.inspector")
+	_enlarge.tooltip_text = _i18n.tr_key("art.enlarge")
 	_rematch_btn.text = _i18n.tr_key("table.rematch")
 	_end_btn.text = _i18n.tr_key("table.end_phase")
 	_pass_btn.text = _i18n.tr_key("table.pass")
 	_concede_btn.text = _i18n.tr_key("table.concede")
 	_square_toggle.text = _i18n.tr_key("table.square_cards")
+	if not _inspection.is_empty():
+		inspect_card(_inspection.pack_id, _inspection.entity, _inspection.meta)
 
 func set_read_only(enabled: bool) -> void:
 	_read_only = enabled
+	_hud.visible = not enabled
+	_log_box.visible = not enabled
+	_square_toggle.visible = not enabled
+	_art_preview.get_parent().size_flags_vertical = Control.SIZE_EXPAND_FILL if enabled else Control.SIZE_FILL
+	_card_text.custom_minimum_size.y = 145 if enabled else 88
 	_update_controls()
 
 func set_interaction_locked(locked: bool) -> void:
@@ -226,8 +269,22 @@ func _update_controls() -> void:
 	for button in _hotseat_box.get_children():
 		button.disabled = blocked
 
+func _enlarge_art() -> void:
+	if _interaction_locked or _art_preview.texture == null:
+		return
+	_large_art.texture = _art_preview.texture
+	_art_dialog.title = "%s · %s" % [_card_name.text, _art_status.text]
+	var bounds := Vector2i(get_viewport_rect().size * 0.9)
+	var width := int(bounds.y * _large_art.texture.get_size().aspect())
+	_art_dialog.min_size = Vector2i(mini(bounds.x, maxi(width, 320)), bounds.y)
+	_art_dialog.popup_centered()
+
 func clear_inspection() -> void:
+	_inspection = {}
+	_art_dialog.hide()
+	_enlarge.visible = false
 	_art_preview.texture = null
+	_art_status.text = ""
 	_card_name.text = "Hover any card to inspect"
 	_card_meta_line.text = ""
 	_card_text.text = ""
@@ -249,8 +306,18 @@ func inspect_card(pack_id: String, entity: Dictionary, meta: Dictionary) -> void
 		return
 	if _i18n == null or _assets == null:
 		return
+	_inspection = {"pack_id": pack_id, "entity": entity, "meta": meta}
 	var card_id := TcgUtils.as_string(entity.get("cardId", meta.get("cardId", "")))
 	_art_preview.texture = _assets.get_card_texture(pack_id, card_id)
+	if _art_dialog.visible and _large_art.texture != _art_preview.texture:
+		_art_dialog.hide()
+	_enlarge.visible = _art_preview.texture != null
+	var status := "art.local"
+	if _art_preview.texture == null:
+		status = "art.unavailable"
+	elif PackAssetLoader.is_text_render(_art_preview.texture):
+		status = "art.text"
+	_art_status.text = _i18n.tr_key(status)
 	_card_name.text = _i18n.resolve_text(meta.get("name", card_id))
 
 	var colors := TcgUtils.as_array(meta.get("colors", []))
@@ -283,8 +350,19 @@ func inspect_card(pack_id: String, entity: Dictionary, meta: Dictionary) -> void
 
 func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: int, can_rematch: bool = false) -> void:
 	_can_rematch = can_rematch
+	_hud.visible = not _read_only or not projection.is_empty()
 	var game_over: Variant = projection.get("gameOver")
 	var viewer := TcgUtils.as_dict(projection.get("viewer"))
+	if not _inspection.is_empty():
+		var ref := TcgUtils.as_dict(_inspection.entity.get("ref"))
+		var hit := TcgUtils.find_projection_entity(projection, ref)
+		var entity := TcgUtils.as_dict(hit.get("entity"))
+		if viewer != _viewer or projection.get("packId") != _inspection.pack_id or entity.is_empty() or TcgUtils.is_entity_hidden(entity):
+			clear_inspection()
+		else:
+			var card_id := TcgUtils.as_string(entity.get("cardId"))
+			inspect_card(_inspection.pack_id, entity, _assets.get_card_meta(_inspection.pack_id, card_id))
+	_viewer = viewer.duplicate()
 	# Standalone action lists can omit viewer information. Concede always requires a seat.
 	_spectator = viewer.get("kind") != "seat"
 	_standalone_actions = not projection.has("viewer") and not projection.has("matchId")

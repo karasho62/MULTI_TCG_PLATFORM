@@ -254,7 +254,11 @@ func bind_services(
 ) -> void:
 	session = p_session
 	i18n = p_i18n
+	if assets and assets.textures_cleared.is_connected(refresh_locale):
+		assets.textures_cleared.disconnect(refresh_locale)
 	assets = p_assets
+	if assets:
+		assets.textures_cleared.connect(refresh_locale)
 	cosmetics = p_cosmetics
 	_inspector.configure(i18n, assets, cosmetics)
 	refresh_locale()
@@ -561,6 +565,30 @@ func _clear_deck() -> void:
 	_mark_dirty()
 	_render_deck_list()
 
+func _deck_preview(card_id: String, title: String, meta: Dictionary) -> Button:
+	var preview := Button.new()
+	preview.custom_minimum_size = Vector2(40, 54)
+	preview.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	preview.tooltip_text = title
+	preview.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	var texture := assets.get_card_texture(_pack_id, card_id) if assets else null
+	if texture == null:
+		preview.text = "?"
+	else:
+		var image := TextureRect.new()
+		image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		image.texture = texture
+		image.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		preview.add_child(image)
+		image.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var entity := {"cardId": card_id, "stats": meta.get("stats", {})}
+	var inspect := _inspector.inspect_card.bind(_pack_id, entity, meta)
+	preview.mouse_entered.connect(inspect)
+	preview.focus_entered.connect(inspect)
+	preview.pressed.connect(inspect)
+	return preview
+
 func _render_deck_list() -> void:
 	for c in _deck_list_box.get_children():
 		_deck_list_box.remove_child(c)
@@ -590,9 +618,13 @@ func _render_deck_list() -> void:
 
 			var row := HBoxContainer.new()
 			row.add_theme_constant_override("separation", 4)
-			var lbl := Label.new()
 			var cname := i18n.resolve_text(meta.get("name", cid)) if i18n else str(cid)
-			lbl.text = "%dx %s (%s)" % [count, cname, str(cid)]
+			var title := "%s (%s)" % [cname, str(cid)]
+			row.add_child(_deck_preview(str(cid), title, meta))
+			var lbl := Label.new()
+			lbl.text = "%dx %s" % [count, title]
+			lbl.tooltip_text = title
+			lbl.clip_text = true
 			lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 			lbl.add_theme_font_size_override("font_size", 11)
