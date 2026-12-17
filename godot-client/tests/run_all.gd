@@ -58,7 +58,20 @@ func _process(_delta: float) -> bool:
 	_test_deck_lab(assets)
 	_test_replay_player(assets)
 	_test_app_shell_boot()
+	_test_presentations(assets)
+	return false
 
+func _test_presentations(assets: PackAssetLoader) -> void:
+	await _test_field_rows(assets)
+	_test_team_fields(assets)
+	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
+	await _test_local_art(art_root)
+
+	var folder := ProjectSettings.globalize_path(art_root.path_join("sample"))
+	for filename in ["face.png", "text.jpg", "absent.jpg"]:
+		DirAccess.remove_absolute(folder.path_join(filename))
+	DirAccess.remove_absolute(folder)
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(art_root))
 	for path in [SETTINGS, PROFILE]:
 		if FileAccess.file_exists(path):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
@@ -71,7 +84,6 @@ func _process(_delta: float) -> bool:
 	else:
 		print("=== ALL GODOT CLIENT TESTS PASSED ===")
 		quit(0)
-	return true
 
 func _test_i18n() -> void:
 	for key in TcgI18n.UI_STRINGS:
@@ -306,7 +318,428 @@ func _test_table_surface_topologies(assets: PackAssetLoader) -> void:
 		if node is CardView and node.entity.ref.entityId == "b-b":
 			highlighted = node.is_actionable
 	_assert(highlighted, "Targetable base highlighted")
+	var named := _two_row_projection(cid)
+	named.topology.cardZones[0].zoneId = "hand"
+	named.topology.cardZones[1].zoneId = "base"
+	named.zones = named.zones.filter(func(z): return z.zoneId != "hand")
+	for zone in named.zones:
+		zone.zoneId = "hand" if zone.zoneId == "near" else "base"
+		zone.teamId = "seat-%d" % zone.ownerSeat
+		for entity in zone.entities:
+			entity.zoneId = zone.zoneId
+	surface.render_projection(named, i18n, assets, cos, [], {})
+	_assert(_visible_cards(surface).size() == 6 and surface._hand_row.get_child_count() == 0
+		and not _visible_labels(surface).any(func(label): return "Hand:2" in label),
+		"Declared fields named hand or base render once, without a second conventional card")
 	surface.queue_free()
+
+func _visible_cards(scene: Node) -> Array[CardView]:
+	var views: Array[CardView] = []
+	for node in scene.find_children("*", "", true, false):
+		if node is CardView and node.is_visible_in_tree():
+			views.append(node)
+	return views
+
+func _visible_labels(scene: Node) -> Array:
+	return scene.find_children("*", "Label", true, false).filter(
+		func(label): return label.is_visible_in_tree()
+	).map(func(label): return label.text)
+
+func _visible_images(scene: Node) -> Array:
+	return scene.find_children("*", "TextureRect", true, false).filter(
+		func(image): return image.is_visible_in_tree() and image.texture != null
+	)
+
+func _fully_in_view(control: Control) -> bool:
+	var rect := control.get_global_rect()
+	var parent := control.get_parent()
+	while parent is Control:
+		if parent.clip_contents and not parent.get_global_rect().encloses(rect):
+			return false
+		parent = parent.get_parent()
+	return control.get_viewport_rect().encloses(rect)
+
+func _inspector(scene: Node) -> InspectorPanel:
+	for node in scene.find_children("*", "", true, false):
+		if node is InspectorPanel:
+			return node
+	return null
+
+func _card_by_id(scene: Node, entity_id: String) -> CardView:
+	for card in _visible_cards(scene):
+		if card.entity.ref.entityId == entity_id:
+			return card
+	return null
+
+func _find_button(scene: Node, label: String) -> Button:
+	for button in scene.find_children("*", "Button", true, false):
+		if button.is_visible_in_tree() and (button.text == label or button.tooltip_text == label):
+			return button
+	return null
+
+func _desktop(scene: Control) -> SubViewport:
+	var desktop := SubViewport.new()
+	desktop.size = Vector2i(1424, 824)
+	desktop.gui_embed_subwindows = true
+	root.add_child(desktop)
+	desktop.add_child(scene)
+	scene.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	return desktop
+
+func _point_at(control: Control, click: bool = true) -> void:
+	var viewport := control.get_viewport()
+	var center := control.get_global_rect().get_center()
+	var move := InputEventMouseMotion.new()
+	move.position = center
+	move.global_position = center
+	viewport.push_input(move, true)
+	if click:
+		for down in [true, false]:
+			var button := InputEventMouseButton.new()
+			button.button_index = MOUSE_BUTTON_LEFT
+			button.position = center
+			button.global_position = center
+			button.pressed = down
+			viewport.push_input(button, true)
+
+func _two_row_projection(cid: String) -> Dictionary:
+	var projection := _make_sample_projection("1v1", "demo-elements", cid)
+	projection.topology.cardZones = [
+		{"zoneId": "near", "label": {"en": "Near", "zh": "前列"}, "owner": "seat", "visibility": "public", "kind": "row", "anchor": "front_row"},
+		{"zoneId": "far", "label": {"en": "Far", "zh": "后列"}, "owner": "seat", "visibility": "public", "kind": "row", "anchor": "back_row"},
+	]
+	projection.zones = []
+	for seat in [0, 1]:
+		for zone_id in ["near", "far", "hand"]:
+			var entities := []
+			var count := 3 if zone_id == "hand" else (2 if zone_id == "near" else 1)
+			for idx in count:
+				var ref := {"entityId": "%s-%d-%d" % [zone_id, seat, idx], "generation": 4}
+				entities.append({"ref": ref, "cardId": cid, "controllerSeat": seat, "ownerSeat": seat,
+					"zoneId": zone_id, "hidden": zone_id == "hand" and seat == 1})
+			projection.zones.append({"zoneId": zone_id, "ownerScope": "seat", "ownerSeat": seat,
+				"visibility": "owner_only" if zone_id == "hand" else "public", "count": count, "entities": entities})
+	return projection
+
+func _test_field_rows(assets: PackAssetLoader) -> void:
+	var service := _session()
+	service.join_match("rows")
+	var table := TabletopScene.new()
+	var desktop := _desktop(table)
+	var locale := TcgI18n.new()
+	locale.set_locale("zh")
+	var prefs := CosmeticsManager.new()
+	prefs.sfx_muted = true
+	table.bind_services(service, locale, assets, prefs)
+	var cards := assets.list_cards("demo-elements")
+	var projection := _two_row_projection(cards[0].cardId)
+	projection.zones[1].entities[0].cardId = cards[1].cardId
+	projection.legalActions.actions = [
+		{"intentKind": "select", "sourceRef": {"entityId": "near-0-0", "generation": 4},
+			"validTargetRefs": [{"entityId": "far-1-0", "generation": 4}]},
+		{"intentKind": "select", "sourceRef": {"entityId": "far-0-0", "generation": 4},
+			"validTargetRefs": [{"entityId": "near-1-0", "generation": 4}]},
+	]
+	table.apply_projection(JSON.parse_string(JSON.stringify(projection)))
+	await process_frame
+	await process_frame
+	var refs := _visible_cards(table).map(func(card): return card.entity.ref.entityId)
+	refs.sort()
+	_assert(refs == ["far-0-0", "far-1-0", "hand-0-0", "hand-0-1", "hand-0-2",
+		"near-0-0", "near-0-1", "near-1-0", "near-1-1"],
+		"Both public rows and only our hand render once each (got %s)" % [refs])
+	var labels := _visible_labels(table)
+	_assert(labels.count("前列") == 2 and labels.count("后列") == 2, "Each side labels its two rows in the selected language")
+	_assert(not labels.any(func(label): return "Shields" in label or "No Base" in label),
+		"Declared fields without shields or bases omit unrelated header details")
+	if refs.size() == 9:
+		for card in _visible_cards(table):
+			_assert(_fully_in_view(card), "Desktop fits %s without clipping %s" % [card.entity.ref.entityId, card.get_global_rect()])
+		for idx in [0, 1]:
+			var action: Dictionary = projection.legalActions.actions[idx]
+			var source := _card_by_id(table, action.sourceRef.entityId)
+			_point_at(source, false)
+			_assert(_visible_labels(_inspector(table)).has(locale.resolve_text(cards[idx].name)), "Hover inspects " + action.sourceRef.entityId)
+			_point_at(source)
+			await process_frame
+			var target := _card_by_id(table, action.validTargetRefs[0].entityId)
+			_assert(target.is_actionable and service.sent.size() == idx, "Click highlights the requested target before sending")
+			_point_at(target)
+			var intent: Dictionary = service.sent.back().payload.intent if service.sent.size() == idx + 1 else {}
+			_assert(intent.get("kind") == "select" and TcgUtils.same_entity_ref(intent.get("sourceRef"), action.sourceRef)
+				and TcgUtils.same_entity_ref(intent.get("targetRef"), action.validTargetRefs[0]),
+				"Cross-row click sends the projected source and target with their generations")
+		var candidates := [{"entityId": "far-0-0", "generation": 4}, {"entityId": "near-1-0", "generation": 4}]
+		projection.legalActions.prompt = {"kind": "select_entities", "promptId": "order",
+			"ordered": true, "min": 2, "max": 2, "candidateRefs": candidates}
+		table.apply_projection(projection)
+		for ref in candidates:
+			await process_frame
+			_point_at(_card_by_id(table, ref.entityId))
+		_assert(_card_by_id(table, "far-0-0").is_selected and _card_by_id(table, "near-1-0").is_selected,
+			"Ordered selection remains on both rows after redraw")
+		var confirm := _find_button(table, "Confirm (2 / 2..2)")
+		if confirm != null:
+			_point_at(confirm)
+		_assert(service.sent.size() == 3 and service.sent.back().payload.intent.get("selectedRefs") == candidates,
+			"Confirm sends only the chosen references in click order")
+	desktop.queue_free()
+	service.queue_free()
+
+func _test_team_fields(assets: PackAssetLoader) -> void:
+	var cid: String = assets.list_cards("demo-elements")[0].cardId
+	var projection := _make_sample_projection("team_2v2", "demo-elements", cid)
+	var replay := ReplayPlayerScene.new()
+	root.add_child(replay)
+	replay.bind_services(null, TcgI18n.new(), assets, CosmeticsManager.new())
+	var legacy := projection.duplicate(true)
+	projection.topology.cardZones = [
+		{"zoneId": "battlefield", "owner": "team", "anchor": "front_row", "visibility": "public", "label": {"en": "Center"}},
+		{"zoneId": "flank", "owner": "seat", "anchor": "back_row", "visibility": "public", "label": {"en": "Side"}},
+		{"zoneId": "reserve", "owner": "seat", "anchor": "back_row", "visibility": "hidden", "label": {"en": "Reserve"}},
+	]
+	for zone in projection.zones:
+		if zone.zoneId == "battle":
+			zone.zoneId = "battlefield"
+			zone.ownerScope = "team"
+	for idx in 4:
+		projection.zones.append({"zoneId": "flank", "ownerScope": "seat", "ownerSeat": idx,
+			"entities": [{"ref": {"entityId": "side-%d" % idx}, "controllerSeat": idx, "cardId": cid}]})
+	projection.zones.append({"zoneId": "mana", "ownerSeat": 0, "count": 3, "entities": [{"orientation": "active"}]})
+	projection.zones.append({"zoneId": "reserve", "ownerSeat": 1, "entities": [{"ref": {"entityId": "private"}, "cardId": cid}]})
+	projection.zones.append({"zoneId": "flank", "ownerSeat": 1, "visibility": "owner_only", "entities": [{"ref": {"entityId": "private"}, "cardId": cid}]})
+	var spectator := projection.duplicate(true)
+	spectator.viewer = {"kind": "spectator"}
+	spectator.erase("teams")
+	for seat in projection.seats:
+		seat.erase("teamId")
+	var restricted := projection.duplicate(true)
+	restricted.zones[2].visibility = "hidden"
+	restricted.zones[6].visibility = "team"
+	restricted.zones[7].visibility = "owner_only"
+	replay.load_frames([{"projection": legacy}, {"projection": projection}, {"projection": spectator}, {"projection": restricted}])
+	_assert(_visible_cards(replay).size() == 5 and _card_by_id(replay, "u-1") != null, "Legacy replay shows team field, both bases and team hands")
+	replay.step_forward()
+	var refs := _visible_cards(replay).map(func(card): return card.entity.ref.entityId)
+	refs.sort()
+	_assert(refs == ["b-a", "b-b", "h-0", "h-1", "side-0", "side-1", "side-2", "side-3", "u-1"],
+		"Team fields, seat fields, bases and team hands are distinct, with private rows excluded")
+	var labels := _visible_labels(replay)
+	_assert(labels.has("P2 · Side") and labels.any(func(label): return "1/3 (EX:0)" in label)
+		and labels.any(func(label): return "Shields: 7" in label and "Base 2/3" in label), "Team layout preserves owner labels, resources, shields and base stats")
+	replay.step_forward()
+	refs = _visible_cards(replay).map(func(card): return card.entity.ref.entityId)
+	refs.sort()
+	_assert(refs == ["b-a", "b-b", "side-0", "side-1", "side-2", "side-3", "u-1"],
+		"Spectator replay renders each public card once when seats supply team ids (got %s)" % [refs])
+	replay.step_forward()
+	_assert(_card_by_id(replay, "h-0") != null and _card_by_id(replay, "h-1") == null
+		and _card_by_id(replay, "b-a") == null and _card_by_id(replay, "b-b") != null,
+		"Replay respects hidden bases and owner-only teammate hands even without an entity flag")
+	replay.queue_free()
+
+func _test_local_art(art_root: String) -> void:
+	var assets := PackAssetLoader.new()
+	assets.asset_root = art_root
+	var folder := ProjectSettings.globalize_path(assets.asset_root.path_join("sample"))
+	_assert(DirAccess.make_dir_recursive_absolute(folder) == OK, "Create isolated artwork folder")
+	var picture := Image.create(60, 90, false, Image.FORMAT_RGB8)
+	picture.fill(Color.CORNFLOWER_BLUE)
+	_assert(picture.save_png(folder.path_join("face.png")) == OK, "Write test image")
+	var jpeg := picture.save_jpg_to_buffer()
+	var comment := "MultiTCG.local-render.v1:example\n".to_utf8_buffer()
+	var file := FileAccess.open(folder.path_join("text.jpg"), FileAccess.WRITE)
+	file.store_buffer(jpeg.slice(0, 2))
+	file.store_buffer(PackedByteArray([0xff, 0xfe, 0, comment.size() + 2]))
+	file.store_buffer(comment)
+	file.store_buffer(jpeg.slice(2))
+	file.close()
+	var long_id := "item-" + "z".repeat(64)
+	assets.register_client_pack({"manifest": {"packId": "sample"}, "catalog": {"cards": {
+		"a": {"cardId": "a", "name": {"en": "Painted"}, "artKey": "face", "text": {"en": "Open the gate."}},
+		"b": {"cardId": "b", "name": {"en": "Typeset"}, "artKey": "text"},
+		"c": {"cardId": "c", "name": {"en": "No file"}, "artKey": "absent"},
+		long_id: {"cardId": long_id, "name": {"en": "Another face"}, "artKey": "face"},
+	}}})
+	var lab := DeckLabScene.new()
+	var desktop := _desktop(lab)
+	var locale := TcgI18n.new()
+	lab.bind_services(null, locale, assets, CosmeticsManager.new())
+	lab.load_pack("sample")
+	await process_frame
+	await process_frame
+	var inspector := _inspector(lab)
+	var long_card := _card_by_id(lab, "cat-" + long_id)
+	_assert(long_card.size.x <= CardView.SIZE_STANDARD.x, "Long identifiers do not expand a catalog column")
+	_point_at(long_card, false)
+	await process_frame
+	_assert(_visible_labels(inspector).any(func(label): return long_id in label)
+		and desktop.get_visible_rect().encloses(inspector.get_global_rect()), "Long identifiers remain readable in the inspector")
+	for id in ["a", "b", "c"]:
+		_point_at(_card_by_id(lab, "cat-" + id))
+		var expected: String = {"a": "Local image", "b": "Text-only image", "c": "Image unavailable"}[id]
+		_assert(_visible_labels(inspector).has(expected), "Inspector distinguishes " + expected)
+	_assert(JSON.parse_string(lab.export_deck_json()).sections.main == ["a", "b", "c"], "Missing images never prevent adding cards")
+	await process_frame
+	var thumbnail := _find_button(lab, "Painted (a)")
+	_assert(thumbnail != null and thumbnail.size.x <= 54 and thumbnail.size.y <= 70,
+		"Deck list includes a compact labeled preview")
+	if thumbnail != null:
+		_assert(_visible_images(thumbnail).size() == 1, "Deck thumbnail displays the local artwork")
+		_point_at(thumbnail)
+		_assert(_visible_labels(inspector).has("Painted") and _visible_labels(inspector).has("Local image"),
+			"Clicking a deck preview inspects that card")
+		await process_frame
+		var preview: TextureRect = _visible_images(inspector).front()
+		_assert(preview.size.y >= 320 and preview.stretch_mode == TextureRect.STRETCH_KEEP_ASPECT_CENTERED,
+			"Deck inspector uses the available height to show the whole face")
+		_point_at(preview)
+		await process_frame
+		await process_frame
+		_assert(_visible_images(inspector).any(func(image): return image.texture == preview.texture and image.size.y > 550),
+			"Clicking a face opens a larger copy of the same image")
+		for dialog in inspector.find_children("*", "AcceptDialog", true, false):
+			dialog.hide()
+		await process_frame
+		_point_at(_find_button(lab, "+"))
+		_assert(_visible_labels(lab).has("2x Painted (a)"), "Plus increases copies after inspection")
+		await process_frame
+		_point_at(_find_button(lab, "-"))
+		_assert(JSON.parse_string(lab.export_deck_json()).sections.main == ["b", "c", "a"], "Minus removes one copy without changing other rows")
+		await process_frame
+		_point_at(_find_button(lab, "No file (c)"))
+		_assert(_visible_labels(inspector).has("Image unavailable"), "The deck list also inspects cards without files")
+		var draft := lab.export_deck_json()
+		file = FileAccess.open(folder.path_join("absent.jpg"), FileAccess.WRITE)
+		file.store_buffer(jpeg)
+		file.store_buffer(comment) # Text after EOI is not a JPEG comment.
+		file.close()
+		assets.clear_texture_cache()
+		_assert(_visible_images(_card_by_id(lab, "cat-c")).size() == 1
+			and _visible_images(_find_button(lab, "No file (c)")).size() == 1
+			and _visible_labels(inspector).has("Local image") and lab.export_deck_json() == draft,
+			"Reload updates catalog, deck and current inspection while preserving draft")
+		locale.set_locale("zh")
+		lab.refresh_locale()
+		_assert(_visible_labels(inspector).has("本地图片"), "Current inspection follows the language switch")
+	desktop.queue_free()
+	await _test_art_reload(assets)
+	await _test_hidden_art(assets)
+
+func _test_art_reload(assets: PackAssetLoader) -> void:
+	var shell := AppShell.new()
+	shell.settings_path_override = SETTINGS
+	shell.profile_path_override = PROFILE
+	var desktop := _desktop(shell)
+	shell.assets.asset_root = assets.asset_root.path_join("empty")
+	shell.assets.register_client_pack(assets.get_pack("sample"))
+	var projection := _two_row_projection("a")
+	projection.packId = "sample"
+	shell.tabletop_scene.apply_projection(projection)
+	shell.replay_scene.load_frames([{"projection": projection}])
+	shell.deck_lab_scene.load_pack("sample")
+	shell.deck_lab_scene.add_card_to_deck("a")
+	for page in ["tabletop", "replays"]:
+		shell._switch_page(page)
+		await process_frame
+		await process_frame
+		var card := _card_by_id(shell, "near-0-0")
+		_point_at(card, false)
+		_assert(_visible_images(card).is_empty() and _visible_labels(shell).has("Image unavailable"),
+			"Missing face still supports inspection in " + page)
+	shell._switch_page("cosmetics")
+	shell.cosmetics_scene._asset_root_edit.text = assets.asset_root
+	await process_frame
+	await process_frame
+	_point_at(_find_button(shell, "Apply & Reload Art"))
+	for page in ["tabletop", "replays"]:
+		shell._switch_page(page)
+		_assert(_visible_images(_card_by_id(shell, "near-0-0")).size() == 1 and _visible_labels(shell).has("Local image"),
+			"Applying a new art directory refreshes the field and current inspection in " + page)
+	shell._switch_page("deck_lab")
+	_assert(_visible_images(_card_by_id(shell, "cat-a")).size() == 1 and _visible_images(_find_button(shell, "Painted (a)")).size() == 1,
+		"Applying a new art directory refreshes the catalogue and deck without reopening the pack")
+	desktop.queue_free()
+
+func _test_hidden_art(assets: PackAssetLoader) -> void:
+	var service := _session()
+	var table := TabletopScene.new()
+	var desktop := _desktop(table)
+	table.bind_services(service, TcgI18n.new(), assets, CosmeticsManager.new())
+	var projection := _two_row_projection("a")
+	projection.packId = "sample"
+	projection.zones[2].entities[0].cardId = "b"
+	table.apply_projection(projection)
+	await process_frame
+	await process_frame
+	var inspector := _inspector(table)
+	_point_at(_card_by_id(table, "hand-0-0"))
+	_assert(_visible_labels(inspector).has("Text-only image") and _visible_images(inspector).size() == 1,
+		"Owner can inspect a private hand image")
+	await process_frame
+	_point_at(_visible_images(inspector).front())
+	await process_frame
+	_assert(_visible_images(inspector).size() == 2, "Owner can open a larger hand image")
+	var concealed := projection.duplicate(true)
+	concealed.zones[2].entities[0].hidden = true
+	table.apply_projection(concealed)
+	_assert(_visible_images(inspector).is_empty() and not inspector.find_children("*", "AcceptDialog", true, false).any(
+		func(dialog): return dialog.visible), "Concealing a card closes its enlarged image and clears its previous face")
+	var concealed_hand := projection.duplicate(true)
+	concealed_hand.zones[2].visibility = "hidden"
+	table.apply_projection(concealed_hand)
+	_assert(_card_by_id(table, "hand-0-0") == null and _visible_images(table).size() == 6,
+		"Zone visibility conceals hand faces without relying on individual hidden flags")
+	table.apply_projection(projection)
+	await process_frame
+	_point_at(_card_by_id(table, "near-0-0"))
+	var private_row := projection.duplicate(true)
+	private_row.zones[0].visibility = "hidden"
+	table.apply_projection(private_row)
+	_assert(_visible_images(inspector).is_empty() and _card_by_id(table, "near-0-0") == null,
+		"A concealed row clears inspection even when its entities lack a hidden flag")
+	table.apply_projection(projection)
+	await process_frame
+	_point_at(_card_by_id(table, "near-0-0"))
+	var concealed_spec := projection.duplicate(true)
+	concealed_spec.topology.cardZones[0].visibility = "hidden"
+	table.apply_projection(concealed_spec)
+	_assert(_visible_images(inspector).is_empty() and _card_by_id(table, "near-0-0") == null,
+		"Concealing a field in the topology clears its inspected face too")
+	table.apply_projection(projection)
+	await process_frame
+	_point_at(_card_by_id(table, "near-0-0"))
+	var replaced := projection.duplicate(true)
+	replaced.zones[0].entities[0].ref.generation += 1
+	replaced.zones[0].entities[0].cardId = "b"
+	table.apply_projection(replaced)
+	_assert(_visible_images(inspector).is_empty() and not _visible_labels(inspector).has("Typeset"),
+		"Reusing an entity ID with a later generation does not inherit an inspection")
+	table.apply_projection(projection)
+	await process_frame
+	_point_at(_card_by_id(table, "hand-0-0"))
+	var spectator := projection.duplicate(true)
+	spectator.viewer = {"kind": "spectator"}
+	spectator.zones[0].entities[0].orientation = "face_down"
+	spectator.zones[1].entities[0].hidden = true
+	table.apply_projection(spectator)
+	await process_frame
+	_assert(_visible_images(inspector).is_empty() and not _visible_labels(inspector).has("Typeset"),
+		"Spectator perspective drops previous private inspection")
+	_assert(_visible_cards(table).size() == 6 and _visible_images(table).size() == 4, "Only face-up field cards show images to a spectator")
+	for id in ["near-0-0", "far-0-0"]:
+		var card := _card_by_id(table, id)
+		_point_at(card)
+		var labels := _visible_labels(inspector)
+		_assert(_visible_images(card).is_empty() and _visible_images(inspector).is_empty() and labels.has("Face-Down Card")
+			and not labels.any(func(label): return "image" in label.to_lower() or "Painted" in label),
+			"Hidden cards disclose neither face nor file status")
+	var reused := _card_by_id(table, "near-0-1")
+	reused.setup("sample", {"hidden": true}, table.i18n, assets, table.cosmetics)
+	_assert(_visible_images(reused).is_empty() and not _visible_labels(reused).has("Painted"),
+		"Reusing a visible card as a sleeve hides the old face, including artwork and labels")
+	desktop.queue_free()
+	service.queue_free()
 
 func _test_prompt_overlay(assets: PackAssetLoader) -> void:
 	var i18n := TcgI18n.new()
@@ -382,6 +815,35 @@ func _test_prompt_overlay(assets: PackAssetLoader) -> void:
 	overlay.show_prompt({"kind": "select_entities", "promptId": "zero", "max": 0, "candidateRefs": [{"entityId": "e-1"}]}, i18n)
 	overlay.toggle_board_candidate({"entityId": "e-1"})
 	_assert(overlay.get_selected_refs().is_empty(), "Maximum zero prevents selection")
+	var attachment := {"entityId": "attached", "generation": 3}
+	var parent: Dictionary = proj.zones.back().entities[0]
+	parent.attachments = [{"ref": attachment, "cardId": cid1}]
+	var prompt := {"kind": "select_entities", "promptId": "attachment", "candidateRefs": [attachment],
+		"candidateMeta": {"attached": {"cardId": cid1, "label": "Private name"}}}
+	parent.hidden = true
+	overlay.show_prompt(prompt, i18n, [], proj, assets)
+	var option := overlay._options_box.get_child(0) as CheckBox
+	option.mouse_entered.emit()
+	_assert("Face-Down Card" in option.text and hovered_events.back().ent.get("hidden", false) and hovered_events.back().meta.is_empty(),
+		"Prompt metadata cannot reveal an attachment under a hidden parent")
+	parent.attachments = [{"ref": {"entityId": "middle"}, "attachments": parent.attachments}]
+	overlay.show_prompt(prompt, i18n, [], proj, assets)
+	option = overlay._options_box.get_child(0) as CheckBox
+	_assert("Face-Down Card" in option.text, "A hidden parent also conceals nested attachments")
+	parent.hidden = false
+	proj.zones.back().visibility = "owner_only"
+	proj.zones.back().ownerSeat = 1
+	overlay.show_prompt(prompt, i18n, [], proj, assets)
+	option = overlay._options_box.get_child(0) as CheckBox
+	option.mouse_entered.emit()
+	_assert("Face-Down Card" in option.text and hovered_events.back().ent.get("hidden", false),
+		"Prompts keep attachments in another seat's owner-only zone concealed")
+	proj.zones.back().ownerSeat = 0
+	overlay.show_prompt(prompt, i18n, [], proj, assets)
+	option = overlay._options_box.get_child(0) as CheckBox
+	option.mouse_entered.emit()
+	_assert("Private name" in option.text and hovered_events.back().ent.get("cardId") == cid1,
+		"The owner can inspect the same attachment when the entire branch is visible")
 	overlay.queue_free()
 
 func _test_table_surface_interactions(assets: PackAssetLoader) -> void:

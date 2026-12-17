@@ -46,6 +46,77 @@ static func is_entity_hidden(entity: Variant) -> bool:
 	var d := as_dict(entity)
 	return as_bool(d.get("hidden")) or as_string(d.get("orientation")) == "face_down"
 
+static func projection_teams(projection: Dictionary) -> Array:
+	var teams := as_array(projection.get("teams"))
+	if not teams.is_empty():
+		return teams
+	var seats := as_array(projection.get("seats"))
+	var by_team := {}
+	for i in seats.size():
+		var seat := as_dict(seats[i])
+		var idx := as_int(seat.get("seatIndex"), i)
+		var team_id := as_string(seat.get("teamId"), "seat-%d" % idx)
+		if not by_team.has(team_id):
+			by_team[team_id] = {"teamId": team_id, "seats": [], "leaderSeat": idx}
+		by_team[team_id].seats.append(idx)
+	return by_team.values()
+
+static func team_id_of_seat(teams: Array, seat_idx: int) -> String:
+	for team in teams:
+		if team is Dictionary:
+			for seat in as_array(team.get("seats")):
+				if as_int(seat, -2) == seat_idx:
+					return as_string(team.get("teamId"), "seat-%d" % seat_idx)
+	return "seat-%d" % seat_idx
+
+static func is_zone_concealed(projection: Dictionary, zone: Dictionary) -> bool:
+	# Both the declared zone and the recipient view can restrict a face.
+	var visibility := [zone.get("visibility")]
+	for spec in as_array(as_dict(projection.get("topology")).get("cardZones")):
+		if spec is Dictionary and spec.get("zoneId") == zone.get("zoneId"):
+			visibility.append(spec.get("visibility"))
+			break
+	if "hidden" in visibility:
+		return true
+	if "owner_only" not in visibility and "team" not in visibility:
+		return false
+	var viewer := as_dict(projection.get("viewer"))
+	var seat := as_int(viewer.get("seatIndex"), -1)
+	if viewer.get("kind") != "seat" or seat < 0:
+		return true
+	var owner := as_int(zone.get("ownerSeat"), -1)
+	if seat == owner:
+		return false
+	if "owner_only" in visibility:
+		return true
+	var teams := projection_teams(projection)
+	var team := as_string(zone.get("teamId"), team_id_of_seat(teams, owner))
+	return team != team_id_of_seat(teams, seat)
+
+static func find_projection_entity(projection: Dictionary, ref: Dictionary) -> Dictionary:
+	for z in as_array(projection.get("zones", [])):
+		if not (z is Dictionary):
+			continue
+		var hit := _find_in_entities(as_array(z.get("entities")), ref)
+		if not hit.is_empty():
+			if is_zone_concealed(projection, z):
+				hit = {"hidden": true}
+			return {"entity": hit, "zoneId": as_string(z.get("zoneId"))}
+	return {}
+
+static func _find_in_entities(entities: Array, ref: Dictionary) -> Dictionary:
+	for entity in entities:
+		if not entity is Dictionary:
+			continue
+		if same_entity_ref(entity.get("ref"), ref):
+			return entity
+		var attachments := as_array(entity.get("attachments"))
+		if not attachments.is_empty():
+			var hit := _find_in_entities(attachments, ref)
+			if not hit.is_empty():
+				return {"hidden": true} if is_entity_hidden(entity) else hit
+	return {}
+
 static func escape_bbcode(text: String) -> String:
 	return text.replace("[", "[lb]")
 

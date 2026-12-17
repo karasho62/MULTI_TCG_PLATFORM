@@ -1,0 +1,6 @@
+# Verification and implementation
+
+1. Reproduce the missing public rows with a synthetic two-seat projection in godot-client/tests/run_all.gd. Change scenes/tabletop/card_table_surface.gd to render topology rows by owner and exercise hover, action and target handling on either row. Cover legacy row fallback, team and spectator views.
+2. Exercise a temporary local image and a missing file in Deck Lab. Show thumbnails with inspection in scenes/deck_lab/deck_lab_scene.gd. Update core/pack_asset_loader.gd and scenes/tabletop/inspector_panel.gd for precise file status with localizations as needed. Keep path and cache protections intact. Verify hidden cards do not disclose file information.
+3. Run GODOT_BIN=~/.local/bin/godot43 npm run test:godot, npm run typecheck and the repository format check. Review the diff for scope. The parent task owner verifies two real packs separately with local-only projections and a live client. Record evidence in issue #10.
+4. After review, commit on a topic branch and merge through a pull request closing #11. Keep #10 open for external integration. Revert only this local task's edits if rollback is needed. Do not edit pack data, staging or server configuration in this task.
