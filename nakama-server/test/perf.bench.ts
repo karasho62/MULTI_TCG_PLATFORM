@@ -12,15 +12,21 @@ import {
 } from "../../packages/platform-kernel/test/perf-harness.js";
 import { listUserDecksPage, saveUserDeck } from "../src/deck-service.js";
 import {
+  MAX_SYNC_PER_SEC,
   OP_INTENT,
+  OP_PROJECTION,
+  OP_SYNC,
   matchInit,
   matchJoin,
+  matchJoinAttempt,
   matchLoop,
   matchTerminate,
 } from "../src/match-handler.js";
 import {
+  MAX_CACHED_PACKS,
   clearPackCacheForTests,
   getFormatOrThrow,
+  getPackCacheStats,
   loadPack,
 } from "../src/pack-registry.js";
 import {
@@ -525,6 +531,180 @@ async function main() {
         }
         return { storageListCalls: deckListCalls };
       },
+    },
+    {
+      id: "B5e",
+      name: "4P + 32 spectators shared projection x20 ticks",
+      softWarnMs: 80,
+      hardFailMs: 400,
+      warmupRuns: 1,
+      samples: 5,
+      fn: () => {
+        const logger = createMockLogger();
+        const d = createMockDispatcher();
+        const matchId = "bench-spec-32.test";
+        const ctx = createMockContext({ matchId });
+        const init = matchInit(ctx, logger, hDemo.nk, {
+          packId: "demo-elements",
+          formatId: "demo-ffa",
+          roomCode: "BS32",
+          roomMode: "multiplayer",
+          allowSpectators: true,
+          hostUserId: "u0",
+          randomSeed: "bench-spec-32-seed",
+          seats: [0, 1, 2, 3].map((i) => ({
+            seatIndex: i,
+            userId: `u${i}`,
+            displayName: `P${i}`,
+            isBot: false,
+            deck: i % 2 === 0 ? ember : tide,
+          })),
+        });
+        try {
+          const players = [0, 1, 2, 3].map((i) =>
+            createMockPresence(`u${i}`, { sessionId: `sp-p-${i}` }),
+          );
+          const spectators = Array.from({ length: 32 }, (_, i) => {
+            const p = createMockPresence(`spec-${i}`, {
+              sessionId: `sp-s-${i}`,
+            });
+            matchJoinAttempt(ctx, logger, hDemo.nk, d, 1, init.state, p, {
+              spectator: "true",
+            });
+            return p;
+          });
+          matchJoin(ctx, logger, hDemo.nk, d, 1, init.state, [
+            ...players,
+            ...spectators,
+          ]);
+          const firstProj = JSON.parse(
+            d.messages.find((m) => m.opCode === OP_PROJECTION)!.rawData!,
+          ) as {
+            legalActions?: { prompt?: { promptId: string } | null } | null;
+          };
+          let rev = 0;
+          if (firstProj.legalActions?.prompt) {
+            matchLoop(ctx, logger, hDemo.nk, d, 2, init.state, [
+              createMatchMessage(players[0]!, OP_INTENT, {
+                protocolVersion: PLATFORM_PROTOCOL_VERSION,
+                matchId,
+                requestId: "b5e-dir",
+                expectedRevision: rev++,
+                intent: {
+                  kind: "prompt_response",
+                  promptId: firstProj.legalActions.prompt.promptId,
+                  optionId: "clockwise",
+                },
+              }),
+            ]);
+          }
+          for (let tick = 0; tick < 20; tick++) {
+            d.clear();
+            matchLoop(ctx, logger, hDemo.nk, d, tick + 3, init.state, [
+              createMatchMessage(players[tick % 4]!, OP_INTENT, {
+                protocolVersion: PLATFORM_PROTOCOL_VERSION,
+                matchId,
+                requestId: `b5e-step-${tick}`,
+                expectedRevision: rev++,
+                intent: { kind: "end_turn" },
+              }),
+            ]);
+          }
+        } finally {
+          matchTerminate(ctx, logger, hDemo.nk, d, 99, init.state, 0);
+        }
+      },
+    },
+    {
+      id: "B5f",
+      name: "OP_SYNC flood throttle (200 bursts / 1s window)",
+      softWarnMs: 10,
+      hardFailMs: 50,
+      warmupRuns: 2,
+      samples: 8,
+      fn: () => {
+        const logger = createMockLogger();
+        const d = createMockDispatcher();
+        const matchId = "bench-sync-flood.test";
+        const ctx = createMockContext({ matchId });
+        const init = matchInit(ctx, logger, hDemo.nk, {
+          packId: "demo-elements",
+          formatId: "demo-1v1",
+          roomCode: "BSFL",
+          roomMode: "multiplayer",
+          hostUserId: "u0",
+          randomSeed: "bench-sync-seed",
+          seats: [
+            {
+              seatIndex: 0,
+              userId: "u0",
+              displayName: "P0",
+              isBot: false,
+              deck: ember,
+            },
+            {
+              seatIndex: 1,
+              userId: "u1",
+              displayName: "P1",
+              isBot: false,
+              deck: tide,
+            },
+          ],
+        });
+        const origNow = Date.now;
+        Date.now = () => 5_000_000;
+        try {
+          const p0 = createMockPresence("u0", { sessionId: "b5f-s0" });
+          const p1 = createMockPresence("u1", { sessionId: "b5f-s1" });
+          matchJoin(ctx, logger, hDemo.nk, d, 1, init.state, [p0, p1]);
+          d.clear();
+          const msgs = Array.from({ length: 200 }, () =>
+            createMatchMessage(p0, OP_SYNC, {
+              protocolVersion: PLATFORM_PROTOCOL_VERSION,
+              matchId,
+            }),
+          );
+          matchLoop(ctx, logger, hDemo.nk, d, 2, init.state, msgs);
+          const emitted = d.byOpCode(OP_PROJECTION).length;
+          if (emitted > MAX_SYNC_PER_SEC) {
+            throw new Error(
+              `Expected <= ${MAX_SYNC_PER_SEC} OP_PROJECTION emissions, got ${emitted}`,
+            );
+          }
+        } finally {
+          Date.now = origNow;
+          matchTerminate(ctx, logger, hDemo.nk, d, 99, init.state, 0);
+        }
+      },
+    },
+    {
+      id: "B5g",
+      name: "Bounded packCache LRU across 16x 2,000-card packs",
+      softWarnMs: 300,
+      hardFailMs: 1200,
+      warmupRuns: 1,
+      samples: 3,
+      fn: (() => {
+        const h16 = createMockNakama();
+        for (let i = 0; i < 16; i++) {
+          register2kSyntheticPack(h16, `syn-2k-${i}`);
+        }
+        return () => {
+          clearPackCacheForTests();
+          for (let i = 0; i < 16; i++) {
+            loadPack(h16.nk, `syn-2k-${i}`);
+          }
+          const st = getPackCacheStats();
+          if (
+            st.count > MAX_CACHED_PACKS ||
+            st.evictions < 16 - MAX_CACHED_PACKS
+          ) {
+            throw new Error(
+              `Unexpected packCache stats: ${JSON.stringify(st)}`,
+            );
+          }
+        };
+      })(),
     },
   ];
 

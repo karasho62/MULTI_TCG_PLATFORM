@@ -8,6 +8,7 @@ import {
   packMutex,
   packLockKey,
   atomicWriteFileSync,
+  isDirWritable,
   isPlainObject,
   isStringArray,
   resolveInsideDirForWrite,
@@ -18,6 +19,7 @@ import {
   runSubprocess,
   sanitizeErrorText,
   sanitizeFilename,
+  withReadOnlyPackGuard,
 } from "./command-utils.js";
 import { generateCardRulesWithLlm } from "./llm-client.js";
 import {
@@ -539,8 +541,10 @@ function persistAuthoringStore(
   } else {
     serialized = JSON.stringify(next, null, 2) + "\n";
   }
-  atomicWriteFileSync(filePath, serialized, {
-    fsync: draftCount <= 500,
+  withReadOnlyPackGuard(pack.packId, () => {
+    atomicWriteFileSync(filePath, serialized, {
+      fsync: draftCount <= 500,
+    });
   });
   try {
     const st = fs.statSync(filePath);
@@ -608,7 +612,9 @@ function persistSingleCardDraft(
       if (j) nonEmpty.push(j);
     }
     const serialized = `{"schema":${JSON.stringify(AUTHORING_STORE_SCHEMA)},"revision":${nextRevision},"packId":${JSON.stringify(pack.packId)},"updatedAt":${JSON.stringify(updatedAt)},"drafts":{${nonEmpty.join(",")}}}\n`;
-    atomicWriteFileSync(filePath, serialized, { fsync: false });
+    withReadOnlyPackGuard(pack.packId, () => {
+      atomicWriteFileSync(filePath, serialized, { fsync: false });
+    });
     store.drafts[cardId] = draft;
     store.revision = nextRevision;
     store.updatedAt = updatedAt;
@@ -1176,14 +1182,19 @@ export async function uploadInboxFile(
   return packMutex.withLock(packLockKey(pack.packDir), () => {
     const safeName = sanitizeFilename(input.filename);
     const inboxDir = getInboxDir(pack);
-    fs.mkdirSync(inboxDir, { recursive: true });
     const targetPath = resolveInsideDirForWrite(inboxDir, safeName);
 
     if (typeof input.contentBase64 === "string") {
       const buffer = Buffer.from(input.contentBase64, "base64");
-      atomicWriteFileSync(targetPath, buffer);
+      withReadOnlyPackGuard(pack.packId, () => {
+        fs.mkdirSync(inboxDir, { recursive: true });
+        atomicWriteFileSync(targetPath, buffer);
+      });
     } else if (typeof input.contentText === "string") {
-      atomicWriteFileSync(targetPath, input.contentText);
+      withReadOnlyPackGuard(pack.packId, () => {
+        fs.mkdirSync(inboxDir, { recursive: true });
+        atomicWriteFileSync(targetPath, input.contentText!);
+      });
     } else {
       throw new StudioError(
         400,
@@ -1225,6 +1236,13 @@ export function runFetchHook(
   },
 ): JobRecord {
   registry.assertPackTrusted(pack, "fetch");
+  if (!isDirWritable(pack.packDir)) {
+    throw new StudioError(
+      403,
+      "READ_ONLY_PACK",
+      `Pack '${pack.packId}' is mounted read-only and cannot be modified`,
+    );
+  }
   const fetchHook = pack.studioConfig?.hooks?.fetch;
   if (!fetchHook || !fetchHook.command) {
     throw new StudioError(
@@ -1294,6 +1312,13 @@ export function runArtExtractHook(
   input: { fromFile?: string },
 ): JobRecord {
   registry.assertPackTrusted(pack, "artExtract");
+  if (!isDirWritable(pack.packDir)) {
+    throw new StudioError(
+      403,
+      "READ_ONLY_PACK",
+      `Pack '${pack.packId}' is mounted read-only and cannot be modified`,
+    );
+  }
   const artHook = pack.studioConfig?.hooks?.artExtract;
   if (!artHook || !artHook.command) {
     throw new StudioError(
@@ -1379,6 +1404,13 @@ export async function compilePackCards(
     throw new StudioError(400, "INVALID_SET_ID", "Invalid set ID");
   const compileHook = pack.studioConfig?.hooks?.compile;
   if (compileHook?.command) registry.assertPackTrusted(pack, "compile");
+  if (!isDirWritable(pack.packDir)) {
+    throw new StudioError(
+      403,
+      "READ_ONLY_PACK",
+      `Pack '${pack.packId}' is mounted read-only and cannot be modified`,
+    );
+  }
   return packMutex.withLock(packLockKey(pack.packDir), async () => {
     const manifest = readPackManifest(pack);
     const records = loadPackCardLazyEntries(pack, manifest);
@@ -1426,8 +1458,10 @@ export async function compilePackCards(
         : null;
       function restoreBefore() {
         authoringStoreCache.delete(draftsPath);
-        if (beforeRaw === null) fs.rmSync(draftsPath, { force: true });
-        else atomicWriteFileSync(draftsPath, beforeRaw);
+        withReadOnlyPackGuard(pack.packId, () => {
+          if (beforeRaw === null) fs.rmSync(draftsPath, { force: true });
+          else atomicWriteFileSync(draftsPath, beforeRaw);
+        });
       }
       try {
         const proc = await runSubprocess(parsed.executable, parsed.args, {
@@ -1714,6 +1748,13 @@ export async function generatePackCardsWithLlm(
   const records = loadPackCardMetadataEntries(pack, manifest);
   const recordMap = new Map(records.map((r) => [r.card.cardId, r]));
   const dryRun = input.dryRun === true;
+  if (!dryRun && !isDirWritable(pack.packDir)) {
+    throw new StudioError(
+      403,
+      "READ_ONLY_PACK",
+      `Pack '${pack.packId}' is mounted read-only and cannot be modified`,
+    );
+  }
 
   const outcomes: LlmCardGenerationOutcome[] = [];
 
@@ -1930,12 +1971,14 @@ export function exportAgentBatch(
   };
 
   const batchesDir = getAgentBatchesDir(pack);
-  fs.mkdirSync(batchesDir, { recursive: true });
   const jsonPath = resolveInsideDirForWrite(batchesDir, `${batchId}.json`);
   const markdownPath = resolveInsideDirForWrite(batchesDir, `${batchId}.md`);
 
-  atomicWriteFileSync(jsonPath, JSON.stringify(bundle, null, 2) + "\n");
-  atomicWriteFileSync(markdownPath, renderAgentBatchMarkdown(bundle));
+  withReadOnlyPackGuard(pack.packId, () => {
+    fs.mkdirSync(batchesDir, { recursive: true });
+    atomicWriteFileSync(jsonPath, JSON.stringify(bundle, null, 2) + "\n");
+    atomicWriteFileSync(markdownPath, renderAgentBatchMarkdown(bundle));
+  });
 
   return {
     batchId,
@@ -2432,12 +2475,14 @@ export async function emitPackCode(
     const content = lines.join("\n");
 
     const authoringDir = getAuthoringDir(pack);
-    fs.mkdirSync(authoringDir, { recursive: true });
     const outputPath = resolveInsideDirForWrite(
       authoringDir,
       "generated-cards.ts",
     );
-    atomicWriteFileSync(outputPath, content);
+    withReadOnlyPackGuard(pack.packId, () => {
+      fs.mkdirSync(authoringDir, { recursive: true });
+      atomicWriteFileSync(outputPath, content);
+    });
 
     return {
       packId: manifest.packId,
@@ -2511,6 +2556,12 @@ export async function runTargetedCardTest(
     timeoutMs: 60_000,
   });
 
+  const stderr =
+    proc.exitCode === 127 &&
+    !fs.existsSync(path.join(pack.packDir, "node_modules"))
+      ? `${proc.stderr}${proc.stderr ? "\n" : ""}[container/workspace note] '${executable}' or pack test dependencies are unavailable in this runtime.`
+      : proc.stderr;
+
   return {
     packId: pack.packId,
     cardId,
@@ -2519,7 +2570,7 @@ export async function runTargetedCardTest(
     passed: proc.exitCode === 0,
     durationMs: proc.durationMs,
     stdout: proc.stdout,
-    stderr: proc.stderr,
+    stderr,
   };
 }
 

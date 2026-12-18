@@ -1,5 +1,6 @@
 import { memo } from "react";
 import type { JobRecord } from "../../../../server/studio-types.js";
+import { useI18n } from "../../i18n.js";
 import { useJobStream } from "../../useJobStream.js";
 
 type Props = {
@@ -42,6 +43,7 @@ export const HookJobConsole = memo(function HookJobConsole({
     onError,
   });
 
+  const { t } = useI18n();
   const displayStatus = status ?? job.status;
 
   return (
@@ -52,12 +54,14 @@ export const HookJobConsole = memo(function HookJobConsole({
           <span className="mono">{displayStatus}</span>
           {reconnectingAttempt > 0 && (
             <span className="pill warn">
-              Reconnecting ({reconnectingAttempt}/3)...
+              {t("common.stream.reconnecting", {
+                attempt: reconnectingAttempt,
+              })}
             </span>
           )}
           {streamError && (
             <button type="button" className="sm" onClick={reconnect}>
-              Reconnect
+              {t("common.stream.reconnect")}
             </button>
           )}
           {!isAtBottom && output && (
@@ -69,7 +73,7 @@ export const HookJobConsole = memo(function HookJobConsole({
                 scrollRef.current?.focus();
               }}
             >
-              Latest
+              {t("common.stream.jump_latest")}
             </button>
           )}
         </div>
@@ -84,7 +88,9 @@ export const HookJobConsole = memo(function HookJobConsole({
               scrollRef.current?.focus();
             }}
           >
-            {cancelingHook ? "Cancelling..." : "Cancel Hook"}
+            {cancelingHook
+              ? t("common.canceling")
+              : t("studio.hook.cancel_btn")}
           </button>
         )}
       </div>
@@ -103,7 +109,7 @@ export const HookJobConsole = memo(function HookJobConsole({
         style={{ maxHeight: 80 }}
         role="log"
         tabIndex={output ? 0 : -1}
-        aria-label="Hook Job Output"
+        aria-label={t("studio.hook.output_aria")}
         aria-live="off"
         aria-busy={displayStatus === "running"}
       >

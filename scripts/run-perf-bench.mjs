@@ -155,10 +155,24 @@ export function runBenchRunner(options = {}) {
         ? parsed.results
         : [];
     const cases = rawCases.map((c) => {
-      if (c && typeof c.status === "string") return c;
       const medianMs = c?.medianMs ?? c?.p50Ms ?? 0;
       const softWarnMs = c?.softWarnMs ?? c?.softBudgetMs ?? 0;
       const hardFailMs = c?.hardFailMs ?? c?.hardBudgetMs ?? 0;
+      const peakHeapDeltaKB =
+        c?.peakHeapDeltaKB ??
+        (typeof c?.rssDeltaMb === "number"
+          ? Math.round(c.rssDeltaMb * 1024)
+          : 0);
+      if (c && typeof c.status === "string") {
+        return {
+          ...c,
+          id: c?.id || c?.name,
+          medianMs,
+          softWarnMs,
+          hardFailMs,
+          peakHeapDeltaKB,
+        };
+      }
       const failed =
         c?.ok === false || (hardFailMs > 0 && medianMs > hardFailMs);
       const warned = !failed && softWarnMs > 0 && medianMs > softWarnMs;
@@ -168,11 +182,7 @@ export function runBenchRunner(options = {}) {
         medianMs,
         softWarnMs,
         hardFailMs,
-        peakHeapDeltaKB:
-          c?.peakHeapDeltaKB ??
-          (typeof c?.rssDeltaMb === "number"
-            ? Math.round(c.rssDeltaMb * 1024)
-            : 0),
+        peakHeapDeltaKB,
         status: failed ? "fail" : warned ? "warn" : "pass",
       };
     });

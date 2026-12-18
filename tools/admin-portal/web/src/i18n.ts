@@ -18,6 +18,7 @@ export type WebErrorCode =
   | "HTTP_ERROR"
   | "INVALID_RESPONSE"
   | "NETWORK_ERROR"
+  | "REQUEST_TIMEOUT"
   | "SSE_DISCONNECTED";
 
 export const SUPPORTED_UI_LOCALES: ReadonlyArray<{
@@ -261,6 +262,30 @@ const UI_STRINGS = {
   "common.offline": { en: "OFFLINE", ja: "オフライン", zh: "离线" },
   "common.trusted": { en: "Trusted", ja: "信頼済み", zh: "已信任" },
   "common.untrusted": { en: "Untrusted", ja: "未信頼", zh: "未信任" },
+  "common.read_only": { en: "Read-Only", ja: "読み取り専用", zh: "只读" },
+  "common.saving": { en: "Saving...", ja: "保存中...", zh: "正在保存..." },
+  "common.canceling": {
+    en: "Cancelling...",
+    ja: "キャンセル中...",
+    zh: "正在取消...",
+  },
+  "common.cancel_job": {
+    en: "Cancel Job",
+    ja: "ジョブを中止",
+    zh: "取消任务",
+  },
+  "common.updating": { en: "Updating...", ja: "更新中...", zh: "正在更新..." },
+  "common.working": { en: "Working...", ja: "実行中...", zh: "处理中..." },
+  "common.trust_scripts": {
+    en: "Trust Pack Scripts",
+    ja: "パックスクリプトを信頼",
+    zh: "信任卡包脚本",
+  },
+  "common.revoke_trust": {
+    en: "Revoke Trust",
+    ja: "信頼を取り消す",
+    zh: "撤销信任",
+  },
   "common.stream.jump_latest": {
     en: "Jump to Latest",
     ja: "最新行へ移動",
@@ -272,9 +297,9 @@ const UI_STRINGS = {
     zh: "重连流",
   },
   "common.stream.reconnecting": {
-    en: "Reconnecting ({attempt}/3)...",
-    ja: "再接続中 ({attempt}/3)...",
-    zh: "重连中 ({attempt}/3)...",
+    en: "Reconnecting ({attempt}/4)...",
+    ja: "再接続中 ({attempt}/4)...",
+    zh: "重连中 ({attempt}/4)...",
   },
   "common.json.show_more": {
     en: "+16 KB",
@@ -326,6 +351,120 @@ const UI_STRINGS = {
     ja: "パック {packId} のスクリプト信頼を {state} に設定しました。",
     zh: "已将卡包 {packId} 的脚本信任设为 {state}。",
   },
+  "doctor.subtitle": {
+    en: "Verifies Node/Docker/Godot environment, protocol/SDK contracts, Nakama ES5 bundle budget, and every discovered pack's engineCompat.",
+    ja: "Node/Docker/Godot 環境、プロトコル/SDK 契約、Nakama ES5 バンドル容量、各パックの engineCompat を検査します。",
+    zh: "校验 Node/Docker/Godot 环境、协议/SDK 契约、Nakama ES5 产物体积及每个卡包的 engineCompat。",
+  },
+  "doctor.running_checks": {
+    en: "Running platform and pack health checks...",
+    ja: "プラットフォームおよびパック診断を実行中...",
+    zh: "正在运行平台与卡包健康检查...",
+  },
+  "doctor.container_banner": {
+    en: "Running in container / remote-ops mode: health diagnostics, pack inspection, and Live Nakama Ops are active, while local workspace build/test subprocesses are disabled.",
+    ja: "コンテナ・リモート運用モードで稼働中: 診断・パック閲覧・Nakama 運用は利用可能ですが、ローカルビルド/テストコマンドは無効です。",
+    zh: "当前运行于容器/远程运维模式：健康检查、卡包查看与 Nakama 实时运维可用，本地构建/测试子进程任务已禁用。",
+  },
+  "doctor.container_gate_disabled": {
+    en: "Workspace build/test commands are unavailable in container mode.",
+    ja: "コンテナモードではワークスペースのビルド/テストコマンドは実行できません。",
+    zh: "容器模式下不可执行本地工作区构建/测试命令。",
+  },
+  "doctor.gates_title": {
+    en: "Quick Platform Gates & Staging",
+    ja: "プラットフォーム検査・ステージング",
+    zh: "快速平台检查与同步",
+  },
+  "doctor.gates_hint": {
+    en: "Whitelisted tasks run safely from repository root (stage:packs auto-includes built external packs via TCG_PACKS).",
+    ja: "許可されたタスクをリポジトリルートから安全に実行します (stage:packs は TCG_PACKS を自動包含)。",
+    zh: "从仓库根目录安全执行白名单任务 (stage:packs 会自动包含 TCG_PACKS 中的已构建外部卡包)。",
+  },
+  "doctor.cancel_running": {
+    en: "Cancel Running Job",
+    ja: "実行中ジョブを中止",
+    zh: "取消运行中的任务",
+  },
+  "doctor.matrix_title": {
+    en: "Pack Contract Compatibility Matrix ({count})",
+    ja: "パック契約互換性マトリクス ({count})",
+    zh: "卡包契约兼容性矩阵 ({count})",
+  },
+  "doctor.active_pack": {
+    en: "Active Pack: {packId}",
+    ja: "選択中パック: {packId}",
+    zh: "当前卡包: {packId}",
+  },
+  "doctor.th.pack": { en: "Pack", ja: "パック", zh: "卡包" },
+  "doctor.th.source": { en: "Source", ja: "ソース", zh: "来源" },
+  "doctor.th.compat": {
+    en: "engineCompat",
+    ja: "engineCompat",
+    zh: "engineCompat",
+  },
+  "doctor.th.dist": {
+    en: "dist/ Status",
+    ja: "dist/ 状態",
+    zh: "dist/ 状态",
+  },
+  "doctor.th.staging": {
+    en: ".local-packs",
+    ja: ".local-packs",
+    zh: ".local-packs",
+  },
+  "doctor.th.diagnostics": {
+    en: "Diagnostics",
+    ja: "診断詳細",
+    zh: "诊断详情",
+  },
+  "doctor.th.gates": {
+    en: "Pack Gates",
+    ja: "パック検査",
+    zh: "卡包检查",
+  },
+  "doctor.compat.ok": {
+    en: "COMPATIBLE",
+    ja: "互換",
+    zh: "兼容",
+  },
+  "doctor.compat.mismatch": {
+    en: "INCOMPATIBLE",
+    ja: "非互換",
+    zh: "不兼容",
+  },
+  "doctor.btn.typecheck": {
+    en: "typecheck",
+    ja: "typecheck",
+    zh: "typecheck",
+  },
+  "doctor.btn.test": { en: "test", ja: "test", zh: "test" },
+  "doctor.btn.build": { en: "build", ja: "build", zh: "build" },
+  "doctor.empty_packs": {
+    en: "No packs discovered yet. Mount an external pack from the top bar.",
+    ja: "パックが見つかりません。上部バーから外部パックをマウントしてください。",
+    zh: "尚未发现卡包。请从顶部栏挂载外部卡包。",
+  },
+  "doctor.job_history": {
+    en: "Job History",
+    ja: "ジョブ履歴",
+    zh: "任务历史",
+  },
+  "doctor.select_job": {
+    en: "Select a job run...",
+    ja: "ジョブ実行を選択...",
+    zh: "选择任务记录...",
+  },
+  "doctor.console_aria": {
+    en: "Live Job Output Console",
+    ja: "ライブジョブ出力コンソール",
+    zh: "实时任务输出控制台",
+  },
+  "doctor.console_empty": {
+    en: "Run any check or pack task above to stream live stdout/stderr here.",
+    ja: "上の検査またはパックタスクを実行すると、ここに標準出力/エラーがリアルタイム表示されます。",
+    zh: "运行上方的检查或卡包任务即可在此实时查看输出日志。",
+  },
   "packs.mounted_title": {
     en: "Mounted Packs ({count})",
     ja: "マウント済みパック ({count})",
@@ -366,6 +505,243 @@ const UI_STRINGS = {
     ja: "マニフェストにプリセットデッキがありません。",
     zh: "清单中未定义预设卡组。",
   },
+  "packs.subtitle": {
+    en: "Auto-discovered built-in packs, sibling external packs, and user-mounted external repositories.",
+    ja: "自動検出された内蔵パック、隣接外部パック、およびユーザーマウント済み外部リポジトリ。",
+    zh: "自动发现的内置卡包、同级外部卡包及用户挂载的外部仓库。",
+  },
+  "packs.readonly_banner": {
+    en: "This pack is mounted read-only. Manifest, format, preset, board saves and local builds are disabled, while deck validation and JSON inspection remain active.",
+    ja: "このパックは読み取り専用でマウントされています。保存やビルドは無効ですが、デッキ検証と JSON 閲覧は利用できます。",
+    zh: "此卡包以只读方式挂载。清单/赛制/预设/棋盘保存及本地构建已禁用，仍可进行卡组校验与 JSON 查看。",
+  },
+  "packs.readonly_hint": {
+    en: "Disabled because this pack is mounted read-only.",
+    ja: "読み取り専用マウントのため無効です。",
+    zh: "卡包以只读方式挂载，此操作已禁用。",
+  },
+  "packs.table_aria": {
+    en: "Mounted Packs",
+    ja: "マウント済みパック一覧",
+    zh: "已挂载卡包列表",
+  },
+  "packs.th.pack": { en: "Pack", ja: "パック", zh: "卡包" },
+  "packs.th.source": { en: "Source", ja: "ソース", zh: "来源" },
+  "packs.th.counts": {
+    en: "Cards / Formats / Presets",
+    ja: "カード / フォーマット / プリセット",
+    zh: "卡牌 / 赛制 / 预设",
+  },
+  "packs.th.compat": { en: "Compat", ja: "互換性", zh: "兼容性" },
+  "packs.th.dist": { en: "dist/", ja: "dist/", zh: "dist/" },
+  "packs.th.actions": { en: "Actions", ja: "操作", zh: "操作" },
+  "packs.counts_summary": {
+    en: "{cards} cards · {formats} formats · {presets} presets",
+    ja: "{cards}枚 · {formats}形式 · {presets}プリセット",
+    zh: "{cards} 张卡牌 · {formats} 赛制 · {presets} 预设",
+  },
+  "packs.compat.ok": { en: "OK", ja: "正常", zh: "正常" },
+  "packs.compat.mismatch": { en: "MISMATCH", ja: "不一致", zh: "不匹配" },
+  "packs.btn.build": { en: "Build", ja: "ビルド", zh: "构建" },
+  "packs.btn.test": { en: "Test", ja: "テスト", zh: "测试" },
+  "packs.btn.unmount": { en: "Unmount", ja: "解除", zh: "卸载" },
+  "packs.btn.unmounting": {
+    en: "Unmounting...",
+    ja: "解除中...",
+    zh: "正在卸载...",
+  },
+  "packs.empty_packs": {
+    en: 'No packs discovered yet. Click "+ Mount External Pack" in the top bar to mount one.',
+    ja: "パックが見つかりません。上部バーの「+ 外部パックをマウント」から追加してください。",
+    zh: "尚未发现卡包，请点击顶部栏的「+ 挂载外部卡包」。",
+  },
+  "packs.loading_detail": {
+    en: "Loading pack details for {packId}...",
+    ja: "{packId} の詳細を読み込み中...",
+    zh: "正在加载卡包 {packId} 详情...",
+  },
+  "packs.asset_ns": {
+    en: "Asset Namespace: {ns}",
+    ja: "アセット名前空間: {ns}",
+    zh: "资源命名空间: {ns}",
+  },
+  "packs.locales": {
+    en: "Locales: {locales}",
+    ja: "対応言語: {locales}",
+    zh: "支持语言: {locales}",
+  },
+  "packs.subtab_list_aria": {
+    en: "Pack Sections",
+    ja: "パックセクション",
+    zh: "卡包视图",
+  },
+  "packs.subtab_label.formats": {
+    en: "Formats, Banlists & Overrides ({count})",
+    ja: "フォーマット・禁止制限・上書き ({count})",
+    zh: "赛制、禁限表与覆盖 ({count})",
+  },
+  "packs.subtab_label.presets": {
+    en: "Presets & Deck Validator ({count})",
+    ja: "プリセット・デッキ検証 ({count})",
+    zh: "预设与卡组校验 ({count})",
+  },
+  "packs.subtab_label.board": {
+    en: "Board Topology ({count} zones)",
+    ja: "盤面トポロジー ({count}ゾーン)",
+    zh: "棋盘拓扑 ({count} 个区域)",
+  },
+  "packs.formats.select_aria": {
+    en: "Select Format",
+    ja: "フォーマットを選択",
+    zh: "选择赛制",
+  },
+  "packs.formats.ban_id_aria": {
+    en: "Ban or Limit Card ID",
+    ja: "禁止/制限カードID",
+    zh: "禁限卡牌 ID",
+  },
+  "packs.formats.ban_placeholder": {
+    en: "Ban/Limit Card ID",
+    ja: "禁止/制限カードID",
+    zh: "禁限卡牌 ID",
+  },
+  "packs.formats.copy_limit_aria": {
+    en: "Copy Limit",
+    ja: "枚数上限",
+    zh: "张数上限",
+  },
+  "packs.formats.apply_ban": {
+    en: "Apply Banlist Entry",
+    ja: "禁止制限を適用",
+    zh: "应用禁限条目",
+  },
+  "packs.formats.save_btn": {
+    en: "Save Format to manifest.json",
+    ja: "フォーマットを manifest.json に保存",
+    zh: "保存赛制到 manifest.json",
+  },
+  "packs.formats.json_aria": {
+    en: "Edit Format JSON",
+    ja: "フォーマット JSON を編集",
+    zh: "编辑赛制 JSON",
+  },
+  "packs.presets.th_id": {
+    en: "Preset ID",
+    ja: "プリセットID",
+    zh: "预设 ID",
+  },
+  "packs.presets.th_format": {
+    en: "Format",
+    ja: "フォーマット",
+    zh: "赛制",
+  },
+  "packs.presets.th_legality": {
+    en: "Legality",
+    ja: "適法性",
+    zh: "合法性",
+  },
+  "packs.presets.th_diag": {
+    en: "Diagnostics",
+    ja: "診断",
+    zh: "诊断",
+  },
+  "packs.presets.legal": { en: "LEGAL", ja: "適合", zh: "合法" },
+  "packs.presets.illegal": { en: "ILLEGAL", ja: "不適合", zh: "不合法" },
+  "packs.presets.all_rules_ok": {
+    en: "Deck meets all format rules",
+    ja: "デッキはすべてのルールを満たしています",
+    zh: "卡组符合所有赛制规则",
+  },
+  "packs.presets.select_aria": {
+    en: "Select Preset",
+    ja: "プリセットを選択",
+    zh: "选择预设",
+  },
+  "packs.presets.validate_btn": {
+    en: "Validate JSON Against Format",
+    ja: "フォーマットに対して JSON を検証",
+    zh: "按赛制校验 JSON",
+  },
+  "packs.presets.validating": {
+    en: "Validating...",
+    ja: "検証中...",
+    zh: "校验中...",
+  },
+  "packs.presets.save_btn": {
+    en: "Save Preset to manifest.json",
+    ja: "プリセットを manifest.json に保存",
+    zh: "保存预设到 manifest.json",
+  },
+  "packs.presets.legal_banner": {
+    en: "Deck is LEGAL for the selected format.",
+    ja: "選択したフォーマットに対してデッキは適合です。",
+    zh: "该卡组在所选赛制下合法。",
+  },
+  "packs.presets.json_aria": {
+    en: "Edit Preset JSON",
+    ja: "プリセット JSON を編集",
+    zh: "编辑预设 JSON",
+  },
+  "packs.board.layout_mode": {
+    en: "Layout Mode: {mode}",
+    ja: "レイアウト: {mode}",
+    zh: "布局模式: {mode}",
+  },
+  "packs.board.tracks": {
+    en: "Tracks: {count}",
+    ja: "トラック: {count}",
+    zh: "进度轨: {count}",
+  },
+  "packs.board.hex_map": {
+    en: "Hex Map: {mapId}",
+    ja: "ヘックスマップ: {mapId}",
+    zh: "六角地图: {mapId}",
+  },
+  "packs.board.save_btn": {
+    en: "Save Board to {file}",
+    ja: "盤面を {file} に保存",
+    zh: "保存棋盘到 {file}",
+  },
+  "packs.board.table_aria": {
+    en: "Board Zones",
+    ja: "盤面ゾーン",
+    zh: "棋盘区域",
+  },
+  "packs.board.th_zone": {
+    en: "Zone ID",
+    ja: "ゾーンID",
+    zh: "区域 ID",
+  },
+  "packs.board.th_label": {
+    en: "Label (EN / JA / ZH)",
+    ja: "ラベル (EN / JA / ZH)",
+    zh: "名称 (EN / JA / ZH)",
+  },
+  "packs.board.th_owner": { en: "Owner", ja: "所有者", zh: "归属" },
+  "packs.board.th_vis": { en: "Visibility", ja: "公開範囲", zh: "可见性" },
+  "packs.board.th_kind": { en: "Kind", ja: "種別", zh: "类型" },
+  "packs.board.th_anchor": { en: "Anchor", ja: "アンカー", zh: "锚点" },
+  "packs.board.th_slots": {
+    en: "Slots / Ordered",
+    ja: "上限 / 順序",
+    zh: "槽位 / 有序",
+  },
+  "packs.board.max_slots": {
+    en: "max {count}",
+    ja: "最大 {count}",
+    zh: "最多 {count}",
+  },
+  "packs.board.unbounded": {
+    en: "unbounded",
+    ja: "無制限",
+    zh: "无限制",
+  },
+  "packs.board.ordered": { en: " · ordered", ja: " · 順序あり", zh: " · 有序" },
+  "packs.board.json_label": {
+    en: "Edit Board Topology JSON ({file})",
+    ja: "盤面トポロジー JSON を編集 ({file})",
+    zh: "编辑棋盘拓扑 JSON ({file})",
+  },
   "nakama.no_packs": {
     en: "No packs mounted on Nakama.",
     ja: "Nakama にマウントされたパックはありません。",
@@ -405,6 +781,36 @@ const UI_STRINGS = {
     en: "Copied value to clipboard.",
     ja: "クリップボードにコピーしました。",
     zh: "已复制内容到剪贴板。",
+  },
+  "nakama.offline_hint": {
+    en: "Nakama is offline at {url}. Verify the local or remote NAS Nakama stack is running, or update the endpoint in Studio Settings.",
+    ja: "Nakama ({url}) がオフラインです。ローカルまたはリモート NAS の Nakama 稼働状況を確認するか、設定で接続先を変更してください。",
+    zh: "无法连接 {url} 处的 Nakama。请确认本地或远程 NAS 上的 Nakama 服务已启动，或在设置中调整服务地址。",
+  },
+  "nakama.console_internal": {
+    en: "Nakama Console (internal: {url})",
+    ja: "Nakama コンソール (内部: {url})",
+    zh: "Nakama 控制台 (内部地址: {url})",
+  },
+  "nakama.checking": {
+    en: "Checking...",
+    ja: "確認中...",
+    zh: "检查中...",
+  },
+  "nakama.retry_connection": {
+    en: "Retry Connection",
+    ja: "再接続",
+    zh: "重试连接",
+  },
+  "nakama.open_console": {
+    en: "Open Nakama Console ({url}) ↗",
+    ja: "Nakama コンソールを開く ({url}) ↗",
+    zh: "打开 Nakama 控制台 ({url}) ↗",
+  },
+  "nakama.clipboard_unavailable": {
+    en: "Clipboard unavailable — copy the value directly from the banner.",
+    ja: "クリップボードを利用できません。バナーから直接コピーしてください。",
+    zh: "剪贴板不可用，请直接从横幅复制内容。",
   },
   "studio.attention_filters": {
     en: "Quick Attention Filters",
@@ -485,6 +891,366 @@ const UI_STRINGS = {
     en: "Emitted Card Handler Code",
     ja: "生成されたカードハンドラコード",
     zh: "生成的卡牌逻辑代码",
+  },
+  "studio.readonly_banner": {
+    en: "This pack is mounted read-only. Card edits, draft saves, inbox uploads, batch writes, and code emission are disabled, while catalog search, localization preview, and audit inspection remain available.",
+    ja: "このパックは読み取り専用でマウントされています。編集・保存・アップロード・コード生成は無効ですが、検索・プレビュー・監査閲覧は利用できます。",
+    zh: "此卡包以只读方式挂载。卡牌编辑、草稿保存、收件箱上传、批量写入与代码生成已禁用，仍可浏览目录、切换语言预览及查看审计。",
+  },
+  "studio.readonly_action_hint": {
+    en: "Disabled because this pack is mounted read-only.",
+    ja: "読み取り専用マウントのため無効です。",
+    zh: "卡包以只读方式挂载，此操作已禁用。",
+  },
+  "studio.preview_locale_announced": {
+    en: "Card preview locale switched to {locale}.",
+    ja: "カード表示言語を {locale} に切り替えました。",
+    zh: "卡牌预览语言已切换为 {locale}。",
+  },
+  "studio.catalog.search_aria": {
+    en: "Search Cards",
+    ja: "カードを検索",
+    zh: "搜索卡牌",
+  },
+  "studio.catalog.search_placeholder": {
+    en: "Search ID, name (EN/JA/ZH), text, traits, keywords...",
+    ja: "ID・名前(EN/JA/ZH)・テキスト・特性・キーワードで検索...",
+    zh: "按 ID、名称(EN/JA/ZH)、文本、特征、关键词搜索...",
+  },
+  "studio.catalog.clear_search": {
+    en: "Clear search",
+    ja: "検索をクリア",
+    zh: "清空搜索",
+  },
+  "studio.catalog.filter_set": {
+    en: "Filter by Set",
+    ja: "セットで絞り込み",
+    zh: "按系列筛选",
+  },
+  "studio.catalog.all_sets": {
+    en: "All Sets",
+    ja: "すべてのセット",
+    zh: "全部系列",
+  },
+  "studio.catalog.filter_type": {
+    en: "Filter by Type",
+    ja: "種別で絞り込み",
+    zh: "按类型筛选",
+  },
+  "studio.catalog.all_types": {
+    en: "All Types",
+    ja: "すべての種別",
+    zh: "全部类型",
+  },
+  "studio.catalog.filter_color": {
+    en: "Filter by Color",
+    ja: "色で絞り込み",
+    zh: "按颜色筛选",
+  },
+  "studio.catalog.all_colors": {
+    en: "All Colors",
+    ja: "すべての色",
+    zh: "全部颜色",
+  },
+  "studio.catalog.filter_status": {
+    en: "Filter by Review Status",
+    ja: "レビュー状態で絞り込み",
+    zh: "按审核状态筛选",
+  },
+  "studio.catalog.all_statuses": {
+    en: "All Statuses",
+    ja: "すべての状態",
+    zh: "全部状态",
+  },
+  "studio.catalog.filter_flag": {
+    en: "Filter by Attention Flag",
+    ja: "注目フラグで絞り込み",
+    zh: "按关注标记筛选",
+  },
+  "studio.catalog.all_flags": {
+    en: "All Flags",
+    ja: "すべてのフラグ",
+    zh: "全部标记",
+  },
+  "studio.catalog.flag_proposals": {
+    en: "Has Proposals",
+    ja: "提案あり",
+    zh: "有待处理建议",
+  },
+  "studio.catalog.flag_stale": {
+    en: "Stale Digest",
+    ja: "ダイジェスト古い",
+    zh: "摘要已过期",
+  },
+  "studio.catalog.flag_locked": {
+    en: "Locked Fields",
+    ja: "ロック済み",
+    zh: "有锁定字段",
+  },
+  "studio.catalog.reset": {
+    en: "Reset",
+    ja: "リセット",
+    zh: "重置",
+  },
+  "studio.catalog.compile_hook": {
+    en: "Compile Hook ({count})",
+    ja: "コンパイルフック ({count})",
+    zh: "编译钩子 ({count})",
+  },
+  "studio.catalog.compile_builtin": {
+    en: "Deterministic Compile ({count})",
+    ja: "決定的コンパイル ({count})",
+    zh: "确定性编译 ({count})",
+  },
+  "studio.catalog.llm_generate": {
+    en: "LLM Generate",
+    ja: "LLM 生成",
+    zh: "LLM 生成",
+  },
+  "studio.catalog.llm_settings": {
+    en: "LLM Settings",
+    ja: "LLM 設定",
+    zh: "LLM 设置",
+  },
+  "studio.catalog.export_batch": {
+    en: "Export Agent Batch",
+    ja: "エージェント一括出力",
+    zh: "导出代理批量",
+  },
+  "studio.catalog.import_batch": {
+    en: "Import Agent Batch",
+    ja: "エージェント一括読込",
+    zh: "导入代理批量",
+  },
+  "studio.catalog.mark_verified": {
+    en: "Mark Verified",
+    ja: "検証済みにする",
+    zh: "标记已校验",
+  },
+  "studio.catalog.emit_code": {
+    en: "Emit Pack Code",
+    ja: "コードを生成",
+    zh: "生成卡包代码",
+  },
+  "studio.catalog.showing_summary": {
+    en: "Showing {range} of {filtered} matching ({total} total · {selected} selected)",
+    ja: "{filtered}件中 {range} を表示 ({total}件中 · {selected}件選択)",
+    zh: "显示匹配 {filtered} 张中的 {range} (共 {total} 张 · 已选 {selected} 张)",
+  },
+  "studio.catalog.select_page": {
+    en: "Select Page ({count})",
+    ja: "ページを選択 ({count})",
+    zh: "选择本页 ({count})",
+  },
+  "studio.catalog.select_filtered": {
+    en: "Select All Filtered ({count})",
+    ja: "一致分をすべて選択 ({count})",
+    zh: "全选筛选结果 ({count})",
+  },
+  "studio.catalog.clear": {
+    en: "Clear",
+    ja: "解除",
+    zh: "清空",
+  },
+  "studio.catalog.table_aria": {
+    en: "Pack Card Catalog",
+    ja: "パックカードカタログ",
+    zh: "卡包卡牌目录",
+  },
+  "studio.catalog.select_page_aria": {
+    en: "Toggle Select Current Page",
+    ja: "現在のページを全選択切替",
+    zh: "切换选中当前页",
+  },
+  "studio.catalog.th_card": { en: "Card", ja: "カード", zh: "卡牌" },
+  "studio.catalog.th_type_color": {
+    en: "Type / Color",
+    ja: "種別 / 色",
+    zh: "类型 / 颜色",
+  },
+  "studio.catalog.th_status_flags": {
+    en: "Status & Flags",
+    ja: "状態・フラグ",
+    zh: "状态与标记",
+  },
+  "studio.catalog.loading_rows": {
+    en: "Loading pack catalog and authoring drafts...",
+    ja: "カードカタログと下書きを読み込み中...",
+    zh: "正在加载卡牌目录与编写草稿...",
+  },
+  "studio.catalog.empty_pack": {
+    en: "This pack has no cards defined yet.",
+    ja: "このパックにはまだカードが定義されていません。",
+    zh: "此卡包尚未定义任何卡牌。",
+  },
+  "studio.catalog.empty_filtered": {
+    en: "No cards match the current filter.",
+    ja: "現在のフィルタに一致するカードがありません。",
+    zh: "没有卡牌匹配当前筛选条件。",
+  },
+  "studio.catalog.reset_filters": {
+    en: "Reset Filters",
+    ja: "フィルタをリセット",
+    zh: "重置筛选",
+  },
+  "studio.catalog.nav_aria": {
+    en: "Card catalog pagination",
+    ja: "カードカタログページ切り替え",
+    zh: "卡牌目录分页",
+  },
+  "studio.catalog.first": { en: "First", ja: "最初", zh: "首页" },
+  "studio.catalog.prev": { en: "Prev", ja: "前へ", zh: "上一页" },
+  "studio.catalog.next": { en: "Next", ja: "次へ", zh: "下一页" },
+  "studio.catalog.last": { en: "Last", ja: "最後", zh: "末页" },
+  "studio.catalog.page_jump_aria": {
+    en: "Jump to page (1 to {total})",
+    ja: "ページ指定 (1〜{total})",
+    zh: "跳转到页码 (1 至 {total})",
+  },
+  "studio.catalog.page_of": {
+    en: "/ {total}",
+    ja: "/ {total}",
+    zh: "/ {total}",
+  },
+  "studio.catalog.per_page_aria": {
+    en: "Cards per page",
+    ja: "1ページあたりの件数",
+    zh: "每页卡牌数量",
+  },
+  "studio.catalog.per_page_option": {
+    en: "{size} / page",
+    ja: "{size}件 / ページ",
+    zh: "{size} 张 / 页",
+  },
+  "studio.row.select_aria": {
+    en: "Select {cardId}",
+    ja: "{cardId} を選択",
+    zh: "选择 {cardId}",
+  },
+  "studio.row.cost": {
+    en: "Cost {cost}",
+    ja: "コスト {cost}",
+    zh: "费用 {cost}",
+  },
+  "studio.row.level": {
+    en: "Lv {level}",
+    ja: "Lv {level}",
+    zh: "等级 {level}",
+  },
+  "studio.row.locked_title": {
+    en: "Locked manual overrides",
+    ja: "手動上書きロック",
+    zh: "手动覆盖已锁定",
+  },
+  "studio.row.lock_badge": {
+    en: "lock:{count}",
+    ja: "ロック:{count}",
+    zh: "锁定:{count}",
+  },
+  "studio.row.stale_badge": {
+    en: "stale",
+    ja: "古い",
+    zh: "过期",
+  },
+  "studio.row.proposals_badge": {
+    en: "+{count} prop",
+    ja: "+{count} 提案",
+    zh: "+{count} 建议",
+  },
+  "studio.status.unparsed": {
+    en: "unparsed",
+    ja: "未解析",
+    zh: "未解析",
+  },
+  "studio.status.draft": {
+    en: "draft",
+    ja: "下書き",
+    zh: "草稿",
+  },
+  "studio.status.needs_review": {
+    en: "needs_review",
+    ja: "要確認",
+    zh: "待审核",
+  },
+  "studio.status.verified": {
+    en: "verified",
+    ja: "検証済み",
+    zh: "已校验",
+  },
+  "studio.status.blocked": {
+    en: "blocked",
+    ja: "ブロック",
+    zh: "已阻塞",
+  },
+  "studio.hook.cancel_btn": {
+    en: "Cancel Hook",
+    ja: "フックを中止",
+    zh: "取消钩子",
+  },
+  "studio.hook.output_aria": {
+    en: "Hook Job Output",
+    ja: "フックジョブ出力",
+    zh: "钩子任务输出",
+  },
+  "studio.import_modal.desc": {
+    en: "Import an edited batch file from authoring/agent-batches/ or paste Agent JSON directly. Locked fields remain protected and become pendingProposals.",
+    ja: "authoring/agent-batches/ の編集済みバッチファイルを選択するか、Agent JSON を直接貼り付けてください。ロック済みフィールドは pendingProposals として保護されます。",
+    zh: "从 authoring/agent-batches/ 选择已编辑的批量文件，或直接粘贴代理 JSON。锁定字段会受到保护并生成 pendingProposals。",
+  },
+  "studio.import_modal.batch_label": {
+    en: "Existing Batch File",
+    ja: "既存バッチファイル",
+    zh: "已有批量文件",
+  },
+  "studio.import_modal.batch_placeholder": {
+    en: "Select exported batch...",
+    ja: "エクスポート済みバッチを選択...",
+    zh: "选择已导出的批量文件...",
+  },
+  "studio.import_modal.batch_option": {
+    en: "{batchId} ({count} cards)",
+    ja: "{batchId} ({count}枚)",
+    zh: "{batchId} ({count} 张卡牌)",
+  },
+  "studio.import_modal.json_label": {
+    en: "Or Paste Reviewed Agent JSON Payload",
+    ja: "またはレビュー済み Agent JSON を貼り付け",
+    zh: "或直接粘贴已审阅的代理 JSON 载荷",
+  },
+  "studio.import_modal.large_banner": {
+    en: "Large JSON payload ({kb} KB) — live preview paused for typing responsiveness.",
+    ja: "大きな JSON ペイロード ({kb} KB) — 入力応答性のためライブプレビューを一時停止中。",
+    zh: "大型 JSON 载荷 ({kb} KB) — 为保持输入流畅已暂停实时预览。",
+  },
+  "studio.import_modal.preview_btn": {
+    en: "Preview JSON",
+    ja: "JSON をプレビュー",
+    zh: "预览 JSON",
+  },
+  "studio.import_modal.preview_valid": {
+    en: "Preview: {total} item(s) — {locked} targeting loaded locked/verified cards (will queue pendingProposals){unknownSuffix}.",
+    ja: "プレビュー: {total}件 — ロック/検証済みカード対象 {locked}件 (pendingProposals へ登録){unknownSuffix}。",
+    zh: "预览: 共 {total} 项 — 其中 {locked} 项针对已锁定/已校验卡牌 (将进入 pendingProposals){unknownSuffix}。",
+  },
+  "studio.import_modal.preview_unknown_suffix": {
+    en: ", {count} unknown cardId(s)",
+    ja: "、不明な cardId {count}件",
+    zh: "，以及 {count} 个未知 cardId",
+  },
+  "studio.import_modal.preview_invalid": {
+    en: "JSON preview invalid: {error}",
+    ja: "JSON プレビューが無効です: {error}",
+    zh: "JSON 预览无效: {error}",
+  },
+  "studio.import_modal.err_expected_array": {
+    en: "Expected a JSON array or { items: [...] } object.",
+    ja: "JSON 配列または { items: [...] } オブジェクトが必要です。",
+    zh: "需要 JSON 数组或 { items: [...] } 对象。",
+  },
+  "studio.import_modal.submit_btn": {
+    en: "Import into drafts.json",
+    ja: "drafts.json へインポート",
+    zh: "导入到 drafts.json",
   },
   "err.cta.reload_drafts": {
     en: "Reload Latest Drafts",
@@ -851,10 +1617,20 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     ja: "指定されたコンパイラ提案は存在しません。",
     zh: "指定的编译建议索引不存在。",
   },
+  READ_ONLY_PACK: {
+    en: "This pack is mounted read-only and cannot be modified.",
+    ja: "このパックは読み取り専用でマウントされているため変更できません。",
+    zh: "此卡包以只读方式挂载，无法修改。",
+  },
   REQUEST_ABORTED: {
     en: "Request was aborted before completion.",
     ja: "リクエストは完了前に中断されました。",
     zh: "请求在完成前已中止。",
+  },
+  REQUEST_TIMEOUT: {
+    en: "Request to studio server timed out.",
+    ja: "スタジオサーバーへのリクエストがタイムアウトしました。",
+    zh: "请求工坊服务端超时。",
   },
   REVISION_CONFLICT: {
     en: "Draft revision conflict. Reload latest drafts before saving.",

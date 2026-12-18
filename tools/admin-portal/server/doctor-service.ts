@@ -9,6 +9,8 @@ import {
 } from "@tcg/platform-kernel";
 import { checkEngineCompat, SDK_API_VERSION } from "@tcg/sdk";
 import {
+  isDirWritable,
+  isPathWritableOrCreatable,
   resolveInsideDir,
   JobManager,
   StudioError,
@@ -303,6 +305,14 @@ export async function runDoctorReport(
         : "Recommended Node.js 22+ for native fetch/WebSocket and test runner.",
   });
 
+  const hasPackageJson = fs.existsSync(
+    path.join(registry.platformRoot, "package.json"),
+  );
+  const isContainer =
+    !hasPackageJson ||
+    process.env.STUDIO_CONTAINER === "1" ||
+    process.env.STUDIO_CONTAINER === "true";
+
   // 2-4. Run npm, docker, and godot environment probes in parallel
   const npmCheckPromise: Promise<DoctorCheckItem> = runSubprocess(
     "npm",
@@ -314,11 +324,21 @@ export async function runDoctorReport(
   ).then((npmRes) => ({
     id: "npm",
     label: "npm CLI",
-    status: npmRes.exitCode === 0 ? "ok" : "error",
-    value: npmRes.exitCode === 0 ? `v${npmRes.stdout.trim()}` : "Unavailable",
-    ...(npmRes.exitCode !== 0 && npmRes.stderr
-      ? { details: npmRes.stderr.trim() }
-      : {}),
+    status: npmRes.exitCode === 0 ? "ok" : isContainer ? "warn" : "error",
+    value:
+      npmRes.exitCode === 0
+        ? `v${npmRes.stdout.trim()}`
+        : isContainer
+          ? "Unavailable (container mode)"
+          : "Unavailable",
+    ...(npmRes.exitCode !== 0 && isContainer
+      ? {
+          details:
+            "npm CLI is absent in this container image; workspace CLI gates are disabled.",
+        }
+      : npmRes.exitCode !== 0 && npmRes.stderr
+        ? { details: npmRes.stderr.trim() }
+        : {}),
   }));
 
   const dockerCheckPromise: Promise<DoctorCheckItem> = (async () => {
@@ -472,7 +492,12 @@ export async function runDoctorReport(
   // Wrapped per-pack in try/catch so one corrupt pack never crashes /api/doctor.
   const stagedIndex = readStagedIndexCache(registry.platformRoot);
   const packs: DoctorPackCheck[] = [];
+  let writablePacksCount = 0;
+  let readOnlyPacksCount = 0;
   for (const discovered of registry.listDiscoveredPacks()) {
+    const writable = isDirWritable(discovered.packDir);
+    if (writable) writablePacksCount++;
+    else readOnlyPacksCount++;
     try {
       const manifest = readPackManifest(discovered);
       const compat = checkEngineCompat(manifest.engineCompat);
@@ -502,6 +527,7 @@ export async function runDoctorReport(
         compat,
         hasDist,
         distFreshness,
+        writable,
         stagingStatus: staging.stagingStatus,
         ...(staging.stagedVersion !== undefined
           ? { stagedVersion: staging.stagedVersion }
@@ -530,6 +556,7 @@ export async function runDoctorReport(
         },
         hasDist: false,
         distFreshness: "missing",
+        writable,
         stagingStatus: "unstaged",
       });
     }
@@ -574,11 +601,43 @@ export async function runDoctorReport(
     });
   }
 
+  const writableSettings = isPathWritableOrCreatable(registry.settingsFile);
+  const bindHost = process.env.STUDIO_BIND_HOST?.trim().toLowerCase() ?? "";
+  const nonLoopbackBind =
+    bindHost !== "" &&
+    !new Set(["127.0.0.1", "localhost", "::1", "[::1]"]).has(bindHost);
+  const runtime = {
+    mode: isContainer ? ("container" as const) : ("workspace" as const),
+    hasNpm: npmCheck.status === "ok",
+    hasPackageJson,
+    nonLoopbackBind,
+    hasAllowedHosts: Boolean(process.env.STUDIO_ALLOWED_HOSTS?.trim()),
+    hasAllowedOrigins: Boolean(process.env.STUDIO_ALLOWED_ORIGINS?.trim()),
+    writableSettings,
+    writablePacksCount,
+    readOnlyPacksCount,
+  };
+  checks.push({
+    id: "studio-runtime",
+    label: "Pack Studio Runtime",
+    status:
+      isContainer || readOnlyPacksCount > 0 || !writableSettings
+        ? "warn"
+        : "ok",
+    value: isContainer
+      ? "Container mode"
+      : readOnlyPacksCount > 0
+        ? `Workspace (${readOnlyPacksCount} read-only pack(s))`
+        : "Workspace",
+    details: `${writablePacksCount} writable / ${readOnlyPacksCount} read-only pack(s); settings ${writableSettings ? "writable" : "read-only"}.`,
+  });
+
   return {
     generatedAt: new Date().toISOString(),
     platformRoot: registry.platformRoot,
     protocolVersion: PLATFORM_PROTOCOL_VERSION,
     sdkApiVersion: SDK_API_VERSION,
+    runtime,
     checks,
     stagedPacks,
     packs,
@@ -639,6 +698,13 @@ export function runDoctorTask(
   packId?: string,
 ): JobRecord {
   if (Object.prototype.hasOwnProperty.call(PLATFORM_TASK_SPECS, task)) {
+    if (!fs.existsSync(path.join(registry.platformRoot, "package.json"))) {
+      throw new StudioError(
+        409,
+        "HOOK_UNCONFIGURED",
+        `Task '${task}' requires a workspace checkout with package.json (unavailable in container runtime)`,
+      );
+    }
     const spec = PLATFORM_TASK_SPECS[task as PlatformDoctorTask];
     const env: NodeJS.ProcessEnv = {};
 
@@ -697,6 +763,13 @@ export function runDoctorTask(
     }
     const pack = registry.getDiscoveredPack(trimmedPackId);
     registry.assertPackTrusted(pack, task);
+    if (task === "pack:build" && !isDirWritable(pack.packDir)) {
+      throw new StudioError(
+        403,
+        "READ_ONLY_PACK",
+        `Pack '${pack.packId}' is mounted read-only and cannot be built`,
+      );
+    }
     const cmds = pack.studioConfig?.commands;
     let commandStr: string | undefined;
     if (task === "pack:typecheck") {

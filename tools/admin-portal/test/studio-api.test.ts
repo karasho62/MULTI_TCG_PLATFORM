@@ -33,6 +33,8 @@ import {
   readBoundedResponseText,
   parseUpstreamJson,
   sanitizeErrorText,
+  withReadOnlyPackGuard,
+  withReadOnlyPackGuardAsync,
 } from "../server/command-utils.js";
 import { generateCardRulesWithLlm } from "../server/llm-client.js";
 import { callNakamaRpc } from "../server/nakama-ops-service.js";
@@ -4735,7 +4737,7 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
       "concurrent-b",
     );
 
-    // 4. StudioErrorCode union completeness (>= 75 codes; current union has 79)
+    // 4. StudioErrorCode union completeness (>= 75 codes; current union has 80)
     const typesSource = fs.readFileSync(
       path.resolve(
         path.dirname(new URL(import.meta.url).pathname),
@@ -4754,12 +4756,591 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
       "JOB_CONCURRENCY_LIMIT",
       "LLM_ABORTED",
       "PAYLOAD_TOO_LARGE",
+      "READ_ONLY_PACK",
       "REQUEST_ABORTED",
       "REVISION_CONFLICT",
       "VALIDATION_ERROR",
     ];
     for (const code of requiredCodes) {
       assert.ok(codes.includes(`"${code}"`), `Missing StudioErrorCode ${code}`);
+    }
+  });
+
+  test("Wave 9 containerized Studio: STUDIO_BIND_HOST, STUDIO_ALLOWED_HOSTS/ORIGINS, STUDIO_* registry overrides, and STUDIO_NAKAMA_FROM_ENV", async (t) => {
+    const rawHttpRequest = (
+      targetUrl: string,
+      options: {
+        method?: string;
+        path?: string;
+        headers?: Record<string, string | string[]>;
+        body?: string;
+      } = {},
+    ) =>
+      new Promise<{ status: number; data: Record<string, unknown> }>(
+        (resolve, reject) => {
+          const parsed = new URL(targetUrl);
+          const req = http.request(
+            {
+              hostname: parsed.hostname,
+              port: Number(parsed.port),
+              method: options.method ?? "GET",
+              path: options.path ?? "/api/health",
+              headers: options.headers,
+            },
+            (res) => {
+              let raw = "";
+              res.on("data", (d: Buffer) => {
+                raw += d.toString("utf8");
+              });
+              res.on("end", () => {
+                resolve({
+                  status: res.statusCode ?? 0,
+                  data: (raw ? JSON.parse(raw) : {}) as Record<string, unknown>,
+                });
+              });
+            },
+          );
+          req.on("error", reject);
+          if (options.body !== undefined) req.write(options.body);
+          req.end();
+        },
+      );
+
+    // 1. Invalid allowlist config fails closed at startup without echoing raw env
+    for (const badHosts of ["*", "bad host", "https://example.com"]) {
+      assert.throws(
+        () =>
+          createStudioApp({
+            platformRoot,
+            externalPacksRoot: externalRoot,
+            settingsFile: path.join(tmpRoot, ".studio.bad-hosts.json"),
+            allowedHosts: [badHosts],
+          }),
+        { statusCode: 500, code: "INVALID_STUDIO_CONFIG" },
+      );
+    }
+    for (const badOrigins of [
+      "*",
+      "not-a-url",
+      "https://example.com/subpath",
+      "ftp://example.com",
+    ]) {
+      assert.throws(
+        () =>
+          createStudioApp({
+            platformRoot,
+            externalPacksRoot: externalRoot,
+            settingsFile: path.join(tmpRoot, ".studio.bad-origins.json"),
+            allowedOrigins: [badOrigins],
+          }),
+        { statusCode: 500, code: "INVALID_STUDIO_CONFIG" },
+      );
+    }
+
+    // 2. STUDIO_ALLOWED_HOSTS, STUDIO_ALLOWED_ORIGINS & STUDIO_BIND_HOST
+    const envKeys = [
+      "STUDIO_BIND_HOST",
+      "STUDIO_ALLOWED_HOSTS",
+      "STUDIO_ALLOWED_ORIGINS",
+      "STUDIO_SETTINGS_FILE",
+      "STUDIO_PLATFORM_ROOT",
+      "STUDIO_EXTERNAL_PACKS_ROOT",
+      "STUDIO_GODOT_ASSET_DIR",
+      "STUDIO_NAKAMA_FROM_ENV",
+      "NAKAMA_HTTP_URL",
+      "NAKAMA_CONSOLE_URL",
+      "NAKAMA_SERVER_KEY",
+    ] as const;
+    const prevEnv: Record<string, string | undefined> = {};
+    for (const key of envKeys) prevEnv[key] = process.env[key];
+    t.after(() => {
+      for (const key of envKeys) {
+        if (prevEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = prevEnv[key];
+      }
+    });
+
+    const envPlatformRoot = path.join(tmpRoot, "env-platform");
+    const envExternalRoot = path.join(tmpRoot, "env-external");
+    const envSettingsFile = path.join(tmpRoot, "env-data", "studio.json");
+    const envAssetDir = path.join(tmpRoot, "env-assets");
+    fs.mkdirSync(path.join(envPlatformRoot, "packs"), { recursive: true });
+    fs.mkdirSync(envExternalRoot, { recursive: true });
+    createFixturePack(path.join(envPlatformRoot, "packs", "env-builtin"), {
+      packId: "env-builtin",
+    });
+    createFixturePack(path.join(envExternalRoot, "env-ext"), {
+      packId: "env-ext",
+    });
+
+    // Seed stale persisted Nakama config to verify STUDIO_NAKAMA_FROM_ENV overrides it
+    fs.mkdirSync(path.dirname(envSettingsFile), { recursive: true });
+    fs.writeFileSync(
+      envSettingsFile,
+      JSON.stringify({
+        nakama: {
+          httpUrl: "http://127.0.0.1:9",
+          consoleUrl: "http://127.0.0.1:9",
+          serverKey: "stale-persisted-key",
+        },
+      }),
+    );
+
+    // Mock Nakama server for env-wired status check
+    const mockNk = http.createServer((req, res) => {
+      req.resume();
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v2/account/authenticate/device") {
+        assert.equal(
+          req.headers.authorization,
+          `Basic ${Buffer.from("env-nas-key-123:").toString("base64")}`,
+        );
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ token: "tok-env-ok" }));
+        return;
+      }
+      if (url.pathname === "/v2/rpc/tcg_health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            payload: JSON.stringify({
+              ok: true,
+              value: {
+                service: "tcg-nakama",
+                protocolVersion: "tcg-platform-v1",
+                packCount: 1,
+                packs: ["env-builtin@0.1.0"],
+              },
+            }),
+          }),
+        );
+        return;
+      }
+      if (url.pathname === "/v2/rpc/tcg_list_packs") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            payload: JSON.stringify({
+              ok: true,
+              value: { packs: [] },
+            }),
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end("{}");
+    });
+    await new Promise<void>((r) => mockNk.listen(0, "127.0.0.1", r));
+    t.after(async () => {
+      mockNk.closeAllConnections();
+      await new Promise<void>((r) => mockNk.close(() => r()));
+    });
+    const nkPort = (mockNk.address() as AddressInfo).port;
+
+    process.env.STUDIO_BIND_HOST = "127.0.0.1";
+    process.env.STUDIO_ALLOWED_HOSTS =
+      " , Example.COM , pinned80.example:80 , pinned8443.example:8443 , [::1] , ";
+    process.env.STUDIO_ALLOWED_ORIGINS =
+      " , https://Example.COM/ , http://127.0.0.1.example:4173 , ";
+    process.env.STUDIO_SETTINGS_FILE = envSettingsFile;
+    process.env.STUDIO_PLATFORM_ROOT = envPlatformRoot;
+    process.env.STUDIO_EXTERNAL_PACKS_ROOT = envExternalRoot;
+    process.env.STUDIO_GODOT_ASSET_DIR = envAssetDir;
+    process.env.STUDIO_NAKAMA_FROM_ENV = "1";
+    process.env.NAKAMA_HTTP_URL = `http://127.0.0.1:${nkPort}`;
+    process.env.NAKAMA_CONSOLE_URL = "http://127.0.0.1:7351";
+    process.env.NAKAMA_SERVER_KEY = "env-nas-key-123";
+
+    const envApp = createStudioApp();
+    const envStarted = await envApp.start(0);
+    t.after(async () => {
+      await envApp.close();
+    });
+    assert.equal(envStarted.host, "127.0.0.1");
+    assert.equal(envApp.registry.platformRoot, path.resolve(envPlatformRoot));
+    assert.equal(envApp.registry.settingsFile, path.resolve(envSettingsFile));
+
+    // STUDIO_EXTERNAL_PACKS_ROOT="none" disables external scanning while "" keeps default
+    process.env.STUDIO_EXTERNAL_PACKS_ROOT = "none";
+    const noExtReg = new WorkspaceRegistry();
+    assert.equal(noExtReg.externalPacksRoot, null);
+    process.env.STUDIO_EXTERNAL_PACKS_ROOT = "";
+    const defaultExtReg = new WorkspaceRegistry();
+    assert.notEqual(defaultExtReg.externalPacksRoot, null);
+
+    // Allowed Hosts matrix
+    for (const okHost of [
+      "example.com",
+      "EXAMPLE.COM:9999",
+      "pinned80.example",
+      "pinned80.example:80",
+      "pinned8443.example:8443",
+      `[::1]:${envStarted.port}`,
+      `[::1]`,
+    ]) {
+      const r = await rawHttpRequest(envStarted.url, {
+        headers: { Host: okHost },
+      });
+      assert.equal(r.status, 200, `Expected Host '${okHost}' to be accepted`);
+    }
+    for (const badHost of [
+      "unlisted.example.com",
+      "pinned8443.example:9000",
+      "localhost:1",
+    ]) {
+      const r = await rawHttpRequest(envStarted.url, {
+        headers: { Host: badHost },
+      });
+      assert.equal(r.status, 403, `Expected Host '${badHost}' to be rejected`);
+      assert.equal(
+        (r.data.error as { code?: string } | undefined)?.code,
+        "INVALID_HOST",
+      );
+    }
+
+    // Allowed Origins matrix (including normalized trailing slash & case)
+    const okOriginRes = await rawHttpRequest(envStarted.url, {
+      method: "PUT",
+      path: "/api/settings",
+      headers: {
+        Host: "example.com",
+        Origin: "https://example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(okOriginRes.status, 200);
+    assert.equal(
+      (okOriginRes.data as { godotAssetDir?: string }).godotAssetDir,
+      path.resolve(envAssetDir),
+    );
+    assert.equal(
+      (
+        okOriginRes.data as {
+          nakama?: { hasServerKey?: boolean; serverKey?: string };
+        }
+      ).nakama?.hasServerKey,
+      true,
+    );
+    assert.equal(
+      "serverKey" in
+        ((okOriginRes.data as { nakama?: Record<string, unknown> }).nakama ??
+          {}),
+      false,
+    );
+
+    for (const badOrigin of ["https://evil.example", "null"]) {
+      const r = await rawHttpRequest(envStarted.url, {
+        method: "PUT",
+        path: "/api/settings",
+        headers: {
+          Host: "example.com",
+          Origin: badOrigin,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(r.status, 403);
+      assert.equal(
+        (r.data.error as { code?: string } | undefined)?.code,
+        "CSRF_ORIGIN_REJECTED",
+      );
+    }
+
+    // Verify STUDIO_NAKAMA_FROM_ENV hits the env Nakama server instead of stale persisted 127.0.0.1:9
+    const nkStatus = await rawHttpRequest(envStarted.url, {
+      path: "/api/nakama/status",
+      headers: { Host: "example.com" },
+    });
+    assert.equal(nkStatus.status, 200);
+    assert.equal(nkStatus.data.online, true);
+    assert.equal("serverKey" in nkStatus.data, false);
+  });
+
+  test("Wave 9 READ_ONLY_PACK & container DoctorReport.runtime: EROFS/EACCES mapping, chmod 0555 enforcement, and slim runtime degradation", async (t) => {
+    // 1. Direct guard checks for EROFS / EACCES / EPERM vs unrelated ENOENT
+    for (const code of ["EROFS", "EACCES", "EPERM"] as const) {
+      assert.throws(
+        () =>
+          withReadOnlyPackGuard("ro-unit", () => {
+            const err = new Error("read-only") as NodeJS.ErrnoException;
+            err.code = code;
+            throw err;
+          }),
+        { statusCode: 403, code: "READ_ONLY_PACK" },
+      );
+      await assert.rejects(
+        withReadOnlyPackGuardAsync("ro-unit", async () => {
+          const err = new Error("read-only") as NodeJS.ErrnoException;
+          err.code = code;
+          throw err;
+        }),
+        { statusCode: 403, code: "READ_ONLY_PACK" },
+      );
+    }
+    assert.throws(
+      () =>
+        withReadOnlyPackGuard("ro-unit", () => {
+          const err = new Error("missing") as NodeJS.ErrnoException;
+          err.code = "ENOENT";
+          throw err;
+        }),
+      { code: "ENOENT" },
+    );
+
+    // 2. Container-mode DoctorReport.runtime when platformRoot lacks package.json
+    const containerRoot = path.join(tmpRoot, "container-platform");
+    fs.mkdirSync(path.join(containerRoot, "packs"), { recursive: true });
+    createFixturePack(path.join(containerRoot, "packs", "container-demo"), {
+      packId: "container-demo",
+      withStudioConfig: true,
+    });
+    const containerApp = createStudioApp({
+      platformRoot: containerRoot,
+      externalPacksRoot: null,
+      settingsFile: path.join(tmpRoot, "container-settings.json"),
+    });
+    const containerStarted = await containerApp.start(0, "127.0.0.1");
+    t.after(async () => {
+      await containerApp.close();
+    });
+
+    const containerDoc = await fetchJson<DoctorReport>(
+      containerStarted.url,
+      "/api/doctor",
+    );
+    assert.equal(containerDoc.status, 200);
+    assert.equal(containerDoc.data.runtime?.mode, "container");
+    assert.equal(containerDoc.data.runtime?.hasPackageJson, false);
+    assert.equal(containerDoc.data.runtime?.writableSettings, true);
+    const npmItem = containerDoc.data.checks.find((c) => c.id === "npm");
+    assert.ok(npmItem);
+    assert.notEqual(npmItem.status, "error");
+
+    const blockedTask = await fetchJson<{ error: { code: string } }>(
+      containerStarted.url,
+      "/api/doctor/run",
+      {
+        method: "POST",
+        body: JSON.stringify({ task: "ci:fast" }),
+      },
+    );
+    assert.equal(blockedTask.status, 409);
+    assert.equal(blockedTask.data.error.code, "HOOK_UNCONFIGURED");
+
+    // 3. HTTP READ_ONLY_PACK integration test (skip chmod DAC check only when running as root UID 0)
+    if (process.geteuid?.() !== 0) {
+      const roPackDir = path.join(tmpRoot, "ro-mounted-pack");
+      createFixturePack(roPackDir, {
+        packId: "fixture-ro",
+        withStudioConfig: true,
+      });
+      fs.mkdirSync(path.join(roPackDir, "authoring"), { recursive: true });
+      fs.mkdirSync(path.join(roPackDir, "inbox"), { recursive: true });
+      fs.writeFileSync(
+        path.join(roPackDir, "authoring", "drafts.json"),
+        JSON.stringify({
+          schema: "tcg-authoring-drafts-1",
+          packId: "fixture-ro",
+          updatedAt: new Date().toISOString(),
+          revision: 1,
+          drafts: {
+            "FX-001": {
+              cardId: "FX-001",
+              setId: "SET01",
+              sourceDigest: "seed",
+              status: "verified",
+              engineMode: "declarative",
+              declarativeSpec: { trigger: "onPlay" },
+              scriptSnippet: "",
+              unparsedClauses: [],
+              manualOverrides: { lockedFields: [] },
+              pendingProposals: [],
+            },
+          },
+        }),
+      );
+
+      const mountRo = await fetchJson<{ summary: PackSummary }>(
+        baseUrl,
+        "/api/packs/mount",
+        {
+          method: "POST",
+          body: JSON.stringify({ path: roPackDir }),
+        },
+      );
+      assert.equal(mountRo.status, 201);
+      await fetchJson(baseUrl, "/api/packs/fixture-ro/trust", {
+        method: "POST",
+        body: JSON.stringify({ trusted: true }),
+      });
+
+      const roDirs = [
+        path.join(roPackDir, "cards"),
+        path.join(roPackDir, "authoring"),
+        path.join(roPackDir, "inbox"),
+        path.join(roPackDir, "src"),
+        roPackDir,
+      ];
+      t.after(async () => {
+        for (const d of [...roDirs].reverse()) {
+          if (fs.existsSync(d)) fs.chmodSync(d, 0o755);
+        }
+        await fetchJson(baseUrl, "/api/packs/fixture-ro/mount", {
+          method: "DELETE",
+        });
+      });
+
+      for (const d of roDirs) fs.chmodSync(d, 0o555);
+      for (const f of [
+        path.join(roPackDir, "manifest.json"),
+        path.join(roPackDir, "board.json"),
+        path.join(roPackDir, "cards", "set-a.json"),
+        path.join(roPackDir, "authoring", "drafts.json"),
+      ]) {
+        fs.chmodSync(f, 0o444);
+      }
+
+      const packsList = await fetchJson<{ packs: PackSummary[] }>(
+        baseUrl,
+        "/api/packs",
+      );
+      const roSummary = packsList.data.packs.find(
+        (p) => p.packId === "fixture-ro",
+      );
+      assert.equal(roSummary?.writable, false);
+
+      const docReport = await fetchJson<DoctorReport>(baseUrl, "/api/doctor");
+      assert.ok((docReport.data.runtime?.readOnlyPacksCount ?? 0) >= 1);
+      assert.equal(
+        docReport.data.packs.find((p) => p.packId === "fixture-ro")?.writable,
+        false,
+      );
+
+      // Read-only routes remain functional
+      const deckCheck = await fetchJson<{ legal: boolean }>(
+        baseUrl,
+        "/api/packs/fixture-ro/validate-deck",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            formatId: "std-1v1",
+            deck: {
+              sections: { main: ["FX-001", "FX-001", "FX-002", "FX-002"] },
+            },
+          }),
+        },
+      );
+      assert.equal(deckCheck.status, 200);
+      assert.equal(deckCheck.data.legal, true);
+
+      const auditRes = await fetchJson<{ packId: string }>(
+        baseUrl,
+        "/api/packs/fixture-ro/audit",
+      );
+      assert.equal(auditRes.status, 200);
+
+      // Mutating routes fail cleanly with 403 READ_ONLY_PACK
+      const mutatingChecks: Array<{
+        method: string;
+        route: string;
+        body: Record<string, unknown>;
+      }> = [
+        {
+          method: "PUT",
+          route: "/api/packs/fixture-ro/manifest",
+          body: { packVersion: "0.2.0" },
+        },
+        {
+          method: "PUT",
+          route: "/api/packs/fixture-ro/board",
+          body: {
+            layoutMode: "1v1",
+            cardZones: [
+              {
+                zoneId: "hand",
+                label: { en: "Hand" },
+                owner: "seat",
+                visibility: "owner_only",
+                kind: "fan",
+                anchor: "hand",
+              },
+            ],
+          },
+        },
+        {
+          method: "PUT",
+          route: "/api/packs/fixture-ro/cards/FX-001",
+          body: { cost: 3 },
+        },
+        {
+          method: "PUT",
+          route: "/api/packs/fixture-ro/drafts/FX-001",
+          body: { reviewNotes: "ro-blocked" },
+        },
+        {
+          method: "POST",
+          route: "/api/packs/fixture-ro/inbox/upload",
+          body: { filename: "ro.txt", contentText: "hello" },
+        },
+        {
+          method: "POST",
+          route: "/api/packs/fixture-ro/authoring/compile",
+          body: {},
+        },
+        {
+          method: "POST",
+          route: "/api/packs/fixture-ro/authoring/emit",
+          body: { force: true },
+        },
+        {
+          method: "POST",
+          route: "/api/packs/fixture-ro/authoring/agent-batch/export",
+          body: {},
+        },
+        {
+          method: "POST",
+          route: "/api/packs/fixture-ro/authoring/llm-generate",
+          body: { cardIds: ["FX-001"], dryRun: false },
+        },
+        {
+          method: "POST",
+          route: "/api/packs/fixture-ro/hooks/fetch",
+          body: {},
+        },
+        {
+          method: "POST",
+          route: "/api/doctor/run",
+          body: { task: "pack:build", packId: "fixture-ro" },
+        },
+      ];
+      for (const check of mutatingChecks) {
+        const res = await fetchJson<{ error: { code: string } }>(
+          baseUrl,
+          check.route,
+          {
+            method: check.method,
+            body: JSON.stringify(check.body),
+          },
+        );
+        assert.equal(
+          res.status,
+          403,
+          `Expected 403 for ${check.method} ${check.route}, got ${res.status}`,
+        );
+        assert.equal(res.data.error.code, "READ_ONLY_PACK");
+      }
+
+      // Restore 0o755 / 0o644 on files before t.after
+      for (const f of [
+        path.join(roPackDir, "manifest.json"),
+        path.join(roPackDir, "board.json"),
+        path.join(roPackDir, "cards", "set-a.json"),
+        path.join(roPackDir, "authoring", "drafts.json"),
+      ]) {
+        fs.chmodSync(f, 0o644);
+      }
     }
   });
 });

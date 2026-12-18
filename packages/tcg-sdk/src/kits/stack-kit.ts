@@ -65,7 +65,10 @@ export function recordPriorityPass(window: PriorityWindowState): {
   closed: boolean;
   nextSeat: number | null;
 } {
-  if (!isClosed(window)) window.consecutivePasses++;
+  if (!isClosed(window)) {
+    const passes = Math.max(0, truncInt(window.consecutivePasses));
+    window.consecutivePasses = Math.min(window.order.length, passes + 1);
+  }
   if (isClosed(window)) {
     window.closed = true;
     return { closed: true, nextSeat: null };
@@ -110,10 +113,15 @@ export function removePrioritySeat(
   const oldLen = window.order.length;
   const curIdx = ((truncInt(window.currentIndex) % oldLen) + oldLen) % oldLen;
   const backDist = (curIdx - idx + oldLen) % oldLen;
-  if (backDist >= 1 && backDist <= window.consecutivePasses) {
-    window.consecutivePasses = Math.max(0, window.consecutivePasses - 1);
+  let passes = Math.max(
+    0,
+    Math.min(oldLen, truncInt(window.consecutivePasses)),
+  );
+  if (backDist >= 1 && backDist <= passes) {
+    passes = Math.max(0, passes - 1);
   }
   window.order.splice(idx, 1);
+  window.consecutivePasses = Math.min(window.order.length, passes);
   if (window.order.length === 0) {
     window.currentIndex = 0;
     window.closed = true;

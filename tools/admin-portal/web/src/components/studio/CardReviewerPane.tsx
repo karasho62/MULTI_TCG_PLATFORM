@@ -7,6 +7,7 @@ import type {
   PackDetail,
   ReviewStatus,
 } from "../../../../server/studio-types.js";
+import { apiUrl } from "../../api.js";
 import { SUPPORTED_UI_LOCALES, useI18n } from "../../i18n.js";
 
 function focusFieldSafely(el: HTMLElement | null) {
@@ -46,6 +47,7 @@ type ProposalListProps = {
   currentSpec: Record<string, unknown> | null | undefined;
   currentScript: string | undefined;
   disabled: boolean;
+  readOnly?: boolean;
   onResolve: (index: number, action: "accept" | "dismiss") => void;
 };
 
@@ -56,6 +58,7 @@ const PendingProposalsList = memo(function PendingProposalsList({
   currentSpec,
   currentScript,
   disabled,
+  readOnly = false,
   onResolve,
 }: ProposalListProps) {
   const { t } = useI18n();
@@ -91,16 +94,22 @@ const PendingProposalsList = memo(function PendingProposalsList({
               <button
                 type="button"
                 className="sm ok"
-                disabled={disabled}
-                onClick={() => onResolve(idx, "accept")}
+                aria-disabled={disabled}
+                title={readOnly ? t("packs.readonly_hint") : undefined}
+                onClick={() => {
+                  if (!disabled) onResolve(idx, "accept");
+                }}
               >
                 Accept Proposal
               </button>
               <button
                 type="button"
                 className="sm danger"
-                disabled={disabled}
-                onClick={() => onResolve(idx, "dismiss")}
+                aria-disabled={disabled}
+                title={readOnly ? t("packs.readonly_hint") : undefined}
+                onClick={() => {
+                  if (!disabled) onResolve(idx, "dismiss");
+                }}
               >
                 Dismiss
               </button>
@@ -201,6 +210,7 @@ type Props = {
   loading: boolean;
   hasAnyCards: boolean;
   trusted: boolean;
+  writable?: boolean;
   busy: boolean;
   previewLocale: LocaleCode;
   onPreviewLocaleChange: (locale: LocaleCode) => void;
@@ -254,6 +264,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
   loading,
   hasAnyCards,
   trusted,
+  writable = true,
   busy,
   previewLocale,
   onPreviewLocaleChange,
@@ -295,6 +306,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
   const { t } = useI18n();
   const locNameEnRef = useRef<HTMLInputElement | null>(null);
   const specJsonRef = useRef<HTMLTextAreaElement | null>(null);
+  const localeRadioRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     if (locNameError) {
@@ -348,10 +360,25 @@ export const CardReviewerPane = memo(function CardReviewerPane({
   const previewText = liveTextMap
     ? resolveLocalizedText(liveTextMap, previewLocale)
     : "";
+  const previewNameLang =
+    previewLocale === "en" || Boolean(liveNameMap[previewLocale])
+      ? previewLocale
+      : "en";
+  const previewTextLang =
+    previewLocale === "en" || Boolean(liveTextMap?.[previewLocale])
+      ? previewLocale
+      : "en";
   const isFallbackEn =
     previewLocale !== "en" &&
     (!liveNameMap[previewLocale] ||
       (Boolean(liveTextMap?.en) && !liveTextMap?.[previewLocale]));
+
+  const selectPreviewLocaleByIndex = (nextIdx: number) => {
+    const target = SUPPORTED_UI_LOCALES[nextIdx];
+    if (!target) return;
+    onPreviewLocaleChange(target.code);
+    localeRadioRefs.current[nextIdx]?.focus();
+  };
 
   return (
     <div className="panel stack">
@@ -359,7 +386,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
         <div>
           <h3 className="panel-title">
             <span className="mono">{activeCardView.card.cardId}</span> &mdash;{" "}
-            {previewName}
+            <span lang={previewNameLang}>{previewName}</span>
           </h3>
           <div className="row" style={{ marginTop: 4 }}>
             <span className="pill">{activeCardView.card.setId}</span>
@@ -376,21 +403,52 @@ export const CardReviewerPane = memo(function CardReviewerPane({
         <div className="row" style={{ gap: 6 }}>
           <div
             className="row"
-            role="group"
+            role="radiogroup"
             aria-label={t("studio.preview_locale_group")}
             style={{ gap: 4 }}
           >
-            {SUPPORTED_UI_LOCALES.map((item) => (
-              <button
-                key={item.code}
-                type="button"
-                className={`sm ${previewLocale === item.code ? "primary" : ""}`}
-                aria-pressed={previewLocale === item.code}
-                onClick={() => onPreviewLocaleChange(item.code)}
-              >
-                {item.code.toUpperCase()}
-              </button>
-            ))}
+            {SUPPORTED_UI_LOCALES.map((item, idx) => {
+              const checked = previewLocale === item.code;
+              return (
+                <button
+                  key={item.code}
+                  ref={(el) => {
+                    localeRadioRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  role="radio"
+                  aria-checked={checked}
+                  aria-label={item.label}
+                  tabIndex={checked ? 0 : -1}
+                  className={`sm ${checked ? "primary" : ""}`}
+                  onClick={() => onPreviewLocaleChange(item.code)}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+                      e.preventDefault();
+                      selectPreviewLocaleByIndex(
+                        (idx + 1) % SUPPORTED_UI_LOCALES.length,
+                      );
+                    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+                      e.preventDefault();
+                      selectPreviewLocaleByIndex(
+                        (idx - 1 + SUPPORTED_UI_LOCALES.length) %
+                          SUPPORTED_UI_LOCALES.length,
+                      );
+                    } else if (e.key === "Home") {
+                      e.preventDefault();
+                      selectPreviewLocaleByIndex(0);
+                    } else if (e.key === "End") {
+                      e.preventDefault();
+                      selectPreviewLocaleByIndex(
+                        SUPPORTED_UI_LOCALES.length - 1,
+                      );
+                    }
+                  }}
+                >
+                  {item.code.toUpperCase()}
+                </button>
+              );
+            })}
           </div>
           <button
             type="button"
@@ -415,7 +473,9 @@ export const CardReviewerPane = memo(function CardReviewerPane({
           {failedArtKey !== artKey ? (
             <img
               key={artKey}
-              src={`/api/packs/${encodeURIComponent(packId)}/art/${encodeURIComponent(activeCardView.card.cardId)}`}
+              src={apiUrl(
+                `/api/packs/${encodeURIComponent(packId)}/art/${encodeURIComponent(activeCardView.card.cardId)}`,
+              )}
               alt={previewName}
               onError={() => onArtError(artKey)}
             />
@@ -423,7 +483,9 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             <div className="text-card-fallback">
               <div className="text-card-header">
                 <div>
-                  <div className="text-card-name">{previewName}</div>
+                  <div className="text-card-name" lang={previewNameLang}>
+                    {previewName}
+                  </div>
                   <div className="muted mono" style={{ fontSize: 10.5 }}>
                     {activeCardView.card.cardId} &middot;{" "}
                     {activeCardView.card.cardType}
@@ -450,7 +512,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                   </span>
                 ))}
               </div>
-              <div className="text-card-body">
+              <div className="text-card-body" lang={previewTextLang}>
                 {previewText || t("studio.no_rules_text")}
               </div>
               <div className="text-card-footer">
@@ -476,9 +538,10 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             <button
               type="button"
               className="sm"
-              aria-disabled={busy || packMismatch}
+              aria-disabled={!writable || busy || packMismatch}
+              title={!writable ? t("packs.readonly_hint") : undefined}
               onClick={() => {
-                if (!busy && !packMismatch) onSaveLocalization();
+                if (writable && !busy && !packMismatch) onSaveLocalization();
               }}
             >
               Save Card Text
@@ -496,7 +559,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                   locNameError ? "card-loc-name-en-error" : undefined
                 }
                 value={locNameEn}
-                readOnly={busy}
+                readOnly={!writable || busy}
                 onChange={(e) => onLocFieldChange("nameEn", e.target.value)}
               />
               {locNameError && (
@@ -511,7 +574,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                 id="card-loc-name-ja"
                 type="text"
                 value={locNameJa}
-                disabled={busy}
+                readOnly={!writable || busy}
                 onChange={(e) => onLocFieldChange("nameJa", e.target.value)}
               />
             </div>
@@ -521,7 +584,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                 id="card-loc-name-zh"
                 type="text"
                 value={locNameZh}
-                disabled={busy}
+                readOnly={!writable || busy}
                 onChange={(e) => onLocFieldChange("nameZh", e.target.value)}
               />
             </div>
@@ -532,7 +595,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
               id="card-loc-text-en"
               rows={2}
               value={locTextEn}
-              disabled={busy}
+              readOnly={!writable || busy}
               onChange={(e) => onLocFieldChange("textEn", e.target.value)}
             />
           </div>
@@ -543,7 +606,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                 id="card-loc-text-ja"
                 rows={2}
                 value={locTextJa}
-                disabled={busy}
+                readOnly={!writable || busy}
                 onChange={(e) => onLocFieldChange("textJa", e.target.value)}
               />
             </div>
@@ -553,7 +616,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                 id="card-loc-text-zh"
                 rows={2}
                 value={locTextZh}
-                disabled={busy}
+                readOnly={!writable || busy}
                 onChange={(e) => onLocFieldChange("textZh", e.target.value)}
               />
             </div>
@@ -570,7 +633,8 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             currentEngineMode={activeCardView.draft.engineMode}
             currentSpec={activeCardView.draft.declarativeSpec}
             currentScript={activeCardView.draft.scriptSnippet}
-            disabled={busy || packMismatch}
+            disabled={!writable || busy || packMismatch}
+            readOnly={!writable}
             onResolve={onResolveProposal}
           />
         )}
@@ -584,7 +648,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
               <label className="row" style={{ gap: 4, fontSize: 12 }}>
                 <input
                   type="checkbox"
-                  disabled={busy}
+                  disabled={!writable || busy}
                   checked={ackSourceChange}
                   onChange={(e) => onAckSourceChange(e.target.checked)}
                 />
@@ -596,31 +660,47 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             <button
               type="button"
               className="sm"
-              disabled={busy || (Boolean(compileHook) && !trusted)}
-              title={
-                compileHook && !trusted
-                  ? "Trust pack scripts to run hooks.compile"
-                  : compileHook
-                    ? `Uses hooks.compile (${compileHook.command})`
-                    : "Compile this card with deterministic fallback"
+              aria-disabled={
+                !writable || busy || (Boolean(compileHook) && !trusted)
               }
-              onClick={() => onCompileCard(activeCardView.card.cardId)}
+              title={
+                !writable
+                  ? t("packs.readonly_hint")
+                  : compileHook && !trusted
+                    ? "Trust pack scripts to run hooks.compile"
+                    : compileHook
+                      ? `Uses hooks.compile (${compileHook.command})`
+                      : "Compile this card with deterministic fallback"
+              }
+              onClick={() => {
+                if (writable && !busy && (!compileHook || trusted)) {
+                  onCompileCard(activeCardView.card.cardId);
+                }
+              }}
             >
               Compile Card
             </button>
             <button
               type="button"
               className="sm"
-              disabled={busy}
-              onClick={() => onLlmDraftCard(activeCardView.card.cardId)}
+              aria-disabled={!writable || busy}
+              title={!writable ? t("packs.readonly_hint") : undefined}
+              onClick={() => {
+                if (writable && !busy) {
+                  onLlmDraftCard(activeCardView.card.cardId);
+                }
+              }}
             >
               LLM Draft Card
             </button>
             <button
               type="button"
               className="sm primary"
-              disabled={busy || packMismatch}
-              onClick={onSaveDraft}
+              aria-disabled={!writable || busy || packMismatch}
+              title={!writable ? t("packs.readonly_hint") : undefined}
+              onClick={() => {
+                if (writable && !busy && !packMismatch) onSaveDraft();
+              }}
             >
               Save Draft
             </button>
@@ -633,7 +713,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             <select
               id="card-draft-status"
               value={draftStatus}
-              disabled={busy}
+              disabled={!writable || busy}
               onChange={(e) =>
                 onDraftStatusChange(e.target.value as ReviewStatus)
               }
@@ -650,7 +730,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             <select
               id="card-engine-mode"
               value={engineMode}
-              disabled={busy}
+              disabled={!writable || busy}
               onChange={(e) =>
                 onEngineModeChange(
                   e.target.value as "declarative" | "script" | "hybrid",
@@ -684,7 +764,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                 <input
                   type="checkbox"
                   checked={lockedFields.includes(field)}
-                  disabled={busy}
+                  disabled={!writable || busy}
                   onChange={() => onToggleLockField(field)}
                 />
                 <span>{t(labelKey)}</span>
@@ -705,7 +785,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             className="code"
             rows={8}
             value={specJson}
-            readOnly={busy}
+            readOnly={!writable || busy}
             onChange={(e) => onSpecJsonChange(e.target.value)}
           />
           {specJsonError && (
@@ -725,7 +805,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             rows={5}
             placeholder="// Optional custom TypeScript handler snippet when declarativeSpec is insufficient"
             value={scriptSnippet}
-            disabled={busy}
+            readOnly={!writable || busy}
             onChange={(e) => onScriptSnippetChange(e.target.value)}
           />
         </div>
@@ -736,7 +816,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             id="card-review-notes"
             type="text"
             value={reviewNotes}
-            disabled={busy}
+            readOnly={!writable || busy}
             onChange={(e) => onReviewNotesChange(e.target.value)}
             placeholder="Edge-case timing notes, QA status, etc."
           />

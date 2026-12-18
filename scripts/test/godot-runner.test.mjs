@@ -281,3 +281,20 @@ exit 0
   assert.notEqual(timeoutFlush.status, 0);
   assert.match(fs.readFileSync(timeoutLog, "utf8"), /timed out/);
 });
+
+test("resolveNakamaHttpUrl normalizes trailing slashes/scheme and rejects credentials or query/hash", () => {
+  const res = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import assert from "node:assert/strict";
+       import { resolveNakamaHttpUrl } from ${JSON.stringify(RUNNER_URL)};
+       assert.equal(resolveNakamaHttpUrl({ NAKAMA_HTTP_URL: "HTTPS://example.com:7350///" }), "https://example.com:7350");
+       assert.throws(() => resolveNakamaHttpUrl({ NAKAMA_HTTP_URL: "https://user:secret-pass@example.com:7350" }), (err) => /embedded credentials/.test(err.message) && !err.message.includes("secret-pass"));
+       assert.throws(() => resolveNakamaHttpUrl({ NAKAMA_HTTP_URL: "https://example.com/?x=1" }), /query strings and hash fragments/);`,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(res.status, 0, res.stderr);
+});

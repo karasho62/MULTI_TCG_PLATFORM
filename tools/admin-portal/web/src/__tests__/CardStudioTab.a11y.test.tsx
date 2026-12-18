@@ -1,0 +1,502 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type {
+  DoctorReport,
+  DraftCardView,
+  NakamaStatusReport,
+  PackAuditReport,
+  PackDetail,
+  PackSummary,
+  PublicStudioSettings,
+} from "../../../server/studio-types.js";
+import { App } from "../App.js";
+import { StudioApiError, studioApi } from "../api.js";
+import { CardStudioTab } from "../components/CardStudioTab.js";
+import { I18nProvider, UI_STRINGS } from "../i18n.js";
+
+function makePackSummary(overrides: Partial<PackSummary> = {}): PackSummary {
+  return {
+    packId: "demo-elements",
+    packVersion: "0.1.0",
+    name: { en: "Demo Elements", ja: "デモ元素", zh: "演示元素" },
+    source: "builtin",
+    packDir: "/workspace/packs/demo-elements",
+    cardCount: 2,
+    formatCount: 1,
+    presetCount: 1,
+    locales: ["en", "ja", "zh"],
+    assetNamespace: "demo_elements",
+    compat: {
+      ok: true,
+      protocolVersion: "1.0.0",
+      sdkApiVersion: "0.1.0",
+      errors: [],
+      warnings: [],
+    },
+    distFreshness: "fresh",
+    hasDist: true,
+    writable: true,
+    trust: {
+      trusted: true,
+      configDigest: "abc123",
+    },
+    studioConfig: null,
+    ...overrides,
+  };
+}
+
+function makePackDetail(summary: PackSummary): PackDetail {
+  return {
+    summary,
+    manifest: {
+      schema: "tcg-pack-manifest-1",
+      packId: summary.packId,
+      packVersion: summary.packVersion,
+      name: summary.name,
+      description: { en: "Demo pack" },
+      defaultLocale: "en",
+      locales: ["en", "ja", "zh"],
+      engineCompat: { minSdkVersion: "0.1.0", protocolVersion: "1.0.0" },
+      boardFile: "board.json",
+      cardFiles: ["cards/core.json"],
+      formats: [],
+      presets: [],
+      rulesEntry: "dist/index.js",
+      assetNamespace: "demo_elements",
+    },
+    board: {
+      schema: "tcg-board-1",
+      layoutMode: "1v1",
+      cardZones: [],
+      tracks: [],
+    },
+    presetValidations: [],
+    sets: ["SET01"],
+    cardTypes: ["unit"],
+    colors: ["red"],
+  };
+}
+
+function makeCardView(
+  cardId: string,
+  overrides: Partial<DraftCardView> = {},
+): DraftCardView {
+  return {
+    cardFile: "cards/core.json",
+    currentDigest: "digest-" + cardId,
+    staleDigest: false,
+    card: {
+      cardId,
+      setId: "SET01",
+      cardType: "unit",
+      cost: 2,
+      colors: ["red"],
+      keywords: ["haste"],
+      traits: ["elemental"],
+      stats: { power: 3000 },
+      name: {
+        en: `${cardId} Flame`,
+        zh: `${cardId} 炎`,
+      },
+      text: {
+        en: "On Play: Draw 1 card.",
+        zh: "登场时：抽1张牌。",
+      },
+    },
+    draft: {
+      cardId,
+      setId: "SET01",
+      sourceDigest: "digest-" + cardId,
+      status: "needs_review",
+      engineMode: "declarative",
+      declarativeSpec: { triggers: [] },
+      scriptSnippet: "",
+      manualOverrides: { lockedFields: [] },
+      pendingProposals: [
+        {
+          source: "compiler",
+          createdAt: "2026-01-01T00:00:00Z",
+          status: "draft",
+          engineMode: "declarative",
+        },
+      ],
+    },
+    ...overrides,
+  };
+}
+
+const SAMPLE_SETTINGS: PublicStudioSettings = {
+  mountedPackPaths: [],
+  godotAssetDir: "/tmp/godot-assets",
+  nakama: {
+    httpUrl: "http://127.0.0.1:7350",
+    consoleUrl: "http://127.0.0.1:7351",
+    hasServerKey: false,
+  },
+  llm: {
+    provider: "openai-compatible",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4o-mini",
+    apiKeyEnv: "OPENAI_API_KEY",
+    hasLocalApiKey: false,
+    hasEffectiveApiKey: false,
+  },
+};
+
+const SAMPLE_AUDIT: PackAuditReport = {
+  packId: "demo-elements",
+  packVersion: "0.1.0",
+  source: "builtin",
+  generatedAt: "2026-01-01T00:00:00Z",
+  totalCards: 2,
+  cardsBySet: { SET01: 2 },
+  cardsByType: { unit: 2 },
+  draftCounts: {
+    unparsed: 0,
+    draft: 1,
+    needs_review: 1,
+    verified: 0,
+    blocked: 0,
+  },
+  staleDigestCards: [],
+  pendingProposalCards: ["CARD-001"],
+  illegalPresets: [],
+  missingLocalization: { ja: 2, zh: 0 },
+  hasCustomAuditCommand: false,
+};
+
+function stubStudioApis(summary: PackSummary, cards: DraftCardView[]) {
+  const detail = makePackDetail(summary);
+  vi.spyOn(studioApi, "listPacks").mockResolvedValue({ packs: [summary] });
+  vi.spyOn(studioApi, "getSettings").mockResolvedValue(SAMPLE_SETTINGS);
+  vi.spyOn(studioApi, "getNakamaStatus").mockResolvedValue({
+    online: false,
+    httpUrl: "http://127.0.0.1:7350",
+    consoleUrl: "http://127.0.0.1:7351",
+    checkedAt: "2026-01-01T00:00:00Z",
+    packCount: 0,
+    packRefs: [],
+    packs: [],
+  } satisfies NakamaStatusReport);
+  vi.spyOn(studioApi, "getDoctor").mockResolvedValue({
+    generatedAt: "2026-01-01T00:00:00Z",
+    platformRoot: "/workspace",
+    protocolVersion: "1.0.0",
+    sdkApiVersion: "0.1.0",
+    checks: [],
+    stagedPacks: [],
+    packs: [],
+  } satisfies DoctorReport);
+  vi.spyOn(studioApi, "getPackDetail").mockResolvedValue(detail);
+  vi.spyOn(studioApi, "scanInbox").mockResolvedValue({
+    packId: summary.packId,
+    inboxDir: "/workspace/packs/demo-elements/inbox",
+    files: [],
+  });
+  vi.spyOn(studioApi, "getPackAudit").mockResolvedValue({
+    ...SAMPLE_AUDIT,
+    totalCards: cards.length,
+  });
+  vi.spyOn(studioApi, "listAgentBatches").mockResolvedValue({
+    batches: [
+      {
+        batchId: "batch-001",
+        createdAt: "2026-01-01T00:00:00Z",
+        cardCount: 1,
+        jsonPath: "batches/batch-001.json",
+      },
+    ],
+  });
+  vi.spyOn(studioApi, "getDrafts").mockImplementation(
+    async (_packId, queryOrSignal) => {
+      const query =
+        queryOrSignal && !(queryOrSignal instanceof AbortSignal)
+          ? queryOrSignal
+          : undefined;
+      const offset = query?.offset ?? 0;
+      const limit = query?.limit ?? 50;
+      return {
+        packId: summary.packId,
+        store: {
+          schema: "tcg-authoring-drafts-1",
+          packId: summary.packId,
+          revision: 1,
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+        total: cards.length,
+        filteredTotal: cards.length,
+        offset,
+        limit,
+        facets: {
+          sets: ["SET01"],
+          types: ["unit"],
+          colors: ["red"],
+        },
+        cards: cards.slice(offset, offset + limit),
+      };
+    },
+  );
+}
+
+describe("CardStudioTab Accessibility & Wave 9 UX", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("portals studio modals outside inert main shell and restores focus cleanly", async () => {
+    const user = userEvent.setup();
+    const summary = makePackSummary({ writable: true });
+    stubStudioApis(summary, [makeCardView("CARD-001")]);
+
+    const importSpy = vi
+      .spyOn(studioApi, "importAgentBatch")
+      .mockRejectedValueOnce(
+        new StudioApiError({
+          status: 400,
+          code: "INVALID_BATCH_PAYLOAD",
+          message: "Bad JSON payload",
+        }),
+      );
+    vi.spyOn(studioApi, "emitPackCode").mockResolvedValue({
+      packId: "demo-elements",
+      outputPath: "dist/generated-cards.ts",
+      cardCount: 1,
+      emittedCardIds: ["CARD-001"],
+      skippedCardIds: [],
+      preview: "export const CARD_001 = {};",
+    });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <App />
+      </I18nProvider>,
+    );
+
+    await user.click(
+      await screen.findByRole("tab", {
+        name: UI_STRINGS["app.tab.studio"].en,
+      }),
+    );
+
+    const importTrigger = await screen.findByRole("button", {
+      name: UI_STRINGS["studio.catalog.import_batch"].en,
+    });
+    importTrigger.focus();
+    await user.click(importTrigger);
+
+    const importDialog = await screen.findByRole("dialog");
+    const headerEl = document.querySelector("header.topbar");
+    const mainEl = document.querySelector("main#main-content");
+    expect(importDialog.closest("main")).toBeNull();
+    expect(document.body.contains(importDialog)).toBe(true);
+    expect(headerEl).toHaveAttribute("inert");
+    expect(mainEl).toHaveAttribute("inert");
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    const batchSelect = within(importDialog).getByLabelText(
+      UI_STRINGS["studio.import_modal.batch_label"].en,
+    );
+    expect(batchSelect).toHaveFocus();
+
+    // ErrorBanner inside modal retains focus within dialog on Dismiss
+    await user.selectOptions(batchSelect, "batch-001");
+    await user.click(
+      within(importDialog).getByRole("button", {
+        name: UI_STRINGS["studio.import_modal.submit_btn"].en,
+      }),
+    );
+    expect(importSpy).toHaveBeenCalledTimes(1);
+    const modalAlert = await within(importDialog).findByRole("alert");
+    expect(modalAlert).toHaveTextContent("[INVALID_BATCH_PAYLOAD]");
+    await user.click(
+      within(modalAlert).getByRole("button", {
+        name: UI_STRINGS["common.dismiss"].en,
+      }),
+    );
+    expect(batchSelect).toHaveFocus();
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(headerEl).not.toHaveAttribute("inert");
+    expect(mainEl).not.toHaveAttribute("inert");
+    expect(importTrigger).toHaveFocus();
+
+    // Emit modal portal + focus restore
+    const emitTrigger = screen.getByRole("button", {
+      name: UI_STRINGS["studio.catalog.emit_code"].en,
+    });
+    emitTrigger.focus();
+    await user.click(emitTrigger);
+
+    const emitDialog = await screen.findByRole("dialog");
+    expect(emitDialog.closest("main")).toBeNull();
+    expect(headerEl).toHaveAttribute("inert");
+    expect(mainEl).toHaveAttribute("inert");
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(emitTrigger).toHaveFocus();
+  });
+
+  it("disables mutating controls on read-only packs while still allowing LLM dry-run", async () => {
+    const user = userEvent.setup();
+    const summary = makePackSummary({ writable: false });
+    stubStudioApis(summary, [makeCardView("CARD-001")]);
+
+    const saveCardSpy = vi.spyOn(studioApi, "updateCard");
+    const compileSpy = vi.spyOn(studioApi, "compileCards");
+    const llmSpy = vi.spyOn(studioApi, "llmGenerate").mockResolvedValue({
+      packId: "demo-elements",
+      provider: "openai-compatible",
+      model: "gpt-4o-mini",
+      dryRun: true,
+      outcomes: [{ cardId: "CARD-001", action: "preview" }],
+    });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <CardStudioTab
+          packId="demo-elements"
+          settings={SAMPLE_SETTINGS}
+          onOpenSettings={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    expect(
+      await screen.findByText(UI_STRINGS["studio.readonly_banner"].en),
+    ).toBeInTheDocument();
+
+    const saveTextBtn = screen.getByRole("button", { name: "Save Card Text" });
+    const compileBtn = screen.getByRole("button", { name: "Compile Card" });
+    const saveDraftBtn = screen.getByRole("button", { name: "Save Draft" });
+    const acceptProposalBtn = screen.getByRole("button", {
+      name: "Accept Proposal",
+    });
+    expect(saveTextBtn).toHaveAttribute("aria-disabled", "true");
+    expect(compileBtn).toHaveAttribute("aria-disabled", "true");
+    expect(saveDraftBtn).toHaveAttribute("aria-disabled", "true");
+    expect(acceptProposalBtn).toHaveAttribute("aria-disabled", "true");
+
+    await user.click(saveTextBtn);
+    await user.click(compileBtn);
+    expect(saveCardSpy).not.toHaveBeenCalled();
+    expect(compileSpy).not.toHaveBeenCalled();
+
+    const llmBtn = screen.getByRole("button", {
+      name: UI_STRINGS["studio.catalog.llm_generate"].en,
+    });
+    expect(llmBtn).toHaveAttribute("aria-disabled", "true");
+
+    await user.click(
+      screen.getByLabelText(UI_STRINGS["studio.dry_run_label"].en),
+    );
+    expect(llmBtn).toHaveAttribute("aria-disabled", "false");
+    await user.click(llmBtn);
+    expect(llmSpy).toHaveBeenCalledWith("demo-elements", {
+      cardIds: ["CARD-001"],
+      dryRun: true,
+    });
+  });
+
+  it("supports catalog search clear/Escape, row keyboard scrollIntoView, page jump validation, and reviewer radiogroup + lang attributes", async () => {
+    const user = userEvent.setup();
+    const summary = makePackSummary({ writable: true });
+    const manyCards = Array.from({ length: 55 }, (_, i) =>
+      makeCardView(`CARD-${String(i + 1).padStart(3, "0")}`),
+    );
+    stubStudioApis(summary, manyCards);
+
+    render(
+      <I18nProvider initialLocale="en">
+        <CardStudioTab
+          packId="demo-elements"
+          settings={SAMPLE_SETTINGS}
+          onOpenSettings={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    const searchInput = (await screen.findByLabelText(
+      UI_STRINGS["studio.catalog.search_aria"].en,
+    )) as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: "Flame" } });
+    expect(searchInput.value).toBe("Flame");
+
+    searchInput.focus();
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    expect(searchInput.value).toBe("");
+
+    fireEvent.change(searchInput, { target: { value: "Unit" } });
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["studio.catalog.clear_search"].en,
+      }),
+    );
+    expect(searchInput.value).toBe("");
+    expect(searchInput).toHaveFocus();
+
+    // Row keyboard navigation calls scrollIntoView
+    const row1 = screen.getByRole("row", { name: /CARD-001/ });
+    row1.focus();
+    const scrollSpy = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    fireEvent.keyDown(row1, { key: "ArrowDown" });
+    expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+
+    // Strict /^\d+$/ page jump
+    const pageJumpInput = screen.getByLabelText(
+      /Jump to page/i,
+    ) as HTMLInputElement;
+    fireEvent.change(pageJumpInput, { target: { value: "2" } });
+    fireEvent.keyDown(pageJumpInput, { key: "Enter" });
+    expect(
+      await screen.findByRole("row", { name: /CARD-051/ }),
+    ).toBeInTheDocument();
+
+    fireEvent.change(pageJumpInput, { target: { value: "1a" } });
+    fireEvent.keyDown(pageJumpInput, { key: "Enter" });
+    expect(pageJumpInput.value).toBe("2");
+
+    // CardReviewerPane radiogroup ArrowRight/Home + lang + apiUrl image src
+    const artImg = screen.getByRole("img");
+    expect(artImg).toHaveAttribute(
+      "src",
+      "/api/packs/demo-elements/art/CARD-001",
+    );
+
+    const radioGroup = screen.getByRole("radiogroup", {
+      name: UI_STRINGS["studio.preview_locale_group"].en,
+    });
+    const enRadio = within(radioGroup).getByRole("radio", { name: "EN" });
+    const jaRadio = within(radioGroup).getByRole("radio", { name: "日本語" });
+    const zhRadio = within(radioGroup).getByRole("radio", { name: "中文" });
+    expect(enRadio).toHaveAttribute("aria-checked", "true");
+
+    enRadio.focus();
+    fireEvent.keyDown(enRadio, { key: "ArrowRight" });
+    expect(jaRadio).toHaveAttribute("aria-checked", "true");
+    // CARD-001 has no Japanese translation, so fallback lang stays "en"
+    expect(screen.getByText("CARD-001 Flame")).toHaveAttribute("lang", "en");
+
+    fireEvent.keyDown(jaRadio, { key: "ArrowRight" });
+    expect(zhRadio).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText("CARD-001 炎")).toHaveAttribute("lang", "zh");
+  }, 15_000);
+});

@@ -23,6 +23,10 @@ var _prev_btn := Button.new()
 var _next_btn := Button.new()
 var _page_label := Label.new()
 var _delete_btn := Button.new()
+var _save_btn: Button
+var _save_in_flight: bool = false
+var _delete_in_flight: bool = false
+var _expected_list_req_id: int = 0
 var _localized_buttons := {}
 var _dtitle_lbl: Label
 var _saved_lbl: Label
@@ -225,6 +229,7 @@ func _build_ui() -> void:
 	save_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(save_btn, true)
 	save_btn.pressed.connect(save_current_deck)
+	_save_btn = save_btn
 	save_row.add_child(save_btn)
 
 	var clear_btn := Button.new()
@@ -306,6 +311,10 @@ func _build_ui() -> void:
 	_inspector = InspectorPanel.new()
 	_inspector.set_read_only(true)
 	root.add_child(_inspector)
+	_section_opt.focus_neighbor_right = _section_opt.get_path_to(_format_opt)
+	_format_opt.focus_neighbor_left = _format_opt.get_path_to(_section_opt)
+	_format_opt.focus_neighbor_right = _format_opt.get_path_to(_inspector._card_text)
+	_inspector._card_text.focus_neighbor_left = _inspector._card_text.get_path_to(_format_opt)
 	_localized_buttons = {"save": save_btn, "delete": _delete_btn, "export": exp_btn,
 		"import": imp_btn, "test_bot": bot_btn, "test_hotseat": _hs_btn,
 		"clear": _clear_btn, "prev": _prev_btn, "next": _next_btn}
@@ -314,8 +323,10 @@ func _build_ui() -> void:
 	_json_dialog = AcceptDialog.new()
 	_json_dialog.title = "Deck JSON"
 	_json_dialog.min_size = Vector2i(520, 360)
+	TcgThemeFactory.style_dialog(_json_dialog)
 	_json_edit = TextEdit.new()
 	_json_edit.custom_minimum_size = Vector2(480, 280)
+	TcgThemeFactory.style_text_edit(_json_edit)
 	_json_dialog.add_child(_json_edit)
 	_json_dialog.confirmed.connect(_on_json_dialog_confirmed)
 	_json_dialog.canceled.connect(_restore_json_opener_focus)
@@ -327,7 +338,11 @@ func bind_services(
 	p_assets: PackAssetLoader,
 	p_cosmetics: CosmeticsManager
 ) -> void:
+	if session != null and session.rpc_error.is_connected(_on_rpc_error):
+		session.rpc_error.disconnect(_on_rpc_error)
 	session = p_session
+	if session != null:
+		session.rpc_error.connect(_on_rpc_error)
 	i18n = p_i18n
 	if assets and assets.textures_cleared.is_connected(refresh_locale):
 		assets.textures_cleared.disconnect(refresh_locale)
@@ -340,6 +355,10 @@ func bind_services(
 
 func load_pack(pack_id: String) -> void:
 	_pack_load_token += 1
+	_save_in_flight = false
+	_delete_in_flight = false
+	if _save_btn != null:
+		_save_btn.disabled = false
 	_pack_id = pack_id
 	_indexed_pack_id = ""
 	_catalog_entries = []
@@ -368,6 +387,11 @@ func load_pack(pack_id: String) -> void:
 		_format_opt.set_item_metadata(_format_opt.item_count - 1, f)
 	if formats.size() > 0:
 		_on_format_changed(0)
+	elif pack.is_empty():
+		_status_state = "loading_pack"
+		_status_args = []
+		_refresh_status_label()
+		_render_deck_list()
 	else:
 		_mark_dirty()
 		_render_deck_list()
@@ -428,6 +452,28 @@ func _refresh_status_label() -> void:
 			_status_label.text = _tr("deck.saved_draft_status", "Saved — %s") % _tr("deck.draft", "DRAFT / INCOMPLETE")
 		"deleted":
 			_status_label.text = _tr("deck.deleted_status", "Deck deleted · Unsaved draft")
+		"saving":
+			_status_label.text = _tr("deck.saving", "Saving deck...")
+		"loading_pack":
+			_status_label.text = _tr("deck.loading_pack", "Loading pack catalog...")
+		"retry_decks":
+			_status_label.text = _tr("deck.retry_decks", "Failed to load saved decks (%s)") % (_status_args[0] if not _status_args.is_empty() else "")
+			_status_label.add_theme_color_override("font_color", Color("#fca5a5"))
+
+func _on_rpc_error(rpc_id: String, msg: String) -> void:
+	if rpc_id == "tcg_deck_save":
+		_save_in_flight = false
+		if _save_btn != null:
+			_save_btn.disabled = false
+	elif rpc_id == "tcg_deck_delete":
+		_delete_in_flight = false
+		_update_delete_btn()
+	elif rpc_id == "tcg_deck_list":
+		if session != null and session.last_error_req_id > 0 and _expected_list_req_id != 0 and session.last_error_req_id != _expected_list_req_id:
+			return
+		_status_state = "retry_decks"
+		_status_args = [msg]
+		_refresh_status_label()
 
 func refresh_locale() -> void:
 	if not i18n:
@@ -827,8 +873,14 @@ func _render_deck_list() -> void:
 	]
 
 func save_current_deck() -> void:
-	if session == null or _pack_id == "" or _format_id == "":
+	if session == null or _pack_id == "" or _format_id == "" or _save_in_flight:
 		return
+	_save_in_flight = true
+	if _save_btn != null:
+		_save_btn.disabled = true
+	_status_state = "saving"
+	_status_args = []
+	_refresh_status_label()
 	var payload := {
 		"packId": _pack_id,
 		"formatId": _format_id,
@@ -840,6 +892,9 @@ func save_current_deck() -> void:
 	var token := _pack_load_token
 	var revision := _revision
 	session.call_rpc("tcg_deck_save", payload, func(val: Variant) -> void:
+		_save_in_flight = false
+		if _save_btn != null:
+			_save_btn.disabled = false
 		if token != _pack_load_token:
 			return
 		if revision != _revision:
@@ -870,7 +925,7 @@ func refresh_saved_decks() -> void:
 	var token := _pack_load_token
 	_list_token += 1
 	var request := _list_token
-	session.call_rpc("tcg_deck_list", {"packId": _pack_id}, func(val: Variant) -> void:
+	_expected_list_req_id = session.call_rpc_seq("tcg_deck_list", {"packId": _pack_id}, func(val: Variant) -> void:
 		if token != _pack_load_token or request != _list_token or not val is Dictionary:
 			return
 		_saved_decks = TcgUtils.as_array(val.get("decks")).filter(func(d): return d is Dictionary)
@@ -901,15 +956,19 @@ func _on_saved_deck_selected(idx: int) -> void:
 	_update_delete_btn()
 
 func _update_delete_btn() -> void:
-	_delete_btn.disabled = _deck_id == ""
+	_delete_btn.disabled = _delete_in_flight or _deck_id == ""
 
 func delete_current_deck() -> void:
-	if not session or _deck_id == "":
+	if not session or _deck_id == "" or _delete_in_flight:
 		return
+	_delete_in_flight = true
+	_update_delete_btn()
 	var token := _pack_load_token
 	var id := _deck_id
 	session.call_rpc("tcg_deck_delete", {"packId": _pack_id, "deckId": id}, func(_val: Variant):
+		_delete_in_flight = false
 		if token != _pack_load_token:
+			_update_delete_btn()
 			return
 		if id == _deck_id:
 			_deck_id = ""

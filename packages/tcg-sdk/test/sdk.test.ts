@@ -2421,3 +2421,232 @@ test("Wave 8: ES5 stdlib AST guard rejects unguarded ES6+ globals/methods and al
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Wave 9: ES5 stdlib AST guard handles host aliases, dynamic computed lookups, and tricky guard forms", () => {
+  const parseAndValidate = (code: string) => {
+    const ast = acorn.parse(code, {
+      ecmaVersion: 5,
+      sourceType: "script",
+      locations: true,
+    });
+    validateEs5RuntimeStdlib(ast);
+  };
+
+  for (const snippet of [
+    "var w = window;",
+    "var sf = self;",
+    "var gl = global;",
+    "var ws = window.Set;",
+    "var gts = globalThis['Set'];",
+    "if (typeof window !== 'undefined') window.Set;",
+    "var m = (typeof globalThis !== 'undefined' ? globalThis : {}).Map;",
+    "if (typeof window !== 'undefined') window.Object.assign({}, {});",
+    "var s0 = (0, Set);",
+    "var inc = [1, 2]['includes'](1);",
+    "var protoAt = Array['prototype']['at'];",
+    "var k = 'assign'; var x = Object[k]({}, {});",
+    "var fn = 'trunc'; var n = Math[fn](1.5);",
+    "var af = 'from'; var ar = Array[af]([]);",
+    "var nf = 'isInteger'; var nb = Number[nf](1);",
+    "var k2 = 'Set'; var wdyn = window[k2];",
+    "var pk = 'at'; var pdyn = Array.prototype[pk];",
+    "var ok = typeof Set === 'function'; function inner(ok) { if (ok) return new Set(); return null; }",
+    "var ok2 = typeof Set === 'function'; try { throw 1; } catch (ok2) { if (ok2) new Set(); }",
+  ]) {
+    assert.throws(
+      () => parseAndValidate(snippet),
+      /incompatible with Nakama Goja ES5/,
+      `Expected AST rejection for: ${snippet}`,
+    );
+  }
+
+  for (const snippet of [
+    "function safeWin() { if (typeof window !== 'undefined' && typeof window.Set === 'function') return new window.Set(); return []; }",
+    "function safeGlobal() { var hasSet = typeof Set === 'function'; function helper() { if (hasSet) return new Set(); return []; } return helper(); }",
+    "function localWin(window, self, global) { var k = 'Set'; return [window.Set, self[k], global.Promise]; }",
+    "var dynPred = typeof Math['unknown'] === 'function';",
+    "var es5Fn = new Function('a', 'return a + 1'); var es5Eval = eval('1 + 1');",
+  ]) {
+    assert.doesNotThrow(
+      () => parseAndValidate(snippet),
+      `Expected AST allow for: ${snippet}`,
+    );
+  }
+});
+
+test("Wave 9: RNG ASCII fast path, ResourceShieldKit cost<=2 & NUL delimiter, StackKit clamp, Continuous & Continuation edges", () => {
+  // RNG ASCII vs escaped JSON preimage determinism
+  for (const [seed, domain] of [
+    ['seed"with\\quotes\nand\tctrl', "dom\\1"],
+    ["plain-ascii-seed", "combat:roll"],
+    ["ユニコード", "領域"],
+  ] as const) {
+    const a = nextBoundedUint(seed, domain, 17, 3);
+    const b = nextBoundedUint(seed, domain, 17, 3);
+    assert.deepEqual(a, b);
+    assert.deepEqual(
+      shuffleWithRng([1, 2, 3, 4, 5], createRngState(seed, domain, 0)),
+      shuffleWithRng([1, 2, 3, 4, 5], createRngState(seed, domain, 0)),
+    );
+  }
+
+  // ResourceShieldKit cost <= 2 on >8 resources + entityId containing '@' vs NUL
+  const bigPool = Array.from({ length: 12 }, (_, idx) => ({
+    ref: {
+      entityId: idx === 0 ? "card@1" : `r-${idx}`,
+      generation: idx === 0 ? 0 : 1,
+    },
+    active: idx !== 1,
+    consumable: idx >= 10,
+  }));
+  // Add duplicate entityId with '@' to verify dedup without collision
+  bigPool.push({
+    ref: { entityId: "card@1", generation: 0 },
+    active: true,
+    consumable: false,
+  });
+  assert.deepEqual(suggestResourcePayment(bigPool, 1, false), [
+    { entityId: "card@1", generation: 0 },
+  ]);
+  assert.deepEqual(suggestResourcePayment(bigPool, 1, true), [
+    { entityId: "r-10", generation: 1 },
+  ]);
+  assert.equal(
+    validateResourcePayment(
+      bigPool,
+      [{ entityId: "card@1", generation: 0 }],
+      1,
+    ),
+    true,
+  );
+  assert.equal(
+    validateResourcePayment(
+      bigPool,
+      [
+        { entityId: "card@1", generation: 0 },
+        { entityId: "r-2", generation: 1 },
+      ],
+      2,
+    ),
+    true,
+  );
+  assert.equal(
+    validateResourcePayment(
+      bigPool,
+      [
+        { entityId: "card@1", generation: 0 },
+        { entityId: "card@1", generation: 0 },
+      ],
+      2,
+    ),
+    false,
+  );
+
+  // StackKit negative / NaN consecutivePasses clamp
+  const seats = [
+    { seatIndex: 0, playerId: "p0", eliminated: false },
+    { seatIndex: 1, playerId: "p1", eliminated: false },
+    { seatIndex: 2, playerId: "p2", eliminated: false },
+  ];
+  const win = openPriorityWindow({
+    windowId: "w-clamp",
+    seats,
+    startSeat: 0,
+    includeStart: true,
+  });
+  win.consecutivePasses = -5;
+  assert.deepEqual(recordPriorityPass(win), { closed: false, nextSeat: 1 });
+  assert.equal(win.consecutivePasses, 1);
+  win.consecutivePasses = Number.NaN;
+  assert.deepEqual(removePrioritySeat(win, 2), { closed: false, nextSeat: 1 });
+  assert.equal(win.consecutivePasses, 0);
+
+  // Continuous empty and single-contribution fast paths preserve sanitization & __proto__ safety
+  assert.deepEqual(mergeContinuousContributions([]), {
+    statDeltas: {},
+    keywords: [],
+    costDelta: 0,
+  });
+  const protoDeltas: Record<string, number> = {};
+  Object.defineProperty(protoDeltas, "__proto__", {
+    value: 3,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  protoDeltas.ap = 2;
+  protoDeltas.bad = Number.NaN;
+  const singleMerged = mergeContinuousContributions([
+    {
+      statDeltas: protoDeltas,
+      keywords: [
+        { keyword: "Guard", value: Number.POSITIVE_INFINITY },
+        { keyword: "Guard" },
+        { keyword: "Pierce", value: 1 },
+      ],
+      costDelta: Number.NaN,
+    },
+  ]);
+  assert.equal(singleMerged.statDeltas.ap, 2);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(singleMerged.statDeltas, "__proto__"),
+    true,
+  );
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(singleMerged.statDeltas, "bad"),
+    false,
+  );
+  assert.deepEqual(singleMerged.keywords, [
+    { keyword: "Guard" },
+    { keyword: "Pierce", value: 1 },
+  ]);
+  assert.equal(singleMerged.costDelta, 0);
+
+  // Continuation cursor flush across skipped choose_entities, empty if_truthy, executeOp, and completion
+  let promptCounter = 0;
+  const frame = createContinuationFrame({
+    frameId: "f-cursor",
+    sourceRef: { entityId: "src", generation: 1 },
+    controllerSeat: 0,
+    cardId: "C1",
+    abilityId: "ab1",
+    initialBindings: { ok: false },
+    steps: [
+      fx.chooseEntities("emptyPick", 0, { en: "None" }, []),
+      fx.when("ok", [fx.op("shouldSkip")], []),
+      fx.op("ping", { n: 1 }, "pingRes"),
+      fx.chooseEntities("target", 0, { en: "Pick" }, [
+        { entityId: "u1", generation: 1 },
+      ]),
+      fx.op("after", {}, "done"),
+    ],
+  });
+  const ops: string[] = [];
+  const ctx = {
+    state: { count: 0 },
+    allocatePromptId: () => `p-${++promptCounter}`,
+    executeOp: (
+      state: { count: number },
+      op: string,
+      _p: Record<string, unknown>,
+      f: ContinuationFrame,
+    ) => {
+      ops.push(`${op}:${f.remaining.length}`);
+      state.count++;
+      return op;
+    },
+  };
+  const paused = advanceContinuation(frame, ctx);
+  assert.equal(paused.done, false);
+  assert.equal(paused.prompt?.promptId, "p-1");
+  assert.deepEqual(ops, ["ping:2"]);
+  assert.equal(frame.remaining.length, 1);
+  assert.equal(
+    resumeContinuation(frame, "p-1", [{ entityId: "u1", generation: 1 }]),
+    true,
+  );
+  const done = advanceContinuation(frame, ctx);
+  assert.equal(done.done, true);
+  assert.equal(frame.remaining.length, 0);
+  assert.deepEqual(ops, ["ping:2", "after:0"]);
+});

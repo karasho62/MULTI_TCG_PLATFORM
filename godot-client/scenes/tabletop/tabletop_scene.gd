@@ -24,6 +24,13 @@ var _wait_label: Label
 var _pending_hotseat_seat: int = -1
 var _last_projection: Dictionary = {}
 var _pre_prompt_card_ref_key: String = ""
+var _rematch_in_flight: bool = false
+var _rematch_seq: int = 0
+var _last_intent_rev: int = -1
+var _last_intent_key: String = ""
+var _last_intent_sent_msec: int = 0
+
+const INTENT_DEBOUNCE_MSEC := 350
 
 func _init() -> void:
 	size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -136,6 +143,8 @@ func bind_services(
 			session.hotseat_seat_confirmed.disconnect(_on_hotseat_seat_confirmed)
 		if session.ws_error.is_connected(_on_session_ws_error):
 			session.ws_error.disconnect(_on_session_ws_error)
+		if session.rpc_error.is_connected(_on_session_rpc_error):
+			session.rpc_error.disconnect(_on_session_rpc_error)
 		if session.projection_received.is_connected(apply_projection):
 			session.projection_received.disconnect(apply_projection)
 		if session.clocks_received.is_connected(_on_clocks_received):
@@ -166,6 +175,7 @@ func bind_services(
 		session.hotseat_switch_pending.connect(_on_hotseat_switch_pending)
 		session.hotseat_seat_confirmed.connect(_on_hotseat_seat_confirmed)
 		session.ws_error.connect(_on_session_ws_error)
+		session.rpc_error.connect(_on_session_rpc_error)
 		session.projection_received.connect(apply_projection)
 		session.clocks_received.connect(_on_clocks_received)
 		session.receipt_received.connect(_on_receipt)
@@ -203,9 +213,19 @@ func _on_hotseat_seat_confirmed(_seat: int) -> void:
 	_update_waiting_banner()
 
 func _on_session_ws_error(code: int, message: String) -> void:
+	if _pending_hotseat_seat >= 0:
+		_pending_hotseat_seat = -1
+		_set_locked(false)
+		_update_waiting_banner()
 	var msg := _tr("table.log_ws_error", "[WS Error] %d: %s") % [code, message]
 	_inspector.append_log(msg)
 	_fx_bus.show_banner(msg, TcgThemeFactory.GLOW_ATTACK)
+
+func _on_session_rpc_error(method: String, _err: String) -> void:
+	var req_id := session.last_error_req_id if session != null else 0
+	if method == "tcg_room_rematch" and _rematch_in_flight and (_rematch_seq <= 0 or req_id <= 0 or req_id == _rematch_seq):
+		_rematch_in_flight = false
+		_rematch_seq = 0
 
 func _on_clocks_received(c: Dictionary) -> void:
 	_inspector.update_clocks(c)
@@ -228,6 +248,11 @@ func reset_for_match() -> void:
 	_pending_hotseat_seat = -1
 	_last_projection = {}
 	_pre_prompt_card_ref_key = ""
+	_rematch_in_flight = false
+	_rematch_seq = 0
+	_last_intent_rev = -1
+	_last_intent_key = ""
+	_last_intent_sent_msec = 0
 	if _arrow != null:
 		_arrow.clear_arrow()
 	_surface.clear_board()
@@ -236,6 +261,14 @@ func reset_for_match() -> void:
 	_set_locked(false)
 	set_series_banner("")
 	_wait_banner.visible = false
+	var vp := get_viewport()
+	var owner := vp.gui_get_focus_owner() if vp != null else null
+	if owner != null and is_ancestor_of(owner):
+		var fallback := _inspector.get_primary_focus_control()
+		if fallback != null and fallback.is_visible_in_tree():
+			fallback.grab_focus()
+		else:
+			owner.release_focus()
 
 func _on_hotseat_switch_pending(target_seat: int) -> void:
 	_pending_hotseat_seat = target_seat
@@ -254,6 +287,9 @@ func apply_projection(projection: Dictionary) -> void:
 		_on_hotseat_switch_pending(session.pending_hotseat_seat)
 		return
 	_pending_hotseat_seat = -1
+	_last_intent_rev = -1
+	_last_intent_key = ""
+	_last_intent_sent_msec = 0
 	if projection.is_empty():
 		reset_for_match()
 		return
@@ -304,7 +340,14 @@ func _rerender() -> void:
 	)
 	var can_rematch := session != null and session.active_room_code != ""
 	_inspector.update_match_state(_last_projection, is_hotseat, hotseat_seat, can_rematch)
+	_sync_cross_panel_focus()
 	_update_waiting_banner()
+
+func _sync_cross_panel_focus() -> void:
+	var surf_ctrl := _surface.get_primary_focus_control()
+	var insp_ctrl := _inspector.get_primary_focus_control()
+	_surface.set_inspector_focus_target(insp_ctrl)
+	_inspector.set_surface_focus_target(surf_ctrl)
 
 func _update_waiting_banner() -> void:
 	if _pending_hotseat_seat >= 0:
@@ -346,8 +389,16 @@ func _submit_intent(intent: Dictionary) -> void:
 		return
 	if session == null or session.is_spectating or _last_projection.is_empty():
 		return
+	var rev := TcgUtils.as_int(_last_projection.get("revision", 0))
+	var key := JSON.stringify(intent)
+	var now := Time.get_ticks_msec()
+	if rev == _last_intent_rev and key == _last_intent_key and now - _last_intent_sent_msec < INTENT_DEBOUNCE_MSEC:
+		return
+	_last_intent_rev = rev
+	_last_intent_key = key
+	_last_intent_sent_msec = now
 	_fx_bus.play_tone(480.0, 0.05)
-	session.send_intent(TcgUtils.as_int(_last_projection.get("revision", 0)), intent, false)
+	session.send_intent(rev, intent, false)
 
 func _on_prompt_option(prompt_id: String, option_id: String, payload: Dictionary = {}) -> void:
 	var intent := {"kind": "prompt_response", "promptId": prompt_id, "optionId": option_id}
@@ -381,17 +432,26 @@ func _on_concede() -> void:
 		session.send_intent(TcgUtils.as_int(_last_projection.get("revision")), {}, true)
 
 func _on_rematch() -> void:
-	if session == null or session.active_room_code == "":
+	if session == null or session.active_room_code == "" or _rematch_in_flight:
 		return
-	session.call_rpc("tcg_room_rematch", {"roomCode": session.active_room_code}, func(val: Variant) -> void:
+	_rematch_in_flight = true
+	var my_session := session
+	_rematch_seq = my_session.call_rpc_seq("tcg_room_rematch", {"roomCode": my_session.active_room_code}, func(val: Variant) -> void:
+		if session != my_session:
+			return
+		_rematch_in_flight = false
+		_rematch_seq = 0
 		var mid := TcgUtils.as_nonempty_string(TcgUtils.as_dict(val).get("matchId"))
 		if mid != "":
-			session.join_match(mid, false, session.is_hotseat_mode)
+			my_session.join_match(mid, false, my_session.is_hotseat_mode)
 	)
 
 func _on_receipt(receipt: Dictionary) -> void:
 	var result := TcgUtils.as_string(receipt.get("result"))
 	if result == "rejected":
+		_last_intent_rev = -1
+		_last_intent_key = ""
+		_last_intent_sent_msec = 0
 		var msg := "%s: %s" % [TcgUtils.as_string(receipt.get("code", "")), TcgUtils.as_string(receipt.get("message", ""))]
 		_inspector.append_log(_tr("table.log_rejected", "[Rejected] %s") % msg)
 		_fx_bus.show_banner(msg, TcgThemeFactory.GLOW_ATTACK)

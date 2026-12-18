@@ -5,7 +5,7 @@ session:
   refresh_token_expiry_sec: 86400
 socket:
   max_message_size_bytes: 262144
-  outgoing_queue_size: 128
+  outgoing_queue_size: 256
 match:
-  input_queue_size: 128
+  input_queue_size: 256
   max_empty_sec: 600

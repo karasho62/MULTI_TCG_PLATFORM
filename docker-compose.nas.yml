@@ -1,0 +1,98 @@
+# Production / NAS deployment overlay for Ubuntu 24.04 Docker-only hosts.
+# Usage:
+#   1) cp .env.nas.example .env.nas && chmod 600 .env.nas  (edit secrets)
+#   2) docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml --profile stage run --rm pack-stager
+#   3) docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml up -d --wait
+# Optional Pack Studio UI (loopback-bound): add `--profile studio`
+
+services:
+  postgres:
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set URL-safe POSTGRES_PASSWORD in .env.nas}
+    mem_limit: 512m
+    cpus: "1.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  pack-stager:
+    image: node:22-alpine
+    profiles: ["stage"]
+    working_dir: /work
+    environment:
+      TCG_PACKS: ${TCG_PACKS:-}
+    volumes:
+      - .:/work
+      - ${TCG_EXTERNAL_PACKS_MOUNT:-./packs}:/packs-in:ro
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - >-
+        npm ci &&
+        npm run build:packs &&
+        npm run build:server &&
+        node scripts/stage-packs.mjs --out .local-packs &&
+        chmod -R a+rX nakama-server/dist .local-packs nakama-server/config.yml
+
+  nakama:
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set URL-safe POSTGRES_PASSWORD in .env.nas}
+      NAKAMA_SERVER_KEY: ${NAKAMA_SERVER_KEY:?Set NAKAMA_SERVER_KEY in .env.nas}
+      NAKAMA_SESSION_ENCRYPTION_KEY: ${NAKAMA_SESSION_ENCRYPTION_KEY:?Set NAKAMA_SESSION_ENCRYPTION_KEY in .env.nas}
+      NAKAMA_SESSION_REFRESH_KEY: ${NAKAMA_SESSION_REFRESH_KEY:?Set NAKAMA_SESSION_REFRESH_KEY in .env.nas}
+      NAKAMA_CONSOLE_USER: ${NAKAMA_CONSOLE_USER:?Set NAKAMA_CONSOLE_USER in .env.nas}
+      NAKAMA_CONSOLE_PASSWORD: ${NAKAMA_CONSOLE_PASSWORD:?Set NAKAMA_CONSOLE_PASSWORD in .env.nas}
+      NAKAMA_CONSOLE_SIGNING_KEY: ${NAKAMA_CONSOLE_SIGNING_KEY:?Set NAKAMA_CONSOLE_SIGNING_KEY in .env.nas}
+      NAKAMA_HTTP_KEY: ${NAKAMA_HTTP_KEY:?Set NAKAMA_HTTP_KEY in .env.nas}
+    ports: !override
+      - "${NAKAMA_BIND_HOST:?Set NAKAMA_BIND_HOST in .env.nas}:${NAKAMA_HTTP_PORT:-7350}:7350"
+      - "127.0.0.1:${NAKAMA_CONSOLE_PORT:-7351}:7351"
+      - "127.0.0.1:${NAKAMA_GRPC_PORT:-7349}:7349"
+    mem_limit: 1536m
+    cpus: "2.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  studio:
+    build:
+      context: .
+      dockerfile: tools/admin-portal/Dockerfile
+    profiles: ["studio"]
+    init: true
+    restart: unless-stopped
+    depends_on:
+      nakama:
+        condition: service_healthy
+    environment:
+      STUDIO_BIND_HOST: 0.0.0.0
+      STUDIO_PORT: "4173"
+      STUDIO_SETTINGS_FILE: /data/studio.local.json
+      STUDIO_NAKAMA_FROM_ENV: "1"
+      STUDIO_ALLOWED_HOSTS: ${STUDIO_ALLOWED_HOSTS:-}
+      STUDIO_ALLOWED_ORIGINS: ${STUDIO_ALLOWED_ORIGINS:-}
+      NAKAMA_HTTP_URL: "http://nakama:${NAKAMA_INTERNAL_HTTP_PORT:-7350}"
+      NAKAMA_CONSOLE_URL: "http://nakama:${NAKAMA_INTERNAL_CONSOLE_PORT:-7351}"
+      NAKAMA_SERVER_KEY: ${NAKAMA_SERVER_KEY:?Set NAKAMA_SERVER_KEY in .env.nas}
+    ports:
+      - "127.0.0.1:${STUDIO_PORT:-4173}:4173"
+    volumes:
+      - studio_data:/data
+      - ./nakama-server/dist:/app/nakama-server/dist:ro
+      - ./.local-packs:/app/.local-packs:ro
+    mem_limit: 512m
+    cpus: "1.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  studio_data:

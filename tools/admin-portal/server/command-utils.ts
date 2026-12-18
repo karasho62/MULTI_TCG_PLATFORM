@@ -129,6 +129,61 @@ export function atomicWriteFileSync(
   }
 }
 
+export function isDirWritable(dir: string): boolean {
+  try {
+    fs.accessSync(dir, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isPathWritableOrCreatable(targetPath: string): boolean {
+  try {
+    let probe = path.resolve(targetPath);
+    while (!fs.existsSync(probe)) {
+      const parent = path.dirname(probe);
+      if (parent === probe) return false;
+      probe = parent;
+    }
+    fs.accessSync(probe, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function rethrowMappedReadOnlyError(packId: string, err: unknown): never {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  if (code === "EROFS" || code === "EACCES" || code === "EPERM") {
+    throw new StudioError(
+      403,
+      "READ_ONLY_PACK",
+      `Pack '${packId}' is mounted read-only and cannot be modified`,
+    );
+  }
+  throw err;
+}
+
+export function withReadOnlyPackGuard<T>(packId: string, fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    rethrowMappedReadOnlyError(packId, err);
+  }
+}
+
+export async function withReadOnlyPackGuardAsync<T>(
+  packId: string,
+  fn: () => Promise<T> | T,
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    rethrowMappedReadOnlyError(packId, err);
+  }
+}
+
 export class KeyedAsyncMutex {
   private readonly tails = new Map<string, Promise<void>>();
   async withLock<T>(key: string, fn: () => Promise<T> | T): Promise<T> {

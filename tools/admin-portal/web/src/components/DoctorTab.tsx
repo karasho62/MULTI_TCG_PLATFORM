@@ -20,6 +20,7 @@ type PackMatrixRowProps = {
   trustUpdating: boolean;
   anyTrustUpdating: boolean;
   taskBusy: boolean;
+  canRunWorkspaceTasks: boolean;
   onToggleTrust: (packId: string, trusted: boolean) => void;
   onTriggerTask: (task: string, packId: string) => void;
 };
@@ -29,9 +30,20 @@ const PackMatrixRow = memo(function PackMatrixRow({
   trustUpdating,
   anyTrustUpdating,
   taskBusy,
+  canRunWorkspaceTasks,
   onToggleTrust,
   onTriggerTask,
 }: PackMatrixRowProps) {
+  const { t } = useI18n();
+  const packReadOnly = p.writable === false;
+  const gateTooltip = (task: string) => {
+    if (!canRunWorkspaceTasks) return t("doctor.container_gate_disabled");
+    if (!p.trust.trusted) return "Trust pack scripts to run pack gates";
+    if (task === "pack:build" && packReadOnly) return t("packs.readonly_hint");
+    if (taskBusy) return "Wait for the active job to finish";
+    return `Run ${task}`;
+  };
+
   return (
     <tr>
       <td>
@@ -39,27 +51,31 @@ const PackMatrixRow = memo(function PackMatrixRow({
         <div className="muted mono">v{p.packVersion}</div>
         <div className="row" style={{ gap: 6, marginTop: 4 }}>
           <span className={p.trust.trusted ? "pill ok" : "pill warn"}>
-            {p.trust.trusted ? "Trusted" : "Untrusted"}
+            {p.trust.trusted ? t("common.trusted") : t("common.untrusted")}
           </span>
+          {packReadOnly && (
+            <span className="pill warn">{t("common.read_only")}</span>
+          )}
           <button
             type="button"
             className="sm"
-            aria-label={`${p.trust.trusted ? "Revoke trust for" : "Trust scripts for"} ${p.packId}`}
-            disabled={anyTrustUpdating}
+            aria-label={`${p.trust.trusted ? t("common.revoke_trust") : t("common.trust_scripts")} ${p.packId}`}
+            aria-disabled={anyTrustUpdating}
             onClick={(e) => {
               e.stopPropagation();
+              if (anyTrustUpdating) return;
               onToggleTrust(p.packId, !p.trust.trusted);
             }}
           >
             {trustUpdating
-              ? "Updating..."
+              ? t("common.updating")
               : p.trust.trusted
-                ? "Revoke Trust"
-                : "Trust Pack Scripts"}
+                ? t("common.revoke_trust")
+                : t("common.trust_scripts")}
           </button>
         </div>
         {p.studioConfigError && (
-          <div className="banner warn" style={{ marginTop: 6 }}>
+          <div className="banner warn" role="status" style={{ marginTop: 6 }}>
             {p.studioConfigError}
           </div>
         )}
@@ -69,7 +85,7 @@ const PackMatrixRow = memo(function PackMatrixRow({
       </td>
       <td>
         <span className={`pill ${p.compat.ok ? "ok" : "error"}`}>
-          {p.compat.ok ? "COMPATIBLE" : "INCOMPATIBLE"}
+          {p.compat.ok ? t("doctor.compat.ok") : t("doctor.compat.mismatch")}
         </span>
       </td>
       <td>
@@ -149,49 +165,55 @@ const PackMatrixRow = memo(function PackMatrixRow({
             type="button"
             className="sm"
             aria-label={`Run typecheck for ${p.packId}`}
-            disabled={!p.trust.trusted || taskBusy}
-            title={
-              !p.trust.trusted
-                ? "Trust pack scripts to run pack gates"
-                : taskBusy
-                  ? "Wait for the active job to finish"
-                  : "Run pack typecheck"
+            aria-disabled={
+              !p.trust.trusted || taskBusy || !canRunWorkspaceTasks
             }
-            onClick={() => onTriggerTask("pack:typecheck", p.packId)}
+            title={gateTooltip("pack:typecheck")}
+            onClick={() => {
+              if (!p.trust.trusted || taskBusy || !canRunWorkspaceTasks) return;
+              onTriggerTask("pack:typecheck", p.packId);
+            }}
           >
-            typecheck
+            {t("doctor.btn.typecheck")}
           </button>
           <button
             type="button"
             className="sm"
             aria-label={`Run test for ${p.packId}`}
-            disabled={!p.trust.trusted || taskBusy}
-            title={
-              !p.trust.trusted
-                ? "Trust pack scripts to run pack gates"
-                : taskBusy
-                  ? "Wait for the active job to finish"
-                  : "Run pack tests"
+            aria-disabled={
+              !p.trust.trusted || taskBusy || !canRunWorkspaceTasks
             }
-            onClick={() => onTriggerTask("pack:test", p.packId)}
+            title={gateTooltip("pack:test")}
+            onClick={() => {
+              if (!p.trust.trusted || taskBusy || !canRunWorkspaceTasks) return;
+              onTriggerTask("pack:test", p.packId);
+            }}
           >
-            test
+            {t("doctor.btn.test")}
           </button>
           <button
             type="button"
             className="sm"
             aria-label={`Run build for ${p.packId}`}
-            disabled={!p.trust.trusted || taskBusy}
-            title={
-              !p.trust.trusted
-                ? "Trust pack scripts to run pack gates"
-                : taskBusy
-                  ? "Wait for the active job to finish"
-                  : "Build pack"
+            aria-disabled={
+              !p.trust.trusted ||
+              taskBusy ||
+              !canRunWorkspaceTasks ||
+              packReadOnly
             }
-            onClick={() => onTriggerTask("pack:build", p.packId)}
+            title={gateTooltip("pack:build")}
+            onClick={() => {
+              if (
+                !p.trust.trusted ||
+                taskBusy ||
+                !canRunWorkspaceTasks ||
+                packReadOnly
+              )
+                return;
+              onTriggerTask("pack:build", p.packId);
+            }}
           >
-            build
+            {t("doctor.btn.build")}
           </button>
         </div>
       </td>
@@ -262,7 +284,7 @@ const LiveJobConsole = memo(function LiveJobConsole({
                 scrollRef.current?.focus();
               }}
             >
-              {cancelingJob ? "Cancelling..." : "Cancel Job"}
+              {cancelingJob ? t("common.canceling") : t("common.cancel_job")}
             </button>
           )}
           {reconnectingAttempt > 0 && (
@@ -305,12 +327,12 @@ const LiveJobConsole = memo(function LiveJobConsole({
         </div>
         <div className="row">
           <select
-            aria-label="Job History"
+            aria-label={t("doctor.job_history")}
             style={{ width: "min(280px, 100%)" }}
             value={activeJobId ?? ""}
             onChange={(e) => onSelectJob(e.target.value || null)}
           >
-            <option value="">Select a job run...</option>
+            <option value="">{t("doctor.select_job")}</option>
             {jobs.map((j) => (
               <option key={j.jobId} value={j.jobId}>
                 [{j.status}] {j.label} ({j.startedAt.slice(11, 19)})
@@ -338,12 +360,11 @@ const LiveJobConsole = memo(function LiveJobConsole({
         onScroll={handleScroll}
         role="log"
         tabIndex={output ? 0 : -1}
-        aria-label="Live Job Output Console"
+        aria-label={t("doctor.console_aria")}
         aria-live="off"
         aria-busy={displayStatus === "running"}
       >
-        {output ||
-          "Run any check or pack task above to stream live stdout/stderr here."}
+        {output || t("doctor.console_empty")}
       </div>
     </div>
   );
@@ -429,6 +450,10 @@ export function DoctorTab({
     () => jobs.find((j) => j.jobId === activeJobId) ?? null,
     [jobs, activeJobId],
   );
+  const isContainer = report?.runtime?.mode === "container";
+  const canRunWorkspaceTasks = report?.runtime
+    ? report.runtime.hasNpm && report.runtime.hasPackageJson
+    : true;
   const taskBusy = startingTask || activeJob?.status === "running";
 
   const triggerTask = useCallback(
@@ -559,11 +584,7 @@ export function DoctorTab({
         <div className="panel-header">
           <div>
             <h2 className="panel-title">{t("doctor.title")}</h2>
-            <div className="muted">
-              Verifies Node/Docker/Godot environment, protocol/SDK contracts,
-              Nakama ES5 bundle budget, and every discovered pack&apos;s{" "}
-              <span className="mono">engineCompat</span>.
-            </div>
+            <div className="muted">{t("doctor.subtitle")}</div>
           </div>
           <div className="row">
             <button
@@ -580,7 +601,7 @@ export function DoctorTab({
 
         {loading && !report && (
           <div className="muted" role="status" aria-live="polite">
-            Running platform and pack health checks...
+            {t("doctor.running_checks")}
           </div>
         )}
 
@@ -616,55 +637,109 @@ export function DoctorTab({
 
       <div className="panel">
         <div className="panel-header">
-          <h3 className="panel-title">Quick Platform Gates &amp; Staging</h3>
-          <span className="muted">
-            Whitelisted tasks run safely from repository root (
-            <span className="mono">stage:packs</span> auto-includes built
-            external packs via <span className="mono">TCG_PACKS</span>).
-          </span>
+          <h3 className="panel-title">{t("doctor.gates_title")}</h3>
+          <span className="muted">{t("doctor.gates_hint")}</span>
         </div>
-        <div className="row" role="group" aria-label="Quick Platform Gates">
+        {(isContainer || !canRunWorkspaceTasks) && (
+          <div
+            className="banner info"
+            role="status"
+            aria-live="polite"
+            style={{ marginBottom: 10 }}
+          >
+            {t("doctor.container_banner")}
+          </div>
+        )}
+        <div className="row" role="group" aria-label={t("doctor.gates_title")}>
           <button
             type="button"
             className="primary"
-            disabled={taskBusy}
-            onClick={() => void triggerTask("ci:fast")}
+            aria-disabled={taskBusy || !canRunWorkspaceTasks}
+            title={
+              !canRunWorkspaceTasks
+                ? t("doctor.container_gate_disabled")
+                : undefined
+            }
+            onClick={() => {
+              if (!taskBusy && canRunWorkspaceTasks)
+                void triggerTask("ci:fast");
+            }}
           >
             Run ci:fast
           </button>
           <button
             type="button"
-            disabled={taskBusy}
-            onClick={() => void triggerTask("format:check")}
+            aria-disabled={taskBusy || !canRunWorkspaceTasks}
+            title={
+              !canRunWorkspaceTasks
+                ? t("doctor.container_gate_disabled")
+                : undefined
+            }
+            onClick={() => {
+              if (!taskBusy && canRunWorkspaceTasks)
+                void triggerTask("format:check");
+            }}
           >
             format:check
           </button>
           <button
             type="button"
-            disabled={taskBusy}
-            onClick={() => void triggerTask("build:server")}
+            aria-disabled={taskBusy || !canRunWorkspaceTasks}
+            title={
+              !canRunWorkspaceTasks
+                ? t("doctor.container_gate_disabled")
+                : undefined
+            }
+            onClick={() => {
+              if (!taskBusy && canRunWorkspaceTasks)
+                void triggerTask("build:server");
+            }}
           >
             build:server
           </button>
           <button
             type="button"
             className="ok"
-            disabled={taskBusy}
-            onClick={() => void triggerTask("stage:packs")}
+            aria-disabled={taskBusy || !canRunWorkspaceTasks}
+            title={
+              !canRunWorkspaceTasks
+                ? t("doctor.container_gate_disabled")
+                : undefined
+            }
+            onClick={() => {
+              if (!taskBusy && canRunWorkspaceTasks)
+                void triggerTask("stage:packs");
+            }}
           >
             stage:packs (All Built Packs)
           </button>
           <button
             type="button"
-            disabled={taskBusy}
-            onClick={() => void triggerTask("test:godot")}
+            aria-disabled={taskBusy || !canRunWorkspaceTasks}
+            title={
+              !canRunWorkspaceTasks
+                ? t("doctor.container_gate_disabled")
+                : undefined
+            }
+            onClick={() => {
+              if (!taskBusy && canRunWorkspaceTasks)
+                void triggerTask("test:godot");
+            }}
           >
             test:godot
           </button>
           <button
             type="button"
-            disabled={taskBusy}
-            onClick={() => void triggerTask("test:nakama-smoke")}
+            aria-disabled={taskBusy || !canRunWorkspaceTasks}
+            title={
+              !canRunWorkspaceTasks
+                ? t("doctor.container_gate_disabled")
+                : undefined
+            }
+            onClick={() => {
+              if (!taskBusy && canRunWorkspaceTasks)
+                void triggerTask("test:nakama-smoke");
+            }}
           >
             test:nakama-smoke
           </button>
@@ -672,10 +747,14 @@ export function DoctorTab({
             <button
               type="button"
               className="danger"
-              disabled={cancelingJob}
-              onClick={() => void handleCancelActiveJob()}
+              aria-disabled={cancelingJob}
+              onClick={() => {
+                if (!cancelingJob) void handleCancelActiveJob();
+              }}
             >
-              {cancelingJob ? "Cancelling..." : "Cancel Running Job"}
+              {cancelingJob
+                ? t("common.canceling")
+                : t("doctor.cancel_running")}
             </button>
           )}
         </div>
@@ -684,23 +763,29 @@ export function DoctorTab({
       <div className="panel">
         <div className="panel-header">
           <h3 className="panel-title">
-            Pack Contract Compatibility Matrix ({report?.packs.length ?? 0})
+            {t("doctor.matrix_title", { count: report?.packs.length ?? 0 })}
           </h3>
           {activePackId && (
-            <span className="pill info">Active Pack: {activePackId}</span>
+            <span className="pill info">
+              {t("doctor.active_pack", { packId: activePackId })}
+            </span>
           )}
         </div>
         <div className="table-wrap">
-          <table aria-label="Pack Contract Compatibility Matrix">
+          <table
+            aria-label={t("doctor.matrix_title", {
+              count: report?.packs.length ?? 0,
+            })}
+          >
             <thead>
               <tr>
-                <th scope="col">Pack</th>
-                <th scope="col">Source</th>
-                <th scope="col">engineCompat</th>
-                <th scope="col">dist/ Status</th>
-                <th scope="col">.local-packs</th>
-                <th scope="col">Diagnostics</th>
-                <th scope="col">Pack Gates</th>
+                <th scope="col">{t("doctor.th.pack")}</th>
+                <th scope="col">{t("doctor.th.source")}</th>
+                <th scope="col">{t("doctor.th.compat")}</th>
+                <th scope="col">{t("doctor.th.dist")}</th>
+                <th scope="col">{t("doctor.th.staging")}</th>
+                <th scope="col">{t("doctor.th.diagnostics")}</th>
+                <th scope="col">{t("doctor.th.gates")}</th>
               </tr>
             </thead>
             <tbody>
@@ -711,6 +796,7 @@ export function DoctorTab({
                   trustUpdating={trustingPackId === p.packId}
                   anyTrustUpdating={trustingPackId !== null}
                   taskBusy={taskBusy}
+                  canRunWorkspaceTasks={canRunWorkspaceTasks}
                   onToggleTrust={(id, next) => void handleToggleTrust(id, next)}
                   onTriggerTask={(task, id) => void triggerTask(task, id)}
                 />
@@ -718,8 +804,7 @@ export function DoctorTab({
               {report && report.packs.length === 0 && (
                 <tr>
                   <td colSpan={7} className="muted">
-                    No packs discovered yet. Mount an external pack from the top
-                    bar.
+                    {t("doctor.empty_packs")}
                   </td>
                 </tr>
               )}

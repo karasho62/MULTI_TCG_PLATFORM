@@ -182,3 +182,34 @@ test("runHygieneCheck validates heading fragments, duplicate slugs, malformed %,
     true,
   );
 });
+
+test("runHygieneCheck permits internal Compose nakama ports only and rejects external/credentialed bypasses", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hygiene-wave9-url-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const git = initTempGitRepo(tmp);
+  fs.writeFileSync(
+    path.join(tmp, "compose.yml"),
+    "NAKAMA_HTTP_URL=http://nakama:7350\nNAKAMA_CONSOLE_URL=http://nakama:7351\n",
+  );
+  git(["add", "."]);
+  git(["commit", "-m", "chore: add compose"]);
+
+  const okRes = runHygieneCheck({ root: tmp });
+  assert.equal(okRes.ok, true, JSON.stringify(okRes));
+
+  fs.writeFileSync(
+    path.join(tmp, "compose.yml"),
+    [
+      "http://" + "nakama:8080/leak",
+      "https://" + "nakama.invalid:7350/leak",
+      "http://" + "user:secret@nakama:7350",
+    ].join("\n"),
+  );
+  const badRes = runHygieneCheck({ root: tmp });
+  assert.equal(badRes.ok, false);
+  assert.equal(
+    badRes.violations.filter((v) => v.check === "url-allowlist").length,
+    3,
+  );
+});

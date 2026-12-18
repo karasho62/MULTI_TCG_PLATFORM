@@ -10,7 +10,7 @@ This repository contains **only the generic game-agnostic engine** plus one orig
 - **`packages/tcg-sdk`**: Composable TypeScript Effect Primitives DSL (`ContinuationFrame`/`fx`, `ContinuousContribution`/`sumStatModifiers`, `TriggerQueueState`/`settleTriggerQueue`, deterministic SHA-256 RNG, and `createRuntimeSdk().kernel` exposing kernel helpers), opt-in horizontal mechanics kits (`kits/resource-shield-kit.ts`, `kits/stack-kit.ts`), and external pack build/validation tooling (`buildGamePack`).
 - **`packs/demo-elements`**: 16 original IP-free cards (`en`/`ja`/`zh`) verifying 1v1, 2v2, FFA, Deck Lab, Nakama dynamic pack loading, and Godot UI end-to-end.
 - **`nakama-server`**: Unified slim ES5 Nakama 3.34 host (`< 1.5 MB`) dynamically loading external packs via `nk.fileRead`, featuring OCC queue matchmaking, Private 6-char Room Codes, Multi-Table `2on2`/`3on3` Team Series rooms, Spectator streams, Hotseat multi-seat self-test rooms, 120s reconnect/turn clocks, Deck Storage, and Event-Stream Replay persistence.
-- **`tools/admin-portal`**: Local 100% IP-free **Pack Studio & Ops Dashboard** (`npm run studio`) supporting Upgrade Doctor checks, Pack/Format/Banlist/Preset editing, generic Card Inbox & Dual-Entry Authoring Studio (via external pack `studio.config.json` hooks), and Live Nakama Ops.
+- **`tools/admin-portal`**: Local & containerized 100% IP-free **Pack Studio & Ops Dashboard** (`npm run studio` or `tools/admin-portal/Dockerfile` under Compose profile `studio`) supporting Upgrade Doctor checks, Pack/Format/Banlist/Preset editing (with graceful `READ_ONLY_PACK` mode on `:ro` mounts), generic Card Inbox & Dual-Entry Authoring Studio (via external pack `studio.config.json` hooks), and Live Nakama Ops.
 - **`godot-client`**: Thin server-driven Godot 4.3 desktop tabletop client (zero duplicated game rules), supporting external local Asset Packs (`user://asset-packs/`) with programmatic `CardView` fallback, drag-to-play & curved targeting arrows, smart auto-pay, responsive 1v1 / 2v2 / 3–4P FFA layouts, Square-Cards mode, cosmetics, Inspector (`en`/`ja`/`zh`), Deck Lab, and Visual Replay Player with step rewind.
 
 ## Quick Start
@@ -45,21 +45,32 @@ GODOT_BIN=~/.local/bin/godot43 npm run test:godot-live
 npm run studio
 ```
 
+### NAS / Docker-Only Deployment (Ubuntu 24.04, Zero Host Node.js)
+
+```bash
+cp .env.nas.example .env.nas && chmod 600 .env.nas   # replace all placeholders
+# Optional multi-pack staging: set TCG_EXTERNAL_PACKS_MOUNT & TCG_PACKS=/packs-in/<pack>/dist,... in .env.nas
+docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml --profile stage run --rm pack-stager
+docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml up -d --wait
+# Optional loopback-bound Pack Studio UI: add `--profile studio`
+NAKAMA_HTTP_URL="https://example.com:7350" NAKAMA_SERVER_KEY="<runtime-key>" node scripts/verify-deploy.mjs --env-file .env.nas
+```
+
 ## Ports & Environment
 
 | Service / Endpoint | Default Port | Key Environment Variables |
 | --- | --- | --- |
-| Nakama gRPC | `7349` | `NAKAMA_BIND_HOST`, `NAKAMA_GRPC_PORT` |
+| Nakama gRPC | `7349` | `NAKAMA_BIND_HOST` (`127.0.0.1` in NAS overlay), `NAKAMA_GRPC_PORT` |
 | Nakama HTTP / WebSocket | `7350` | `NAKAMA_BIND_HOST`, `NAKAMA_HTTP_PORT`, `NAKAMA_HTTP_URL`, `NAKAMA_SERVER_KEY`, `NAKAMA_HTTP_TIMEOUT_MS`, `NAKAMA_WS_TIMEOUT_MS` |
-| Nakama Console | `7351` | `NAKAMA_BIND_HOST`, `NAKAMA_CONSOLE_PORT`, `NAKAMA_CONSOLE_URL`, `NAKAMA_CONSOLE_USER`, `NAKAMA_CONSOLE_PASSWORD` |
-| Pack Studio Server & Web UI | `4173` | `STUDIO_PORT`, `STUDIO_LLM_PROVIDER`, `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_MODEL`, `STUDIO_LLM_API_KEY`, `GODOT_BIN` |
+| Nakama Console | `7351` | `NAKAMA_BIND_HOST` (`127.0.0.1` in NAS overlay), `NAKAMA_CONSOLE_PORT`, `NAKAMA_CONSOLE_URL`, `NAKAMA_CONSOLE_USER`, `NAKAMA_CONSOLE_PASSWORD` |
+| Pack Studio Server & Web UI | `4173` | `STUDIO_PORT`, `STUDIO_BIND_HOST`, `STUDIO_ALLOWED_HOSTS`, `STUDIO_ALLOWED_ORIGINS`, `STUDIO_SETTINGS_FILE`, `STUDIO_NAKAMA_FROM_ENV`, `STUDIO_PLATFORM_ROOT`, `STUDIO_EXTERNAL_PACKS_ROOT`, `STUDIO_GODOT_ASSET_DIR`, `STUDIO_LLM_PROVIDER`, `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_MODEL`, `STUDIO_LLM_API_KEY`, `GODOT_BIN` |
 
 ## CI Pipeline
 
 `.github/workflows/ci.yml` executes a 3-job DAG on pull requests and `main` pushes:
-1. **`fast-checks`**: formatting (`npm run format:check`), IP hygiene & link/commit/API-compat gates (`scripts/check-ip-hygiene.mjs`), workspace typecheck/tests/builds (`npm run ci:fast`), staged pack schema validation (`--check-stage-schema .local-packs`), `< 1.5 MB` Nakama ES5 bundle check, script unit tests (`npm run test:scripts`), Docker Compose validation, and performance benchmark gates (`scripts/run-perf-bench.mjs --require-all`).
+1. **`fast-checks`**: formatting (`npm run format:check`), IP hygiene & link/commit/API-compat gates (`scripts/check-ip-hygiene.mjs`), workspace typecheck/tests/builds (`npm run ci:fast`), staged pack schema validation (`--check-stage-schema .local-packs`), `< 1.5 MB` Nakama ES5 bundle check, script unit tests (`npm run test:scripts`), base + NAS Docker Compose validation (`docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile stage --profile studio config --quiet`), and performance benchmark gates (`scripts/run-perf-bench.mjs --require-all`).
 2. **`godot-headless`** (downloads built runtime artifact from `fast-checks`): headless Godot 4.3 unit, i18n, and presentation suite (`npm run test:godot`).
-3. **`live-docker-e2e`** (runs after `fast-checks` and `godot-headless`): isolated Postgres + Nakama 3.34 container stack with ephemeral host port resolution, `npm run test:nakama-smoke`, and `npm run test:godot-live`.
+3. **`live-docker-e2e`** (runs after `fast-checks` and `godot-headless`): isolated Postgres + Nakama 3.34 container stack with ephemeral host port resolution, `npm run test:nakama-smoke`, `npm run test:godot-live`, and containerized NAS Studio verification (`scripts/verify-deploy.mjs --skip-nakama-smoke`).
 
 ## Documentation
 
@@ -68,3 +79,4 @@ npm run studio
 - [ADR-0001: IP-Free Pack Studio, Hybrid Card Authoring, and Runtime Upgrade Contracts](docs/adr/0001-pack-studio-and-upgrade-contracts.md)
 - [ADR-0002: Bounded Replay Chunking, Delta Projections, and Payload Budgets](docs/adr/0002-bounded-replay-chunking-and-payload-budgets.md)
 - [ADR-0003: Room Lifecycle CAS Launch and Clock State Machine](docs/adr/0003-room-lifecycle-cas-and-clock-state-machine.md)
+- [ADR-0004: NAS Compose Overlay, Containerized Pack Studio, and Multi-Pack Deployment](docs/adr/0004-nas-compose-overlay-and-multi-pack-deployment.md)

@@ -24,6 +24,7 @@ import {
 import { checkEngineCompat, SDK_API_VERSION } from "@tcg/sdk";
 import {
   atomicWriteFileSync,
+  isDirWritable,
   isPlainObject,
   isStringArray,
   resolveInsideDirForWrite,
@@ -31,6 +32,7 @@ import {
   packMutex,
   packLockKey,
   resolveInsideDir,
+  withReadOnlyPackGuard,
 } from "./command-utils.js";
 import type {
   CardRecordWithSource,
@@ -393,7 +395,9 @@ export async function updatePackBoard(
       pack.packDir,
       manifest.boardFile,
     );
-    atomicWriteFileSync(boardPath, JSON.stringify(nextBoard, null, 2) + "\n");
+    withReadOnlyPackGuard(pack.packId, () => {
+      atomicWriteFileSync(boardPath, JSON.stringify(nextBoard, null, 2) + "\n");
+    });
     return getPackDetail(pack, registry);
   });
 }
@@ -1166,6 +1170,7 @@ export function buildPackSummary(
     compat,
     distFreshness,
     hasDist,
+    writable: isDirWritable(pack.packDir),
     studioConfig: pack.studioConfig,
     trust: registry.getPackTrustInfo(pack),
     ...(pack.studioConfigError
@@ -1720,10 +1725,12 @@ export async function updatePackManifest(
     const catalog = buildCardCatalog(next, records);
     validateAllPresets(next, catalog);
 
-    atomicWriteFileSync(
-      resolveInsideDirForWrite(pack.packDir, "manifest.json"),
-      JSON.stringify(next, null, 2) + "\n",
-    );
+    withReadOnlyPackGuard(pack.packId, () => {
+      atomicWriteFileSync(
+        resolveInsideDirForWrite(pack.packDir, "manifest.json"),
+        JSON.stringify(next, null, 2) + "\n",
+      );
+    });
     catalogIndexCache.delete(packLockKey(pack.packDir));
     return getPackDetail(pack, registry);
   });
@@ -1970,7 +1977,9 @@ export async function updatePackCard(
             ? JSON.stringify({ ...nextEnvelope.raw, cards: nextCards }, null, 2)
             : JSON.stringify({ ...nextEnvelope.raw, cards: nextCards })) + "\n";
       const writePath = resolveInsideDirForWrite(pack.packDir, relFile);
-      atomicWriteFileSync(writePath, serialized);
+      withReadOnlyPackGuard(pack.packId, () => {
+        atomicWriteFileSync(writePath, serialized);
+      });
 
       const nextDigest = computeCardSourceDigest(updated);
       const cacheKey = packLockKey(pack.packDir);

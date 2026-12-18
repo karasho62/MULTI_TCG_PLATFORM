@@ -8,7 +8,7 @@ import type {
   PackSummary,
   PublicStudioSettings,
 } from "../../../server/studio-types.js";
-import { App } from "../App.js";
+import { App, StudioErrorBoundary } from "../App.js";
 import { StudioApiError, studioApi } from "../api.js";
 import { I18nProvider, UI_STRINGS } from "../i18n.js";
 
@@ -303,5 +303,53 @@ describe("App accessibility, landmarks, modals, and locale switching", () => {
     expect(
       within(alert).getByRole("button", { name: "Retry" }),
     ).toBeInTheDocument();
+  });
+
+  it("renders localized StudioErrorBoundary fallback in ja and zh", () => {
+    const consoleErr = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    try {
+      function CrashChild(): never {
+        throw new Error("render boom");
+      }
+
+      const { unmount } = render(
+        <I18nProvider initialLocale="ja">
+          <StudioErrorBoundary resetKey="tab-1">
+            <CrashChild />
+          </StudioErrorBoundary>
+        </I18nProvider>,
+      );
+
+      const jaAlert = screen.getByRole("alert");
+      expect(jaAlert).toHaveTextContent(UI_STRINGS["app.boundary_title"].ja);
+      expect(jaAlert).toHaveTextContent(UI_STRINGS["app.boundary_message"].ja);
+      expect(
+        within(jaAlert).getByRole("button", {
+          name: UI_STRINGS["app.boundary_reset"].ja,
+        }),
+      ).toBeInTheDocument();
+
+      unmount();
+      render(
+        <I18nProvider initialLocale="zh">
+          <StudioErrorBoundary resetKey="tab-2">
+            <CrashChild />
+          </StudioErrorBoundary>
+        </I18nProvider>,
+      );
+
+      const zhAlert = screen.getByRole("alert");
+      expect(zhAlert).toHaveTextContent(UI_STRINGS["app.boundary_title"].zh);
+      expect(zhAlert).toHaveTextContent(UI_STRINGS["app.boundary_message"].zh);
+      expect(
+        within(zhAlert).getByRole("button", {
+          name: UI_STRINGS["app.boundary_reset"].zh,
+        }),
+      ).toBeInTheDocument();
+    } finally {
+      consoleErr.mockRestore();
+    }
   });
 });

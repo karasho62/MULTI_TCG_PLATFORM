@@ -26,6 +26,10 @@ export function isIdentifier(
   return true;
 }
 
+export function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && isFinite(value);
+}
+
 export function isSafeNonNegativeInt(value: unknown): value is number {
   return (
     typeof value === "number" &&

@@ -44,6 +44,8 @@ var _last_rendered_viewer_key: String = ""
 var _card_views_by_key: Dictionary = {}
 var _pending_drop_actions: bool = false
 var _targeting_active: bool = false
+var _rebuild_deferred_during_drag: bool = false
+var _inspector_focus_target: Control = null
 
 func _init() -> void:
 	size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -70,6 +72,7 @@ func clear_board() -> void:
 	_last_rendered_match_id = ""
 	_last_rendered_viewer_key = ""
 	_prompt_active = false
+	_rebuild_deferred_during_drag = false
 	_clear_pending_selections()
 	_direction_badge.text = ""
 	_teammate_hand_panel.visible = false
@@ -264,11 +267,57 @@ func render_projection(
 				break
 		if not still_legal:
 			_clear_pending_selections()
+	if same_rev_sync and _has_active_drag():
+		_rebuild_deferred_during_drag = true
+		return
+	_rebuild_deferred_during_drag = false
 	_rebuild_board_ui()
+
+func _has_active_drag() -> bool:
+	var vp := get_viewport()
+	if vp != null and vp.gui_is_dragging():
+		return true
+	for cv_v in _card_views_by_key.values():
+		if cv_v is CardView and (cv_v as CardView)._drag_started:
+			return true
+	return false
+
+func _on_card_drag_ended() -> void:
+	if _rebuild_deferred_during_drag:
+		_rebuild_deferred_during_drag = false
+		_rebuild_board_ui()
+
+func get_primary_focus_control() -> Control:
+	for cv_v in _card_views_by_key.values():
+		var cv := cv_v as CardView
+		if cv != null and is_instance_valid(cv) and cv.is_visible_in_tree() and cv.is_actionable:
+			return cv
+	for cv_v in _card_views_by_key.values():
+		var cv := cv_v as CardView
+		if cv != null and is_instance_valid(cv) and cv.is_visible_in_tree():
+			return cv
+	return null
+
+func set_inspector_focus_target(target: Control) -> void:
+	_inspector_focus_target = target
+	_apply_inspector_focus_target()
+
+func _apply_inspector_focus_target() -> void:
+	var np := NodePath("")
+	var target := _inspector_focus_target
+	for cv_v in _card_views_by_key.values():
+		var cv := cv_v as CardView
+		if cv == null or not is_instance_valid(cv):
+			continue
+		if target != null and is_instance_valid(target) and cv.is_inside_tree() and target.is_inside_tree():
+			cv.focus_neighbor_right = cv.get_path_to(target)
+		else:
+			cv.focus_neighbor_right = np
 
 func _rebuild_board_ui() -> void:
 	if _current_projection.is_empty() or _cosmetics == null or _i18n == null or _assets == null:
 		return
+	_rebuild_deferred_during_drag = false
 	var vp := get_viewport()
 	var cur_focus := vp.gui_get_focus_owner() if vp != null else null
 	var focus_was_inside := cur_focus != null and is_instance_valid(cur_focus) and is_ancestor_of(cur_focus)
@@ -395,6 +444,7 @@ func _rebuild_board_ui() -> void:
 							)
 							cv.card_hovered.connect(func(e: Dictionary, m: Dictionary) -> void: entity_hovered.emit(e, m))
 							cv.card_clicked.connect(_on_board_card_clicked)
+							cv.drag_ended.connect(_on_card_drag_ended)
 							if ref_id != "":
 								_card_views_by_key[ref_id] = cv
 							_teammate_hand_row.add_child(cv)
@@ -439,6 +489,7 @@ func _rebuild_board_ui() -> void:
 					)
 					cv.card_clicked.connect(_on_hand_card_clicked)
 					cv.card_dropped_on_entity.connect(_on_card_dropped_on_entity)
+					cv.drag_ended.connect(_on_card_drag_ended)
 					cv.focus_entered.connect(func() -> void:
 						_on_surface_ctrl_focused(cv)
 						if _targeting_active and cv.is_actionable:
@@ -457,6 +508,7 @@ func _rebuild_board_ui() -> void:
 		_restoring_focus = true
 		_focus_fallback_control()
 		_restoring_focus = false
+	_apply_inspector_focus_target()
 
 func _focus_fallback_control() -> void:
 	for cv_v in _card_views_by_key.values():
@@ -550,6 +602,8 @@ func _build_team_header(
 		name_lbl.text += "  " + (_i18n.tr_key("table.eliminated_tag") if _i18n != null else "[ELIMINATED]")
 	name_lbl.add_theme_font_size_override("font_size", 12)
 	name_lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
+	name_lbl.focus_mode = Control.FOCUS_ALL
+	name_lbl.focus_entered.connect(func() -> void: _on_surface_ctrl_focused(name_lbl))
 
 	var header := HBoxContainer.new()
 	header.add_theme_constant_override("separation", 10)
@@ -632,6 +686,8 @@ func _build_seat_trays(projection: Dictionary, team_seats: Array, field_specs: D
 		tray_lbl.text = " · ".join(parts)
 		tray_lbl.add_theme_font_size_override("font_size", 11)
 		tray_lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
+		tray_lbl.focus_mode = Control.FOCUS_ALL
+		tray_lbl.focus_entered.connect(func() -> void: _on_surface_ctrl_focused(tray_lbl))
 		trays.add_child(tray_lbl)
 	return trays
 
@@ -812,6 +868,7 @@ func _field_card(entity: Dictionary, selected: Dictionary, highlighted: Dictiona
 	)
 	card.card_clicked.connect(_on_board_card_clicked)
 	card.card_dropped_on_entity.connect(_on_card_dropped_on_entity)
+	card.drag_ended.connect(_on_card_drag_ended)
 	card.focus_entered.connect(func() -> void:
 		_on_surface_ctrl_focused(card)
 		if _targeting_active and card.is_actionable:

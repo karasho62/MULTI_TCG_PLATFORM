@@ -10,12 +10,29 @@ type Props = {
   onOpenSettings?: () => void;
 };
 
+function isInternalContainerUrl(raw: string): boolean {
+  try {
+    const hostname = new URL(raw).hostname.toLowerCase();
+    if (!hostname || hostname === "localhost" || hostname.includes(".")) {
+      return false;
+    }
+    const browserHost =
+      typeof window !== "undefined"
+        ? window.location.hostname.toLowerCase()
+        : "";
+    return browserHost !== hostname;
+  } catch {
+    return false;
+  }
+}
+
 export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
   const { t } = useI18n();
   const [status, setStatus] = useState<NakamaStatusReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [errorBanner, setErrorBanner] = useState<BannerState | null>(null);
+  const [errorRetry, setErrorRetry] = useState<(() => void) | null>(null);
   const [statusAnnouncement, setStatusAnnouncement] = useState("");
   const [focusedReplayId, setFocusedReplayId] = useState<string | null>(null);
   const replayRowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
@@ -74,6 +91,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
     const signal = parentSignal ?? localController!.signal;
     if (fromAction) {
       setErrorBanner(null);
+      setErrorRetry(null);
       setActionBusy(true);
     }
     try {
@@ -90,6 +108,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       }
     } catch (err) {
       if (mountedRef.current && !signal.aborted && !isAbortError(err)) {
+        setErrorRetry(() => () => void reloadReplays(fromAction));
         setErrorBanner({
           kind: "error",
           text: err instanceof Error ? err.message : String(err),
@@ -109,6 +128,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
     const { signal } = controller;
     setLoading(true);
     setErrorBanner(null);
+    setErrorRetry(null);
     try {
       const s = await studioApi.getNakamaStatus(signal);
       if (!mountedRef.current || signal.aborted) return;
@@ -129,14 +149,16 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
           chosen.presets?.some((p) => p.id === prev) ? prev : pre,
         );
         await reloadReplays(false, signal);
-      } else {
+      } else if (s.online && s.packs.length === 0) {
         setPackId("");
         setFormatId("");
         setPresetId("");
-        if (!s.online) setReplays([]);
+      } else if (!s.online) {
+        setReplays([]);
       }
     } catch (err) {
       if (mountedRef.current && !signal.aborted && !isAbortError(err)) {
+        setErrorRetry(() => () => void refreshStatus());
         setErrorBanner({
           kind: "error",
           text: err instanceof Error ? err.message : String(err),
@@ -178,11 +200,13 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
     actionAbortRef.current = controller;
     const { signal } = controller;
     setErrorBanner(null);
+    setErrorRetry(null);
     setActionBusy(true);
     try {
       await fn(signal);
     } catch (err) {
       if (mountedRef.current && !signal.aborted && !isAbortError(err)) {
+        setErrorRetry(() => () => void runAction(fn));
         setErrorBanner({
           kind: "error",
           text: err instanceof Error ? err.message : String(err),
@@ -273,9 +297,10 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       }, 1500);
     } catch {
       if (mountedRef.current) {
+        setErrorRetry(null);
         setErrorBanner({
           kind: "error",
-          text: "Clipboard unavailable — copy the value directly from the banner.",
+          text: t("nakama.clipboard_unavailable"),
         });
       }
     }
@@ -305,8 +330,13 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       {errorBanner && (
         <ErrorBanner
           banner={errorBanner}
-          onDismiss={() => setErrorBanner(null)}
-          onRetry={!status ? () => void refreshStatus() : undefined}
+          onDismiss={() => {
+            setErrorBanner(null);
+            setErrorRetry(null);
+          }}
+          onRetry={
+            errorRetry ?? (!status ? () => void refreshStatus() : undefined)
+          }
           onOpenSettings={onOpenSettings}
         />
       )}
@@ -317,20 +347,26 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
             <h2 className="panel-title">Live Nakama Authoritative Server</h2>
             <span className={`pill ${status?.online ? "ok" : "error"}`}>
               <span className="dot" />
-              {status?.online ? "ONLINE" : "OFFLINE"}
+              {status?.online ? t("common.online") : t("common.offline")}
             </span>
           </div>
           <div className="row">
             {status &&
               (isSafeHttpUrl(status.consoleUrl) ? (
-                <a
-                  href={status.consoleUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="pill info"
-                >
-                  Open Nakama Console ({status.consoleUrl}) ↗
-                </a>
+                isInternalContainerUrl(status.consoleUrl) ? (
+                  <span className="pill">
+                    {t("nakama.console_internal", { url: status.consoleUrl })}
+                  </span>
+                ) : (
+                  <a
+                    href={status.consoleUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="pill info"
+                  >
+                    {t("nakama.open_console", { url: status.consoleUrl })}
+                  </a>
+                )
               ) : (
                 <span>{status.consoleUrl}</span>
               ))}
@@ -341,7 +377,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                 if (!loading) void refreshStatus();
               }}
             >
-              {loading ? "Checking..." : t("common.refresh")}
+              {loading ? t("nakama.checking") : t("common.refresh")}
             </button>
           </div>
         </div>
@@ -359,11 +395,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
             aria-live="polite"
           >
             <div>
-              Nakama is offline at{" "}
-              <span className="mono">{status.httpUrl}</span>. Start the local
-              stack with{" "}
-              <span className="mono">docker compose up -d --wait</span>, or
-              adjust the endpoint in Studio Settings.
+              {t("nakama.offline_hint", { url: status.httpUrl })}
               {status.error && (
                 <div className="muted mono" style={{ marginTop: 4 }}>
                   {status.error}
@@ -373,10 +405,12 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
             <button
               type="button"
               className="sm"
-              disabled={loading}
-              onClick={() => void refreshStatus()}
+              aria-disabled={loading}
+              onClick={() => {
+                if (!loading) void refreshStatus();
+              }}
             >
-              {loading ? "Checking..." : "Retry Connection"}
+              {loading ? t("nakama.checking") : t("nakama.retry_connection")}
             </button>
           </div>
         )}

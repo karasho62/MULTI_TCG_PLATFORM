@@ -181,13 +181,12 @@ function checkEngineCompat(
   };
 }
 
-// Apply identical checks during preflight and copy, including the source root.
-function walkDir(dir, dst) {
+// Apply identical checks during preflight, including subdirectories.
+function walkDir(dir) {
   const stat = fs.lstatSync(dir);
   if (stat.isSymbolicLink())
     throw new Error(`Symlink not allowed in pack: ${dir}`);
   if (!stat.isDirectory()) throw new Error(`Expected pack directory: ${dir}`);
-  if (dst) fs.mkdirSync(dst);
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isSymbolicLink())
@@ -197,9 +196,18 @@ function walkDir(dir, dst) {
     if (entry.name === ".DS_Store") continue;
     if (entry.name.startsWith("."))
       throw new Error(`Dotfile not allowed in pack: ${full}`);
-    const target = dst && path.join(dst, entry.name);
-    if (entry.isDirectory()) walkDir(full, target);
-    else if (target) fs.copyFileSync(full, target, fs.constants.COPYFILE_EXCL);
+    if (entry.isDirectory()) walkDir(full);
+  }
+}
+
+function copyRequiredPackFiles(src, dst) {
+  fs.mkdirSync(dst, { mode: 0o755 });
+  fs.chmodSync(dst, 0o755);
+  for (const name of REQUIRED_FILES) {
+    const srcFile = path.join(src, name);
+    const dstFile = path.join(dst, name);
+    fs.copyFileSync(srcFile, dstFile, fs.constants.COPYFILE_EXCL);
+    fs.chmodSync(dstFile, 0o644);
   }
 }
 
@@ -389,14 +397,15 @@ export function stagePacks(options = {}) {
   });
 
   // Preserve the bind-mounted directory inode and publish the index last.
-  fs.mkdirSync(outDir, { recursive: true });
+  fs.mkdirSync(outDir, { recursive: true, mode: 0o755 });
   assertNoSymlinkInside(root, outDir);
+  fs.chmodSync(outDir, 0o755);
   for (const entry of fs.readdirSync(outDir)) {
     fs.rmSync(path.join(outDir, entry), { recursive: true, force: true });
   }
   const index = { schema: "tcg-packs-index-1", packs: [] };
   for (const { src, dst, packId, packVersion } of packs) {
-    walkDir(src, dst);
+    copyRequiredPackFiles(src, dst);
     index.packs.push({
       packId,
       packVersion,
@@ -408,7 +417,9 @@ export function stagePacks(options = {}) {
   try {
     fs.writeFileSync(tmp, JSON.stringify(index, null, 2) + "\n", {
       flag: "wx",
+      mode: 0o644,
     });
+    fs.chmodSync(tmp, 0o644);
     fs.renameSync(tmp, path.join(outDir, "index.json"));
   } finally {
     fs.rmSync(tmp, { force: true });

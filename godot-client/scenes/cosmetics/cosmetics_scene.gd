@@ -193,9 +193,12 @@ func _build_ui() -> void:
 			chain[idx].focus_neighbor_top = chain[idx].get_path_to(chain[idx - 1])
 		if idx + 1 < chain.size():
 			chain[idx].focus_neighbor_bottom = chain[idx].get_path_to(chain[idx + 1])
+	_playmat_opt.focus_neighbor_top = _playmat_opt.get_path_to(_reload_btn)
 	_asset_root_edit.focus_neighbor_right = _asset_root_edit.get_path_to(_reload_btn)
+	_asset_root_edit.focus_neighbor_bottom = _asset_root_edit.get_path_to(_playmat_opt)
 	_reload_btn.focus_neighbor_left = _reload_btn.get_path_to(_asset_root_edit)
 	_reload_btn.focus_neighbor_top = _reload_btn.get_path_to(_reduced_motion_check)
+	_reload_btn.focus_neighbor_bottom = _reload_btn.get_path_to(_playmat_opt)
 
 func _update_panel_width() -> void:
 	if _panel == null or size.x <= 0.0:

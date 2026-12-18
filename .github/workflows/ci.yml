@@ -46,11 +46,22 @@ jobs:
           SIZE=$(wc -c < nakama-server/dist/index.js)
           echo "nakama-server/dist/index.js = ${SIZE} bytes"
           test "$SIZE" -lt 1572864
-      - name: Validate platform scripts, script unit tests, and Docker Compose config
+      - name: Validate platform scripts, script unit tests, and Docker Compose configs
+        env:
+          POSTGRES_PASSWORD: ci-synthetic-db-password
+          NAKAMA_BIND_HOST: "127.0.0.1"
+          NAKAMA_SERVER_KEY: ci-synthetic-server-key
+          NAKAMA_SESSION_ENCRYPTION_KEY: ci-synthetic-session-enc-key-32ch
+          NAKAMA_SESSION_REFRESH_KEY: ci-synthetic-refresh-enc-key-32ch
+          NAKAMA_CONSOLE_USER: ci-ops-admin
+          NAKAMA_CONSOLE_PASSWORD: ci-synthetic-console-password
+          NAKAMA_CONSOLE_SIGNING_KEY: ci-synthetic-signing-key-32ch
+          NAKAMA_HTTP_KEY: ci-synthetic-http-key
         run: |
           node --check scripts/*.mjs scripts/test/*.mjs
           npm run test:scripts
           docker compose config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile stage --profile studio config --quiet
       - name: Run performance benchmark gates
         run: PERF_BUDGET_MULTIPLIER=1.5 node scripts/run-perf-bench.mjs --require-all
       - name: Upload Nakama runtime and staged packs
@@ -140,6 +151,8 @@ jobs:
       - name: Boot isolated Nakama Docker stack and run live smoke suite
         env:
           COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          POSTGRES_PASSWORD: ci-synthetic-db-password
+          NAKAMA_SERVER_KEY: ci-synthetic-server-key
           NAKAMA_HTTP_PORT: "0"
           NAKAMA_CONSOLE_PORT: "0"
           NAKAMA_GRPC_PORT: "0"
@@ -150,20 +163,47 @@ jobs:
           test -n "$NAKAMA_ADDR"
           NAKAMA_URL="http://${NAKAMA_ADDR}"
           echo "NAKAMA_HTTP_URL=${NAKAMA_URL}" >> "$GITHUB_ENV"
-          NAKAMA_HTTP_URL="$NAKAMA_URL" npm run test:nakama-smoke
+          NAKAMA_HTTP_URL="$NAKAMA_URL" NAKAMA_SERVER_KEY="$NAKAMA_SERVER_KEY" npm run test:nakama-smoke
       - name: Run Godot live E2E suite
         env:
           COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          NAKAMA_SERVER_KEY: ci-synthetic-server-key
           GODOT_LOG_FILE: .ci-diagnostics/godot-live-e2e.log
         run: GODOT_BIN=/tmp/godot-4.3-stable/Godot_v4.3-stable_linux.x86_64 npm run test:godot-live
+      - name: Build and verify NAS Studio container against live Nakama
+        env:
+          COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          POSTGRES_PASSWORD: ci-synthetic-db-password
+          NAKAMA_BIND_HOST: "127.0.0.1"
+          NAKAMA_SERVER_KEY: ci-synthetic-server-key
+          NAKAMA_SESSION_ENCRYPTION_KEY: ci-synthetic-session-enc-key-32ch
+          NAKAMA_SESSION_REFRESH_KEY: ci-synthetic-refresh-enc-key-32ch
+          NAKAMA_CONSOLE_USER: ci-ops-admin
+          NAKAMA_CONSOLE_PASSWORD: ci-synthetic-console-password
+          NAKAMA_CONSOLE_SIGNING_KEY: ci-synthetic-signing-key-32ch
+          NAKAMA_HTTP_KEY: ci-synthetic-http-key
+          STUDIO_PORT: "4173"
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio build studio
+          docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio up -d --no-deps --wait --wait-timeout 60 studio
+          STUDIO_URL="http://127.0.0.1:${STUDIO_PORT}" node scripts/verify-deploy.mjs --skip-nakama-smoke --json
       - name: Collect Docker and Godot failure diagnostics
         if: failure()
         env:
           COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          POSTGRES_PASSWORD: ci-synthetic-db-password
+          NAKAMA_BIND_HOST: "127.0.0.1"
+          NAKAMA_SERVER_KEY: ci-synthetic-server-key
+          NAKAMA_SESSION_ENCRYPTION_KEY: ci-synthetic-session-enc-key-32ch
+          NAKAMA_SESSION_REFRESH_KEY: ci-synthetic-refresh-enc-key-32ch
+          NAKAMA_CONSOLE_USER: ci-ops-admin
+          NAKAMA_CONSOLE_PASSWORD: ci-synthetic-console-password
+          NAKAMA_CONSOLE_SIGNING_KEY: ci-synthetic-signing-key-32ch
+          NAKAMA_HTTP_KEY: ci-synthetic-http-key
         run: |
           mkdir -p .ci-diagnostics
-          docker compose ps -a > .ci-diagnostics/compose-ps.txt || true
-          docker compose logs --no-color --timestamps nakama postgres > .ci-diagnostics/compose-logs.txt || true
+          docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio ps -a > .ci-diagnostics/compose-ps.txt || true
+          docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio logs --no-color --timestamps nakama postgres studio > .ci-diagnostics/compose-logs.txt || true
           cat .ci-diagnostics/compose-ps.txt || true
           tail -n 120 .ci-diagnostics/compose-logs.txt || true
       - name: Upload live E2E diagnostics artifact
@@ -178,4 +218,13 @@ jobs:
         if: always()
         env:
           COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
-        run: docker compose down -v --remove-orphans
+          POSTGRES_PASSWORD: ci-synthetic-db-password
+          NAKAMA_BIND_HOST: "127.0.0.1"
+          NAKAMA_SERVER_KEY: ci-synthetic-server-key
+          NAKAMA_SESSION_ENCRYPTION_KEY: ci-synthetic-session-enc-key-32ch
+          NAKAMA_SESSION_REFRESH_KEY: ci-synthetic-refresh-enc-key-32ch
+          NAKAMA_CONSOLE_USER: ci-ops-admin
+          NAKAMA_CONSOLE_PASSWORD: ci-synthetic-console-password
+          NAKAMA_CONSOLE_SIGNING_KEY: ci-synthetic-signing-key-32ch
+          NAKAMA_HTTP_KEY: ci-synthetic-http-key
+        run: docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio --profile stage down -v --remove-orphans

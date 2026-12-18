@@ -4,6 +4,7 @@ import type {
   DraftCardView,
   ReviewStatus,
 } from "../../../../server/studio-types.js";
+import { useI18n } from "../../i18n.js";
 
 function statusPillTone(status: ReviewStatus): string {
   if (status === "verified") return "ok";
@@ -47,6 +48,7 @@ export const CardCatalogRow = memo(function CardCatalogRow({
   onToggleSelect,
   onRowKeyDown,
 }: Props) {
+  const { t } = useI18n();
   const { card, draft, staleDigest } = view;
   const status: ReviewStatus = draft?.status ?? "unparsed";
   const locks = draft?.manualOverrides.lockedFields.length ?? 0;
@@ -55,6 +57,11 @@ export const CardCatalogRow = memo(function CardCatalogRow({
     resolveLocalizedText(card.name, previewLocale) || card.name.en;
   const showEnSubtitle =
     previewLocale !== "en" && localizedName !== card.name.en;
+  const nameLang =
+    previewLocale !== "en" && localizedName === card.name.en
+      ? "en"
+      : previewLocale;
+  const statusKey = `studio.status.${status}` as Parameters<typeof t>[0];
 
   return (
     <tr
@@ -72,24 +79,30 @@ export const CardCatalogRow = memo(function CardCatalogRow({
       <td onClick={(e) => e.stopPropagation()}>
         <input
           type="checkbox"
-          aria-label={`Select ${card.cardId}`}
+          tabIndex={isTabbable ? 0 : -1}
+          aria-label={t("studio.row.select_aria", { cardId: card.cardId })}
           checked={isSelected}
           onChange={() => onToggleSelect(card.cardId)}
         />
       </td>
       <td>
         <div style={{ fontWeight: 600 }}>
-          <span className="mono">{card.cardId}</span> {localizedName}
+          <span className="mono">{card.cardId}</span>{" "}
+          <span lang={nameLang}>{localizedName}</span>
         </div>
         {showEnSubtitle && (
-          <div className="muted" style={{ fontSize: 11 }}>
+          <div className="muted" lang="en" style={{ fontSize: 11 }}>
             {card.name.en}
           </div>
         )}
         <div className="muted" style={{ fontSize: 11.5 }}>
           {card.setId}
-          {card.cost !== undefined ? ` · Cost ${card.cost}` : ""}
-          {card.level !== undefined ? ` · Lv ${card.level}` : ""}
+          {card.cost !== undefined
+            ? ` · ${t("studio.row.cost", { cost: card.cost })}`
+            : ""}
+          {card.level !== undefined
+            ? ` · ${t("studio.row.level", { level: card.level })}`
+            : ""}
         </div>
       </td>
       <td>
@@ -100,15 +113,21 @@ export const CardCatalogRow = memo(function CardCatalogRow({
       </td>
       <td>
         <div className="row" style={{ gap: 4 }}>
-          <span className={`pill ${statusPillTone(status)}`}>{status}</span>
+          <span className={`pill ${statusPillTone(status)}`}>
+            {t(statusKey)}
+          </span>
           {locks > 0 && (
-            <span className="pill info" title="Locked manual overrides">
-              lock:{locks}
+            <span className="pill info" title={t("studio.row.locked_title")}>
+              {t("studio.row.lock_badge", { count: locks })}
             </span>
           )}
-          {staleDigest && <span className="pill warn">stale</span>}
+          {staleDigest && (
+            <span className="pill warn">{t("studio.row.stale_badge")}</span>
+          )}
           {propCount > 0 && (
-            <span className="pill violet">+{propCount} prop</span>
+            <span className="pill violet">
+              {t("studio.row.proposals_badge", { count: propCount })}
+            </span>
           )}
         </div>
       </td>

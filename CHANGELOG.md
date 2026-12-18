@@ -4,8 +4,16 @@ All notable changes to the Multi-TCG Platform Engine (`MULTI_TCG_PLATFORM`) are 
 
 The format follows Conventional Releases while keeping repository history 100% IP-free.
 
-## [Unreleased] — Wave 8
+## [Unreleased] — Wave 9
 
+- **Infra, Docker NAS & CI**: Added `.dockerignore`, `.env.nas.example`, `docker-compose.nas.yml` (fail-closed `${VAR:?...}` guards, `pack-stager` init, `studio` profile with `init: true`, resource limits, and log rotation), `tools/admin-portal/Dockerfile` (multi-stage `node:22-alpine` + `USER node`), `scripts/verify-deploy.mjs` (+ `scripts/test/verify-deploy.test.mjs`), `stage-packs.mjs` `REQUIRED_FILES` filtering + `0o755`/`0o644` permission normalization, `godot-runner.mjs` URL normalization/credential rejection, `run-perf-bench.mjs` `p50Ms`/`medianMs` text normalization, `check-ip-hygiene.mjs` strict internal Compose `http://nakama:7349` / `http://nakama:7350` / `http://nakama:7351` allowlist, CI NAS overlay validation & Studio container smoke, and `ADR-0004`.
+
+## [0.2.1] — Wave 8 (PR [#29](https://github.com/karasho62/MULTI_TCG_PLATFORM/pull/29))
+
+- **Kernel, SDK & Demo Pack**: Added `seatByIndex` / `areAllSeatsConnected()` fast paths, ES5 `typeof Set` cycle guard, monomorphic `omitTopology` helper, `O(1)` `actionsPrefixDigest`, `KernelErrorCode` (26 codes), `rng.ts` `preimagePrefix` fast path, `validateEs5RuntimeStdlib` AST guard, and `demo-elements` loop/allocation optimizations.
+- **Nakama Server**: Added per-session `cacheTopologySessions`/`topologyDeliveredSessions`, tri-state `OP_SYNC` `omitTopology`, `pendingJoinRoles` cleanup, FFA `advanceClocks` skip, explicit `viewerKind` validation in `rpcReplayFrames`, and `NakamaErrorCode`.
+- **Pack Studio**: Added `MAX_CONCURRENT_JOBS = 4`, resumable SSE `32 KB + 218 KB` tail, streaming `/art`, `<10ms` 32-bucket `B3b` cache, full `en`/`ja`/`zh` UI i18n, WCAG/`forced-colors` polish, modal `inert`, and 5 Vitest + Testing Library suites.
+- **Godot 4.3 Client**: Added per-match `_cached_match_topology`, non-jitter focus styles, `cosmetics_manager` toggles, EN/JA/ZH theme/status keys, `LB`/`RB` tab switching, focus/scroll/chunk-retry fixes, and `1450` headless assertions.
 - **Scripts, CI & Docs**: Hardened `scripts/stage-packs.mjs` (`maxSdkVersion` bounds, `tcg-pack-manifest-1` schema, unique `cardZones`), `scripts/check-ip-hygiene.mjs` (GitHub heading anchor validation, `--check-commits`, isolated `--check-stage-schema`), `scripts/godot-runner.mjs` (`resolveNakamaHttpUrl`, symlink-safe `GODOT_LOG_FILE` timeout flushing), `scripts/nakama-smoke.mjs` (remote `http://`/`https://` normalization, `ws://`/`wss://` derivation, `NAKAMA_SERVER_KEY`/timeout validation, secret-safe error reporting + `scripts/test/nakama-smoke.test.mjs`), `docker-compose.yml` (`COMPOSE_PROJECT_NAME` portability), `.github/workflows/ci.yml` (branch/concurrency guards, Godot SHA-512 verification, live failure diagnostics), PR template, ADRs 0001–0003, `CONTEXT.md`, and `README.md`.
 
 ## [0.2.0] — Waves 1–7

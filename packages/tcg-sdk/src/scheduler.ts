@@ -95,7 +95,9 @@ function getById(
   byId: Map<string, TriggerItem> | Record<string, TriggerItem>,
   id: string,
 ): TriggerItem | undefined {
-  return byId instanceof Map ? byId.get(id) : byId[id];
+  return HAS_MAP
+    ? (byId as Map<string, TriggerItem>).get(id)
+    : (byId as Record<string, TriggerItem>)[id];
 }
 
 function getByIdMap(
@@ -128,6 +130,27 @@ function invalidateByIdCache(queue: TriggerQueueState): void {
   if (triggerQueueCache) triggerQueueCache.delete(queue);
 }
 
+function copyShallowRecord(
+  raw: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!raw) return out;
+  for (const k in raw) {
+    if (!Object.prototype.hasOwnProperty.call(raw, k)) continue;
+    if (k === "__proto__") {
+      Object.defineProperty(out, k, {
+        value: raw[k],
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      out[k] = raw[k];
+    }
+  }
+  return out;
+}
+
 export function enqueueTriggerBatch(
   queue: TriggerQueueState,
   batchId: string,
@@ -144,30 +167,36 @@ export function enqueueTriggerBatch(
   if (observations.length === 0) return [];
   const seenKeys: Record<string, boolean> = Object.create(null);
   const added: TriggerItem[] = [];
+  const waitingIds: string[] = [];
   for (let i = 0; i < observations.length; i++) {
     const obs = observations[i]!;
     if (seenKeys[obs.dedupKey]) continue;
     seenKeys[obs.dedupKey] = true;
+    const itemId = `trig-${queue.nextId++}`;
     const item: TriggerItem = {
-      id: `trig-${queue.nextId++}`,
+      id: itemId,
       batchId,
       dedupKey: obs.dedupKey,
       tier: obs.tier,
       controllerSeat: obs.controllerSeat,
-      sourceRef: { ...obs.sourceRef },
+      sourceRef: {
+        entityId: obs.sourceRef.entityId,
+        generation: obs.sourceRef.generation,
+      },
       cardId: obs.cardId,
       abilityId: obs.abilityId,
-      payload: obs.payload ? { ...obs.payload } : {},
+      payload: copyShallowRecord(obs.payload),
       status: "waiting",
     };
     queue.items.push(item);
     added.push(item);
+    waitingIds.push(itemId);
   }
   if (added.length > 0) {
     queue.pendingOrder = null;
     queue.frames.push({
       batchId,
-      waitingIds: added.map((t) => t.id),
+      waitingIds,
       runningId: null,
     });
   }
@@ -175,16 +204,30 @@ export function enqueueTriggerBatch(
 }
 
 function pruneTerminalItems(queue: TriggerQueueState): void {
-  if (queue.items.length === 0) return;
+  const len = queue.items.length;
+  if (len === 0) return;
   if (queue.frames.length === 0) {
-    const hasActive = queue.items.some(
-      (item) => item.status === "waiting" || item.status === "running",
-    );
-    queue.items = hasActive
-      ? queue.items.filter(
-          (item) => item.status !== "resolved" && item.status !== "cancelled",
-        )
-      : [];
+    let hasActive = false;
+    for (let i = 0; i < len; i++) {
+      const st = queue.items[i]!.status;
+      if (st === "waiting" || st === "running") {
+        hasActive = true;
+        break;
+      }
+    }
+    if (!hasActive) {
+      queue.items = [];
+      invalidateByIdCache(queue);
+      return;
+    }
+    const kept: TriggerItem[] = [];
+    for (let i = 0; i < len; i++) {
+      const item = queue.items[i]!;
+      if (item.status !== "resolved" && item.status !== "cancelled") {
+        kept.push(item);
+      }
+    }
+    queue.items = kept;
     invalidateByIdCache(queue);
     return;
   }
@@ -192,11 +235,17 @@ function pruneTerminalItems(queue: TriggerQueueState): void {
   for (let i = 0; i < queue.frames.length; i++) {
     activeBatches[queue.frames[i]!.batchId] = true;
   }
-  queue.items = queue.items.filter(
-    (item) =>
+  const kept: TriggerItem[] = [];
+  for (let i = 0; i < len; i++) {
+    const item = queue.items[i]!;
+    if (
       (item.status !== "resolved" && item.status !== "cancelled") ||
-      activeBatches[item.batchId] === true,
-  );
+      activeBatches[item.batchId] === true
+    ) {
+      kept.push(item);
+    }
+  }
+  queue.items = kept;
   invalidateByIdCache(queue);
 }
 
@@ -257,7 +306,12 @@ export function cancelTrigger(
     const f = queue.frames[i]!;
     if (f.runningId === triggerId) f.runningId = null;
     if (f.waitingIds.indexOf(triggerId) >= 0) {
-      f.waitingIds = f.waitingIds.filter((id) => id !== triggerId);
+      const nextWaiting: string[] = [];
+      for (let j = 0; j < f.waitingIds.length; j++) {
+        const wid = f.waitingIds[j]!;
+        if (wid !== triggerId) nextWaiting.push(wid);
+      }
+      f.waitingIds = nextWaiting;
     }
   }
   let popped = false;

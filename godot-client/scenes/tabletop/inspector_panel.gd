@@ -49,8 +49,11 @@ var _phase_label: Label
 var _clock_label: Label
 var _hotseat_box: HBoxContainer
 var _quick_actions_box: VBoxContainer
+const MAX_LOG_LINES := 200
+
 var _log_title: Label
 var _log_box: RichTextLabel
+var _log_lines: Array[String] = []
 var _end_btn: Button
 var _pass_btn: Button
 var _concede_btn: Button
@@ -143,11 +146,13 @@ func _build_ui() -> void:
 	_enlarge.flat = true
 	_enlarge.visible = false
 	_enlarge.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_enlarge.add_theme_stylebox_override("focus", TcgThemeFactory.make_transparent_focus_style())
 	_enlarge.pressed.connect(_enlarge_art)
 	art_box.add_child(_enlarge)
 	vbox.add_child(art_box)
 	_large_art.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	_large_art.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	TcgThemeFactory.style_dialog(_art_dialog)
 	_art_dialog.add_child(_large_art)
 	add_child(_art_dialog)
 	_art_dialog.visibility_changed.connect(func() -> void:
@@ -178,6 +183,7 @@ func _build_ui() -> void:
 	_card_text.fit_content = false
 	_card_text.bbcode_enabled = true
 	_card_text.focus_mode = Control.FOCUS_ALL
+	_card_text.add_theme_stylebox_override("focus", TcgThemeFactory.make_transparent_focus_style())
 	_card_text.add_theme_font_size_override("normal_font_size", 12)
 	vbox.add_child(_card_text)
 
@@ -266,6 +272,7 @@ func _build_ui() -> void:
 	_log_box.custom_minimum_size = Vector2(0, 68)
 	_log_box.scroll_following = true
 	_log_box.focus_mode = Control.FOCUS_ALL
+	_log_box.add_theme_stylebox_override("focus", TcgThemeFactory.make_transparent_focus_style())
 	_log_box.add_theme_font_size_override("normal_font_size", 11)
 	vbox.add_child(_log_box)
 
@@ -395,6 +402,7 @@ func reset_match() -> void:
 	update_match_state({}, false, 0)
 	_phase_label.text = _tr("table.waiting_match", "WAITING FOR MATCH")
 	_clock_label.text = _tr("table.clocks_empty", "Clocks: --")
+	_log_lines.clear()
 	_log_box.clear()
 
 func inspect_card(pack_id: String, entity: Dictionary, meta: Dictionary) -> void:
@@ -625,4 +633,42 @@ func update_clocks(clocks: Dictionary) -> void:
 	_clock_label.text = "  |  ".join(parts) if _has_clocks else _tr("table.clocks_empty", "Clocks: --")
 
 func append_log(line: String) -> void:
-	_log_box.append_text(line + "\n")
+	_log_lines.append(line)
+	if _log_lines.size() > MAX_LOG_LINES:
+		while _log_lines.size() > MAX_LOG_LINES:
+			_log_lines.pop_front()
+		_log_box.clear()
+		_log_box.append_text("\n".join(_log_lines) + "\n")
+	else:
+		_log_box.append_text(line + "\n")
+
+func get_primary_focus_control() -> Control:
+	var candidates: Array[Control] = []
+	for child in _quick_actions_box.get_children():
+		if child is Control:
+			candidates.append(child)
+	candidates.append_array([_end_btn, _pass_btn, _concede_btn, _rematch_btn, _square_toggle, _mute_toggle, _log_box])
+	for ctrl in candidates:
+		if ctrl != null and is_instance_valid(ctrl) and ctrl.visible and ctrl.focus_mode != Control.FOCUS_NONE:
+			if ctrl is BaseButton and (ctrl as BaseButton).disabled:
+				continue
+			return ctrl
+	return _square_toggle
+
+func set_surface_focus_target(target: Control) -> void:
+	var np := NodePath("")
+	var targets: Array[Control] = [_enlarge, _card_text, _square_toggle, _mute_toggle, _end_btn, _concede_btn, _log_box]
+	for child in _hotseat_box.get_children():
+		if child is Control:
+			targets.append(child)
+			break
+	for child in _quick_actions_box.get_children():
+		if child is Control:
+			targets.append(child)
+	for ctrl in targets:
+		if ctrl == null or not is_instance_valid(ctrl):
+			continue
+		if target != null and is_instance_valid(target) and ctrl.is_inside_tree() and target.is_inside_tree():
+			ctrl.focus_neighbor_left = ctrl.get_path_to(target)
+		else:
+			ctrl.focus_neighbor_left = np

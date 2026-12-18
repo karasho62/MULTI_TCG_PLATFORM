@@ -313,6 +313,23 @@ export function removeModifiersBySource<T extends { sourceRef: EntityRef }>(
  * Aggregates multiple ContinuousContribution layers into combined statDeltas,
  * deduplicated keyword grants, and costDelta.
  */
+function assignStatDelta(
+  target: Record<string, number>,
+  stat: string,
+  value: number,
+): void {
+  if (stat === "__proto__") {
+    Object.defineProperty(target, stat, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    target[stat] = value;
+  }
+}
+
 export function mergeContinuousContributions(
   contributions: readonly ContinuousContribution[],
 ): {
@@ -320,6 +337,55 @@ export function mergeContinuousContributions(
   keywords: { keyword: string; value?: number }[];
   costDelta: number;
 } {
+  if (contributions.length === 0) {
+    return { statDeltas: {}, keywords: [], costDelta: 0 };
+  }
+  if (contributions.length === 1) {
+    const c = contributions[0]!;
+    const statDeltas: Record<string, number> = {};
+    if (c.statDeltas) {
+      const keys = Object.keys(c.statDeltas);
+      for (let j = 0; j < keys.length; j++) {
+        const stat = keys[j]!;
+        const delta = c.statDeltas[stat];
+        if (typeof delta === "number" && isFinite(delta)) {
+          assignStatDelta(statDeltas, stat, delta);
+        }
+      }
+    }
+    const keywords: { keyword: string; value?: number }[] = [];
+    if (c.keywords && c.keywords.length > 0) {
+      if (c.keywords.length === 1) {
+        const kw: { keyword: string; value?: number } = c.keywords[0]!;
+        keywords.push(
+          typeof kw.value === "number" && isFinite(kw.value)
+            ? { keyword: kw.keyword, value: kw.value }
+            : { keyword: kw.keyword },
+        );
+      } else {
+        const seenKeywords: Record<string, boolean> = Object.create(null);
+        for (let j = 0; j < c.keywords.length; j++) {
+          const kw: { keyword: string; value?: number } = c.keywords[j]!;
+          const hasVal: boolean =
+            typeof kw.value === "number" && isFinite(kw.value);
+          const key = hasVal ? `${kw.keyword}\0${kw.value}` : kw.keyword;
+          if (seenKeywords[key]) continue;
+          seenKeywords[key] = true;
+          keywords.push(
+            hasVal
+              ? { keyword: kw.keyword, value: kw.value! }
+              : { keyword: kw.keyword },
+          );
+        }
+      }
+    }
+    const costDelta =
+      typeof c.costDelta === "number" && isFinite(c.costDelta)
+        ? c.costDelta
+        : 0;
+    return { statDeltas, keywords, costDelta };
+  }
+
   const statDeltasAcc: Record<string, number> = Object.create(null);
   const keywords: { keyword: string; value?: number }[] = [];
   const seenKeywords: Record<string, boolean> = Object.create(null);
@@ -361,17 +427,7 @@ export function mergeContinuousContributions(
   const statKeys = Object.keys(statDeltasAcc);
   for (let i = 0; i < statKeys.length; i++) {
     const k = statKeys[i]!;
-    const v = statDeltasAcc[k]!;
-    if (k === "__proto__") {
-      Object.defineProperty(statDeltas, k, {
-        value: v,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    } else {
-      statDeltas[k] = v;
-    }
+    assignStatDelta(statDeltas, k, statDeltasAcc[k]!);
   }
 
   return { statDeltas, keywords, costDelta };

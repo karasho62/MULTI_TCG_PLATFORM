@@ -4,7 +4,9 @@ import {
   type AuthorityErrorCode,
   type DeckSubmission,
   type ReplayErrorCode,
+  type SeatViewer,
 } from "@tcg/platform-kernel";
+import { SDK_API_VERSION } from "@tcg/sdk";
 
 export type NakamaRpcErrorCode =
   | "UNAUTHENTICATED"
@@ -53,11 +55,13 @@ export type NakamaRpcErrorCode =
   | "INVALID_PACK_CATALOG"
   | "INVALID_PACK_CLIENT"
   | "INVALID_PACK_MODULE"
+  | "INVALID_PACK_INDEX"
   | "PACK_NOT_FOUND"
   | "PACK_VERSION_MISMATCH"
   | "INCOMPATIBLE_PACK"
   | "FORMAT_NOT_FOUND"
   | "DECK_NOT_FOUND"
+  | "DECK_LIMIT_REACHED"
   | "PRESET_NOT_FOUND"
   | "ROOM_NOT_FOUND"
   | "ROOM_ALREADY_STARTED"
@@ -75,6 +79,7 @@ export type NakamaRpcErrorCode =
   | "REPLAY_NOT_FOUND"
   | "REPLAY_TOO_LARGE"
   | "REPLAY_BUILD_FAILED"
+  | "REPLAY_INCOMPLETE"
   | "MATCH_INIT_FAILED"
   | ReplayErrorCode;
 
@@ -83,6 +88,7 @@ export type NakamaMatchErrorCode =
   | "MATCH_GONE"
   | "MATCH_CLOSING"
   | "SPECTATORS_NOT_ALLOWED"
+  | "SPECTATOR_CAPACITY_REACHED"
   | AuthorityErrorCode;
 
 export type NakamaErrorCode = NakamaRpcErrorCode | NakamaMatchErrorCode;
@@ -102,15 +108,19 @@ import {
   matchSignal,
   matchTerminate,
 } from "./match-handler.js";
+import { isFiniteNumber, logStructured } from "./log-utils.js";
 import {
   getClientPackRpcResponse,
   getFormatOrThrow,
+  getPackCacheStats,
+  listInstalledPacksReport,
   listInstalledPacksSummary,
   loadPack,
 } from "./pack-registry.js";
 import {
   buildMatchReplayFrames,
   getRedactedMatchReplay,
+  getReplayCheckpointCacheStats,
   listUserReplaysPage,
   MAX_REPLAY_FRAMES_PER_CHUNK,
 } from "./replay-service.js";
@@ -170,11 +180,16 @@ function optionalBoolean(body: Body, key: string) {
   return value;
 }
 
+const MAX_DECK_SECTIONS = 16;
+const MAX_SECTION_CARDS = 250;
+const MAX_CARD_ID_LEN = 80;
+const MAX_ALT_ARTS = 200;
+
 function optionalInteger(body: Body, key: string, min = 0) {
   const value = body[key];
   if (
     value !== undefined &&
-    (typeof value !== "number" || !Number.isInteger(value) || value < min)
+    (!isFiniteNumber(value) || Math.floor(value) !== value || value < min)
   )
     invalid(key);
   return value;
@@ -184,25 +199,48 @@ function optionalDeck(body: Body): DeckSubmission | undefined {
   const deck = body.deck;
   if (deck === undefined) return;
   if (!isPlainObject(deck) || !isPlainObject(deck.sections)) invalid("deck");
-  for (const key of Object.keys(deck.sections)) {
+  const sectionKeys = Object.keys(deck.sections);
+  if (sectionKeys.length > MAX_DECK_SECTIONS) invalid("deck");
+  for (const key of sectionKeys) {
+    if (key.length === 0 || key.length > 64) invalid("deck");
     const cards = deck.sections[key];
-    if (!Array.isArray(cards) || !cards.every((c) => typeof c === "string"))
+    if (
+      !Array.isArray(cards) ||
+      cards.length > MAX_SECTION_CARDS ||
+      !cards.every(
+        (c) =>
+          typeof c === "string" && c.length > 0 && c.length <= MAX_CARD_ID_LEN,
+      )
+    )
       invalid("deck");
   }
-  optionalDeckText(deck, "deckId");
-  optionalDeckText(deck, "name");
+  const innerDeckId = optionalDeckText(deck, "deckId");
+  if (innerDeckId !== undefined && innerDeckId.length > 80) invalid("deck");
+  const innerName = optionalDeckText(deck, "name");
+  if (innerName !== undefined && innerName.length > 160) invalid("deck");
   const cosmetics = deck.cosmetics;
   if (cosmetics !== undefined) {
     if (!isPlainObject(cosmetics)) invalid("deck");
-    for (const key of ["sleeveId", "playmatId", "resourceSkinId"])
-      optionalDeckText(cosmetics, key);
+    for (const key of ["sleeveId", "playmatId", "resourceSkinId"]) {
+      const val = optionalDeckText(cosmetics, key);
+      if (val !== undefined && val.length > 80) invalid("deck");
+    }
     const arts = cosmetics.altArts;
-    if (
-      arts !== undefined &&
-      (!isPlainObject(arts) ||
-        Object.keys(arts).some((k) => typeof arts[k] !== "string"))
-    )
-      invalid("deck");
+    if (arts !== undefined) {
+      if (!isPlainObject(arts)) invalid("deck");
+      const artKeys = Object.keys(arts);
+      if (
+        artKeys.length > MAX_ALT_ARTS ||
+        artKeys.some(
+          (k) =>
+            k.length === 0 ||
+            k.length > 80 ||
+            typeof arts[k] !== "string" ||
+            (arts[k] as string).length > 160,
+        )
+      )
+        invalid("deck");
+    }
   }
   return deck as DeckSubmission;
 }
@@ -241,32 +279,54 @@ function rpcOk(value: unknown): string {
 const VERSION_CONFLICT_CODE: NakamaRpcErrorCode = "VERSION_CONFLICT";
 const INTERNAL_ERROR_CODE: NakamaRpcErrorCode = "INTERNAL_ERROR";
 
-function rpcErr(error: unknown, logger?: nkruntime.Logger): string {
+function rpcErr(
+  error: unknown,
+  logger?: nkruntime.Logger,
+  rpcName?: string,
+  userId?: string,
+): string {
   const message = error instanceof Error ? error.message : String(error);
   if (/version check failed/i.test(message))
     return JSON.stringify({ ok: false, error: VERSION_CONFLICT_CODE });
   const code = message.split(":")[0]!;
   if (
-    /^(?:(?:INVALID|ROOM|SERIES|REPLAY)_[A-Z0-9_]+|UNAUTHENTICATED|PACK_NOT_FOUND|PACK_VERSION_MISMATCH|INCOMPATIBLE_PACK|FORMAT_NOT_FOUND|DECK_NOT_FOUND|PRESET_NOT_FOUND|SEAT_UNAVAILABLE|ALREADY_SEATED|BOARD_ALREADY_LAUNCHED|NOT_ROOM_MEMBER|NOT_SERIES_MEMBER|MATCH_STILL_ACTIVE|REMATCH_IN_PROGRESS|MATCH_INIT_FAILED|VERSION_CONFLICT)$/.test(
+    /^(?:(?:INVALID|ROOM|SERIES|REPLAY)_[A-Z0-9_]+|UNAUTHENTICATED|PACK_NOT_FOUND|PACK_VERSION_MISMATCH|INCOMPATIBLE_PACK|FORMAT_NOT_FOUND|DECK_NOT_FOUND|DECK_LIMIT_REACHED|PRESET_NOT_FOUND|SEAT_UNAVAILABLE|ALREADY_SEATED|BOARD_ALREADY_LAUNCHED|NOT_ROOM_MEMBER|NOT_SERIES_MEMBER|MATCH_STILL_ACTIVE|REMATCH_IN_PROGRESS|MATCH_INIT_FAILED|VERSION_CONFLICT)$/.test(
       code,
     )
   )
     return JSON.stringify({ ok: false, error: message });
-  logger?.error("RPC error: %s", message);
+  logger?.error(
+    "rpc_internal_error %s: %s",
+    JSON.stringify({
+      ...(rpcName ? { rpcName } : {}),
+      ...(userId ? { userId } : {}),
+    }),
+    message,
+  );
   return JSON.stringify({ ok: false, error: INTERNAL_ERROR_CODE });
 }
 
 export const rpcHealth: nkruntime.RpcFunction = (_ctx, _logger, nk) => {
   try {
-    const packs = listInstalledPacksSummary(nk, _logger);
+    const report = listInstalledPacksReport(nk, _logger);
+    const packStats = getPackCacheStats();
+    const cpStats = getReplayCheckpointCacheStats();
     return rpcOk({
       service: "multi-tcg-platform",
       protocolVersion: PLATFORM_PROTOCOL_VERSION,
-      packCount: packs.length,
-      packs: packs.map((p) => `${p.packId}@${p.packVersion}`),
+      sdkApiVersion: SDK_API_VERSION,
+      packCount: report.packs.length,
+      skippedPackCount: report.skippedCount,
+      packs: report.packs.map((p) => `${p.packId}@${p.packVersion}`),
+      caches: {
+        packCacheCount: packStats.count,
+        packCacheMax: packStats.max,
+        checkpointCacheCount: cpStats.count,
+        checkpointCacheMax: cpStats.max,
+      },
     });
   } catch (err) {
-    return rpcErr(err, _logger);
+    return rpcErr(err, _logger, "tcg_health");
   }
 };
 
@@ -301,6 +361,7 @@ function authenticated(
     body: Body,
     ctx: nkruntime.Context,
   ) => unknown,
+  rpcName?: string,
 ): nkruntime.RpcFunction {
   return (ctx, logger, nk, payload) => {
     try {
@@ -308,7 +369,7 @@ function authenticated(
         handler(nk, requireUserId(ctx), parseJsonPayload(payload), ctx),
       );
     } catch (error) {
-      return rpcErr(error, logger);
+      return rpcErr(error, logger, rpcName, ctx.userId);
     }
   };
 }
@@ -422,24 +483,9 @@ export const rpcReplayList = authenticated((nk, userId, body) =>
   listUserReplaysPage(nk, userId, pagination(body)),
 );
 
-export const rpcReplayGet = authenticated((nk, userId, body) => {
-  const replay = getRedactedMatchReplay(
-    nk,
-    userId,
-    requireString(body, "replayId"),
-  );
-  if (!replay) throw new Error("REPLAY_NOT_FOUND");
-  return replay;
-});
-
-export const rpcReplayFrames = authenticated((nk, userId, body) => {
-  const replayId = requireString(body, "replayId"),
-    viewerKind = optionalString(body, "viewerKind"),
-    seat = optionalInteger(body, "viewerSeat", -1) ?? -1,
-    startStep = optionalInteger(body, "startStep", 0),
-    maxFrames = optionalInteger(body, "maxFrames", 1),
-    includeLegalActions = optionalBoolean(body, "includeLegalActions"),
-    compactTopology = optionalBoolean(body, "compactTopology");
+function parseReplayViewer(body: Body): SeatViewer {
+  const viewerKind = optionalString(body, "viewerKind");
+  const seat = optionalInteger(body, "viewerSeat", -1) ?? -1;
   if (
     viewerKind !== undefined &&
     viewerKind !== "spectator" &&
@@ -447,100 +493,142 @@ export const rpcReplayFrames = authenticated((nk, userId, body) => {
   )
     invalid("viewerKind");
   if (viewerKind === "seat" && seat < 0) invalid("viewerSeat");
-  if (maxFrames !== undefined && maxFrames > MAX_REPLAY_FRAMES_PER_CHUNK)
-    invalid("maxFrames");
-  return buildMatchReplayFrames(
+  return viewerKind === "spectator" || (viewerKind === undefined && seat < 0)
+    ? { kind: "spectator" }
+    : { kind: "seat", seatIndex: seat };
+}
+
+export const rpcReplayGet = authenticated((nk, userId, body) => {
+  const requestedViewer =
+    body.viewerKind !== undefined || body.viewerSeat !== undefined
+      ? parseReplayViewer(body)
+      : undefined;
+  const replay = getRedactedMatchReplay(
     nk,
     userId,
-    replayId,
-    viewerKind === "spectator" || (viewerKind === undefined && seat < 0)
-      ? { kind: "spectator" }
-      : { kind: "seat", seatIndex: seat },
-    {
-      ...(startStep !== undefined ? { startStep } : {}),
-      ...(maxFrames !== undefined ? { maxFrames } : {}),
-      ...(includeLegalActions !== undefined ? { includeLegalActions } : {}),
-      ...(compactTopology !== undefined ? { compactTopology } : {}),
-    },
+    requireString(body, "replayId"),
+    requestedViewer,
   );
-});
+  if (!replay) throw new Error("REPLAY_NOT_FOUND");
+  return replay;
+}, "tcg_replay_get");
+
+export const rpcReplayFrames = authenticated((nk, userId, body) => {
+  const replayId = requireString(body, "replayId"),
+    viewer = parseReplayViewer(body),
+    startStep = optionalInteger(body, "startStep", 0),
+    maxFrames = optionalInteger(body, "maxFrames", 1),
+    includeLegalActions = optionalBoolean(body, "includeLegalActions"),
+    compactTopology = optionalBoolean(body, "compactTopology");
+  if (maxFrames !== undefined && maxFrames > MAX_REPLAY_FRAMES_PER_CHUNK)
+    invalid("maxFrames");
+  return buildMatchReplayFrames(nk, userId, replayId, viewer, {
+    ...(startStep !== undefined ? { startStep } : {}),
+    ...(maxFrames !== undefined ? { maxFrames } : {}),
+    ...(includeLegalActions !== undefined ? { includeLegalActions } : {}),
+    ...(compactTopology !== undefined ? { compactTopology } : {}),
+  });
+}, "tcg_replay_frames");
 
 export const matchmakerMatched: nkruntime.MatchmakerMatchedFunction = (
   _ctx,
-  _logger,
+  logger,
   nk,
   matches,
 ) => {
-  if (!matches.length) invalid("seatCount");
-  const firstProps = matches[0]?.properties ?? {};
-  const packId =
-    firstProps.packId === undefined
-      ? "demo-elements"
-      : typeof firstProps.packId === "string" && firstProps.packId.trim()
-        ? firstProps.packId
-        : invalid("packId");
-  const formatId =
-    firstProps.formatId === undefined
-      ? "demo-1v1"
-      : typeof firstProps.formatId === "string" && firstProps.formatId.trim()
-        ? firstProps.formatId
-        : invalid("formatId");
-  const { format } = getFormatOrThrow(loadPack(nk, packId), formatId);
-  if (format.roomKind === "team_series") invalid("formatId");
-  if (
-    matches.length < (format.minSeats ?? format.seatCount) ||
-    matches.length > format.seatCount
-  )
-    invalid("seatCount");
-  const seenUsers: Record<string, boolean> = Object.create(null);
-  for (const { presence, properties } of matches) {
-    if (!presence?.userId || seenUsers[presence.userId]) invalid("seatUsers");
-    seenUsers[presence.userId] = true;
-    if (properties?.packId !== undefined && properties.packId !== packId)
-      invalid("packId");
-    if (properties?.formatId !== undefined && properties.formatId !== formatId)
-      invalid("formatId");
-  }
-  const seats = matches.map((m, idx) => {
-    const team = format.teams?.find((t) => t.seats.indexOf(idx) >= 0);
-    const props = m.properties ?? {};
+  let packId = "demo-elements";
+  let formatId = "demo-1v1";
+  try {
+    if (!matches.length) invalid("seatCount");
+    const firstProps = matches[0]?.properties ?? {};
+    packId =
+      firstProps.packId === undefined
+        ? "demo-elements"
+        : typeof firstProps.packId === "string" && firstProps.packId.trim()
+          ? firstProps.packId
+          : invalid("packId");
+    formatId =
+      firstProps.formatId === undefined
+        ? "demo-1v1"
+        : typeof firstProps.formatId === "string" && firstProps.formatId.trim()
+          ? firstProps.formatId
+          : invalid("formatId");
+    const { format } = getFormatOrThrow(loadPack(nk, packId), formatId);
+    if (format.roomKind === "team_series") invalid("formatId");
     if (
-      props.presetId !== undefined &&
-      (typeof props.presetId !== "string" || !props.presetId.trim())
+      matches.length < (format.minSeats ?? format.seatCount) ||
+      matches.length > format.seatCount
     )
-      invalid("presetId");
-    if (
-      props.deckId !== undefined &&
-      (typeof props.deckId !== "string" || !props.deckId.trim())
-    )
-      invalid("deckId");
-    const presetId = props.presetId;
-    const deckId = props.deckId;
-    const deck = resolveDeckSelection(nk, m.presence.userId, packId, formatId, {
-      ...(presetId ? { presetId } : {}),
-      ...(deckId ? { deckId } : {}),
+      invalid("seatCount");
+    const seenUsers: Record<string, boolean> = Object.create(null);
+    for (const { presence, properties } of matches) {
+      if (!presence?.userId || seenUsers[presence.userId]) invalid("seatUsers");
+      seenUsers[presence.userId] = true;
+      if (properties?.packId !== undefined && properties.packId !== packId)
+        invalid("packId");
+      if (
+        properties?.formatId !== undefined &&
+        properties.formatId !== formatId
+      )
+        invalid("formatId");
+    }
+    const seats = matches.map((m, idx) => {
+      const team = format.teams?.find((t) => t.seats.indexOf(idx) >= 0);
+      const props = m.properties ?? {};
+      if (
+        props.presetId !== undefined &&
+        (typeof props.presetId !== "string" || !props.presetId.trim())
+      )
+        invalid("presetId");
+      if (
+        props.deckId !== undefined &&
+        (typeof props.deckId !== "string" || !props.deckId.trim())
+      )
+        invalid("deckId");
+      const presetId = props.presetId;
+      const deckId = props.deckId;
+      const deck = resolveDeckSelection(
+        nk,
+        m.presence.userId,
+        packId,
+        formatId,
+        {
+          ...(presetId ? { presetId } : {}),
+          ...(deckId ? { deckId } : {}),
+        },
+      );
+      return {
+        seatIndex: idx,
+        ...(team ? { teamId: team.teamId } : {}),
+        userId: m.presence.userId,
+        displayName: m.presence.username || `Player ${idx + 1}`,
+        isBot: false,
+        deck,
+      };
     });
-    return {
-      seatIndex: idx,
-      ...(team ? { teamId: team.teamId } : {}),
-      userId: m.presence.userId,
-      displayName: m.presence.username || `Player ${idx + 1}`,
-      isBot: false,
-      deck,
-    };
-  });
 
-  const entropy = nk.sha256Hash(`${nk.uuidv4()}:${nk.uuidv4()}:${Date.now()}`);
-  return nk.matchCreate("tcg_authoritative_match", {
-    packId,
-    formatId,
-    roomCode: "",
-    allowSpectators: false,
-    roomMode: "multiplayer",
-    hostUserId: seats[0]?.userId ?? "",
-    randomSeed: entropy,
-    seats,
-  });
+    const entropy = nk.sha256Hash(
+      `${nk.uuidv4()}:${nk.uuidv4()}:${Date.now()}`,
+    );
+    return nk.matchCreate("tcg_authoritative_match", {
+      packId,
+      formatId,
+      roomCode: "",
+      allowSpectators: false,
+      roomMode: "multiplayer",
+      hostUserId: seats[0]?.userId ?? "",
+      randomSeed: entropy,
+      seats,
+    });
+  } catch (error) {
+    logStructured(logger, "error", "matchmaker_matched_failed", {
+      packId,
+      formatId,
+      matchCount: Array.isArray(matches) ? matches.length : 0,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
+  }
 };
 
 export const authoritativeMatchHandler = {

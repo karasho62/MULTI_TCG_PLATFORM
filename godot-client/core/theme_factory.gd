@@ -116,6 +116,14 @@ static func style_input(edit: LineEdit) -> void:
 
 static func style_option(opt: OptionButton) -> void:
 	style_button(opt, false)
+	var popup := opt.get_popup()
+	if popup != null:
+		popup.add_theme_stylebox_override("panel", make_panel_style(BG_OBSIDIAN, BORDER_ACCENT, 6, 1, 4))
+		popup.add_theme_stylebox_override("hover", make_panel_style(BG_PANEL_ELEVATED, BORDER_ACCENT, 4, 1, 4))
+		popup.add_theme_color_override("font_color", TEXT_PRIMARY)
+		popup.add_theme_color_override("font_hover_color", TEXT_PRIMARY)
+		popup.add_theme_color_override("font_disabled_color", TEXT_MUTED)
+		popup.add_theme_color_override("font_separator_color", TEXT_MUTED)
 
 static func style_list(list: ItemList) -> void:
 	var panel_sb := make_panel_style(BG_OBSIDIAN, BORDER_SUBTLE, 6, 1, 6)
@@ -160,3 +168,49 @@ static func style_check(cb: BaseButton) -> void:
 	cb.add_theme_color_override("font_color", TEXT_PRIMARY)
 	cb.add_theme_color_override("font_focus_color", TEXT_PRIMARY)
 	cb.add_theme_color_override("font_disabled_color", TEXT_MUTED)
+
+static func make_transparent_focus_style() -> StyleBoxFlat:
+	var focus_sb := StyleBoxFlat.new()
+	focus_sb.bg_color = Color(0, 0, 0, 0)
+	focus_sb.border_color = Color("#f8fafc")
+	focus_sb.set_border_width_all(2)
+	focus_sb.set_corner_radius_all(4)
+	return focus_sb
+
+static func style_dialog(dlg: AcceptDialog) -> void:
+	dlg.add_theme_stylebox_override("panel", make_panel_style(BG_PANEL, BORDER_ACCENT, 8, 2, 12))
+	dlg.add_theme_color_override("title_color", TEXT_PRIMARY)
+	var ok_btn := dlg.get_ok_button()
+	if ok_btn != null:
+		style_button(ok_btn, true)
+
+static func style_text_edit(te: TextEdit) -> void:
+	var normal_sb := make_panel_style(BG_OBSIDIAN, BORDER_SUBTLE, 6, 1, 8)
+	var focus_sb := make_panel_style(BG_OBSIDIAN, Color("#f8fafc"), 6, 2, 8)
+	var ro_sb := make_panel_style(BG_PANEL.darkened(0.2), BORDER_SUBTLE.darkened(0.35), 6, 1, 8)
+	te.add_theme_stylebox_override("normal", normal_sb)
+	te.add_theme_stylebox_override("focus", focus_sb)
+	te.add_theme_stylebox_override("read_only", ro_sb)
+	te.add_theme_color_override("font_color", TEXT_PRIMARY)
+	te.add_theme_color_override("font_readonly_color", TEXT_PRIMARY)
+	te.add_theme_color_override("font_placeholder_color", TEXT_MUTED)
+	te.add_theme_color_override("caret_color", BORDER_ACCENT)
+
+static func style_slider(sl: HSlider) -> void:
+	var normal_sb := make_panel_style(BG_OBSIDIAN, BORDER_SUBTLE, 4, 1, 2)
+	var focus_sb := make_panel_style(BG_OBSIDIAN, Color("#f8fafc"), 4, 2, 2)
+	var area_sb := make_panel_style(BORDER_ACCENT.darkened(0.2), BORDER_ACCENT, 4, 0, 2)
+	var area_hi_sb := make_panel_style(BORDER_ACCENT, Color("#f8fafc"), 4, 1, 2)
+	sl.add_theme_stylebox_override("slider", normal_sb)
+	sl.add_theme_stylebox_override("grabber_area", area_sb)
+	sl.add_theme_stylebox_override("grabber_area_highlight", area_hi_sb)
+	var on_focus := func() -> void:
+		if is_instance_valid(sl):
+			sl.add_theme_stylebox_override("slider", focus_sb)
+	var on_blur := func() -> void:
+		if is_instance_valid(sl):
+			sl.add_theme_stylebox_override("slider", normal_sb)
+	if not sl.focus_entered.is_connected(on_focus):
+		sl.focus_entered.connect(on_focus)
+	if not sl.focus_exited.is_connected(on_blur):
+		sl.focus_exited.connect(on_blur)

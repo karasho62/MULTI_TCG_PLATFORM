@@ -32,13 +32,32 @@ export function suggestResourcePayment(
     return null;
   if (cost === 0) return [];
   if (resources.length < cost) return null;
+  if (cost === 1) {
+    let secondaryHit: EntityRef | null = null;
+    for (let i = 0; i < resources.length; i++) {
+      const r = resources[i]!;
+      if (!r.active || !isEntityRef(r.ref)) continue;
+      if (r.consumable === preferConsumable) {
+        return [{ entityId: r.ref.entityId, generation: r.ref.generation }];
+      }
+      if (!secondaryHit) secondaryHit = r.ref;
+    }
+    return secondaryHit
+      ? [
+          {
+            entityId: secondaryHit.entityId,
+            generation: secondaryHit.generation,
+          },
+        ]
+      : null;
+  }
   const normal: EntityRef[] = [];
   const consumable: EntityRef[] = [];
   const seen: Record<string, boolean> = Object.create(null);
   for (let i = 0; i < resources.length; i++) {
     const r = resources[i]!;
     if (!r.active || !isEntityRef(r.ref)) continue;
-    const key = `${r.ref.entityId}@${r.ref.generation}`;
+    const key = `${r.ref.entityId}\0${r.ref.generation}`;
     if (seen[key]) continue;
     seen[key] = true;
     if (r.consumable) consumable.push(r.ref);
@@ -82,13 +101,13 @@ export function validateResourcePayment(
     !seenMap && cost > 8 ? Object.create(null) : null;
   let activeMap: Map<string, boolean> | null = null;
   let activeObj: Record<string, boolean> | null = null;
-  if (resources.length > 8) {
+  if (cost > 2 && resources.length > 8) {
     if (useMap) {
       activeMap = new Map<string, boolean>();
       for (let k = 0; k < resources.length; k++) {
         const r = resources[k]!;
         if (r.active && isEntityRef(r.ref)) {
-          activeMap.set(`${r.ref.entityId}@${r.ref.generation}`, true);
+          activeMap.set(`${r.ref.entityId}\0${r.ref.generation}`, true);
         }
       }
     } else {
@@ -96,7 +115,7 @@ export function validateResourcePayment(
       for (let k = 0; k < resources.length; k++) {
         const r = resources[k]!;
         if (r.active && isEntityRef(r.ref)) {
-          activeObj![`${r.ref.entityId}@${r.ref.generation}`] = true;
+          activeObj![`${r.ref.entityId}\0${r.ref.generation}`] = true;
         }
       }
     }
@@ -106,7 +125,7 @@ export function validateResourcePayment(
     if (!isEntityRef(ref)) return false;
     const key =
       seenMap || seenObj || activeMap || activeObj
-        ? `${ref.entityId}@${ref.generation}`
+        ? `${ref.entityId}\0${ref.generation}`
         : "";
     if (seenMap) {
       if (seenMap.has(key)) return false;

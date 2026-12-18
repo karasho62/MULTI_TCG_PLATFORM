@@ -81,6 +81,27 @@ export type ContinuationRunnerContext<TState> = {
   ) => PromptCandidateMeta | undefined;
 };
 
+function copyBindings(
+  raw: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!raw) return out;
+  for (const k in raw) {
+    if (!Object.prototype.hasOwnProperty.call(raw, k)) continue;
+    if (k === "__proto__") {
+      Object.defineProperty(out, k, {
+        value: raw[k],
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      out[k] = raw[k];
+    }
+  }
+  return out;
+}
+
 export function createContinuationFrame(params: {
   frameId: string;
   sourceRef: EntityRef;
@@ -92,18 +113,22 @@ export function createContinuationFrame(params: {
 }): ContinuationFrame {
   return {
     frameId: params.frameId,
-    sourceRef: { ...params.sourceRef },
+    sourceRef: {
+      entityId: params.sourceRef.entityId,
+      generation: params.sourceRef.generation,
+    },
     controllerSeat: params.controllerSeat,
     cardId: params.cardId,
     abilityId: params.abilityId,
     remaining: params.steps.slice(),
-    bindings: params.initialBindings ? { ...params.initialBindings } : {},
+    bindings: copyBindings(params.initialBindings),
     waitingPrompt: null,
     waitingBind: null,
   };
 }
 
 export const MAX_CONTINUATION_STEPS = 1000;
+const HAS_MAP = typeof Map === "function";
 
 function isFiniteInt(value: unknown): value is number {
   return (
@@ -124,13 +149,22 @@ export function advanceContinuation<TState>(
   }
 
   let stepsExecuted = 0;
-  while (frame.remaining.length > 0) {
+  let cursor = 0;
+  function flushRemaining(): void {
+    if (cursor > 0) {
+      frame.remaining =
+        cursor >= frame.remaining.length ? [] : frame.remaining.slice(cursor);
+      cursor = 0;
+    }
+  }
+  while (cursor < frame.remaining.length) {
     if (++stepsExecuted > MAX_CONTINUATION_STEPS) {
+      flushRemaining();
       throw new RangeError(
         `Continuation exceeded MAX_CONTINUATION_STEPS (${MAX_CONTINUATION_STEPS})`,
       );
     }
-    const next = frame.remaining.shift()!;
+    const next = frame.remaining[cursor++]!;
     if (next.step === "choose_entities") {
       if (
         !isFiniteInt(next.max) ||
@@ -147,11 +181,15 @@ export function advanceContinuation<TState>(
       const max = Math.min(next.max, next.candidateRefs.length);
       const min = Math.min(Math.max(0, next.min), max);
       let candidateMeta: Record<string, PromptCandidateMeta> | undefined;
+      const candCount = next.candidateRefs.length;
+      const candidateRefs: EntityRef[] = new Array(candCount);
       if (ctx.describeCandidate) {
         const collected: Record<string, PromptCandidateMeta> =
           Object.create(null);
         let hasMeta = false;
-        for (const r of next.candidateRefs) {
+        for (let i = 0; i < candCount; i++) {
+          const r = next.candidateRefs[i]!;
+          candidateRefs[i] = { entityId: r.entityId, generation: r.generation };
           const meta = ctx.describeCandidate(ctx.state, r, next.seatIndex);
           if (meta !== undefined) {
             collected[r.entityId] = meta;
@@ -160,6 +198,11 @@ export function advanceContinuation<TState>(
         }
         if (hasMeta) {
           candidateMeta = collected;
+        }
+      } else {
+        for (let i = 0; i < candCount; i++) {
+          const r = next.candidateRefs[i]!;
+          candidateRefs[i] = { entityId: r.entityId, generation: r.generation };
         }
       }
       const prompt: PromptSpec = {
@@ -170,10 +213,11 @@ export function advanceContinuation<TState>(
         min,
         max,
         ordered: next.ordered === true,
-        candidateRefs: next.candidateRefs.map((r) => ({ ...r })),
-        ...(candidateMeta !== undefined ? { candidateMeta } : {}),
+        candidateRefs,
         cancelable: next.cancelable === true,
       };
+      if (candidateMeta !== undefined) prompt.candidateMeta = candidateMeta;
+      flushRemaining();
       frame.waitingPrompt = prompt;
       frame.waitingBind = next.bind;
       return { done: false, prompt };
@@ -184,18 +228,27 @@ export function advanceContinuation<TState>(
         frame.bindings[next.bind] = null;
         continue;
       }
+      const options: {
+        id: string;
+        label: LocalizedText;
+        description?: LocalizedText;
+      }[] = new Array(next.options.length);
+      for (let i = 0; i < next.options.length; i++) {
+        const o = next.options[i]!;
+        options[i] =
+          o.description !== undefined
+            ? { id: o.id, label: o.label, description: o.description }
+            : { id: o.id, label: o.label };
+      }
       const prompt: PromptSpec = {
         kind: "choose_option",
         promptId: ctx.allocatePromptId(),
         seatIndex: next.seatIndex,
         label: next.label,
-        options: next.options.map((o) =>
-          o.description !== undefined
-            ? { id: o.id, label: o.label, description: o.description }
-            : { id: o.id, label: o.label },
-        ),
+        options,
         cancelable: next.cancelable === true,
       };
+      flushRemaining();
       frame.waitingPrompt = prompt;
       frame.waitingBind = next.bind;
       return { done: false, prompt };
@@ -205,16 +258,27 @@ export function advanceContinuation<TState>(
       const val = frame.bindings[next.binding];
       const truthy = Array.isArray(val) ? val.length > 0 : Boolean(val);
       const branch = truthy ? next.thenSteps : (next.elseSteps ?? []);
-      frame.remaining = branch.concat(frame.remaining);
+      if (branch.length > 0) {
+        const tailLen = frame.remaining.length - cursor;
+        const nextRemaining: EffectStep[] = new Array(branch.length + tailLen);
+        for (let i = 0; i < branch.length; i++) nextRemaining[i] = branch[i]!;
+        for (let i = 0; i < tailLen; i++) {
+          nextRemaining[branch.length + i] = frame.remaining[cursor + i]!;
+        }
+        frame.remaining = nextRemaining;
+        cursor = 0;
+      }
       continue;
     }
 
     if (next.step === "action") {
+      flushRemaining();
       const res = ctx.executeOp(ctx.state, next.op, next.params, frame);
       if (next.bind) frame.bindings[next.bind] = res;
     }
   }
 
+  frame.remaining = [];
   return { done: true, prompt: null };
 }
 
@@ -231,13 +295,21 @@ export function resumeContinuation(
   if (canceled && prompt.cancelable !== true) return false;
   let value: EntityRef[] | string | null;
   if (prompt.kind === "choose_option") {
-    if (canceled) value = null;
-    else if (
-      typeof answer === "string" &&
-      prompt.options.some((o) => o.id === answer)
-    )
+    if (canceled) {
+      value = null;
+    } else if (typeof answer === "string") {
+      let matched = false;
+      for (let i = 0; i < prompt.options.length; i++) {
+        if (prompt.options[i]!.id === answer) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
       value = answer;
-    else return false;
+    } else {
+      return false;
+    }
   } else {
     if (!canceled && !Array.isArray(answer)) return false;
     const refs: EntityRef[] = canceled
@@ -269,38 +341,42 @@ export function resumeContinuation(
           : answer.length < prompt.min || answer.length > prompt.max
       )
         return false;
-      const useMap = typeof Map === "function";
-      let poolMap: Map<string, boolean> | null = null;
-      let poolObj: Record<string, boolean> | null = null;
-      if (pool.length > 8) {
-        if (useMap) {
-          poolMap = new Map<string, boolean>();
-          for (let k = 0; k < pool.length; k++) {
-            const ref = pool[k]!;
-            poolMap.set(`${ref.entityId}@${ref.generation}`, true);
-          }
-        } else {
-          poolObj = Object.create(null);
-          for (let k = 0; k < pool.length; k++) {
-            const ref = pool[k]!;
-            poolObj![`${ref.entityId}@${ref.generation}`] = true;
-          }
+      const poolMap =
+        HAS_MAP && pool.length > 8 ? new Map<string, boolean>() : null;
+      const poolObj: Record<string, boolean> | null =
+        !poolMap && pool.length > 8 ? Object.create(null) : null;
+      if (poolMap) {
+        for (let k = 0; k < pool.length; k++) {
+          const ref = pool[k]!;
+          poolMap.set(`${ref.entityId}\0${ref.generation}`, true);
+        }
+      } else if (poolObj) {
+        for (let k = 0; k < pool.length; k++) {
+          const ref = pool[k]!;
+          poolObj[`${ref.entityId}\0${ref.generation}`] = true;
         }
       }
       const seenMap =
-        useMap && answer.length > 8 ? new Map<string, boolean>() : null;
+        HAS_MAP && answer.length > 8 ? new Map<string, boolean>() : null;
       const seenObj =
         !seenMap && answer.length > 8 ? Object.create(null) : null;
       for (let i = 0; i < answer.length; i++) {
         const item = answer[i];
         if (!isEntityRef(item)) return false;
-        const key = `${item.entityId}@${item.generation}`;
+        const key = `${item.entityId}\0${item.generation}`;
         if (poolMap) {
           if (!poolMap.has(key)) return false;
         } else if (poolObj) {
           if (!poolObj[key]) return false;
-        } else if (!pool.some((ref) => sameEntityRef(ref, item))) {
-          return false;
+        } else {
+          let inPool = false;
+          for (let k = 0; k < pool.length; k++) {
+            if (sameEntityRef(pool[k]!, item)) {
+              inPool = true;
+              break;
+            }
+          }
+          if (!inPool) return false;
         }
         if (seenMap) {
           if (seenMap.has(key)) return false;

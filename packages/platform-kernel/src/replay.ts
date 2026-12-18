@@ -11,7 +11,12 @@ import {
   isDeepStrictEqual,
   sha256,
 } from "./facilities.js";
-import { isPlainObject } from "./json.js";
+import {
+  hasOwn,
+  isFiniteNumber,
+  isPlainObject,
+  isSafeNonNegativeInt,
+} from "./json.js";
 import type { GameModule } from "./game-module.js";
 import type {
   BoardTopologySpec,
@@ -26,6 +31,7 @@ import {
   type GameOverSummary,
   type MatchSeed,
   type Outcome,
+  type SeatSeed,
   type SeatViewer,
 } from "./types.js";
 
@@ -59,8 +65,8 @@ type InternalReplayCheckpoint = {
   packId: string;
   packVersion: string;
   formatId: string;
-  seed: MatchSeed;
-  overrides: FormatPolicy["overrides"];
+  seedDigest: string;
+  overridesDigest: string;
   catalogAlreadyOverridden: boolean;
   actionsPrefixDigest: string;
   completedActions: number;
@@ -186,7 +192,7 @@ export function buildReplayTimelineChunk<TState, TIntent>(
   }
 
   const startStep = params.startStep ?? 0;
-  if (!Number.isInteger(startStep) || startStep < 0) {
+  if (!isSafeNonNegativeInt(startStep)) {
     return fail(
       "INVALID_REPLAY_PARAMS",
       "startStep must be a non-negative integer",
@@ -194,7 +200,7 @@ export function buildReplayTimelineChunk<TState, TIntent>(
   }
   if (
     params.maxFrames !== undefined &&
-    (!Number.isInteger(params.maxFrames) || params.maxFrames < 1)
+    (!isSafeNonNegativeInt(params.maxFrames) || params.maxFrames < 1)
   ) {
     return fail(
       "INVALID_REPLAY_PARAMS",
@@ -203,9 +209,7 @@ export function buildReplayTimelineChunk<TState, TIntent>(
   }
   if (
     params.maxBuildMs !== undefined &&
-    (typeof params.maxBuildMs !== "number" ||
-      !Number.isFinite(params.maxBuildMs) ||
-      params.maxBuildMs < 0)
+    (!isFiniteNumber(params.maxBuildMs) || params.maxBuildMs < 0)
   ) {
     return fail(
       "INVALID_REPLAY_PARAMS",
@@ -231,12 +235,18 @@ export function buildReplayTimelineChunk<TState, TIntent>(
     });
   }
 
-  const membership = replay.seed.seats.map((s) => ({
-    userId: `replay-seat-${s.seatIndex}`,
-    seatIndex: s.seatIndex,
-  }));
+  const membership: { userId: string; seatIndex: number }[] = new Array(
+    replay.seed.seats.length,
+  );
   const seatSet: Record<number, boolean> = Object.create(null);
-  for (const s of replay.seed.seats) seatSet[s.seatIndex] = true;
+  for (let i = 0; i < replay.seed.seats.length; i++) {
+    const s = replay.seed.seats[i]!;
+    membership[i] = {
+      userId: `replay-seat-${s.seatIndex}`,
+      seatIndex: s.seatIndex,
+    };
+    seatSet[s.seatIndex] = true;
+  }
 
   const authConfig: AuthorityConfig<TState, TIntent> = {
     module,
@@ -251,6 +261,24 @@ export function buildReplayTimelineChunk<TState, TIntent>(
     maxLedgerRecords: Math.max(MAX_LEDGER_RECORDS, replay.actions.length + 16),
     replayMode: true,
   };
+
+  let cachedSeedDigest: string | undefined;
+  let cachedOverridesDigest: string | undefined;
+  function getSeedDigest(): string {
+    if (cachedSeedDigest === undefined) {
+      cachedSeedDigest = sha256(canonicalJson(replay.seed));
+    }
+    return cachedSeedDigest;
+  }
+  function getOverridesDigest(): string {
+    if (cachedOverridesDigest === undefined) {
+      cachedOverridesDigest =
+        format.overrides !== undefined
+          ? sha256(canonicalJson(format.overrides))
+          : "";
+    }
+    return cachedOverridesDigest;
+  }
 
   let resumeActionIndex = 0;
   let owner: AuthorityOwner<TState, TIntent> | null = null;
@@ -272,8 +300,8 @@ export function buildReplayTimelineChunk<TState, TIntent>(
     (startStep === 0
       ? internalCheckpoint.completedActions === 0
       : internalCheckpoint.completedActions <= startStep) &&
-    isDeepStrictEqual(internalCheckpoint.seed, replay.seed) &&
-    isDeepStrictEqual(internalCheckpoint.overrides, format.overrides) &&
+    internalCheckpoint.seedDigest === getSeedDigest() &&
+    internalCheckpoint.overridesDigest === getOverridesDigest() &&
     replay.actions.length >= internalCheckpoint.completedActions &&
     internalCheckpoint.actionsPrefixDigest ===
       computeActionsPrefixDigest(
@@ -315,8 +343,8 @@ export function buildReplayTimelineChunk<TState, TIntent>(
       packId: module.packId,
       packVersion: module.packVersion,
       formatId: format.formatId,
-      seed: clone(replay.seed),
-      overrides: clone(format.overrides),
+      seedDigest: getSeedDigest(),
+      overridesDigest: getOverridesDigest(),
       catalogAlreadyOverridden,
       actionsPrefixDigest: computeActionsPrefixDigest(
         replay.actions,
@@ -333,7 +361,7 @@ export function buildReplayTimelineChunk<TState, TIntent>(
     seatTeamMap: Record<number, string | undefined>;
   } {
     const canOmitTopology = omitFrameTopology && chunkTopology !== undefined;
-    const projection = owner!.project(viewer, {
+    let projection = owner!.project(viewer, {
       skipLegalActions: !includeLegalActions,
       omitTopology: canOmitTopology,
       skipClone: skipProjClone,
@@ -344,11 +372,24 @@ export function buildReplayTimelineChunk<TState, TIntent>(
         visibleTo(seatTeamMap, viewer),
       );
     }
-    if (omitFrameTopology) {
-      if (chunkTopology === undefined) {
-        chunkTopology = projection.topology;
+    if (omitFrameTopology && chunkTopology === undefined) {
+      chunkTopology = projection.topology;
+      const omitted: Record<string, unknown> = {};
+      const raw = projection as unknown as Record<string, unknown>;
+      for (const k in raw) {
+        if (k === "topology" || !hasOwn(raw, k)) continue;
+        if (k === "__proto__") {
+          Object.defineProperty(omitted, k, {
+            value: raw[k],
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          omitted[k] = raw[k];
+        }
       }
-      delete (projection as { topology?: BoardTopologySpec }).topology;
+      projection = omitted as unknown as RecipientProjection;
     }
     return { projection, seatTeamMap };
   }
@@ -490,24 +531,90 @@ function buildSeatTeamMap(
   projection: RecipientProjection,
 ): Record<number, string | undefined> {
   const map: Record<number, string | undefined> = Object.create(null);
-  for (const seat of projection.seats) {
+  for (let i = 0; i < projection.seats.length; i++) {
+    const seat = projection.seats[i]!;
     map[seat.seatIndex] = seat.teamId;
   }
-  for (const team of projection.teams ?? []) {
-    for (const s of team.seats) {
-      map[s] = team.teamId;
+  const teams = projection.teams;
+  if (teams) {
+    for (let i = 0; i < teams.length; i++) {
+      const team = teams[i]!;
+      for (let j = 0; j < team.seats.length; j++) {
+        map[team.seats[j]!] = team.teamId;
+      }
     }
   }
   return map;
+}
+
+/**
+ * Redacts a persisted ReplayRecord for a specific viewer without instantiating
+ * an AuthorityOwner or requiring deterministic seed/override simulation.
+ */
+export function redactReplayRecord(
+  replay: ReplayRecord,
+  viewer: SeatViewer = { kind: "spectator" },
+): ReplayRecord {
+  const rawSeats = replay.seed.seats;
+  const seatTeamMap: Record<number, string | undefined> = Object.create(null);
+  for (let i = 0; i < rawSeats.length; i++) {
+    const s = rawSeats[i]!;
+    seatTeamMap[s.seatIndex] = s.teamId;
+  }
+  const viewerTeam =
+    viewer.kind === "seat" ? seatTeamMap[viewer.seatIndex] : undefined;
+  const seats: SeatSeed[] = new Array(rawSeats.length);
+  for (let i = 0; i < rawSeats.length; i++) {
+    const s = rawSeats[i]!;
+    const canSeeSeat =
+      viewer.kind === "seat" &&
+      (viewer.seatIndex === s.seatIndex ||
+        (viewerTeam !== undefined && viewerTeam === s.teamId));
+    const redactedSeat: SeatSeed = {
+      seatIndex: s.seatIndex,
+      playerId: s.playerId,
+      deck: canSeeSeat ? clone(s.deck) : { sections: {} },
+    };
+    if (s.displayName !== undefined) redactedSeat.displayName = s.displayName;
+    if (s.teamId !== undefined) redactedSeat.teamId = s.teamId;
+    seats[i] = redactedSeat;
+  }
+  const actions: ReplayActionRecord[] = new Array(replay.actions.length);
+  for (let i = 0; i < replay.actions.length; i++) {
+    actions[i] = redact(replay.actions[i]!, seatTeamMap, viewer, viewerTeam);
+  }
+  return {
+    schema: replay.schema,
+    replayId: replay.replayId,
+    packId: replay.packId,
+    packVersion: replay.packVersion,
+    formatId: replay.formatId,
+    recordedAtMs: replay.recordedAtMs,
+    seed: {
+      matchId: replay.seed.matchId,
+      packId: replay.seed.packId,
+      packVersion: replay.seed.packVersion,
+      formatId: replay.seed.formatId,
+      randomSeed: "[REDACTED]",
+      seats,
+    },
+    actions,
+    gameOver: replay.gameOver ? clone(replay.gameOver) : null,
+  };
 }
 
 function redact(
   record: ReplayActionRecord,
   seatTeamMap: Record<number, string | undefined>,
   viewer: SeatViewer,
+  resolvedTeam?: string,
 ): ReplayActionRecord {
   const viewerTeam =
-    viewer.kind === "seat" ? seatTeamMap[viewer.seatIndex] : undefined;
+    resolvedTeam !== undefined
+      ? resolvedTeam
+      : viewer.kind === "seat"
+        ? seatTeamMap[viewer.seatIndex]
+        : undefined;
   const visible = visibleTo(seatTeamMap, viewer, viewerTeam);
   const events: MatchEvent[] = [];
   for (let i = 0; i < record.events.length; i++) {
@@ -527,17 +634,16 @@ function redact(
       intent = { kind: record.intent.kind };
     }
   }
-  return {
+  const out: ReplayActionRecord = {
     revision: record.revision,
     seatIndex: record.seatIndex,
-    ...(record.terminate !== undefined
-      ? { terminate: clone(record.terminate) }
-      : {}),
-    ...(record.concede !== undefined ? { concede: record.concede } : {}),
-    ...(intent !== undefined ? { intent } : {}),
     events,
     timestampMs: record.timestampMs,
   };
+  if (record.terminate !== undefined) out.terminate = clone(record.terminate);
+  if (record.concede !== undefined) out.concede = record.concede;
+  if (intent !== undefined) out.intent = intent;
+  return out;
 }
 function visibleTo(
   seatTeamMap: Record<number, string | undefined>,

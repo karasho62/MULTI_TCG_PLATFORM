@@ -106,7 +106,9 @@ if (bytes >= 1572864) {
 }
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
+fs.chmodSync(OUT_DIR, 0o755);
 fs.writeFileSync(OUT_FILE, finalBundle);
+fs.chmodSync(OUT_FILE, 0o644);
 console.log(
   `Built nakama-server/dist/index.js: ${(bytes / 1024).toFixed(1)} KB (ES5 verified)`,
 );

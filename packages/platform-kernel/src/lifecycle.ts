@@ -1,5 +1,5 @@
 import type { ClockFacts } from "./game-module.js";
-import { isSafeNonNegativeInt } from "./json.js";
+import { isFiniteNumber, isSafeNonNegativeInt } from "./json.js";
 
 export const DEFAULT_TURN_BUDGET_MS = 120_000;
 export const DEFAULT_DECISION_BUDGET_MS = 120_000;
@@ -10,7 +10,7 @@ function nonNegativeFinite(
   value: number | undefined,
   fallback: number,
 ): number {
-  if (value === undefined || !Number.isFinite(value)) return fallback;
+  if (!isFiniteNumber(value)) return fallback;
   return Math.max(0, value);
 }
 
@@ -107,10 +107,10 @@ export class LifecycleClockManager {
         DEFAULT_RECONNECT_BUDGET_MS,
       ),
     };
-    this.lastTickMs = Number.isFinite(nowMs) ? nowMs : 0;
+    this.lastTickMs = isFiniteNumber(nowMs) ? nowMs : 0;
     this.seats = [];
     if (typeof seatCountOrIndices === "number") {
-      const count = Number.isFinite(seatCountOrIndices)
+      const count = isFinite(seatCountOrIndices)
         ? Math.max(0, Math.floor(seatCountOrIndices))
         : 0;
       for (let i = 0; i < count; i++) {
@@ -224,7 +224,7 @@ export class LifecycleClockManager {
   }
   private settleElapsed(facts: ClockFacts | null, nowMs: number): number {
     const prev = this.lastTickMs;
-    const safeNow = Number.isFinite(nowMs) ? Math.max(prev, nowMs) : prev;
+    const safeNow = isFiniteNumber(nowMs) ? Math.max(prev, nowMs) : prev;
     const delta = safeNow - prev;
     this.lastTickMs = safeNow;
     if (delta > 0 && this.phase === "playing" && facts && !facts.terminal) {
@@ -362,7 +362,7 @@ export class LifecycleClockManager {
   }
 
   snapshot(facts: ClockFacts, nowMs: number): ClockSnapshot {
-    const safeNow = Number.isFinite(nowMs)
+    const safeNow = isFiniteNumber(nowMs)
       ? Math.max(this.lastTickMs, nowMs)
       : this.lastTickMs;
     return {

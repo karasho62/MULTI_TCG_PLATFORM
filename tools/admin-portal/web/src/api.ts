@@ -49,9 +49,11 @@ export class StudioApiError extends Error {
     this.details = options.details;
     this.retryable =
       options.retryable ??
-      (options.status === 429 ||
+      (options.status === 408 ||
+        options.status === 429 ||
         options.status >= 502 ||
-        options.code === "NETWORK_ERROR");
+        options.code === "NETWORK_ERROR" ||
+        options.code === "REQUEST_TIMEOUT");
   }
 }
 
@@ -96,6 +98,19 @@ export function isAbortError(err: unknown) {
     (err instanceof DOMException || err instanceof Error) &&
     err.name === "AbortError"
   );
+}
+
+export function apiUrl(path: string, baseUrl?: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const rawBase =
+    baseUrl ??
+    (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL ??
+    "/";
+  const base = rawBase.trim();
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  if (!base || base === "/") return normalizedPath;
+  if (base === "./" || base === ".") return `.${normalizedPath}`;
+  return `${base.replace(/\/+$/, "")}${normalizedPath}`;
 }
 
 const LOG_TRUNCATED_MARKER = "\n[output truncated]\n";
@@ -239,17 +254,43 @@ export function appendBoundedLog(
     LOG_TRUNCATED_MARKER + output.slice(LOG_TRUNCATED_MARKER.length - maxChars)
   );
 }
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const LONG_REQUEST_TIMEOUT_MS = 90_000;
+
+async function requestJson<T>(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+): Promise<T> {
   const method = (init?.method ?? "GET").toUpperCase();
   const isMutating =
     method === "POST" ||
     method === "PUT" ||
     method === "PATCH" ||
     method === "DELETE";
+  const callerSignal = init?.signal ?? undefined;
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  const onCallerAbort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+  if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+    timer = globalThis.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
   let res: Response;
   try {
-    res = await fetch(url, {
+    res = await fetch(apiUrl(url), {
       ...init,
+      signal: controller.signal,
       headers: {
         ...(isMutating ? { "Content-Type": "application/json" } : {}),
         ...(init?.headers ?? {}),
@@ -257,6 +298,14 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       ...(isMutating && init?.body === undefined ? { body: "{}" } : {}),
     });
   } catch (err) {
+    if (timedOut && !callerSignal?.aborted) {
+      throw new StudioApiError({
+        status: 408,
+        code: "REQUEST_TIMEOUT",
+        message: "Studio server request timed out",
+        retryable: true,
+      });
+    }
     if (isAbortError(err)) throw err;
     throw new StudioApiError({
       status: 0,
@@ -267,6 +316,9 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
           : "Network request failed while reaching studio server",
       retryable: true,
     });
+  } finally {
+    if (timer !== null) globalThis.clearTimeout(timer);
+    callerSignal?.removeEventListener("abort", onCallerAbort);
   }
   const text = await res.text();
   let data: unknown;
@@ -279,7 +331,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       message: res.ok
         ? "Received invalid JSON response from studio server"
         : `Request failed with HTTP ${res.status}`,
-      retryable: res.status >= 502 || res.status === 429,
+      retryable: res.status === 408 || res.status === 429 || res.status >= 502,
     });
   }
   if (!res.ok) {
@@ -455,6 +507,7 @@ export const studioApi = {
         method: "POST",
         body: JSON.stringify(payload),
       },
+      LONG_REQUEST_TIMEOUT_MS,
     );
   },
   runFetchHook(
@@ -543,6 +596,7 @@ export const studioApi = {
         method: "POST",
         body: JSON.stringify(payload),
       },
+      LONG_REQUEST_TIMEOUT_MS,
     );
   },
   emitPackCode(
@@ -555,6 +609,7 @@ export const studioApi = {
         method: "POST",
         body: JSON.stringify(payload),
       },
+      LONG_REQUEST_TIMEOUT_MS,
     );
   },
   llmGenerate(
@@ -567,6 +622,7 @@ export const studioApi = {
         method: "POST",
         body: JSON.stringify(payload),
       },
+      LONG_REQUEST_TIMEOUT_MS,
     );
   },
   listAgentBatches(
@@ -614,6 +670,7 @@ export const studioApi = {
         method: "POST",
         body: JSON.stringify({ cardId }),
       },
+      LONG_REQUEST_TIMEOUT_MS,
     );
   },
   getPackAudit(packId: string, signal?: AbortSignal): Promise<PackAuditReport> {
@@ -624,9 +681,13 @@ export const studioApi = {
   },
 
   runPackAudit(packId: string): Promise<PackAuditReport> {
-    return requestJson(`/api/packs/${encodeURIComponent(packId)}/audit`, {
-      method: "POST",
-    });
+    return requestJson(
+      `/api/packs/${encodeURIComponent(packId)}/audit`,
+      {
+        method: "POST",
+      },
+      LONG_REQUEST_TIMEOUT_MS,
+    );
   },
   setPackTrust(
     packId: string,
@@ -715,7 +776,7 @@ export const studioApi = {
   },
 };
 
-const SSE_RECONNECT_BACKOFF_MS = [500, 1500, 3000] as const;
+export const SSE_RECONNECT_BACKOFF_MS = [500, 1500, 3000, 5000] as const;
 
 export function subscribeToJobStream(
   jobId: string,
@@ -730,15 +791,16 @@ export function subscribeToJobStream(
       offset?: number;
       resumed?: boolean;
     }) => void;
-    onChunk: (chunk: string) => void;
+    onChunk: (chunk: string, offset?: number) => void;
     onDone: (data: { status: JobRecord["status"]; exitCode: number }) => void;
   },
+  initialOffset = 0,
 ): () => void {
   let closed = false,
     finished = false,
     recovering = false,
     reconnectAttempts = 0,
-    receivedChars = 0;
+    receivedChars = Math.max(0, initialOffset);
   let activeEs: EventSource | null = null;
   let retryTimer: number | null = null;
   let rafId: number | null = null;
@@ -764,7 +826,7 @@ export function subscribeToJobStream(
     }
     const merged = pendingChunks.join("");
     pendingChunks.length = 0;
-    callbacks.onChunk(merged);
+    callbacks.onChunk(merged, receivedChars);
   };
 
   const scheduleFlush = () => {
@@ -777,12 +839,25 @@ export function subscribeToJobStream(
     }, 50);
   };
 
+  const scheduleReconnect = (): boolean => {
+    const delay = SSE_RECONNECT_BACKOFF_MS[reconnectAttempts];
+    if (delay === undefined) return false;
+    reconnectAttempts++;
+    callbacks.onReconnecting?.(reconnectAttempts);
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null;
+      connect(receivedChars);
+    }, delay);
+    return true;
+  };
+
   const connect = (offset: number) => {
     if (closed || finished) return;
-    const url =
+    const url = apiUrl(
       offset > 0
         ? `/api/jobs/${encodeURIComponent(jobId)}/stream?offset=${offset}`
-        : `/api/jobs/${encodeURIComponent(jobId)}/stream`;
+        : `/api/jobs/${encodeURIComponent(jobId)}/stream`,
+    );
     const es = new EventSource(url);
     activeEs = es;
 
@@ -800,8 +875,10 @@ export function subscribeToJobStream(
           const snapOffset =
             typeof data.offset === "number" ? data.offset : undefined;
           const resumed = data.resumed === true;
-          receivedChars =
-            snapOffset !== undefined ? snapOffset : data.output.length;
+          receivedChars = Math.max(
+            receivedChars,
+            snapOffset !== undefined ? snapOffset : data.output.length,
+          );
           reconnectAttempts = 0;
           callbacks.onSnapshot({
             jobId: data.jobId,
@@ -824,7 +901,7 @@ export function subscribeToJobStream(
         if (isObj(data) && typeof data.chunk === "string") {
           receivedChars =
             typeof data.offset === "number"
-              ? data.offset
+              ? Math.max(receivedChars, data.offset)
               : receivedChars + data.chunk.length;
           reconnectAttempts = 0;
           pendingChunks.push(data.chunk);
@@ -871,16 +948,7 @@ export function subscribeToJobStream(
             });
             return;
           }
-          const delay = SSE_RECONNECT_BACKOFF_MS[reconnectAttempts];
-          if (delay !== undefined) {
-            reconnectAttempts++;
-            callbacks.onReconnecting?.(reconnectAttempts);
-            retryTimer = window.setTimeout(() => {
-              retryTimer = null;
-              connect(receivedChars);
-            }, delay);
-            return;
-          }
+          if (scheduleReconnect()) return;
           finished = true;
           callbacks.onError?.(
             new StudioApiError({
@@ -893,18 +961,18 @@ export function subscribeToJobStream(
         },
         (err) => {
           recovering = false;
-          if (!closed && !finished && !isAbortError(err)) {
-            finished = true;
-            callbacks.onError?.(
-              err instanceof Error ? err : new Error(String(err)),
-            );
-          }
+          if (closed || finished || isAbortError(err)) return;
+          if (getApiErrorInfo(err).retryable && scheduleReconnect()) return;
+          finished = true;
+          callbacks.onError?.(
+            err instanceof Error ? err : new Error(String(err)),
+          );
         },
       );
     };
   };
 
-  connect(0);
+  connect(receivedChars);
 
   return () => {
     closed = true;

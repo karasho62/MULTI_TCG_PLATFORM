@@ -246,6 +246,9 @@ const ES6_FORBIDDEN_GLOBALS = new Set([
   "BigInt64Array",
   "BigUint64Array",
   "globalThis",
+  "window",
+  "self",
+  "global",
   "Intl",
   "AggregateError",
   "Iterator",
@@ -345,6 +348,56 @@ const BUILTIN_PROTOTYPE_OWNERS = new Set([
   "RegExp",
   "Function",
 ]);
+
+const GLOBAL_HOST_ALIASES = new Set(["globalThis", "window", "self", "global"]);
+
+function getStaticAliases(node: acorn.Node, scope: AstScope): string[] {
+  const out: string[] = [];
+  function pushUnique(name: string) {
+    if (out.indexOf(name) < 0) out.push(name);
+  }
+  function walk(cur: acorn.Node): void {
+    switch (cur.type) {
+      case "Identifier": {
+        const name = (cur as acorn.Identifier).name;
+        if (!isShadowed(scope, name)) pushUnique(name);
+        return;
+      }
+      case "SequenceExpression": {
+        const exprs = (cur as acorn.SequenceExpression).expressions;
+        if (exprs.length > 0) walk(exprs[exprs.length - 1]!);
+        return;
+      }
+      case "ConditionalExpression": {
+        const ce = cur as acorn.ConditionalExpression;
+        walk(ce.consequent);
+        walk(ce.alternate);
+        return;
+      }
+      case "LogicalExpression": {
+        const le = cur as acorn.LogicalExpression;
+        walk(le.left);
+        walk(le.right);
+        return;
+      }
+      case "MemberExpression": {
+        const mem = cur as acorn.MemberExpression;
+        const prop = getMemberName(mem);
+        if (!prop) return;
+        const parents = getStaticAliases(mem.object, scope);
+        for (const p of parents) {
+          if (GLOBAL_HOST_ALIASES.has(p)) {
+            pushUnique(prop);
+            break;
+          }
+        }
+        return;
+      }
+    }
+  }
+  walk(node);
+  return out;
+}
 
 type GuardSetPair = {
   truthy: Set<string>;
@@ -477,28 +530,26 @@ function getGuardKeysForTarget(
     const mem = target as acorn.MemberExpression;
     const prop = getMemberName(mem);
     if (!prop) return [];
-    if (mem.object.type === "Identifier") {
-      const objName = (mem.object as acorn.Identifier).name;
+    const keys: string[] = [];
+    for (const objName of getStaticAliases(mem.object, scope)) {
       if (
-        !isShadowed(scope, objName) &&
-        ES6_FORBIDDEN_STATIC_MEMBERS[objName]
+        ES6_FORBIDDEN_STATIC_MEMBERS[objName] ||
+        GLOBAL_HOST_ALIASES.has(objName)
       ) {
-        return [`member:${objName}.${prop}`];
+        keys.push(`member:${objName}.${prop}`);
       }
     }
     if (mem.object.type === "MemberExpression") {
       const inner = mem.object as acorn.MemberExpression;
-      if (
-        inner.object.type === "Identifier" &&
-        getMemberName(inner) === "prototype"
-      ) {
-        const owner = (inner.object as acorn.Identifier).name;
-        if (!isShadowed(scope, owner) && BUILTIN_PROTOTYPE_OWNERS.has(owner)) {
-          return [`proto:${owner}.${prop}`, `method:${prop}`];
+      if (getMemberName(inner) === "prototype") {
+        for (const owner of getStaticAliases(inner.object, scope)) {
+          if (BUILTIN_PROTOTYPE_OWNERS.has(owner)) {
+            keys.push(`proto:${owner}.${prop}`, `method:${prop}`);
+          }
         }
       }
     }
-    return [`method:${prop}`];
+    return keys.length > 0 ? keys : [`method:${prop}`];
   }
   return [];
 }
@@ -670,41 +721,76 @@ export function validateEs5RuntimeStdlib(ast: acorn.Program): void {
     isPredicate: boolean,
   ): void {
     const prop = getMemberName(mem);
-    if (!prop) return;
-    if (mem.object.type === "Identifier") {
-      const objName = (mem.object as acorn.Identifier).name;
-      if (!isShadowed(scope, objName)) {
-        const forbidden = ES6_FORBIDDEN_STATIC_MEMBERS[objName];
+    const aliases = getStaticAliases(mem.object, scope);
+    if (!prop) {
+      if (isPredicate) return;
+      for (const objName of aliases) {
         if (
-          forbidden?.has(prop) &&
-          !isPredicate &&
-          !guards.has(`member:${objName}.${prop}`)
+          ES6_FORBIDDEN_STATIC_MEMBERS[objName] ||
+          GLOBAL_HOST_ALIASES.has(objName)
         ) {
           throw formatAstError(
-            `uses unguarded ES6+ API '${objName}.${prop}'`,
+            `uses dynamic property lookup on '${objName}' which bypasses ES5 stdlib checks`,
             mem,
           );
         }
       }
-    } else if (mem.object.type === "MemberExpression") {
-      const inner = mem.object as acorn.MemberExpression;
+      if (mem.object.type === "MemberExpression") {
+        const inner = mem.object as acorn.MemberExpression;
+        if (getMemberName(inner) === "prototype") {
+          for (const owner of getStaticAliases(inner.object, scope)) {
+            if (BUILTIN_PROTOTYPE_OWNERS.has(owner)) {
+              throw formatAstError(
+                `uses dynamic property lookup on '${owner}.prototype' which bypasses ES5 stdlib checks`,
+                mem,
+              );
+            }
+          }
+        }
+      }
+      return;
+    }
+    for (const objName of aliases) {
+      const forbidden = ES6_FORBIDDEN_STATIC_MEMBERS[objName];
       if (
-        inner.object.type === "Identifier" &&
-        getMemberName(inner) === "prototype"
+        forbidden?.has(prop) &&
+        !isPredicate &&
+        !guards.has(`member:${objName}.${prop}`)
       ) {
-        const owner = (inner.object as acorn.Identifier).name;
-        if (
-          !isShadowed(scope, owner) &&
-          BUILTIN_PROTOTYPE_OWNERS.has(owner) &&
-          ES6_FORBIDDEN_PROTOTYPE_METHODS.has(prop) &&
-          !isPredicate &&
-          !guards.has(`proto:${owner}.${prop}`) &&
-          !guards.has(`method:${prop}`)
-        ) {
-          throw formatAstError(
-            `uses unguarded ES6+ API '${owner}.prototype.${prop}'`,
-            mem,
-          );
+        throw formatAstError(
+          `uses unguarded ES6+ API '${objName}.${prop}'`,
+          mem,
+        );
+      }
+      if (
+        GLOBAL_HOST_ALIASES.has(objName) &&
+        ES6_FORBIDDEN_GLOBALS.has(prop) &&
+        !isPredicate &&
+        !guards.has(`member:${objName}.${prop}`) &&
+        !guards.has(`global:${prop}`)
+      ) {
+        throw formatAstError(
+          `uses unguarded ES6+ API '${objName}.${prop}'`,
+          mem,
+        );
+      }
+    }
+    if (mem.object.type === "MemberExpression") {
+      const inner = mem.object as acorn.MemberExpression;
+      if (getMemberName(inner) === "prototype") {
+        for (const owner of getStaticAliases(inner.object, scope)) {
+          if (
+            BUILTIN_PROTOTYPE_OWNERS.has(owner) &&
+            ES6_FORBIDDEN_PROTOTYPE_METHODS.has(prop) &&
+            !isPredicate &&
+            !guards.has(`proto:${owner}.${prop}`) &&
+            !guards.has(`method:${prop}`)
+          ) {
+            throw formatAstError(
+              `uses unguarded ES6+ API '${owner}.prototype.${prop}'`,
+              mem,
+            );
+          }
         }
       }
     }

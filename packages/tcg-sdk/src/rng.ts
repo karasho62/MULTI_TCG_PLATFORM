@@ -40,7 +40,20 @@ export function createRngState(
   return { seed, domain, counter };
 }
 
+function isSimpleJsonAscii(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e || code === 0x22 || code === 0x5c) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function makePreimagePrefix(seed: string, domain: string): string {
+  if (isSimpleJsonAscii(seed) && isSimpleJsonAscii(domain)) {
+    return '["tcg-sdk-rng-v1","' + seed + '","' + domain + '",';
+  }
   return JSON.stringify(["tcg-sdk-rng-v1", seed, domain]).slice(0, -1) + ",";
 }
 

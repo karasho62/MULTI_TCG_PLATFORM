@@ -6,6 +6,7 @@ import {
   useState,
   type DragEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import type {
   AgentBatchImportEntry,
   AgentBatchSummary,
@@ -35,6 +36,8 @@ type Props = {
   settings: PublicStudioSettings | null;
   onPacksChanged?: () => void;
   onOpenSettings: () => void;
+  onModalOpenChange?: (open: boolean) => void;
+  onAnnounce?: (msg: string) => void;
 };
 
 function readFileAsBase64(file: File): Promise<string> {
@@ -55,6 +58,8 @@ export function CardStudioTab({
   settings,
   onPacksChanged,
   onOpenSettings,
+  onModalOpenChange,
+  onAnnounce,
 }: Props) {
   const { locale, t } = useI18n();
   const [previewLocaleOverride, setPreviewLocaleOverride] =
@@ -142,7 +147,7 @@ export function CardStudioTab({
   const [showImportModal, setShowImportModal] = useState(false);
   const [importBatchId, setImportBatchId] = useState("");
   const [importJsonText, setImportJsonText] = useState("");
-  const [importError, setImportError] = useState<string | null>(null);
+  const [importError, setImportError] = useState<BannerState | null>(null);
   const [llmDryRun, setLlmDryRun] = useState(false);
   const [llmPreview, setLlmPreview] = useState<string | null>(null);
 
@@ -150,12 +155,30 @@ export function CardStudioTab({
   const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<BannerState | null>(null);
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
+  const [dismissedConfigErrorPackId, setDismissedConfigErrorPackId] = useState<
+    string | null
+  >(null);
   const emitDialogRef = useRef<HTMLDivElement | null>(null);
   const emitCloseRef = useRef<HTMLButtonElement | null>(null);
   const emitTriggerRef = useRef<HTMLButtonElement | null>(null);
   const importTriggerRef = useRef<HTMLButtonElement | null>(null);
   const onPacksChangedRef = useRef(onPacksChanged);
   onPacksChangedRef.current = onPacksChanged;
+  const onModalOpenChangeRef = useRef(onModalOpenChange);
+  onModalOpenChangeRef.current = onModalOpenChange;
+  const onAnnounceRef = useRef(onAnnounce);
+  onAnnounceRef.current = onAnnounce;
+
+  const openEmitModal = useCallback((res: EmitPackCodeResult) => {
+    onModalOpenChangeRef.current?.(true);
+    setEmitResult(res);
+  }, []);
+
+  const closeEmitModal = useCallback(() => {
+    onModalOpenChangeRef.current?.(showImportModal);
+    setEmitResult(null);
+  }, [showImportModal]);
 
   const buildFilterParams = useCallback(
     (overrideOffset?: number, overrideLimit?: number): DraftsQueryParams => ({
@@ -320,6 +343,7 @@ export function CardStudioTab({
     setFetchSetsInput("");
     setFetchWithArt(false);
     setCardTestResult(null);
+    onModalOpenChangeRef.current?.(false);
     setEmitResult(null);
     setShowImportModal(false);
     setImportBatchId("");
@@ -331,6 +355,8 @@ export function CardStudioTab({
     setUploadingInbox(false);
     setCancelingHook(false);
     setBanner(null);
+    setStatusAnnouncement("");
+    setDismissedConfigErrorPackId(null);
     setLocDirty(false);
     setLocNameError(null);
     setDraftDirtyFields(new Set());
@@ -345,6 +371,7 @@ export function CardStudioTab({
     return () => {
       mountedRef.current = false;
       activePackRef.current = null;
+      onModalOpenChangeRef.current?.(false);
       cleanup();
     };
   }, [packId]);
@@ -408,7 +435,7 @@ export function CardStudioTab({
     containerRef: emitDialogRef,
     initialFocusRef: emitCloseRef,
     fallbackFocusRef: emitTriggerRef,
-    onEscape: () => setEmitResult(null),
+    onEscape: closeEmitModal,
   });
 
   const cardById = useMemo(
@@ -554,9 +581,17 @@ export function CardStudioTab({
     [],
   );
 
+  const packWritable = detail?.summary.writable !== false;
+
   const handleFilesUpload = async (fileList: FileList | null) => {
     const targetPackId = packId;
-    if (!targetPackId || !fileList || fileList.length === 0 || uploadingInbox)
+    if (
+      !targetPackId ||
+      !packWritable ||
+      !fileList ||
+      fileList.length === 0 ||
+      uploadingInbox
+    )
       return;
     setBanner(null);
     setUploadingInbox(true);
@@ -599,7 +634,7 @@ export function CardStudioTab({
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragging(false);
-    if (busy || uploadingInbox) return;
+    if (busy || uploadingInbox || !packWritable) return;
     void handleFilesUpload(e.dataTransfer.files);
   };
 
@@ -614,7 +649,10 @@ export function CardStudioTab({
   const perform = useCallback(
     async (
       action: (targetPackId: string) => Promise<void>,
-      options?: { clearBanner?: boolean; onError?: (msg: string) => void },
+      options?: {
+        clearBanner?: boolean;
+        onError?: (msg: string, err: unknown) => void;
+      },
     ) => {
       const targetPackId = activePackRef.current;
       if (!targetPackId || !isCurrentPack(targetPackId)) return;
@@ -625,7 +663,7 @@ export function CardStudioTab({
       } catch (err) {
         if (isCurrentPack(targetPackId)) {
           const msg = err instanceof Error ? err.message : String(err);
-          options?.onError?.(msg);
+          options?.onError?.(msg, err);
           setBanner({ kind: "error", text: msg, error: err });
         }
       } finally {
@@ -652,8 +690,9 @@ export function CardStudioTab({
   );
 
   const hookBusy = busy || hookJob?.status === "running";
-  const handleRunFetch = (checkUpdates = false) =>
-    perform(async (targetPackId) => {
+  const handleRunFetch = (checkUpdates = false) => {
+    if (!packWritable) return Promise.resolve();
+    return perform(async (targetPackId) => {
       const sets = fetchSetsInput
         .split(",")
         .map((s) => s.trim())
@@ -665,12 +704,15 @@ export function CardStudioTab({
       });
       if (isCurrentPack(targetPackId)) setHookJob(job);
     });
+  };
 
-  const handleRunArtExtract = () =>
-    perform(async (targetPackId) => {
+  const handleRunArtExtract = () => {
+    if (!packWritable) return Promise.resolve();
+    return perform(async (targetPackId) => {
       const job = await studioApi.runArtExtractHook(targetPackId, {});
       if (isCurrentPack(targetPackId)) setHookJob(job);
     });
+  };
 
   const handleHookDone = useCallback(
     (done: {
@@ -693,7 +735,7 @@ export function CardStudioTab({
   );
 
   const handleHookError = useCallback((err: Error) => {
-    setBanner({ kind: "warn", text: err.message });
+    setBanner({ kind: "warn", text: err.message, error: err });
   }, []);
 
   const hookJobId = hookJob?.jobId ?? null;
@@ -721,8 +763,9 @@ export function CardStudioTab({
   }, [hookJobId, packId, isCurrentPack]);
 
   const handleCompile = useCallback(
-    (cardIds?: string[]) =>
-      perform(async (targetPackId) => {
+    (cardIds?: string[]) => {
+      if (!packWritable) return Promise.resolve();
+      return perform(async (targetPackId) => {
         const ids = cardIds ?? targetBatchIds();
         const res = await studioApi.compileCards(targetPackId, {
           cardIds: ids,
@@ -741,12 +784,20 @@ export function CardStudioTab({
             text: `Compile (${res.mode}): ${res.updatedCount} updated, ${res.proposedCount} queued as pendingProposals (locked).`,
           });
         }
-      }),
-    [perform, targetBatchIds, refreshCurrentPageAndAudit, isCurrentPack],
+      });
+    },
+    [
+      packWritable,
+      perform,
+      targetBatchIds,
+      refreshCurrentPageAndAudit,
+      isCurrentPack,
+    ],
   );
 
   const handleLlmGenerate = useCallback(
     (cardIds?: string[]) => {
+      if (!packWritable && !llmDryRun) return Promise.resolve();
       setLlmPreview(null);
       return perform(async (targetPackId) => {
         const ids = cardIds ?? targetBatchIds();
@@ -783,6 +834,7 @@ export function CardStudioTab({
       });
     },
     [
+      packWritable,
       perform,
       targetBatchIds,
       llmDryRun,
@@ -792,25 +844,25 @@ export function CardStudioTab({
     ],
   );
 
-  const handleExportAgentBatch = useCallback(
-    () =>
-      perform(async (targetPackId) => {
-        const ids = targetBatchIds();
-        const res = await studioApi.exportAgentBatch(targetPackId, {
-          cardIds: ids,
-        });
-        await refreshAuditOnly(targetPackId);
-        if (!isCurrentPack(targetPackId)) return;
-        setImportBatchId(res.batchId);
-        setBanner({
-          kind: "ok",
-          text: `Exported Agent Batch ${res.batchId} (${res.cardCount} cards) -> ${res.jsonPath}`,
-        });
-      }),
-    [perform, targetBatchIds, refreshAuditOnly, isCurrentPack],
-  );
+  const handleExportAgentBatch = useCallback(() => {
+    if (!packWritable) return Promise.resolve();
+    return perform(async (targetPackId) => {
+      const ids = targetBatchIds();
+      const res = await studioApi.exportAgentBatch(targetPackId, {
+        cardIds: ids,
+      });
+      await refreshAuditOnly(targetPackId);
+      if (!isCurrentPack(targetPackId)) return;
+      setImportBatchId(res.batchId);
+      setBanner({
+        kind: "ok",
+        text: `Exported Agent Batch ${res.batchId} (${res.cardCount} cards) -> ${res.jsonPath}`,
+      });
+    });
+  }, [packWritable, perform, targetBatchIds, refreshAuditOnly, isCurrentPack]);
 
   const handleImportAgentBatch = useCallback(() => {
+    if (!packWritable) return Promise.resolve();
     setImportError(null);
     return perform(
       async (targetPackId) => {
@@ -834,25 +886,34 @@ export function CardStudioTab({
         const res = await studioApi.importAgentBatch(targetPackId, payload);
         await refreshCurrentPageAndAudit(targetPackId);
         if (!isCurrentPack(targetPackId)) return;
+        onModalOpenChangeRef.current?.(Boolean(emitResult));
         setShowImportModal(false);
         setImportJsonText("");
         setImportError(null);
+        const summaryText = `Agent Batch imported: ${res.applied.length} applied, ${res.proposed.length} queued as pendingProposals, ${res.skipped.length} skipped.`;
         setBanner({
           kind: "ok",
-          text: `Agent Batch imported: ${res.applied.length} applied, ${res.proposed.length} queued as pendingProposals, ${res.skipped.length} skipped.`,
+          text: summaryText,
         });
+        onAnnounceRef.current?.(summaryText);
       },
-      { onError: (msg) => setImportError(msg) },
+      {
+        onError: (msg, err) =>
+          setImportError({ kind: "error", text: msg, error: err }),
+      },
     );
   }, [
+    packWritable,
     perform,
     importJsonText,
     importBatchId,
+    emitResult,
     refreshCurrentPageAndAudit,
     isCurrentPack,
   ]);
 
   const handleBatchVerify = useCallback(async () => {
+    if (!packWritable) return;
     const targetPackId = activePackRef.current;
     if (!targetPackId || !isCurrentPack(targetPackId)) return;
     const ids = targetBatchIds();
@@ -902,28 +963,35 @@ export function CardStudioTab({
       }
       if (isCurrentPack(targetPackId)) setBusy(false);
     }
-  }, [isCurrentPack, targetBatchIds, refreshCurrentPageAndAudit]);
+  }, [packWritable, isCurrentPack, targetBatchIds, refreshCurrentPageAndAudit]);
 
-  const handleEmitPackCode = useCallback(
-    () =>
-      perform(async (targetPackId) => {
-        const payload =
-          selectedIds.size > 0
-            ? { cardIds: Array.from(selectedIds) }
-            : { includeDrafts: false };
-        const res = await studioApi.emitPackCode(targetPackId, payload);
-        if (!isCurrentPack(targetPackId)) return;
-        setEmitResult(res);
-        setBanner({
-          kind: "ok",
-          text: `Emitted ${res.cardCount} card draft(s) -> ${res.outputPath}`,
-        });
-      }),
-    [perform, selectedIds, isCurrentPack],
-  );
+  const handleEmitPackCode = useCallback(() => {
+    if (!packWritable) return Promise.resolve();
+    return perform(async (targetPackId) => {
+      const payload =
+        selectedIds.size > 0
+          ? { cardIds: Array.from(selectedIds) }
+          : { includeDrafts: false };
+      const res = await studioApi.emitPackCode(targetPackId, payload);
+      if (!isCurrentPack(targetPackId)) return;
+      openEmitModal(res);
+      const summaryText = `Emitted ${res.cardCount} card draft(s) -> ${res.outputPath}`;
+      setBanner({
+        kind: "ok",
+        text: summaryText,
+      });
+      onAnnounceRef.current?.(summaryText);
+    });
+  }, [packWritable, perform, selectedIds, isCurrentPack, openEmitModal]);
 
   const handleSaveLocalization = useCallback(async () => {
-    if (!packId || !activeCardView || detail?.summary.packId !== packId) return;
+    if (
+      !packId ||
+      !packWritable ||
+      !activeCardView ||
+      detail?.summary.packId !== packId
+    )
+      return;
     if (!locNameEn.trim()) {
       const msg = "Name (EN) is required before saving card metadata.";
       setLocNameError(msg);
@@ -972,6 +1040,7 @@ export function CardStudioTab({
     });
   }, [
     packId,
+    packWritable,
     activeCardView,
     detail?.summary.packId,
     locNameEn,
@@ -987,7 +1056,13 @@ export function CardStudioTab({
   ]);
 
   const handleSaveDraft = useCallback(async () => {
-    if (!packId || !activeCardView || detail?.summary.packId !== packId) return;
+    if (
+      !packId ||
+      !packWritable ||
+      !activeCardView ||
+      detail?.summary.packId !== packId
+    )
+      return;
     const targetCardId = activeCardView.card.cardId;
     await perform(async (targetPackId) => {
       if (!draftDirtyFields.size && !locksDirty && !ackSourceChange) {
@@ -1087,7 +1162,12 @@ export function CardStudioTab({
 
   const handleResolveProposal = useCallback(
     async (index: number, action: "accept" | "dismiss") => {
-      if (!packId || !activeCardView || detail?.summary.packId !== packId)
+      if (
+        !packId ||
+        !packWritable ||
+        !activeCardView ||
+        detail?.summary.packId !== packId
+      )
         return;
       const targetCardId = activeCardView.card.cardId;
       await perform(async (targetPackId) => {
@@ -1129,6 +1209,7 @@ export function CardStudioTab({
     },
     [
       packId,
+      packWritable,
       activeCardView,
       detail?.summary.packId,
       perform,
@@ -1279,14 +1360,17 @@ export function CardStudioTab({
   );
 
   const handleOpenImportModal = useCallback(() => {
+    if (!packWritable) return;
+    onModalOpenChangeRef.current?.(true);
     setImportError(null);
     setShowImportModal(true);
-  }, []);
+  }, [packWritable]);
 
   const handleCloseImportModal = useCallback(() => {
+    onModalOpenChangeRef.current?.(Boolean(emitResult));
     setShowImportModal(false);
     setImportError(null);
-  }, []);
+  }, [emitResult]);
 
   const handleImportBatchIdChange = useCallback((val: string) => {
     setImportBatchId(val);
@@ -1320,8 +1404,61 @@ export function CardStudioTab({
           : "Optional Hooks Omitted";
   const batchCount = selectedIds.size || (activeCardId ? 1 : cards.length);
 
+  const emitModalNode = emitResult ? (
+    <div className="modal-backdrop" onClick={closeEmitModal}>
+      <div
+        ref={emitDialogRef}
+        className="modal stack"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="emit-modal-title"
+        tabIndex={-1}
+        style={{ maxWidth: 720 }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="row-between">
+          <h2 id="emit-modal-title" className="panel-title">
+            {t("studio.emit_modal.title")}
+          </h2>
+          <button
+            ref={emitCloseRef}
+            type="button"
+            className="sm ghost"
+            onClick={closeEmitModal}
+          >
+            {t("common.close")}
+          </button>
+        </div>
+        <div className="row" role="status" aria-live="polite">
+          <span className="pill ok">Emitted: {emitResult.cardCount}</span>
+          <span className="pill">
+            Skipped: {emitResult.skippedCardIds.length}
+          </span>
+          <span className="muted mono">{emitResult.outputPath}</span>
+        </div>
+        <div
+          className="console"
+          tabIndex={0}
+          role="region"
+          aria-label="Emitted Pack Code Preview"
+          style={{ maxHeight: 400 }}
+        >
+          {emitResult.preview}
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   return (
     <div className="stack">
+      <div
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {statusAnnouncement}
+      </div>
       {banner && (
         <ErrorBanner
           banner={banner}
@@ -1342,20 +1479,35 @@ export function CardStudioTab({
           <span className={trusted ? "pill ok" : "pill warn"}>
             {trusted ? "Trusted" : "Untrusted"}
           </span>
+          {!packWritable && (
+            <span className="pill warn">{t("common.read_only")}</span>
+          )}
           <button
             type="button"
             disabled={busy}
             onClick={() => void handleTrustPack(!trusted)}
           >
-            {trusted ? "Revoke Trust" : "Trust Pack Scripts"}
+            {trusted ? t("common.revoke_trust") : t("common.trust_scripts")}
           </button>
         </div>
       )}
-      {detail?.summary.studioConfigError && (
-        <div className="banner warn" role="alert">
-          {detail.summary.studioConfigError}
+      {detail && !packWritable && (
+        <div className="banner warn" role="status" aria-live="polite">
+          {t("studio.readonly_banner")}
         </div>
       )}
+      {detail?.summary.studioConfigError &&
+        dismissedConfigErrorPackId !== detail.summary.packId && (
+          <ErrorBanner
+            banner={{
+              kind: "warn",
+              text: detail.summary.studioConfigError,
+            }}
+            onDismiss={() =>
+              setDismissedConfigErrorPackId(detail.summary.packId)
+            }
+          />
+        )}
       {/* Top Workflow Bar: Inbox + Plugin Hooks + Audit Badges */}
       <div className="grid-3">
         <div className="panel stack" style={{ gap: 8 }}>
@@ -1381,7 +1533,7 @@ export function CardStudioTab({
             className={`dropzone ${dragging ? "dragging" : ""}`}
             onDragOver={(e) => {
               e.preventDefault();
-              if (!busy && !uploadingInbox) setDragging(true);
+              if (!busy && !uploadingInbox && packWritable) setDragging(true);
             }}
             onDragLeave={() => setDragging(false)}
             onDrop={onDrop}
@@ -1389,13 +1541,15 @@ export function CardStudioTab({
             <div style={{ marginBottom: 6 }}>
               {uploadingInbox
                 ? "Uploading file(s) to pack inbox..."
-                : "Drop JSON / PDF / image files into pack inbox"}
+                : !packWritable
+                  ? t("packs.readonly_hint")
+                  : "Drop JSON / PDF / image files into pack inbox"}
             </div>
             <input
               type="file"
               aria-label="Upload files to pack inbox"
               multiple
-              disabled={busy || uploadingInbox}
+              disabled={busy || uploadingInbox || !packWritable}
               onChange={(e) => {
                 const files = e.target.files;
                 void handleFilesUpload(files).finally(() => {
@@ -1468,52 +1622,81 @@ export function CardStudioTab({
             <button
               type="button"
               className="sm primary"
-              disabled={hookBusy || !trusted || !fetchHook}
-              title={
-                !fetchHook
-                  ? "No hooks.fetch configured in studio.config.json"
-                  : !trusted
-                    ? "Trust pack scripts first"
-                    : "Run fetch hook"
+              aria-disabled={
+                hookBusy || !trusted || !fetchHook || !packWritable
               }
-              onClick={() => void handleRunFetch(false)}
+              title={
+                !packWritable
+                  ? t("packs.readonly_hint")
+                  : !fetchHook
+                    ? "No hooks.fetch configured in studio.config.json"
+                    : !trusted
+                      ? "Trust pack scripts first"
+                      : "Run fetch hook"
+              }
+              onClick={() => {
+                if (packWritable && !hookBusy && trusted && fetchHook) {
+                  void handleRunFetch(false);
+                }
+              }}
             >
               Fetch Set
             </button>
             <button
               type="button"
               className="sm"
-              disabled={
+              aria-disabled={
                 hookBusy ||
                 !trusted ||
                 !fetchHook ||
-                fetchHook.supportsCheckUpdates === false
+                fetchHook.supportsCheckUpdates === false ||
+                !packWritable
               }
               title={
-                !fetchHook
-                  ? "No hooks.fetch configured in studio.config.json"
-                  : fetchHook.supportsCheckUpdates === false
-                    ? "Fetch hook does not advertise checkUpdates"
-                    : !trusted
-                      ? "Trust pack scripts first"
-                      : "Check upstream updates"
+                !packWritable
+                  ? t("packs.readonly_hint")
+                  : !fetchHook
+                    ? "No hooks.fetch configured in studio.config.json"
+                    : fetchHook.supportsCheckUpdates === false
+                      ? "Fetch hook does not advertise checkUpdates"
+                      : !trusted
+                        ? "Trust pack scripts first"
+                        : "Check upstream updates"
               }
-              onClick={() => void handleRunFetch(true)}
+              onClick={() => {
+                if (
+                  packWritable &&
+                  !hookBusy &&
+                  trusted &&
+                  fetchHook &&
+                  fetchHook.supportsCheckUpdates !== false
+                ) {
+                  void handleRunFetch(true);
+                }
+              }}
             >
               Check Updates
             </button>
             <button
               type="button"
               className="sm"
-              disabled={hookBusy || !trusted || !artExtractHook}
-              title={
-                !artExtractHook
-                  ? "No hooks.artExtract configured in studio.config.json"
-                  : !trusted
-                    ? "Trust pack scripts first"
-                    : "Run artExtract hook"
+              aria-disabled={
+                hookBusy || !trusted || !artExtractHook || !packWritable
               }
-              onClick={() => void handleRunArtExtract()}
+              title={
+                !packWritable
+                  ? t("packs.readonly_hint")
+                  : !artExtractHook
+                    ? "No hooks.artExtract configured in studio.config.json"
+                    : !trusted
+                      ? "Trust pack scripts first"
+                      : "Run artExtract hook"
+              }
+              onClick={() => {
+                if (packWritable && !hookBusy && trusted && artExtractHook) {
+                  void handleRunArtExtract();
+                }
+              }}
             >
               Extract PDF Art
             </button>
@@ -1678,6 +1861,7 @@ export function CardStudioTab({
           detail={detail}
           settings={settings}
           trusted={trusted}
+          writable={packWritable}
           busy={busy}
           loading={loading}
           pagedCards={cards}
@@ -1753,9 +1937,17 @@ export function CardStudioTab({
           loading={loading}
           hasAnyCards={totalCardsCount > 0}
           trusted={trusted}
+          writable={packWritable}
           busy={busy}
           previewLocale={previewLocale}
-          onPreviewLocaleChange={setPreviewLocaleOverride}
+          onPreviewLocaleChange={(next) => {
+            setPreviewLocaleOverride(next);
+            setStatusAnnouncement(
+              t("studio.preview_locale_announced", {
+                locale: next.toUpperCase(),
+              }),
+            );
+          }}
           validationFocusNonce={validationFocusNonce}
           failedArtKey={failedArtKey}
           onArtError={setFailedArtKey}
@@ -1794,50 +1986,10 @@ export function CardStudioTab({
       </div>
 
       {/* Emit Pack Code Preview Modal */}
-      {emitResult && (
-        <div className="modal-backdrop" onClick={() => setEmitResult(null)}>
-          <div
-            ref={emitDialogRef}
-            className="modal stack"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="emit-modal-title"
-            tabIndex={-1}
-            style={{ maxWidth: 720 }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="row-between">
-              <h2 id="emit-modal-title" className="panel-title">
-                {t("studio.emit_modal.title")}
-              </h2>
-              <button
-                ref={emitCloseRef}
-                type="button"
-                className="sm ghost"
-                onClick={() => setEmitResult(null)}
-              >
-                Close
-              </button>
-            </div>
-            <div className="row">
-              <span className="pill ok">Emitted: {emitResult.cardCount}</span>
-              <span className="pill">
-                Skipped: {emitResult.skippedCardIds.length}
-              </span>
-              <span className="muted mono">{emitResult.outputPath}</span>
-            </div>
-            <div
-              className="console"
-              tabIndex={0}
-              role="region"
-              aria-label="Emitted Pack Code Preview"
-              style={{ maxHeight: 400 }}
-            >
-              {emitResult.preview}
-            </div>
-          </div>
-        </div>
-      )}
+      {emitModalNode &&
+        (typeof document !== "undefined"
+          ? createPortal(emitModalNode, document.body)
+          : emitModalNode)}
 
       <AgentBatchImportModal
         open={showImportModal}
@@ -1851,6 +2003,7 @@ export function CardStudioTab({
         fallbackFocusRef={importTriggerRef}
         onBatchIdChange={handleImportBatchIdChange}
         onJsonTextChange={handleImportJsonTextChange}
+        onClearImportError={() => setImportError(null)}
         onClose={handleCloseImportModal}
         onImport={() => void handleImportAgentBatch()}
       />
