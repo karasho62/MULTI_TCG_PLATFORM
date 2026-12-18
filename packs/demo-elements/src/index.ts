@@ -1906,7 +1906,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       combat: null,
       recentEvents: [],
       legalActions:
-        viewer.kind === "seat"
+        !ctx.skipLegalActions && viewer.kind === "seat"
           ? clone(this.queryLegalActions(state, viewer.seatIndex, ctx))
           : null,
       gameOver: state.gameOver ? clone(state.gameOver) : null,

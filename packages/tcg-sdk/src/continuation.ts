@@ -227,7 +227,8 @@ export function resumeContinuation(
       if (answer.length === 0) {
         if (
           prompt.cancelable !== true &&
-          !(prompt.kind === "select_entities" && prompt.min === 0)
+          !(prompt.kind === "select_entities" && prompt.min === 0) &&
+          !(prompt.kind === "pay_cost" && prompt.amount === 0)
         )
           return false;
       } else if (

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { NakamaStatusReport } from "../../../server/studio-types.js";
-import { isSafeHttpUrl, studioApi } from "../api.js";
+import { isAbortError, isSafeHttpUrl, studioApi } from "../api.js";
 
 type Props = {
   onStatusUpdated: (status: NakamaStatusReport) => void;
@@ -9,6 +9,7 @@ type Props = {
 export function NakamaOpsTab({ onStatusUpdated }: Props) {
   const [status, setStatus] = useState<NakamaStatusReport | null>(null);
   const [loading, setLoading] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [packId, setPackId] = useState("");
@@ -47,13 +48,16 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
 
   const copyTimerRef = useRef<number | null>(null);
   const loadRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
   const reloadReplays = async () => {
     const signal = loadRef.current?.signal;
     try {
       const result = await studioApi.listNakamaReplays(signal);
-      if (!signal?.aborted) setReplays(result.replays);
+      if (mountedRef.current && !signal?.aborted) setReplays(result.replays);
     } catch (err) {
-      if (!signal?.aborted) setError(String(err));
+      if (mountedRef.current && !signal?.aborted && !isAbortError(err)) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     }
   };
   const refreshStatus = async () => {
@@ -65,7 +69,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
     setError(null);
     try {
       const s = await studioApi.getNakamaStatus(signal);
-      if (signal.aborted) return;
+      if (!mountedRef.current || signal.aborted) return;
       setStatus(s);
       onStatusUpdated(s);
       if (s.online && s.packs.length > 0) {
@@ -80,16 +84,22 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
           chosen.presets?.some((p) => p.id === prev) ? prev : pre,
         );
         await reloadReplays();
+      } else if (!s.online) {
+        setReplays([]);
       }
     } catch (err) {
-      if (!signal.aborted) setError(String(err));
+      if (mountedRef.current && !signal.aborted && !isAbortError(err)) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      if (!signal.aborted) setLoading(false);
+      if (mountedRef.current && !signal.aborted) setLoading(false);
     }
   };
   useEffect(() => {
+    mountedRef.current = true;
     void refreshStatus();
     return () => {
+      mountedRef.current = false;
       loadRef.current?.abort();
       if (copyTimerRef.current !== null)
         window.clearTimeout(copyTimerRef.current);
@@ -105,66 +115,66 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
     setPresetId(p?.presets?.[0]?.id ?? "");
   };
 
-  const handleCreateRoom = async () => {
+  const runAction = async (fn: () => Promise<void>) => {
     setError(null);
+    setActionBusy(true);
     try {
+      await fn();
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (mountedRef.current) setActionBusy(false);
+    }
+  };
+
+  const handleCreateRoom = () =>
+    runAction(async () => {
       const room = await studioApi.createNakamaRoom({
         packId,
         formatId,
         roomMode,
         ...(presetId ? { presetId } : {}),
       });
+      if (!mountedRef.current) return;
       setCreatedRoom(room);
       if (typeof room.roomCode === "string") {
         setLookupRoomCode(room.roomCode);
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
+    });
 
-  const handleLookupRoom = async () => {
+  const handleLookupRoom = () => {
     if (!lookupRoomCode.trim()) return;
-    setError(null);
-    try {
+    return runAction(async () => {
       const res = await studioApi.getNakamaRoom(lookupRoomCode.trim());
-      setRoomResult(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
+      if (mountedRef.current) setRoomResult(res);
+    });
   };
 
-  const handleLookupSeries = async () => {
+  const handleLookupSeries = () => {
     if (!lookupSeriesCode.trim()) return;
-    setError(null);
-    try {
+    return runAction(async () => {
       const res = await studioApi.getNakamaSeries(lookupSeriesCode.trim());
-      setSeriesResult(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
+      if (mountedRef.current) setSeriesResult(res);
+    });
   };
 
-  const handleInspectPack = async (targetPackId: string) => {
+  const handleInspectPack = (targetPackId: string) => {
     if (!targetPackId) return;
-    setError(null);
     setInspectedPackId(targetPackId);
-    try {
+    return runAction(async () => {
       const data = await studioApi.getNakamaPack(targetPackId);
-      setInspectedPack(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
+      if (mountedRef.current) setInspectedPack(data);
+    });
   };
 
-  const handleInspectReplay = async (replayId: string) => {
-    setError(null);
-    try {
+  const handleInspectReplay = (replayId: string) => {
+    if (!replayId) return;
+    return runAction(async () => {
       const data = await studioApi.getNakamaReplay(replayId);
-      setSelectedReplay(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
+      if (mountedRef.current) setSelectedReplay(data);
+    });
   };
 
   const copyValue = async (val: string) => {
@@ -182,7 +192,14 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
 
   return (
     <div className="stack">
-      {error && <div className="banner error">{error}</div>}
+      {error && (
+        <div className="banner error row-between" role="alert">
+          <span>{error}</span>
+          <button className="sm" onClick={() => setError(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <div className="panel">
         <div className="panel-header">
@@ -212,6 +229,10 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
             </button>
           </div>
         </div>
+
+        {loading && !status && (
+          <div className="muted">Checking Nakama endpoint status...</div>
+        )}
 
         {status && !status.online && (
           <div className="banner warn">
@@ -323,10 +344,12 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
 
           <button
             className="primary"
-            disabled={!status?.online || !packId || !formatId}
+            disabled={actionBusy || !status?.online || !packId || !formatId}
             onClick={() => void handleCreateRoom()}
           >
-            Launch {roomMode.toUpperCase()} Room
+            {actionBusy
+              ? "Working..."
+              : `Launch ${roomMode.toUpperCase()} Room`}
           </button>
 
           {createdRoom && (
@@ -377,13 +400,23 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
           <div className="row">
             <input
               type="text"
+              aria-label="Room Code"
               placeholder="Room Code (e.g. ABC123)"
               value={lookupRoomCode}
               onChange={(e) => setLookupRoomCode(e.target.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  status?.online &&
+                  lookupRoomCode.trim()
+                ) {
+                  void handleLookupRoom();
+                }
+              }}
               style={{ flex: 1 }}
             />
             <button
-              disabled={!status?.online}
+              disabled={actionBusy || !status?.online || !lookupRoomCode.trim()}
               onClick={() => void handleLookupRoom()}
             >
               Inspect Room
@@ -396,13 +429,25 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
           <div className="row">
             <input
               type="text"
+              aria-label="Team Series Code"
               placeholder="Team Series Code"
               value={lookupSeriesCode}
               onChange={(e) => setLookupSeriesCode(e.target.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  status?.online &&
+                  lookupSeriesCode.trim()
+                ) {
+                  void handleLookupSeries();
+                }
+              }}
               style={{ flex: 1 }}
             />
             <button
-              disabled={!status?.online}
+              disabled={
+                actionBusy || !status?.online || !lookupSeriesCode.trim()
+              }
               onClick={() => void handleLookupSeries()}
             >
               Inspect Series
@@ -476,8 +521,12 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               <tbody>
                 {replays.map((rep) => {
                   const id = String(rep.replayId ?? "");
+                  const isSelected = selectedReplay?.replayId === id;
                   return (
-                    <tr key={id}>
+                    <tr
+                      key={id}
+                      className={isSelected ? "selected" : undefined}
+                    >
                       <td className="mono">{id}</td>
                       <td>
                         {String(rep.packId ?? "")} /{" "}
@@ -487,6 +536,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
                       <td>
                         <button
                           className="sm"
+                          disabled={actionBusy}
                           onClick={() => void handleInspectReplay(id)}
                         >
                           Inspect JSON

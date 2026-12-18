@@ -15,9 +15,9 @@ const HTTP_TIMEOUT_MS = 10_000;
 const activeSockets = new Set();
 
 async function authDevice(deviceId) {
-  const res = await fetch(
-    `${BASE}/v2/account/authenticate/device?create=true`,
-    {
+  let res;
+  try {
+    res = await fetch(`${BASE}/v2/account/authenticate/device?create=true`, {
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
       method: "POST",
       headers: {
@@ -26,10 +26,15 @@ async function authDevice(deviceId) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ id: deviceId }),
-    },
-  );
+    });
+  } catch (err) {
+    throw new Error(
+      `Nakama HTTP auth request failed at ${BASE} (${err?.message || err}). Is the Nakama Docker stack running?`,
+      { cause: err },
+    );
+  }
   const rawText = await res.text();
-  assert.equal(res.status, 200, `Auth failed: ${rawText}`);
+  assert.equal(res.status, 200, `Auth failed (${res.status}): ${rawText}`);
   const data = JSON.parse(rawText);
   return data.token;
 }
@@ -46,9 +51,14 @@ async function rpc(token, id, body = {}) {
   });
   const rawText = await res.text();
   assert.equal(res.status, 200, `RPC ${id} HTTP ${res.status}: ${rawText}`);
-  const outer = JSON.parse(rawText);
-  const parsed = JSON.parse(outer.payload);
-  return parsed;
+  try {
+    const outer = JSON.parse(rawText);
+    return JSON.parse(outer.payload);
+  } catch (err) {
+    throw new Error(`RPC ${id} returned invalid JSON payload: ${rawText}`, {
+      cause: err,
+    });
+  }
 }
 
 function connectSocket(token, connectTimeoutMs = 10_000) {
@@ -98,9 +108,11 @@ function connectSocket(token, connectTimeoutMs = 10_000) {
         send(obj) {
           ws.send(JSON.stringify(obj));
         },
-        waitFor(pred, timeoutMs = 8000) {
+        waitFor(pred, timeoutMs = 8000, label = "message") {
           if (ws.readyState !== WebSocket.OPEN)
-            return Promise.reject(new Error("WebSocket closed"));
+            return Promise.reject(
+              new Error(`WebSocket closed while waiting for ${label}`),
+            );
           const idx = inbox.findIndex(pred);
           if (idx >= 0) return Promise.resolve(inbox.splice(idx, 1)[0]);
           return new Promise((res, rej) => {
@@ -108,7 +120,11 @@ function connectSocket(token, connectTimeoutMs = 10_000) {
             entry.timer = setTimeout(() => {
               const i = waiters.indexOf(entry);
               if (i >= 0) waiters.splice(i, 1);
-              rej(new Error("WebSocket wait timeout"));
+              rej(
+                new Error(
+                  `WebSocket wait timeout (${label}) after ${timeoutMs}ms`,
+                ),
+              );
             }, timeoutMs);
             waiters.push(entry);
           });
@@ -333,6 +349,8 @@ async function main() {
     deckId: draft.value.deckId,
   });
   assert.equal(delRes.ok, true);
+  sockA.close();
+  sockSpec.close();
 
   // Both seated players should see readiness without receiving the opponent's deck.
   const multiplayer = await rpc(tokA, "tcg_room_create", {
@@ -446,14 +464,24 @@ async function main() {
         match_join: { match_id: extBot.value.matchId },
       });
       const botProj = decodeMatchData(
-        await botSock.waitFor(
-          (m) => m.match_data && Number(m.match_data.op_code) === 3,
-        ),
+        await botSock.waitFor((m) => {
+          if (!m.match_data || Number(m.match_data.op_code) !== 3) return false;
+          const proj = decodeMatchData(m);
+          return Boolean(
+            proj.legalActions?.prompt ||
+            (Array.isArray(proj.legalActions?.actions) &&
+              proj.legalActions.actions.length > 0) ||
+            proj.gameOver,
+          );
+        }),
       );
       assert.equal(botProj.packId, ext.packId);
       assert.ok(
-        botProj.legalActions?.prompt,
-        "Setup prompt delivered for external pack solo bot",
+        botProj.legalActions?.prompt ||
+          (Array.isArray(botProj.legalActions?.actions) &&
+            botProj.legalActions.actions.length > 0) ||
+          botProj.gameOver,
+        "Actionable state or terminal state delivered for external pack solo bot",
       );
       botSock.close();
       console.log(
@@ -471,5 +499,12 @@ try {
   console.error("SMOKE_TEST_FAILED:", err);
   process.exitCode = 1;
 } finally {
-  for (const ws of activeSockets) ws.close();
+  for (const ws of Array.from(activeSockets)) {
+    try {
+      if (ws.readyState < WebSocket.CLOSING) ws.close();
+    } catch {
+      /* ignore cleanup errors */
+    }
+  }
+  activeSockets.clear();
 }

@@ -503,6 +503,17 @@ export function createStudioApp(
       if (method === "POST" && sub.length === 1 && sub[0] === "validate-deck") {
         const body = await readJsonBody(req);
         const formatId = typeof body.formatId === "string" ? body.formatId : "";
+        if (
+          !body.deck ||
+          typeof body.deck !== "object" ||
+          Array.isArray(body.deck)
+        ) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "deck must be a JSON object",
+          );
+        }
         const deck = body.deck as DeckSubmission;
         const result = validateDeckForPack(pack, formatId, deck);
         sendJson(res, 200, result);
@@ -515,6 +526,8 @@ export function createStudioApp(
         const setId = (url.searchParams.get("setId") ?? "").trim();
         const cardType = (url.searchParams.get("cardType") ?? "").trim();
         const color = (url.searchParams.get("color") ?? "").trim();
+        const offsetRaw = url.searchParams.get("offset");
+        const limitRaw = url.searchParams.get("limit");
 
         const records = loadPackCardRecords(pack).filter(({ card }) => {
           if (setId && card.setId !== setId) return false;
@@ -540,10 +553,31 @@ export function createStudioApp(
           return true;
         });
 
+        let paged = records;
+        let offset = 0;
+        if (offsetRaw !== null || limitRaw !== null) {
+          const parsedOffset =
+            offsetRaw !== null ? Number.parseInt(offsetRaw, 10) : 0;
+          const parsedLimit =
+            limitRaw !== null ? Number.parseInt(limitRaw, 10) : records.length;
+          offset =
+            Number.isFinite(parsedOffset) && parsedOffset >= 0
+              ? parsedOffset
+              : 0;
+          const limit =
+            Number.isFinite(parsedLimit) && parsedLimit > 0
+              ? Math.min(500, parsedLimit)
+              : records.length;
+          paged = records.slice(offset, offset + limit);
+        }
+
         sendJson(res, 200, {
           packId: pack.packId,
           total: records.length,
-          cards: records,
+          ...(offsetRaw !== null || limitRaw !== null
+            ? { offset, limit: paged.length }
+            : {}),
+          cards: paged,
         });
         return;
       }

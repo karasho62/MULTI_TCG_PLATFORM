@@ -248,6 +248,23 @@ func _run_suite() -> void:
 		, 10.0)
 		_assert(got_bot_proj, "TabletopScene received live 1v1 Bot projection for '%s'" % pid)
 
+		var got_human_ready := await _wait_until(func() -> bool:
+			var proj := tabletop._last_projection
+			if proj.is_empty():
+				return false
+			if proj.get("gameOver") is Dictionary:
+				return true
+			var legal: Variant = proj.get("legalActions")
+			if legal is Dictionary:
+				if legal.get("prompt") is Dictionary:
+					return true
+				var acts: Variant = legal.get("actions")
+				if acts is Array and not (acts as Array).is_empty():
+					return true
+			return false
+		, 12.0)
+		_assert(got_human_ready, "Human received prompt/actions or terminal state in 1v1 Bot match for '%s'" % pid)
+
 		# Test Bug 2 guard on live prompt if present, then resolve setup prompts
 		if tabletop._prompt_overlay.visible:
 			_assert(tabletop._surface._prompt_active == true, "Surface tracks _prompt_active=true when live prompt is visible ('%s')" % pid)
@@ -257,19 +274,20 @@ func _run_suite() -> void:
 			_assert(int(tabletop._last_projection.get("revision", 0)) == before_rev, "Hand click during live prompt does not dispatch intent ('%s')" % pid)
 			await _resolve_active_prompts(shell, 8)
 
-		# Advance turn so Practice Bot acts
-		var pre_turn_rev := int(tabletop._last_projection.get("revision", 0))
-		var pre_turn_num := int(tabletop._last_projection.get("turnNumber", 1))
-		tabletop._on_end_phase()
-		var end_acted := await _wait_until(func() -> bool:
-			return int(tabletop._last_projection.get("revision", 0)) > pre_turn_rev or int(tabletop._last_projection.get("turnNumber", 1)) > pre_turn_num
-		, 8.0)
-		if not end_acted:
-			tabletop._submit_intent({"kind": "end_turn"})
-			end_acted = await _wait_until(func() -> bool:
+		# Advance turn so Practice Bot acts (unless already terminal)
+		if not (tabletop._last_projection.get("gameOver") is Dictionary):
+			var pre_turn_rev := int(tabletop._last_projection.get("revision", 0))
+			var pre_turn_num := int(tabletop._last_projection.get("turnNumber", 1))
+			tabletop._on_end_phase()
+			var end_acted := await _wait_until(func() -> bool:
 				return int(tabletop._last_projection.get("revision", 0)) > pre_turn_rev or int(tabletop._last_projection.get("turnNumber", 1)) > pre_turn_num
 			, 8.0)
-		_assert(end_acted, "End turn / Bot response advanced match state for '%s' (turn=%d, rev=%d)" % [pid, int(tabletop._last_projection.get("turnNumber", 1)), int(tabletop._last_projection.get("revision", 0))])
+			if not end_acted:
+				tabletop._submit_intent({"kind": "end_turn"})
+				end_acted = await _wait_until(func() -> bool:
+					return int(tabletop._last_projection.get("revision", 0)) > pre_turn_rev or int(tabletop._last_projection.get("turnNumber", 1)) > pre_turn_num
+				, 8.0)
+			_assert(end_acted, "End turn / Bot response advanced match state for '%s' (turn=%d, rev=%d)" % [pid, int(tabletop._last_projection.get("turnNumber", 1)), int(tabletop._last_projection.get("revision", 0))])
 
 		if not replay_saved_ok:
 			var pre_replay_count := replay_events.size()

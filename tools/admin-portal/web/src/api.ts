@@ -439,30 +439,42 @@ export function subscribeToJobStream(
   const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/stream`);
   es.addEventListener("snapshot", (ev) => {
     if (closed || finished || recovering) return;
-    const data = JSON.parse((ev as MessageEvent<string>).data) as {
-      jobId: string;
-      status: JobRecord["status"];
-      exitCode: number | null;
-      output: string;
-    };
-    callbacks.onSnapshot(data);
+    try {
+      const data = JSON.parse((ev as MessageEvent<string>).data) as {
+        jobId: string;
+        status: JobRecord["status"];
+        exitCode: number | null;
+        output: string;
+      };
+      callbacks.onSnapshot(data);
+    } catch {
+      /* ignore malformed SSE frame */
+    }
   });
   es.addEventListener("chunk", (ev) => {
     if (closed || finished || recovering) return;
-    const data = JSON.parse((ev as MessageEvent<string>).data) as {
-      chunk: string;
-    };
-    callbacks.onChunk(data.chunk);
+    try {
+      const data = JSON.parse((ev as MessageEvent<string>).data) as {
+        chunk: string;
+      };
+      callbacks.onChunk(data.chunk);
+    } catch {
+      /* ignore malformed SSE frame */
+    }
   });
   es.addEventListener("done", (ev) => {
     if (closed || finished || recovering) return;
-    const data = JSON.parse((ev as MessageEvent<string>).data) as {
-      status: JobRecord["status"];
-      exitCode: number;
-    };
-    finished = true;
-    callbacks.onDone(data);
-    es.close();
+    try {
+      const data = JSON.parse((ev as MessageEvent<string>).data) as {
+        status: JobRecord["status"];
+        exitCode: number;
+      };
+      finished = true;
+      callbacks.onDone(data);
+      es.close();
+    } catch {
+      /* ignore malformed SSE frame */
+    }
   });
   es.onerror = () => {
     es.close();

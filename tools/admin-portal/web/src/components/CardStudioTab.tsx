@@ -73,12 +73,14 @@ export function CardStudioTab({
   const [audit, setAudit] = useState<PackAuditReport | null>(null);
   const [batches, setBatches] = useState<AgentBatchSummary[]>([]);
 
-  // Filters & Selection
+  // Filters, Pagination & Selection
   const [query, setQuery] = useState("");
   const [setFilter, setSetFilter] = useState("");
   const [typeFilter, setTypeFilter] = useState("");
   const [colorFilter, setColorFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<"" | ReviewStatus>("");
+  const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(50);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [activeCardId, setActiveCardId] = useState<string | null>(null);
 
@@ -131,9 +133,12 @@ export function CardStudioTab({
   const [showImportModal, setShowImportModal] = useState(false);
   const [importBatchId, setImportBatchId] = useState("");
   const [importJsonText, setImportJsonText] = useState("");
+  const [importError, setImportError] = useState<string | null>(null);
   const [llmDryRun, setLlmDryRun] = useState(false);
   const [llmPreview, setLlmPreview] = useState<string | null>(null);
 
+  const [loading, setLoading] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{
     kind: "ok" | "error" | "warn";
@@ -151,6 +156,8 @@ export function CardStudioTab({
       gen !== loadGenRef.current ||
       activePackRef.current !== targetPackId ||
       signal.aborted;
+    setLoading(true);
+    setLoadFailed(false);
     setBusy(true);
     setBanner(null);
     try {
@@ -182,12 +189,16 @@ export function CardStudioTab({
       setAudit(auditReport);
     } catch (err) {
       if (stale() || isAbortError(err)) return;
+      setLoadFailed(true);
       setBanner({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      if (!stale()) setBusy(false);
+      if (!stale()) {
+        setLoading(false);
+        setBusy(false);
+      }
     }
   };
   useEffect(() => {
@@ -199,11 +210,19 @@ export function CardStudioTab({
       loadGenRef.current++;
     };
     cleanup();
+    syncedKeyRef.current = null;
     setDetail(null);
     setCards([]);
     setStoreRevision(0);
     setInbox(null);
     setBatches([]);
+    setQuery("");
+    setSetFilter("");
+    setTypeFilter("");
+    setColorFilter("");
+    setStatusFilter("");
+    setPage(0);
+    setSelectedIds(new Set());
     setActiveCardId(null);
     setAudit(null);
     setHookJob(null);
@@ -211,11 +230,22 @@ export function CardStudioTab({
     setFetchSetsInput("");
     setFetchWithArt(false);
     setCardTestResult(null);
+    setEmitResult(null);
+    setShowImportModal(false);
+    setImportBatchId("");
+    setImportJsonText("");
+    setImportError(null);
+    setLlmDryRun(false);
     setLlmPreview(null);
+    setArtFailed(false);
+    setBanner(null);
     setLocDirty(false);
     setDraftDirtyFields(new Set());
     setLocksDirty(false);
     setAckSourceChange(false);
+    setReloadAfterHook(false);
+    setLoading(false);
+    setLoadFailed(false);
     setBusy(false);
     if (packId) void loadAll(packId);
     return () => {
@@ -223,6 +253,20 @@ export function CardStudioTab({
       cleanup();
     };
   }, [packId]);
+  useEffect(() => {
+    if (!emitResult && !showImportModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (showImportModal && !busy) {
+        setShowImportModal(false);
+        setImportError(null);
+      } else if (emitResult) {
+        setEmitResult(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [emitResult, showImportModal, busy]);
   const activeCardView = useMemo(
     () => cards.find((c) => c.card.cardId === activeCardId) ?? null,
     [cards, activeCardId],
@@ -268,33 +312,68 @@ export function CardStudioTab({
     }
   }, [packId, activeCardView]);
 
-  const filteredCards = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return cards.filter((view) => {
+  const indexedCards = useMemo(() => {
+    return cards.map((view) => {
       const { card, draft } = view;
-      if (setFilter && card.setId !== setFilter) return false;
-      if (typeFilter && card.cardType !== typeFilter) return false;
-      if (colorFilter && !card.colors.includes(colorFilter)) return false;
-      const effStatus: ReviewStatus = draft?.status ?? "unparsed";
-      if (statusFilter && effStatus !== statusFilter) return false;
-      if (q) {
-        const hay = [
+      return {
+        view,
+        effStatus: (draft?.status ?? "unparsed") as ReviewStatus,
+        colorSet: new Set(card.colors),
+        searchHaystack: [
           card.cardId,
           card.setId,
           card.name.en,
           card.name.ja ?? "",
           card.name.zh ?? "",
           card.text?.en ?? "",
+          card.text?.ja ?? "",
+          card.text?.zh ?? "",
           ...card.traits,
           ...card.keywords,
         ]
           .join(" ")
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
+          .toLowerCase(),
+      };
     });
-  }, [cards, query, setFilter, typeFilter, colorFilter, statusFilter]);
+  }, [cards]);
+
+  const filteredCards = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const out: DraftCardView[] = [];
+    for (const item of indexedCards) {
+      const { card } = item.view;
+      if (setFilter && card.setId !== setFilter) continue;
+      if (typeFilter && card.cardType !== typeFilter) continue;
+      if (colorFilter && !item.colorSet.has(colorFilter)) continue;
+      if (statusFilter && item.effStatus !== statusFilter) continue;
+      if (q && !item.searchHaystack.includes(q)) continue;
+      out.push(item.view);
+    }
+    return out;
+  }, [indexedCards, query, setFilter, typeFilter, colorFilter, statusFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredCards.length / pageSize));
+  const safePage = Math.min(page, totalPages - 1);
+  const pagedCards = useMemo(
+    () => filteredCards.slice(safePage * pageSize, (safePage + 1) * pageSize),
+    [filteredCards, safePage, pageSize],
+  );
+  const hasActiveFilters = Boolean(
+    query.trim() || setFilter || typeFilter || colorFilter || statusFilter,
+  );
+  const resetFilters = () => {
+    setQuery("");
+    setSetFilter("");
+    setTypeFilter("");
+    setColorFilter("");
+    setStatusFilter("");
+    setPage(0);
+  };
+  const jumpToActiveCardPage = () => {
+    if (!activeCardId) return;
+    const idx = filteredCards.findIndex((c) => c.card.cardId === activeCardId);
+    if (idx >= 0) setPage(Math.floor(idx / pageSize));
+  };
 
   const targetBatchIds = (): string[] => {
     if (selectedIds.size > 0) return Array.from(selectedIds);
@@ -381,6 +460,10 @@ export function CardStudioTab({
             ? { ...prev, status: done.status, exitCode: done.exitCode }
             : null,
         );
+        setBanner({
+          kind: done.exitCode === 0 ? "ok" : "error",
+          text: `${job.label} ${done.status} (exit ${done.exitCode}).`,
+        });
         setReloadAfterHook(true);
       },
     });
@@ -437,10 +520,18 @@ export function CardStudioTab({
       const ids = cardIds ?? targetBatchIds();
       const res = await studioApi.compileCards(packId, { cardIds: ids });
       await refreshDraftsAndAudit();
-      setBanner({
-        kind: res.exitCode === 0 ? "ok" : "error",
-        text: `Compile (${res.mode}): ${res.updatedCount} updated, ${res.proposedCount} queued as pendingProposals (locked).`,
-      });
+      if (res.exitCode !== 0) {
+        const detail = (res.stderr || res.stdout).trim().slice(0, 400);
+        setBanner({
+          kind: "error",
+          text: `Compile (${res.mode}) failed (exit ${res.exitCode})${detail ? `: ${detail}` : ""}`,
+        });
+      } else {
+        setBanner({
+          kind: "ok",
+          text: `Compile (${res.mode}): ${res.updatedCount} updated, ${res.proposedCount} queued as pendingProposals (locked).`,
+        });
+      }
     } catch (err) {
       setBanner({
         kind: "error",
@@ -522,6 +613,7 @@ export function CardStudioTab({
     if (!packId) return;
     setBusy(true);
     setBanner(null);
+    setImportError(null);
     try {
       let payload: { batchId?: string; items?: AgentBatchImportEntry[] };
       if (importJsonText.trim()) {
@@ -537,14 +629,17 @@ export function CardStudioTab({
       await refreshDraftsAndAudit();
       setShowImportModal(false);
       setImportJsonText("");
+      setImportError(null);
       setBanner({
         kind: "ok",
         text: `Agent Batch imported: ${res.applied.length} applied, ${res.proposed.length} queued as pendingProposals, ${res.skipped.length} skipped.`,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setImportError(msg);
       setBanner({
         kind: "error",
-        text: err instanceof Error ? err.message : String(err),
+        text: msg,
       });
     } finally {
       setBusy(false);
@@ -609,6 +704,13 @@ export function CardStudioTab({
 
   const handleSaveLocalization = async () => {
     if (!packId || !activeCardView || detail?.summary.packId !== packId) return;
+    if (!locNameEn.trim()) {
+      setBanner({
+        kind: "error",
+        text: "Name (EN) is required before saving card metadata.",
+      });
+      return;
+    }
     setBusy(true);
     setBanner(null);
     try {
@@ -784,10 +886,37 @@ export function CardStudioTab({
   };
   const fetchHook = detail?.summary.studioConfig?.hooks?.fetch;
   const artExtractHook = detail?.summary.studioConfig?.hooks?.artExtract;
+  const compileHook = detail?.summary.studioConfig?.hooks?.compile;
+  const hooksBadgeText = !detail?.summary.studioConfig
+    ? "No studio.config.json"
+    : fetchHook && artExtractHook
+      ? "Fetch & Art Hooks"
+      : fetchHook
+        ? "Fetch Hook Only"
+        : artExtractHook
+          ? "Art Extract Only"
+          : "Optional Hooks Omitted";
 
   return (
     <div className="stack">
-      {banner && <div className={`banner ${banner.kind}`}>{banner.text}</div>}
+      {banner && (
+        <div
+          className={`banner ${banner.kind} row-between`}
+          role={banner.kind === "error" ? "alert" : "status"}
+        >
+          <span>{banner.text}</span>
+          <div className="row">
+            {loadFailed && packId && (
+              <button className="sm" onClick={() => void loadAll(packId)}>
+                Retry
+              </button>
+            )}
+            <button className="sm" onClick={() => setBanner(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {detail && (
         <div className="row">
@@ -875,13 +1004,14 @@ export function CardStudioTab({
         <div className="panel stack" style={{ gap: 8 }}>
           <div className="row-between">
             <h3 className="panel-title">Plugin Fetch &amp; Art Hooks</h3>
-            <span className={`pill ${fetchHook ? "ok" : ""}`}>
-              {fetchHook ? "studio.config.json" : "No fetch hook"}
+            <span className={`pill ${fetchHook || artExtractHook ? "ok" : ""}`}>
+              {hooksBadgeText}
             </span>
           </div>
           <div className="row">
             {fetchHook?.supportedSets && fetchHook.supportedSets.length > 0 ? (
               <select
+                aria-label="Fetch Set Filter"
                 style={{ flex: 1 }}
                 value={fetchSetsInput}
                 onChange={(e) => setFetchSetsInput(e.target.value)}
@@ -896,6 +1026,7 @@ export function CardStudioTab({
             ) : (
               <input
                 type="text"
+                aria-label="Sets to Fetch"
                 placeholder="Sets (comma-separated)"
                 value={fetchSetsInput}
                 onChange={(e) => setFetchSetsInput(e.target.value)}
@@ -917,6 +1048,13 @@ export function CardStudioTab({
             <button
               className="sm primary"
               disabled={hookBusy || !trusted || !fetchHook}
+              title={
+                !fetchHook
+                  ? "No hooks.fetch configured in studio.config.json"
+                  : !trusted
+                    ? "Trust pack scripts first"
+                    : "Run fetch hook"
+              }
               onClick={() => void handleRunFetch(false)}
             >
               Fetch Set
@@ -929,6 +1067,15 @@ export function CardStudioTab({
                 !fetchHook ||
                 fetchHook.supportsCheckUpdates === false
               }
+              title={
+                !fetchHook
+                  ? "No hooks.fetch configured in studio.config.json"
+                  : fetchHook.supportsCheckUpdates === false
+                    ? "Fetch hook does not advertise checkUpdates"
+                    : !trusted
+                      ? "Trust pack scripts first"
+                      : "Check upstream updates"
+              }
               onClick={() => void handleRunFetch(true)}
             >
               Check Updates
@@ -936,14 +1083,52 @@ export function CardStudioTab({
             <button
               className="sm"
               disabled={hookBusy || !trusted || !artExtractHook}
+              title={
+                !artExtractHook
+                  ? "No hooks.artExtract configured in studio.config.json"
+                  : !trusted
+                    ? "Trust pack scripts first"
+                    : "Run artExtract hook"
+              }
               onClick={() => void handleRunArtExtract()}
             >
               Extract PDF Art
             </button>
           </div>
           {hookJob && (
-            <div className="console" style={{ maxHeight: 80 }}>
-              {hookLog}
+            <div className="stack" style={{ gap: 4 }}>
+              <div className="row-between" style={{ fontSize: 11.5 }}>
+                <span className="mono">{hookJob.status}</span>
+                {hookJob.status === "running" && (
+                  <button
+                    className="sm danger"
+                    onClick={async () => {
+                      try {
+                        const cancelled = await studioApi.cancelJob(
+                          hookJob.jobId,
+                        );
+                        setHookJob(cancelled);
+                      } catch (err) {
+                        setBanner({
+                          kind: "error",
+                          text:
+                            err instanceof Error ? err.message : String(err),
+                        });
+                      }
+                    }}
+                  >
+                    Cancel Hook
+                  </button>
+                )}
+              </div>
+              <div
+                className="console"
+                style={{ maxHeight: 80 }}
+                role="log"
+                aria-live="polite"
+              >
+                {hookLog}
+              </div>
             </div>
           )}
         </div>
@@ -951,22 +1136,16 @@ export function CardStudioTab({
         <div className="panel stack" style={{ gap: 8 }}>
           <div className="row-between">
             <h3 className="panel-title">Pack Audit Summary</h3>
-            {audit?.customAudit ? (
-              <div
-                className={audit.customAudit.ok ? "banner ok" : "banner error"}
-              >
-                Custom audit {audit.customAudit.ok ? "PASSED" : "FAILED"} (exit{" "}
-                {audit.customAudit.exitCode})
-                <pre>{audit.customAudit.stderr.slice(0, 1000)}</pre>
-              </div>
-            ) : (
-              audit?.hasCustomAuditCommand && (
-                <span>Built-in only · custom audit available</span>
-              )
-            )}
             <button
               className="sm"
-              disabled={busy}
+              disabled={
+                busy || (Boolean(audit?.hasCustomAuditCommand) && !trusted)
+              }
+              title={
+                audit?.hasCustomAuditCommand && !trusted
+                  ? "Trust pack scripts to run custom audit"
+                  : "Run pack audit"
+              }
               onClick={() =>
                 void perform(async () =>
                   setAudit(await studioApi.runPackAudit(packId)),
@@ -976,6 +1155,26 @@ export function CardStudioTab({
               Run Audit
             </button>
           </div>
+          {audit?.customAudit ? (
+            <div
+              className={audit.customAudit.ok ? "banner ok" : "banner error"}
+            >
+              Custom audit {audit.customAudit.ok ? "PASSED" : "FAILED"} (exit{" "}
+              {audit.customAudit.exitCode})
+              {audit.customAudit.stderr && (
+                <pre style={{ margin: "4px 0 0", whiteSpace: "pre-wrap" }}>
+                  {audit.customAudit.stderr.slice(0, 1000)}
+                </pre>
+              )}
+            </div>
+          ) : (
+            audit?.hasCustomAuditCommand && (
+              <div className="muted" style={{ fontSize: 12 }}>
+                Built-in summary shown · custom audit available
+                {!trusted ? " (trust pack scripts to run)" : ""}
+              </div>
+            )
+          )}
           {audit ? (
             <div className="row" style={{ gap: 6 }}>
               <span className="pill info">Cards: {audit.totalCards}</span>
@@ -1022,15 +1221,23 @@ export function CardStudioTab({
           <div className="row">
             <input
               type="text"
+              aria-label="Search Cards"
               placeholder="Search ID, name (EN/JA/ZH), text, traits, keywords..."
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setPage(0);
+              }}
               style={{ flex: 2, minWidth: 160 }}
             />
             <select
+              aria-label="Filter by Set"
               style={{ width: 110 }}
               value={setFilter}
-              onChange={(e) => setSetFilter(e.target.value)}
+              onChange={(e) => {
+                setSetFilter(e.target.value);
+                setPage(0);
+              }}
             >
               <option value="">All Sets</option>
               {(detail?.sets ?? []).map((s) => (
@@ -1040,9 +1247,13 @@ export function CardStudioTab({
               ))}
             </select>
             <select
+              aria-label="Filter by Type"
               style={{ width: 110 }}
               value={typeFilter}
-              onChange={(e) => setTypeFilter(e.target.value)}
+              onChange={(e) => {
+                setTypeFilter(e.target.value);
+                setPage(0);
+              }}
             >
               <option value="">All Types</option>
               {(detail?.cardTypes ?? []).map((t) => (
@@ -1052,9 +1263,13 @@ export function CardStudioTab({
               ))}
             </select>
             <select
+              aria-label="Filter by Color"
               style={{ width: 110 }}
               value={colorFilter}
-              onChange={(e) => setColorFilter(e.target.value)}
+              onChange={(e) => {
+                setColorFilter(e.target.value);
+                setPage(0);
+              }}
             >
               <option value="">All Colors</option>
               {(detail?.colors ?? []).map((c) => (
@@ -1064,11 +1279,13 @@ export function CardStudioTab({
               ))}
             </select>
             <select
+              aria-label="Filter by Review Status"
               style={{ width: 125 }}
               value={statusFilter}
-              onChange={(e) =>
-                setStatusFilter(e.target.value as "" | ReviewStatus)
-              }
+              onChange={(e) => {
+                setStatusFilter(e.target.value as "" | ReviewStatus);
+                setPage(0);
+              }}
             >
               <option value="">All Statuses</option>
               {ALL_STATUSES.map((st) => (
@@ -1077,6 +1294,11 @@ export function CardStudioTab({
                 </option>
               ))}
             </select>
+            {hasActiveFilters && (
+              <button className="sm ghost" onClick={resetFilters}>
+                Reset
+              </button>
+            )}
           </div>
 
           {/* Dual-Entry Batch Action Toolbar */}
@@ -1084,10 +1306,17 @@ export function CardStudioTab({
             <div className="row">
               <button
                 className="sm primary"
-                disabled={busy}
+                disabled={busy || (Boolean(compileHook) && !trusted)}
+                title={
+                  compileHook && !trusted
+                    ? "Trust pack scripts to run hooks.compile"
+                    : compileHook
+                      ? `Uses hooks.compile (${compileHook.command})`
+                      : "Uses built-in deterministic compiler scaffold"
+                }
                 onClick={() => void handleCompile()}
               >
-                Deterministic Compile (
+                {compileHook ? "Compile Hook" : "Deterministic Compile"} (
                 {selectedIds.size || (activeCardId ? 1 : filteredCards.length)})
               </button>
               <button
@@ -1122,7 +1351,13 @@ export function CardStudioTab({
               >
                 Export Agent Batch
               </button>
-              <button className="sm" onClick={() => setShowImportModal(true)}>
+              <button
+                className="sm"
+                onClick={() => {
+                  setImportError(null);
+                  setShowImportModal(true);
+                }}
+              >
                 Import Agent Batch
               </button>
               <button
@@ -1145,22 +1380,44 @@ export function CardStudioTab({
 
           <div className="row-between muted" style={{ fontSize: 12 }}>
             <span>
-              Showing {filteredCards.length} of {cards.length} cards (
+              Showing{" "}
+              {filteredCards.length === 0
+                ? 0
+                : `${safePage * pageSize + 1}–${Math.min(
+                    filteredCards.length,
+                    (safePage + 1) * pageSize,
+                  )}`}{" "}
+              of {filteredCards.length} matching ({cards.length} total ·{" "}
               {selectedIds.size} selected)
             </span>
             <div className="row">
               <button
                 className="sm ghost"
+                disabled={pagedCards.length === 0}
+                onClick={() =>
+                  setSelectedIds((prev) => {
+                    const next = new Set(prev);
+                    for (const c of pagedCards) next.add(c.card.cardId);
+                    return next;
+                  })
+                }
+              >
+                Select Page ({pagedCards.length})
+              </button>
+              <button
+                className="sm ghost"
+                disabled={filteredCards.length === 0}
                 onClick={() =>
                   setSelectedIds(
                     new Set(filteredCards.map((c) => c.card.cardId)),
                   )
                 }
               >
-                Select Visible
+                Select All Filtered ({filteredCards.length})
               </button>
               <button
                 className="sm ghost"
+                disabled={selectedIds.size === 0}
                 onClick={() => setSelectedIds(new Set())}
               >
                 Clear
@@ -1172,14 +1429,36 @@ export function CardStudioTab({
             <table>
               <thead>
                 <tr>
-                  <th style={{ width: 28 }}></th>
+                  <th style={{ width: 28 }}>
+                    <input
+                      type="checkbox"
+                      aria-label="Toggle Select Current Page"
+                      disabled={pagedCards.length === 0}
+                      checked={
+                        pagedCards.length > 0 &&
+                        pagedCards.every((c) => selectedIds.has(c.card.cardId))
+                      }
+                      onChange={(e) => {
+                        setSelectedIds((prev) => {
+                          const next = new Set(prev);
+                          if (e.target.checked) {
+                            for (const c of pagedCards) next.add(c.card.cardId);
+                          } else {
+                            for (const c of pagedCards)
+                              next.delete(c.card.cardId);
+                          }
+                          return next;
+                        });
+                      }}
+                    />
+                  </th>
                   <th>Card</th>
                   <th>Type / Color</th>
                   <th>Status &amp; Flags</th>
                 </tr>
               </thead>
               <tbody>
-                {filteredCards.map((view) => {
+                {pagedCards.map((view, rowIdx) => {
                   const { card, draft, staleDigest } = view;
                   const status: ReviewStatus = draft?.status ?? "unparsed";
                   const locks = draft?.manualOverrides.lockedFields.length ?? 0;
@@ -1187,12 +1466,38 @@ export function CardStudioTab({
                   return (
                     <tr
                       key={card.cardId}
+                      tabIndex={0}
+                      aria-selected={card.cardId === activeCardId}
                       className={`selectable ${card.cardId === activeCardId ? "selected" : ""}`}
                       onClick={() => setActiveCardId(card.cardId)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setActiveCardId(card.cardId);
+                        } else if (
+                          e.key === "ArrowDown" &&
+                          rowIdx + 1 < pagedCards.length
+                        ) {
+                          e.preventDefault();
+                          setActiveCardId(pagedCards[rowIdx + 1]!.card.cardId);
+                          (
+                            e.currentTarget
+                              .nextElementSibling as HTMLElement | null
+                          )?.focus();
+                        } else if (e.key === "ArrowUp" && rowIdx > 0) {
+                          e.preventDefault();
+                          setActiveCardId(pagedCards[rowIdx - 1]!.card.cardId);
+                          (
+                            e.currentTarget
+                              .previousElementSibling as HTMLElement | null
+                          )?.focus();
+                        }
+                      }}
                     >
                       <td onClick={(e) => e.stopPropagation()}>
                         <input
                           type="checkbox"
+                          aria-label={`Select ${card.cardId}`}
                           checked={selectedIds.has(card.cardId)}
                           onChange={() => toggleSelectCard(card.cardId)}
                         />
@@ -1244,24 +1549,107 @@ export function CardStudioTab({
                     </tr>
                   );
                 })}
-                {filteredCards.length === 0 && (
+                {loading && cards.length === 0 && (
                   <tr>
                     <td colSpan={4} className="muted">
-                      No cards match the current filter.
+                      Loading pack catalog and authoring drafts...
+                    </td>
+                  </tr>
+                )}
+                {!loading && filteredCards.length === 0 && (
+                  <tr>
+                    <td colSpan={4} className="muted">
+                      {cards.length === 0
+                        ? "This pack has no cards defined yet."
+                        : "No cards match the current filter."}
+                      {hasActiveFilters && (
+                        <button
+                          className="sm ghost"
+                          style={{ marginLeft: 8 }}
+                          onClick={resetFilters}
+                        >
+                          Reset Filters
+                        </button>
+                      )}
                     </td>
                   </tr>
                 )}
               </tbody>
             </table>
           </div>
+
+          <nav
+            className="row-between muted"
+            aria-label="Card catalog pagination"
+            style={{ fontSize: 12 }}
+          >
+            <div className="row">
+              <button
+                className="sm"
+                disabled={safePage === 0}
+                onClick={() => setPage(0)}
+              >
+                First
+              </button>
+              <button
+                className="sm"
+                disabled={safePage === 0}
+                onClick={() => setPage(Math.max(0, safePage - 1))}
+              >
+                Prev
+              </button>
+              <span>
+                Page {safePage + 1} / {totalPages}
+              </span>
+              <button
+                className="sm"
+                disabled={safePage + 1 >= totalPages}
+                onClick={() => setPage(Math.min(totalPages - 1, safePage + 1))}
+              >
+                Next
+              </button>
+              <button
+                className="sm"
+                disabled={safePage + 1 >= totalPages}
+                onClick={() => setPage(totalPages - 1)}
+              >
+                Last
+              </button>
+            </div>
+            <div className="row">
+              {activeCardId &&
+                !pagedCards.some((c) => c.card.cardId === activeCardId) &&
+                filteredCards.some((c) => c.card.cardId === activeCardId) && (
+                  <button className="sm ghost" onClick={jumpToActiveCardPage}>
+                    Jump to Active
+                  </button>
+                )}
+              <select
+                aria-label="Cards per page"
+                style={{ width: 92 }}
+                value={pageSize}
+                onChange={(e) => {
+                  setPageSize(Number(e.target.value));
+                  setPage(0);
+                }}
+              >
+                {[25, 50, 100, 200].map((size) => (
+                  <option key={size} value={size}>
+                    {size} / page
+                  </option>
+                ))}
+              </select>
+            </div>
+          </nav>
         </div>
 
         {/* Right Pane: Side-by-Side Card Reviewer */}
         <div className="panel stack">
           {!activeCardView ? (
             <div className="muted">
-              Select a card from the list to inspect artwork, localization, and
-              hybrid rules.
+              {loading && cards.length === 0
+                ? "Loading card reviewer..."
+                : "Select a card from the list to inspect artwork, localization, and hybrid rules."}
             </div>
           ) : (
             <>
@@ -1287,7 +1675,12 @@ export function CardStudioTab({
                 </div>
                 <button
                   className="sm"
-                  disabled={busy}
+                  disabled={busy || !trusted}
+                  title={
+                    !trusted
+                      ? "Trust pack scripts to run card tests"
+                      : "Run targeted tests for this card"
+                  }
                   onClick={() => void handleRunCardTest()}
                 >
                   Run Card Test
@@ -1547,7 +1940,14 @@ export function CardStudioTab({
                   <div className="row">
                     <button
                       className="sm"
-                      disabled={busy}
+                      disabled={busy || (Boolean(compileHook) && !trusted)}
+                      title={
+                        compileHook && !trusted
+                          ? "Trust pack scripts to run hooks.compile"
+                          : compileHook
+                            ? `Uses hooks.compile (${compileHook.command})`
+                            : "Compile this card with deterministic fallback"
+                      }
                       onClick={() =>
                         void handleCompile([activeCardView.card.cardId])
                       }
@@ -1717,11 +2117,16 @@ export function CardStudioTab({
         <div className="modal-backdrop" onClick={() => setEmitResult(null)}>
           <div
             className="modal stack"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="emit-modal-title"
             style={{ maxWidth: 720 }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="row-between">
-              <h3 className="panel-title">Emitted Pack Code Artifact</h3>
+              <h3 id="emit-modal-title" className="panel-title">
+                Emitted Pack Code Artifact
+              </h3>
               <button className="sm ghost" onClick={() => setEmitResult(null)}>
                 Close
               </button>
@@ -1744,14 +2149,31 @@ export function CardStudioTab({
       {showImportModal && (
         <div
           className="modal-backdrop"
-          onClick={() => setShowImportModal(false)}
+          onClick={() => {
+            if (!busy) {
+              setShowImportModal(false);
+              setImportError(null);
+            }
+          }}
         >
-          <div className="modal stack" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="modal stack"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="import-modal-title"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="row-between">
-              <h3 className="panel-title">Import Agent Collaboration Batch</h3>
+              <h3 id="import-modal-title" className="panel-title">
+                Import Agent Collaboration Batch
+              </h3>
               <button
                 className="sm ghost"
-                onClick={() => setShowImportModal(false)}
+                disabled={busy}
+                onClick={() => {
+                  setShowImportModal(false);
+                  setImportError(null);
+                }}
               >
                 Close
               </button>
@@ -1762,11 +2184,20 @@ export function CardStudioTab({
               Agent JSON directly. Locked fields remain protected and become{" "}
               <span className="mono">pendingProposals</span>.
             </div>
+            {importError && (
+              <div className="banner error" role="alert">
+                {importError}
+              </div>
+            )}
             <div className="field">
-              <label>Existing Batch File</label>
+              <label htmlFor="import-batch-select">Existing Batch File</label>
               <select
+                id="import-batch-select"
                 value={importBatchId}
-                onChange={(e) => setImportBatchId(e.target.value)}
+                onChange={(e) => {
+                  setImportBatchId(e.target.value);
+                  setImportError(null);
+                }}
               >
                 <option value="">Select exported batch...</option>
                 {batches.map((b) => (
@@ -1777,17 +2208,31 @@ export function CardStudioTab({
               </select>
             </div>
             <div className="field">
-              <label>Or Paste Reviewed Agent JSON Payload</label>
+              <label htmlFor="import-batch-json">
+                Or Paste Reviewed Agent JSON Payload
+              </label>
               <textarea
+                id="import-batch-json"
                 className="code"
                 rows={10}
                 placeholder='{"items": [{"cardId": "CARD-001", "engineMode": "declarative", "declarativeSpec": {}}]}'
                 value={importJsonText}
-                onChange={(e) => setImportJsonText(e.target.value)}
+                onChange={(e) => {
+                  setImportJsonText(e.target.value);
+                  setImportError(null);
+                }}
               />
             </div>
             <div className="row-between">
-              <button onClick={() => setShowImportModal(false)}>Cancel</button>
+              <button
+                disabled={busy}
+                onClick={() => {
+                  setShowImportModal(false);
+                  setImportError(null);
+                }}
+              >
+                Cancel
+              </button>
               <button
                 className="primary"
                 disabled={busy || (!importBatchId && !importJsonText.trim())}

@@ -76,44 +76,56 @@ export function pruneModifiersByTurn<T extends { expiry: ModifierExpiry }>(
   items: readonly T[],
   endingTurnNumber: number,
 ): T[] {
-  return items.filter(
-    (item) =>
-      !(
-        item.expiry.kind === "turn" &&
-        item.expiry.turnNumber <= endingTurnNumber
-      ),
-  );
+  const out: T[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    if (
+      item.expiry.kind !== "turn" ||
+      item.expiry.turnNumber > endingTurnNumber
+    ) {
+      out.push(item);
+    }
+  }
+  return out;
 }
 
 export function pruneModifiersByCombat<T extends { expiry: ModifierExpiry }>(
   items: readonly T[],
   endingCombatId: string,
 ): T[] {
-  return items.filter(
-    (item) =>
-      !(
-        item.expiry.kind === "combat" && item.expiry.combatId === endingCombatId
-      ),
-  );
+  const out: T[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    if (
+      item.expiry.kind !== "combat" ||
+      item.expiry.combatId !== endingCombatId
+    ) {
+      out.push(item);
+    }
+  }
+  return out;
 }
 
 export function pruneModifiersByRemovedEntity<
   T extends { targetRef: EntityRef; expiry: ModifierExpiry },
 >(items: readonly T[], removedRef: EntityRef): T[] {
-  return items.filter((item) => {
+  const out: T[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
     if (
       item.targetRef.entityId === removedRef.entityId &&
       item.targetRef.generation === removedRef.generation
     ) {
-      return false;
+      continue;
     }
     if (
       item.expiry.kind === "while_source_exists" &&
       item.expiry.sourceRef.entityId === removedRef.entityId &&
       item.expiry.sourceRef.generation === removedRef.generation
     ) {
-      return false;
+      continue;
     }
-    return true;
-  });
+    out.push(item);
+  }
+  return out;
 }

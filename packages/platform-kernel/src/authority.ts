@@ -69,11 +69,13 @@ export type AuthorityConfig<TState, TIntent> = {
   seed: MatchSeed;
   format: FormatPolicy;
   catalog: CardCatalog;
+  catalogAlreadyOverridden?: boolean;
   membership: SeatMembership[];
   /** Hotseat mode lets a single user act for any seat via envelope.actingSeat. */
   maxLedgerRecords?: number;
   maxLedgerBytes?: number;
   hotseatOwnerUserId?: string;
+  replayMode?: boolean;
 };
 
 type LedgerEntry = {
@@ -119,8 +121,10 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
   private readonly module: GameModule<TState, TIntent>;
   private readonly membership: SeatMembership[];
   private readonly hotseatOwnerUserId: string | undefined;
+  private readonly replayMode: boolean;
   private state: TState;
   private revision = 0;
+  private eventSeq = 0;
   private busy = false;
   private gameOver: GameOverSummary | null = null;
   private readonly allEvents: MatchEvent[] = [];
@@ -148,6 +152,7 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     this.module = config.module;
     this.membership = clone(config.membership);
     this.hotseatOwnerUserId = config.hotseatOwnerUserId;
+    this.replayMode = config.replayMode === true;
     this.state = initialState;
   }
 
@@ -156,10 +161,9 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
   ): Outcome<AuthorityOwner<TState, TIntent>> {
     const ring = validateSeatRing(config.seed.seats, config.format.teams);
     if (!ring.ok) return ring;
-    const effectiveCatalog = applyFormatOverrides(
-      config.catalog,
-      config.format.overrides,
-    );
+    const effectiveCatalog = config.catalogAlreadyOverridden
+      ? config.catalog
+      : applyFormatOverrides(config.catalog, config.format.overrides);
     const created = config.module.createInitialState(
       config.seed,
       config.format,
@@ -217,15 +221,35 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     return clone(this.allEvents);
   }
 
-  project(viewer: SeatViewer): RecipientProjection {
-    const proj = clone(
-      this.module.projectForSeat(this.state, viewer, this.ctx()),
-    );
+  project(
+    viewer: SeatViewer,
+    opts?: { skipLegalActions?: boolean; omitTopology?: boolean },
+  ): RecipientProjection {
+    const skipLegalActions = opts?.skipLegalActions === true;
+    const omitTopology = opts?.omitTopology === true;
+    const ctx = this.ctx();
+    if (skipLegalActions) ctx.skipLegalActions = true;
+    const raw = this.module.projectForSeat(this.state, viewer, ctx);
+    let proj: RecipientProjection;
+    if (omitTopology) {
+      const partial: Record<string, unknown> = {};
+      for (const k of Object.keys(raw)) {
+        if (k === "topology") continue;
+        partial[k] = clone((raw as Record<string, unknown>)[k]);
+      }
+      proj = partial as RecipientProjection;
+    } else {
+      proj = clone(raw);
+    }
     if (this.gameOver) {
       if (!proj.gameOver) proj.phase = "terminal";
       proj.gameOver = this.getGameOver();
       proj.legalActions = null;
-    } else if (proj.legalActions) proj.legalActions.revision = this.revision;
+    } else if (skipLegalActions) {
+      proj.legalActions = null;
+    } else if (proj.legalActions) {
+      proj.legalActions.revision = this.revision;
+    }
     return {
       ...proj,
       protocolVersion: PLATFORM_PROTOCOL_VERSION,
@@ -260,7 +284,7 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       const last = this.actionLog[this.actionLog.length - 1];
       if (last?.terminate) return clone(last.events[0]!);
       return {
-        seq: this.allEvents.length,
+        seq: this.eventSeq,
         kind: "match_terminated",
         payload: {
           ...clone(this.gameOver),
@@ -271,20 +295,23 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     }
     this.gameOver = clone(summary);
     this.revision++;
+    this.eventSeq++;
     const ev: MatchEvent = {
-      seq: this.allEvents.length + 1,
+      seq: this.eventSeq,
       kind: "match_terminated",
       payload: { ...clone(summary), timestampMs: nowMs },
       visibility: { kind: "public" },
     };
-    this.allEvents.push(ev);
-    this.actionLog.push({
-      revision: this.revision,
-      seatIndex: -1,
-      terminate: clone(summary),
-      events: [clone(ev)],
-      timestampMs: nowMs,
-    });
+    if (!this.replayMode) {
+      this.allEvents.push(ev);
+      this.actionLog.push({
+        revision: this.revision,
+        seatIndex: -1,
+        terminate: clone(summary),
+        events: [clone(ev)],
+        timestampMs: nowMs,
+      });
+    }
     return clone(ev);
   }
 
@@ -418,6 +445,7 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
         );
 
       const revision = this.revision + 1;
+      const baseSeq = this.eventSeq;
       const receipt: AuthorityReceipt = {
         protocolVersion,
         matchId,
@@ -425,10 +453,13 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
         result: "accepted",
         revision,
       };
-      const events = clone(result.value.events).map((ev, i) => ({
-        ...ev,
-        seq: this.allEvents.length + i + 1,
-      }));
+      const rawEvents = result.value.events;
+      const events: MatchEvent[] = new Array(rawEvents.length);
+      for (let i = 0; i < rawEvents.length; i++) {
+        const ev = clone(rawEvents[i]!);
+        ev.seq = baseSeq + i + 1;
+        events[i] = ev;
+      }
       const gameOver = clone(result.value.gameOver ?? null);
       const action: ReplayActionRecord = {
         revision,
@@ -443,6 +474,7 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       this.ledgers[userId] = ledgers;
       this.state = result.value.state;
       this.revision = revision;
+      this.eventSeq = baseSeq + events.length;
       this.gameOver = gameOver;
       for (const ev of events) this.allEvents.push(ev);
       this.actionLog.push(action);
@@ -458,6 +490,86 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
         "RULE_REJECTED",
         "Game module failed to process the request",
       );
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  /**
+   * Trusted replay fast-path: bypasses wire JSON validation, canonicalJson,
+   * utf8ByteLength, idempotency ledgers, and redundant outer intent cloning
+   * while preserving exact state isolation, revision increments, and seq numbering.
+   */
+  dispatchReplayStep(step: {
+    seatIndex: number;
+    concede?: boolean;
+    intent?: Record<string, unknown>;
+    timestampMs?: number;
+  }): Outcome<{
+    revision: number;
+    events: MatchEvent[];
+    gameOver: GameOverSummary | null;
+  }> {
+    if (this.busy) return fail("BUSY", "Authority is busy");
+    if (!this.seed.seats.some((s) => s.seatIndex === step.seatIndex)) {
+      return fail("INVALID_REQUEST", `Invalid seat ${step.seatIndex}`);
+    }
+    if (this.gameOver) {
+      return fail("TERMINAL_STATE", "Match is already terminal");
+    }
+    const nowMs = step.timestampMs ?? Date.now();
+    this.busy = true;
+    try {
+      // Isolate even a module that mutates its input before rejection or failure.
+      const state = clone(this.state);
+      const result =
+        step.concede && this.module.concede
+          ? this.module.concede(state, step.seatIndex, this.ctx(nowMs))
+          : this.module.dispatch(
+              state,
+              step.seatIndex,
+              clone(step.intent ?? { kind: "concede" }) as TIntent,
+              this.ctx(nowMs),
+            );
+      if (!result.ok) {
+        return fail(
+          "RULE_REJECTED",
+          result.errors.map((e) => `${e.code}: ${e.message}`).join("; "),
+        );
+      }
+      const revision = this.revision + 1;
+      const baseSeq = this.eventSeq;
+      const rawEvents = result.value.events;
+      const events: MatchEvent[] = new Array(rawEvents.length);
+      for (let i = 0; i < rawEvents.length; i++) {
+        const ev = clone(rawEvents[i]!);
+        ev.seq = baseSeq + i + 1;
+        events[i] = ev;
+      }
+      const gameOver = clone(result.value.gameOver ?? null);
+      this.state = result.value.state;
+      this.revision = revision;
+      this.eventSeq = baseSeq + events.length;
+      this.gameOver = gameOver;
+      if (!this.replayMode) {
+        for (const ev of events) this.allEvents.push(ev);
+        const action: ReplayActionRecord = {
+          revision,
+          seatIndex: step.seatIndex,
+          events,
+          timestampMs: nowMs,
+        };
+        if (step.concede) action.concede = true;
+        if (step.intent) action.intent = clone(step.intent);
+        this.actionLog.push(action);
+      }
+      return ok({
+        revision,
+        events: this.replayMode ? events : clone(events),
+        gameOver: this.replayMode ? gameOver : clone(gameOver),
+      });
+    } catch {
+      return fail("RULE_REJECTED", "Game module failed to process the request");
     } finally {
       this.busy = false;
     }

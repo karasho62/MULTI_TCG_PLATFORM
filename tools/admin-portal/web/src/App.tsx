@@ -5,7 +5,7 @@ import type {
   PackSummary,
   PublicStudioSettings,
 } from "../../server/studio-types.js";
-import { studioApi } from "./api.js";
+import { studioApi, isAbortError } from "./api.js";
 import { CardStudioTab } from "./components/CardStudioTab.js";
 import { DoctorTab } from "./components/DoctorTab.js";
 import { NakamaOpsTab } from "./components/NakamaOpsTab.js";
@@ -34,9 +34,12 @@ export function App() {
   const [showMountModal, setShowMountModal] = useState(false);
   const [mountPath, setMountPath] = useState("");
   const [mountError, setMountError] = useState<string | null>(null);
+  const [mounting, setMounting] = useState(false);
 
   // Studio Settings Modal
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [workspaceLoading, setWorkspaceLoading] = useState(true);
   const [godotAssetDir, setGodotAssetDir] = useState("");
   const [nakamaUrl, setNakamaUrl] = useState("");
   const [nakamaConsoleUrl, setNakamaConsoleUrl] = useState("");
@@ -60,35 +63,50 @@ export function App() {
     const controller = new AbortController();
     loadRef.current = controller;
     const { signal } = controller;
-    const results = await Promise.allSettled([
-      studioApi.listPacks(signal),
-      studioApi.getSettings(signal),
-      studioApi.getNakamaStatus(signal),
-    ]);
-    if (signal.aborted) return;
-    const [list, config, status] = results;
-    if (list.status === "fulfilled") {
-      const { packs } = list.value;
-      setPacks(packs);
-      setActivePackId((prev) =>
-        prev && packs.some((p) => p.packId === prev)
-          ? prev
-          : (packs[0]?.packId ?? null),
+    setWorkspaceLoading(true);
+    try {
+      const results = await Promise.allSettled([
+        studioApi.listPacks(signal),
+        studioApi.getSettings(signal),
+        studioApi.getNakamaStatus(signal),
+      ]);
+      if (signal.aborted) return;
+      const [list, config, status] = results;
+      if (list.status === "fulfilled") {
+        const { packs } = list.value;
+        setPacks(packs);
+        setActivePackId((prev) =>
+          prev && packs.some((p) => p.packId === prev)
+            ? prev
+            : (packs[0]?.packId ?? null),
+        );
+      }
+      if (config.status === "fulfilled") setSettings(config.value);
+      if (status.status === "fulfilled") setNakamaStatus(status.value);
+      const errors = results.flatMap((result, i) =>
+        result.status === "rejected" && !isAbortError(result.reason)
+          ? [["Packs", "Settings", "Nakama"][i] + ": " + String(result.reason)]
+          : [],
       );
+      setWorkspaceError(errors.join(" · ") || null);
+    } finally {
+      if (!signal.aborted) setWorkspaceLoading(false);
     }
-    if (config.status === "fulfilled") setSettings(config.value);
-    if (status.status === "fulfilled") setNakamaStatus(status.value);
-    const errors = results.flatMap((result, i) =>
-      result.status === "rejected"
-        ? [["Packs", "Settings", "Nakama"][i] + ": " + String(result.reason)]
-        : [],
-    );
-    setWorkspaceError(errors.join(" · ") || null);
   };
   useEffect(() => {
     void loadWorkspace();
     return () => loadRef.current?.abort();
   }, []);
+  useEffect(() => {
+    if (!showMountModal && !showSettingsModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (showMountModal && !mounting) setShowMountModal(false);
+      else if (showSettingsModal && !savingSettings) closeSettings();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showMountModal, showSettingsModal, mounting, savingSettings]);
   const changeProvider = (next: LlmProviderKind) => {
     const [url, env] = defaults[llmProvider];
     if (!llmBaseUrl.trim() || llmBaseUrl === url)
@@ -122,6 +140,7 @@ export function App() {
 
   const handleSaveSettings = async () => {
     setSettingsMsg(null);
+    setSavingSettings(true);
     try {
       const updated = await studioApi.updateSettings({
         godotAssetDir,
@@ -156,11 +175,15 @@ export function App() {
       void loadWorkspace();
     } catch (err) {
       setSettingsMsg({ kind: "error", text: String(err) });
+    } finally {
+      setSavingSettings(false);
     }
   };
 
   const handleMountPack = async () => {
+    if (!mountPath.trim() || mounting) return;
     setMountError(null);
+    setMounting(true);
     try {
       const mounted = await studioApi.mountPack(mountPath);
       setMountPath("");
@@ -169,6 +192,8 @@ export function App() {
       setActivePackId(mounted.summary.packId);
     } catch (err) {
       setMountError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMounting(false);
     }
   };
 
@@ -180,26 +205,34 @@ export function App() {
           <span>Multi-TCG Pack Studio</span>
         </div>
 
-        <nav className="nav-tabs" aria-label="Studio Sections">
+        <nav className="nav-tabs" role="tablist" aria-label="Studio Sections">
           <button
+            role="tab"
+            aria-selected={tab === "doctor"}
             className={`nav-tab ${tab === "doctor" ? "active" : ""}`}
             onClick={() => setTab("doctor")}
           >
             Upgrade Doctor
           </button>
           <button
+            role="tab"
+            aria-selected={tab === "packs"}
             className={`nav-tab ${tab === "packs" ? "active" : ""}`}
             onClick={() => setTab("packs")}
           >
             Packs &amp; Formats
           </button>
           <button
+            role="tab"
+            aria-selected={tab === "studio"}
             className={`nav-tab ${tab === "studio" ? "active" : ""}`}
             onClick={() => setTab("studio")}
           >
             Card Studio &amp; Inbox
           </button>
           <button
+            role="tab"
+            aria-selected={tab === "nakama"}
             className={`nav-tab ${tab === "nakama" ? "active" : ""}`}
             onClick={() => setTab("nakama")}
           >
@@ -211,10 +244,15 @@ export function App() {
           <div className="pack-picker">
             <select
               aria-label="Active Pack"
+              disabled={workspaceLoading && packs.length === 0}
               value={activePackId ?? ""}
               onChange={(e) => setActivePackId(e.target.value || null)}
             >
-              {packs.length === 0 && <option value="">No packs found</option>}
+              {packs.length === 0 && (
+                <option value="">
+                  {workspaceLoading ? "Loading packs..." : "No packs found"}
+                </option>
+              )}
               {packs.map((p) => (
                 <option key={p.packId} value={p.packId}>
                   {p.packId} ({p.cardCount} cards · {p.source})
@@ -249,9 +287,16 @@ export function App() {
 
       <main className="main-content">
         {workspaceError && (
-          <div className="banner error">
-            {workspaceError}{" "}
-            <button onClick={() => setWorkspaceError(null)}>Dismiss</button>
+          <div className="banner error row-between" role="alert">
+            <span>{workspaceError}</span>
+            <div className="row">
+              <button className="sm" onClick={() => void loadWorkspace()}>
+                Retry
+              </button>
+              <button className="sm" onClick={() => setWorkspaceError(null)}>
+                Dismiss
+              </button>
+            </div>
           </div>
         )}
         {tab === "doctor" && (
@@ -287,13 +332,24 @@ export function App() {
       {showMountModal && (
         <div
           className="modal-backdrop"
-          onClick={() => setShowMountModal(false)}
+          onClick={() => {
+            if (!mounting) setShowMountModal(false);
+          }}
         >
-          <div className="modal stack" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="modal stack"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="mount-modal-title"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="row-between">
-              <h3 className="panel-title">Mount External Game Pack</h3>
+              <h3 id="mount-modal-title" className="panel-title">
+                Mount External Game Pack
+              </h3>
               <button
                 className="sm ghost"
+                disabled={mounting}
                 onClick={() => setShowMountModal(false)}
               >
                 Close
@@ -306,24 +362,43 @@ export function App() {
               stored locally in gitignored{" "}
               <span className="mono">.studio.local.json</span>.
             </div>
-            {mountError && <div className="banner error">{mountError}</div>}
+            {mountError && (
+              <div className="banner error" role="alert">
+                {mountError}
+              </div>
+            )}
             <div className="field">
-              <label>External Pack Directory Path</label>
+              <label htmlFor="mount-pack-path">
+                External Pack Directory Path
+              </label>
               <input
+                id="mount-pack-path"
                 type="text"
+                autoFocus
+                disabled={mounting}
                 placeholder="../external-packs/my-pack"
                 value={mountPath}
                 onChange={(e) => setMountPath(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && mountPath.trim()) {
+                    void handleMountPack();
+                  }
+                }}
               />
             </div>
             <div className="row-between">
-              <button onClick={() => setShowMountModal(false)}>Cancel</button>
+              <button
+                disabled={mounting}
+                onClick={() => setShowMountModal(false)}
+              >
+                Cancel
+              </button>
               <button
                 className="primary"
-                disabled={!mountPath.trim()}
+                disabled={mounting || !mountPath.trim()}
                 onClick={() => void handleMountPack()}
               >
-                Mount Pack
+                {mounting ? "Mounting..." : "Mount Pack"}
               </button>
             </div>
           </div>
@@ -332,11 +407,28 @@ export function App() {
 
       {/* Studio Settings Modal */}
       {showSettingsModal && (
-        <div className="modal-backdrop" onClick={closeSettings}>
-          <div className="modal stack" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!savingSettings) closeSettings();
+          }}
+        >
+          <div
+            className="modal stack"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="settings-modal-title"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="row-between">
-              <h3 className="panel-title">Local Studio Settings</h3>
-              <button className="sm ghost" onClick={closeSettings}>
+              <h3 id="settings-modal-title" className="panel-title">
+                Local Studio Settings
+              </h3>
+              <button
+                className="sm ghost"
+                disabled={savingSettings}
+                onClick={closeSettings}
+              >
                 Close
               </button>
             </div>
@@ -482,12 +574,15 @@ export function App() {
             </div>
 
             <div className="row-between">
-              <button onClick={closeSettings}>Close</button>
+              <button disabled={savingSettings} onClick={closeSettings}>
+                Close
+              </button>
               <button
                 className="primary"
+                disabled={savingSettings}
                 onClick={() => void handleSaveSettings()}
               >
-                Save Settings
+                {savingSettings ? "Saving..." : "Save Settings"}
               </button>
             </div>
           </div>

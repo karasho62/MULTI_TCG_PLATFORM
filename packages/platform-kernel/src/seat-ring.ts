@@ -112,7 +112,11 @@ export function orderedPriorityRing(
  */
 export function buildNPatternOrder(teams: readonly TeamConfig[]): number[] {
   if (teams.length === 0) return [];
-  const maxLen = Math.max(...teams.map((t) => t.seats.length));
+  let maxLen = 0;
+  for (let i = 0; i < teams.length; i++) {
+    const len = teams[i]!.seats.length;
+    if (len > maxLen) maxLen = len;
+  }
   const order: number[] = [];
   for (let slot = 0; slot < maxLen; slot++) {
     for (let ti = 0; ti < teams.length; ti++) {
@@ -135,21 +139,27 @@ export function nextTurnSeats(params: {
   if (schedule === "simultaneous_team" && teams && teams.length > 0) {
     let currentTeamIdx = -1;
     for (let i = 0; i < teams.length; i++) {
-      if (currentActiveSeats.some((s) => teams[i]!.seats.indexOf(s) >= 0)) {
-        currentTeamIdx = i;
-        break;
+      const teamSeats = teams[i]!.seats;
+      for (let j = 0; j < currentActiveSeats.length; j++) {
+        if (teamSeats.indexOf(currentActiveSeats[j]!) >= 0) {
+          currentTeamIdx = i;
+          break;
+        }
       }
+      if (currentTeamIdx >= 0) break;
     }
     const step = direction === "clockwise" ? 1 : -1;
+    const baseIdx = Math.max(0, currentTeamIdx);
     for (let offset = 1; offset <= teams.length; offset++) {
       const nextIdx =
-        (Math.max(0, currentTeamIdx) + offset * step + teams.length * 2) %
-        teams.length;
+        (baseIdx + offset * step + teams.length * 2) % teams.length;
       const team = teams[nextIdx]!;
-      const alive = team.seats.filter((s) => {
+      const alive: number[] = [];
+      for (let j = 0; j < team.seats.length; j++) {
+        const s = team.seats[j]!;
         const st = findSeatByIndex(seats, s);
-        return st !== undefined && !st.eliminated;
-      });
+        if (st !== undefined && !st.eliminated) alive.push(s);
+      }
       if (alive.length > 0) {
         return { activeSeats: alive, activeTeamId: team.teamId };
       }

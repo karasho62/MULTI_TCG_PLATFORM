@@ -56,6 +56,7 @@ export type DispatchContext = {
   format: FormatPolicy;
   catalog: CardCatalog;
   nowMs?: number;
+  skipLegalActions?: boolean;
 };
 
 export type DispatchTransition<TState> = {

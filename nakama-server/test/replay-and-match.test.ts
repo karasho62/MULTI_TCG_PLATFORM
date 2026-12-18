@@ -1526,6 +1526,7 @@ describe("authoritative match boundaries", () => {
   it("contains pack projection, bot, clock and dispatch exceptions", (t) => {
     const { logger, p0, join, d, loop, intent, read, signal } = setup(t, "bot");
     join(p0);
+    for (let i = 0; i < 4; i++) loop();
     d.clear();
     const fail = () => {
       throw new Error("pack failure");
@@ -1825,5 +1826,761 @@ describe("RPC validation and storage contracts", () => {
         ok: false,
         error: "REPLAY_NOT_FOUND",
       });
+  });
+
+  it("caches effectiveCatalog per formatId, records seatCount on ReplaySummary, and stitches 4-seat 150-action chunked replays with redaction and time budgets", () => {
+    const { h, call, value } = setup();
+    const demoPack = loadPack(h.nk, "demo-elements");
+    const firstLookup = getFormatOrThrow(demoPack, "demo-ffa");
+    const secondLookup = getFormatOrThrow(demoPack, "demo-ffa");
+    assert.equal(firstLookup.effectiveCatalog, secondLookup.effectiveCatalog);
+
+    const syntheticRules = `
+      var kernel = sdk.kernel;
+      exports.default = {
+        packId: "synthetic-ffa4",
+        packVersion: "1.0.0",
+        boardTopology: { layoutMode: "ffa_ring", cardZones: [] },
+        validateDeck: function() { return kernel.ok(true); },
+        createInitialState: function() { return kernel.ok({ turn: 1, active: 0, step: 0 }); },
+        dispatch: function(state, seatIndex, intent) {
+          if (seatIndex !== state.active) return kernel.fail("NOT_ACTIVE", "Wrong seat");
+          var next = { turn: state.turn, active: (state.active + 1) % 4, step: state.step + 1 };
+          if (next.active === 0) next.turn += 1;
+          var done = next.step >= 150;
+          return kernel.ok({
+            state: next,
+            events: [
+              { seq: 0, kind: "step_public", actorSeat: seatIndex, payload: { step: next.step }, visibility: { kind: "public" } },
+              { seq: 0, kind: "step_private", actorSeat: seatIndex, payload: { secret: intent.secret || "none" }, visibility: { kind: "seat", seatIndex: seatIndex } }
+            ],
+            gameOver: done ? { reason: "complete", winningSeats: [0], losingSeats: [1, 2, 3] } : null
+          });
+        },
+        projectForSeat: function(state, viewer) {
+          var seats = [0, 1, 2, 3].map(function(i) { return { seatIndex: i, playerId: "u" + i, eliminated: false }; });
+          return {
+            protocolVersion: kernel.PLATFORM_PROTOCOL_VERSION,
+            matchId: "ffa-150",
+            packId: "synthetic-ffa4",
+            packVersion: "1.0.0",
+            formatId: "ffa-4",
+            revision: 0,
+            turnNumber: state.turn,
+            phase: "main",
+            viewer: viewer,
+            seats: seats,
+            turn: { activeSeats: [state.active], turnDirection: "clockwise", prioritySeats: [state.active] },
+            topology: { layoutMode: "ffa_ring", cardZones: [] },
+            zones: [],
+            combat: null,
+            recentEvents: [],
+            legalActions: viewer.kind === "seat" ? { seatIndex: viewer.seatIndex, revision: 0, actions: [], prompt: null, canConcede: true } : null,
+            gameOver: null
+          };
+        },
+        queryLegalActions: function(_s, seatIndex) { return { seatIndex: seatIndex, revision: 0, actions: [], prompt: null, canConcede: true }; },
+        extractClockFacts: function(state) {
+          return { terminal: state.step >= 150, turnNumber: state.turn, turnOwnerSeats: [state.active], decisionSeats: [], turnClockRunning: true, decisionClockRunning: false };
+        }
+      };
+    `;
+    const formatObj = {
+      formatId: "ffa-4",
+      name: { en: "FFA 4" },
+      seatCount: 4,
+      turnSchedule: "alternating_seat" as const,
+      roomKind: "single_table" as const,
+      deckRules: {
+        sections: [
+          {
+            sectionId: "main",
+            label: { en: "Main" },
+            minCards: 1,
+            maxCards: 4,
+            maxCopiesPerCard: 4,
+            allowedCardTypes: ["unit"],
+          },
+        ],
+      },
+      banlist: {},
+    };
+    const deck = { sections: { main: ["SYN-1"] } };
+    h.registerVirtualPack({
+      manifest: {
+        schema: "tcg-pack-manifest-1",
+        packId: "synthetic-ffa4",
+        packVersion: "1.0.0",
+        engineCompat: {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          minSdkVersion: "1.0.0",
+        },
+        name: { en: "Synthetic FFA4" },
+        locales: ["en"],
+        defaultLocale: "en",
+        formats: [formatObj],
+        presets: [
+          {
+            id: "p",
+            name: { en: "P" },
+            colors: ["red"],
+            formatIds: ["ffa-4"],
+            deck,
+          },
+        ],
+        cardFiles: ["cards.json"],
+        boardFile: "board.json",
+        rulesEntry: "rules.ts",
+      },
+      board: { layoutMode: "ffa_ring", cardZones: [] },
+      catalog: {
+        packId: "synthetic-ffa4",
+        packVersion: "1.0.0",
+        cards: {
+          "SYN-1": {
+            cardId: "SYN-1",
+            setId: "S1",
+            name: { en: "Unit" },
+            cardType: "unit",
+            colors: ["red"],
+            cost: 1,
+            stats: { ap: 1, hp: 1 },
+            traits: [],
+            keywords: [],
+          },
+        },
+      },
+      rulesSource: syntheticRules,
+    });
+
+    const pack = loadPack(h.nk, "synthetic-ffa4");
+    const { format, effectiveCatalog } = getFormatOrThrow(pack, "ffa-4");
+    const seed = {
+      matchId: "ffa-150",
+      packId: pack.manifest.packId,
+      packVersion: pack.manifest.packVersion,
+      formatId: format.formatId,
+      randomSeed: "ffa-seed-150",
+      seats: [0, 1, 2, 3].map((i) => ({
+        seatIndex: i,
+        playerId: `u${i}`,
+        displayName: `P${i}`,
+        deck,
+      })),
+    };
+    const authRes = AuthorityOwner.create({
+      module: pack.module,
+      seed,
+      format,
+      catalog: effectiveCatalog,
+      catalogAlreadyOverridden: true,
+      membership: [0, 1, 2, 3].map((i) => ({ userId: `u${i}`, seatIndex: i })),
+    });
+    assert.equal(authRes.ok, true);
+    if (!authRes.ok) throw new Error("Failed to create 4-seat authority");
+    const auth = authRes.value;
+
+    for (let step = 0; step < 150; step++) {
+      const seat = step % 4;
+      const res = auth.dispatch(`u${seat}`, {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: "ffa-150",
+        requestId: `req-${step}`,
+        expectedRevision: step,
+        intent: { kind: "step", secret: `sec-${seat}-${step}` },
+      });
+      assert.equal(res.receipt.result, "accepted");
+    }
+
+    const replay: ReplayRecord = {
+      schema: "tcg-replay-1",
+      replayId: "rep-ffa-150",
+      packId: pack.manifest.packId,
+      packVersion: pack.manifest.packVersion,
+      formatId: format.formatId,
+      recordedAtMs: 5000,
+      seed,
+      actions: auth.getActionLog(),
+      gameOver: auth.getGameOver(),
+    };
+    assert.equal(replay.actions.length, 150);
+
+    const summary = saveMatchReplay(h.nk, replay, ["u0", "u1", "u2", "u3"]);
+    assert.equal(summary.seatCount, 4);
+    assert.equal(summary.actionCount, 150);
+
+    type FramesResult = ReturnType<typeof buildMatchReplayFrames>;
+    const full = value<FramesResult>(rpcReplayFrames, {
+      replayId: "rep-ffa-150",
+      viewerSeat: 2,
+    });
+    assert.equal(full.seatCount, 4);
+    assert.equal(full.totalFrames, 151);
+    assert.equal(full.truncated, false);
+    assert.equal(full.frames.length, 151);
+    assert.equal(full.frames[0]!.projection.legalActions, null);
+
+    // Stitch in chunks of 45 with compactTopology
+    const stitched: FramesResult["frames"] = [];
+    let startStep = 0;
+    while (true) {
+      const chunk = value<FramesResult>(rpcReplayFrames, {
+        replayId: "rep-ffa-150",
+        viewerSeat: 2,
+        startStep,
+        maxFrames: 45,
+        compactTopology: true,
+        includeLegalActions: false,
+      });
+      assert.equal(chunk.seatCount, 4);
+      assert.equal(chunk.totalFrames, 151);
+      assert.ok(chunk.topology);
+      for (const frame of chunk.frames) {
+        assert.equal("topology" in frame.projection, false);
+        assert.equal(frame.projection.legalActions, null);
+        if (frame.action) {
+          if (frame.action.seatIndex === 2) {
+            assert.equal(frame.action.events.length, 2);
+            assert.equal(
+              (frame.action.intent as { secret?: string }).secret,
+              `sec-2-${frame.stepIndex - 1}`,
+            );
+          } else {
+            assert.equal(frame.action.events.length, 1);
+            assert.equal("secret" in (frame.action.intent ?? {}), false);
+          }
+        }
+        assert.deepEqual(
+          { ...frame.projection, topology: chunk.topology },
+          full.frames[frame.stepIndex]!.projection,
+        );
+        assert.deepEqual(frame.action, full.frames[frame.stepIndex]!.action);
+        stitched.push(frame);
+      }
+      if (!chunk.truncated) {
+        assert.equal(chunk.nextStartStep, 151);
+        break;
+      }
+      startStep = chunk.nextStartStep;
+    }
+    assert.equal(stitched.length, 151);
+
+    // Budget-limited call truncates cleanly with >= 1 frame
+    const budgeted = buildMatchReplayFrames(
+      h.nk,
+      "u2",
+      "rep-ffa-150",
+      { kind: "seat", seatIndex: 2 },
+      { startStep: 25, maxFrames: 50, maxBuildMs: 0 },
+    );
+    assert.equal(budgeted.truncated, true);
+    assert.equal(budgeted.frames.length, 1);
+    assert.equal(budgeted.frames[0]!.stepIndex, 25);
+    assert.equal(budgeted.nextStartStep, 26);
+
+    // Parameter validation
+    for (const bad of [
+      { startStep: -1 },
+      { maxFrames: 0 },
+      { maxFrames: 201 },
+      { compactTopology: "yes" },
+      { includeLegalActions: 1 },
+    ]) {
+      const res = call(rpcReplayFrames, { replayId: "rep-ffa-150", ...bad });
+      assert.equal(res.ok, false);
+    }
+  });
+});
+
+describe("bot-first cooldown, reject backoff, and human disconnect pause", () => {
+  afterEach(() => clearPackCacheForTests());
+
+  function botSetup(
+    t: import("node:test").TestContext,
+    options: { botFirst?: boolean; allowSpectators?: boolean } = {},
+  ) {
+    let now = 2_000_000;
+    t.mock.method(Date, "now", () => now);
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const d = createMockDispatcher();
+    const { ember, tide } = demoDecks(h);
+    const matchId = `bot-hardening-${options.botFirst ? "b0" : "h0"}.test`;
+    const ctx = createMockContext({ matchId, executionMode: "match" });
+    const seats = options.botFirst
+      ? [
+          {
+            seatIndex: 0,
+            userId: "bot-seat-0",
+            displayName: "Practice Bot 0",
+            isBot: true,
+            deck: ember,
+          },
+          {
+            seatIndex: 1,
+            userId: "human-1",
+            displayName: "Human 1",
+            isBot: false,
+            deck: tide,
+          },
+        ]
+      : [
+          {
+            seatIndex: 0,
+            userId: "human-0",
+            displayName: "Human 0",
+            isBot: false,
+            deck: ember,
+          },
+          {
+            seatIndex: 1,
+            userId: "bot-seat-1",
+            displayName: "Practice Bot 1",
+            isBot: true,
+            deck: tide,
+          },
+        ];
+    const { state } = matchInit(ctx, logger, h.nk, {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      roomCode: "BOT123",
+      roomMode: "bot",
+      hostUserId: options.botFirst ? "human-1" : "human-0",
+      allowSpectators: options.allowSpectators ?? false,
+      randomSeed: "bot-hardening-seed",
+      seats,
+    });
+    const args = [ctx, logger, h.nk, d, 1, state] as const;
+    t.after(() => matchTerminate(...args, 0));
+    return {
+      h,
+      logger,
+      d,
+      ctx,
+      state,
+      join: (...p: nkruntime.Presence[]) => matchJoin(...args, p),
+      leave: (...p: nkruntime.Presence[]) => matchLeave(...args, p),
+      attempt: (p: nkruntime.Presence, spectate = true) =>
+        matchJoinAttempt(...args, p, spectate ? { spectator: "true" } : {}),
+      loop: (...msgs: nkruntime.MatchMessage[]) => matchLoop(...args, msgs),
+      signal: () =>
+        JSON.parse(matchSignal(...args, "")!.data!) as { revision: number },
+      advance: (ms: number) => {
+        now += ms;
+      },
+    };
+  }
+
+  it("sets initial cooldown=4 when seat-0 bot faces seat-1 human so human gets initial projection first", (t) => {
+    const { d, join, loop, signal } = botSetup(t, { botFirst: true });
+    const human1 = createMockPresence("human-1", { sessionId: "s-h1" });
+    join(human1);
+    const initialProj = d
+      .byOpCode(OP_PROJECTION)
+      .map((m) => d.parseJson<RecipientProjection>(m));
+    assert.equal(initialProj.length, 1);
+    assert.deepEqual(initialProj[0]!.viewer, { kind: "seat", seatIndex: 1 });
+    assert.equal(signal().revision, 0);
+
+    // 4 ticks decrement cooldown 4 -> 3 -> 2 -> 1 -> 0; bot does not act yet
+    for (let tick = 1; tick <= 4; tick++) {
+      d.clear();
+      loop();
+      assert.equal(signal().revision, 0, `cooldown active on tick ${tick}`);
+    }
+    // 5th tick: seat-0 bot acts
+    d.clear();
+    loop();
+    assert.equal(signal().revision, 1);
+  });
+
+  it("backs off on rejected bot actions and pauses bot ticks when no non-spectator human is connected", (t) => {
+    const { logger, d, join, leave, attempt, loop, signal } = botSetup(t, {
+      botFirst: true,
+      allowSpectators: true,
+    });
+    const human1 = createMockPresence("human-1", { sessionId: "s-h1" });
+    const spectator = createMockPresence("spec-1", { sessionId: "s-spec" });
+    assert.equal(attempt(spectator, true)?.accept, true);
+    join(human1, spectator);
+
+    // Wait out initial 4-tick cooldown (4 ticks)
+    for (let i = 0; i < 4; i++) loop();
+
+    // Force bot dispatch rejection via mock; expect backoff 5, then 10
+    let failBot = true;
+    const origDispatch = AuthorityOwner.prototype.dispatch;
+    t.mock.method(
+      AuthorityOwner.prototype,
+      "dispatch",
+      function (
+        this: AuthorityOwner,
+        userId: string,
+        rawEnvelope: Parameters<AuthorityOwner["dispatch"]>[1],
+        nowMs?: number,
+      ) {
+        if (failBot && userId.startsWith("bot-")) {
+          return {
+            receipt: {
+              protocolVersion: PLATFORM_PROTOCOL_VERSION,
+              matchId: this.matchId,
+              requestId: "mock",
+              result: "rejected",
+              code: "RULE_REJECTED",
+              message: "forced bot reject",
+            },
+            replayed: false,
+            changed: false,
+            events: [],
+            gameOver: null,
+          };
+        }
+        return origDispatch.call(this, userId, rawEnvelope, nowMs);
+      },
+    );
+
+    // Tick 5: bot tries, rejected -> botConsecutiveRejects=1, botCooldownTicks=5
+    loop();
+    assert.equal(signal().revision, 0);
+    assert.ok(
+      logger.entries.some(
+        (e) => e.level === "warn" && e.format.includes("Bot dispatch rejected"),
+      ),
+    );
+    // Next 5 ticks decrement 5 -> 0 without retrying
+    for (let i = 0; i < 5; i++) {
+      loop();
+      assert.equal(signal().revision, 0);
+    }
+    // Next tick: bot tries again, rejected -> botConsecutiveRejects=2, botCooldownTicks=10
+    loop();
+    assert.equal(signal().revision, 0);
+
+    // Human disconnects while spectator remains connected -> bot ticks pause completely
+    leave(human1);
+    failBot = false;
+    for (let i = 0; i < 20; i++) {
+      d.clear();
+      loop();
+      assert.equal(signal().revision, 0);
+    }
+
+    // Human reconnects -> cooldown resumes and bot dispatches once 10-tick backoff elapses
+    join(human1);
+    for (let i = 0; i < 10; i++) {
+      loop();
+      assert.equal(signal().revision, 0);
+    }
+    loop();
+    assert.equal(signal().revision, 1);
+  });
+
+  it("caps bot reject backoff at 50 ticks and resets on valid progress", (t) => {
+    const { d, join, loop, signal } = botSetup(t, { botFirst: true });
+    const human1 = createMockPresence("human-1", { sessionId: "s-h1" });
+    join(human1);
+
+    // Wait out initial 4-tick cooldown
+    for (let i = 0; i < 4; i++) loop();
+
+    let rejectCount = 0;
+    let shouldReject = true;
+    const origDispatch = AuthorityOwner.prototype.dispatch;
+    t.mock.method(
+      AuthorityOwner.prototype,
+      "dispatch",
+      function (
+        this: AuthorityOwner,
+        userId: string,
+        rawEnvelope: Parameters<AuthorityOwner["dispatch"]>[1],
+        nowMs?: number,
+      ) {
+        if (shouldReject && userId.startsWith("bot-")) {
+          rejectCount++;
+          return {
+            receipt: {
+              protocolVersion: PLATFORM_PROTOCOL_VERSION,
+              matchId: this.matchId,
+              requestId: "mock",
+              result: "rejected",
+              code: "RULE_REJECTED",
+              message: "forced bot reject",
+            },
+            replayed: false,
+            changed: false,
+            events: [],
+            gameOver: null,
+          };
+        }
+        return origDispatch.call(this, userId, rawEnvelope, nowMs);
+      },
+    );
+
+    // Trigger 11 consecutive rejects -> backoff reaches cap of 50 ticks (5*10=50, 5*11 capped at 50)
+    for (let r = 1; r <= 11; r++) {
+      loop();
+      assert.equal(rejectCount, r);
+      const waitTicks = Math.min(50, 5 * r);
+      for (let w = 0; w < waitTicks; w++) {
+        loop();
+        assert.equal(rejectCount, r);
+      }
+    }
+
+    // Next reject clears when shouldReject=false and bot executes cleanly on next attempt
+    shouldReject = false;
+    d.clear();
+    loop();
+    assert.equal(signal().revision, 1);
+    assert.equal(d.byOpCode(OP_PROJECTION).length, 1);
+  });
+
+  it("handles reordered seatIndex in bot matches, spectator chunked replay parity, matchmaker guards, and eliminated FFA seat disconnects", (t) => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const d = createMockDispatcher();
+    const ctx = createMockContext({
+      matchId: "reordered-bot.test",
+      executionMode: "match",
+    });
+
+    const { ember: demoEmber, tide: demoTide } = demoDecks(h);
+    const { state } = matchInit(ctx, logger, h.nk, {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      roomCode: "REORD1",
+      roomMode: "bot",
+      hostUserId: "human-0",
+      randomSeed: "reordered-seed",
+      // Deliberately place seatIndex 1 before seatIndex 0 so array index != seatIndex
+      seats: [
+        {
+          seatIndex: 1,
+          userId: "bot-seat-1",
+          displayName: "Bot 1",
+          isBot: true,
+          deck: demoTide,
+        },
+        {
+          seatIndex: 0,
+          userId: "human-0",
+          displayName: "Human 0",
+          isBot: false,
+          deck: demoEmber,
+        },
+      ],
+    });
+    const args = [ctx, logger, h.nk, d, 1, state] as const;
+    try {
+      const human0 = createMockPresence("human-0", { sessionId: "s-h0" });
+      matchJoin(...args, [human0]);
+      // Phantom leave for unknown session must not broadcast projections
+      d.clear();
+      matchLeave(...args, [
+        createMockPresence("unknown", { sessionId: "never-joined" }),
+      ]);
+      assert.equal(d.byOpCode(OP_PROJECTION).length, 0);
+
+      // Bot is seatIndex 1 (at seats[0]); wait 4 cooldown ticks, then bot acts on tick 5.
+      // Without seatIndex lookup, seats[1] would resolve to human-0 and fail with NOT_ACTIVE.
+      for (let i = 0; i < 4; i++) {
+        matchLoop(...args, []);
+        const sigMid = JSON.parse(matchSignal(...args, "")!.data!) as {
+          revision: number;
+        };
+        assert.equal(sigMid.revision, 0);
+      }
+      matchLoop(...args, []);
+      const sig = JSON.parse(matchSignal(...args, "")!.data!) as {
+        revision: number;
+      };
+      assert.equal(sig.revision, 1);
+    } finally {
+      matchTerminate(...args, 0);
+    }
+
+    // matchmakerMatched guards against team_series and duplicate userId
+    assert.throws(
+      () =>
+        matchmakerMatched(
+          createMockContext({ executionMode: "matchmaker" }),
+          logger,
+          h.nk,
+          [
+            {
+              presence: createMockPresence("u0"),
+              properties: { packId: "demo-elements", formatId: "demo-3on3" },
+            },
+            {
+              presence: createMockPresence("u1"),
+              properties: { packId: "demo-elements", formatId: "demo-3on3" },
+            },
+          ],
+        ),
+      /INVALID_FORMAT_ID/,
+    );
+    assert.throws(
+      () =>
+        matchmakerMatched(
+          createMockContext({ executionMode: "matchmaker" }),
+          logger,
+          h.nk,
+          [
+            {
+              presence: createMockPresence("dup-user", { sessionId: "s1" }),
+              properties: { packId: "demo-elements", formatId: "demo-1v1" },
+            },
+            {
+              presence: createMockPresence("dup-user", { sessionId: "s2" }),
+              properties: { packId: "demo-elements", formatId: "demo-1v1" },
+            },
+          ],
+        ),
+      /INVALID_SEAT_USERS/,
+    );
+
+    // Voluntary concede + disconnect in 3P FFA must NOT trigger disconnect timeout for eliminated seat
+    let ffaNow = 3_000_000;
+    t.mock.method(Date, "now", () => ffaNow);
+    const { ember, tide } = demoDecks(h);
+    const ffaCtx = createMockContext({
+      matchId: "ffa-elim-dc.test",
+      executionMode: "match",
+    });
+    const ffaInit = matchInit(ffaCtx, logger, h.nk, {
+      packId: "demo-elements",
+      formatId: "demo-ffa",
+      roomCode: "FFA301",
+      roomMode: "multiplayer",
+      hostUserId: "u0",
+      randomSeed: "ffa-elim-dc-seed",
+      seats: [
+        {
+          seatIndex: 0,
+          userId: "u0",
+          displayName: "P0",
+          isBot: false,
+          deck: ember,
+        },
+        {
+          seatIndex: 1,
+          userId: "u1",
+          displayName: "P1",
+          isBot: false,
+          deck: tide,
+        },
+        {
+          seatIndex: 2,
+          userId: "u2",
+          displayName: "P2",
+          isBot: false,
+          deck: ember,
+        },
+      ],
+    });
+    const ffaArgs = [ffaCtx, logger, h.nk, d, 1, ffaInit.state] as const;
+    try {
+      const p0 = createMockPresence("u0");
+      const p1 = createMockPresence("u1");
+      const p2 = createMockPresence("u2");
+      matchJoin(...ffaArgs, [p0, p1, p2]);
+      d.clear();
+      // Seat 0 voluntarily concedes -> eliminated, match continues between seats 1 & 2
+      matchLoop(...ffaArgs, [
+        createMatchMessage(p0, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "ffa-elim-dc.test",
+          requestId: "ffa-concede-0",
+          expectedRevision: 0,
+          concede: true,
+        }),
+      ]);
+      // Seat 0 leaves after conceding
+      matchLeave(...ffaArgs, [p0]);
+      // Advance 60s then have seat 1 resolve prompt & end turn so seat 2's turn starts,
+      // then advance 70s (130s total since seat 0 left -> proves seat 0 has no disconnect expiry).
+      ffaNow += 60_000;
+      const projAfterConcede = d
+        .byOpCode(OP_PROJECTION)
+        .map((m) => d.parseJson<RecipientProjection>(m))
+        .filter((p) => p.viewer.kind === "seat" && p.viewer.seatIndex === 1)
+        .pop();
+      const dirPrompt = projAfterConcede?.legalActions?.prompt;
+      if (dirPrompt) {
+        matchLoop(...ffaArgs, [
+          createMatchMessage(p1, OP_INTENT, {
+            protocolVersion: PLATFORM_PROTOCOL_VERSION,
+            matchId: "ffa-elim-dc.test",
+            requestId: "ffa-dir",
+            expectedRevision: 1,
+            intent: {
+              kind: "prompt_response",
+              promptId: dirPrompt.promptId,
+              optionId: "clockwise",
+            },
+          }),
+        ]);
+      }
+      const revBeforePass = (
+        JSON.parse(matchSignal(...ffaArgs, "")!.data!) as { revision: number }
+      ).revision;
+      matchLoop(...ffaArgs, [
+        createMatchMessage(p1, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "ffa-elim-dc.test",
+          requestId: "ffa-pass-1",
+          expectedRevision: revBeforePass,
+          intent: { kind: "end_turn" },
+        }),
+      ]);
+      const revAfterPass = (
+        JSON.parse(matchSignal(...ffaArgs, "")!.data!) as { revision: number }
+      ).revision;
+      assert.ok(revAfterPass > revBeforePass);
+      ffaNow += 70_000; // 130s total since seat 0 left, only 70s on seat 2's turn
+      matchLoop(...ffaArgs, []);
+      const sigMid = JSON.parse(matchSignal(...ffaArgs, "")!.data!) as {
+        gameOver: ReplayRecord["gameOver"];
+      };
+      assert.equal(sigMid.gameOver, null);
+
+      // Now if seat 2 times out while pack dispatch fails, seat 0 must still be in losingSeats, NOT winningSeats
+      const dispMock = t.mock.method(
+        AuthorityOwner.prototype,
+        "dispatch",
+        () => {
+          throw new Error("cannot concede");
+        },
+      );
+      ffaNow += 60_000;
+      matchLoop(...ffaArgs, []);
+      dispMock.mock.restore();
+      const sigEnd = JSON.parse(matchSignal(...ffaArgs, "")!.data!) as {
+        gameOver: ReplayRecord["gameOver"];
+      };
+      assert.deepEqual(sigEnd.gameOver?.winningSeats, [1]);
+      assert.ok(sigEnd.gameOver?.losingSeats.includes(0));
+      assert.ok(sigEnd.gameOver?.losingSeats.includes(2));
+    } finally {
+      matchTerminate(...ffaArgs, 0);
+    }
+
+    // Spectator chunked replay parity + startStep >= totalFrames
+    const replay = buildRealDemoReplay(h, {
+      replayId: "rep-spec-chunk",
+      recordedAtMs: 7_000,
+      matchId: "m-spec-chunk",
+    });
+    saveMatchReplay(h.nk, replay, ["u0", "u1"]);
+    const pastEnd = buildMatchReplayFrames(
+      h.nk,
+      "u0",
+      "rep-spec-chunk",
+      { kind: "spectator" },
+      { startStep: 99 },
+    );
+    assert.equal(pastEnd.frames.length, 0);
+    assert.equal(pastEnd.truncated, false);
+    assert.equal(pastEnd.totalFrames, 3);
   });
 });

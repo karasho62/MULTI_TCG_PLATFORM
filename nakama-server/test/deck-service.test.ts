@@ -566,4 +566,33 @@ describe("deck versions and paging", () => {
     );
     assert.throws(() => nk.binaryToString(null as never), /ArrayBuffer/);
   });
+
+  it("advances past non-matching packId pages in listUserDecksPage instead of returning an empty cursor page", () => {
+    const h = createMockNakama();
+    registerSecondaryPack(h, { packId: "aaa-other", withPreset: true });
+    const { ember } = getPresetDecks(h);
+
+    for (let i = 0; i < 12; i++) {
+      saveUserDeck(h.nk, "u", {
+        deckId: `other-${String(i).padStart(2, "0")}`,
+        packId: "aaa-other",
+        formatId: "alt-1v1",
+        deck: { sections: { main: ["ALT-1"] } },
+      });
+    }
+    saveUserDeck(h.nk, "u", {
+      deckId: "demo-target",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      deck: ember,
+    });
+
+    const page = listUserDecksPage(h.nk, "u", {
+      packId: "demo-elements",
+      limit: 5,
+    });
+    assert.equal(page.decks.length, 1);
+    assert.equal(page.decks[0]?.deckId, "demo-target");
+    assert.equal(page.cursor, undefined);
+  });
 });

@@ -138,14 +138,22 @@ func _has_text_render_comment(path: String) -> bool:
 	if file == null:
 		return false
 	file.big_endian = true
-	if file.get_16() != 0xffd8:
-		return false
 	var length := file.get_length()
-	while file.get_position() + 4 <= length and file.get_8() == 0xff:
+	if length < 2 or file.get_16() != 0xffd8:
+		return false
+	while file.get_position() + 2 <= length:
+		if file.get_8() != 0xff:
+			return false
 		var marker := file.get_8()
 		while marker == 0xff and file.get_position() < length:
 			marker = file.get_8()
+		if marker == 0xff:
+			break
 		if marker == 0xda or marker == 0xd9: # Start of scan or end of image.
+			break
+		if marker == 0x01 or (marker >= 0xd0 and marker <= 0xd8):
+			continue
+		if file.get_position() + 2 > length:
 			break
 		var size := file.get_16() - 2
 		var next := file.get_position() + size

@@ -3,9 +3,13 @@ import {
   AuthorityOwner,
   type ReplayActionRecord,
 } from "./authority.js";
-import { canonicalJson, isDeepStrictEqual, clone } from "./facilities.js";
+import { isDeepStrictEqual, clone } from "./facilities.js";
 import type { GameModule } from "./game-module.js";
-import type { MatchEvent, RecipientProjection } from "./topology.js";
+import type {
+  BoardTopologySpec,
+  MatchEvent,
+  RecipientProjection,
+} from "./topology.js";
 import {
   fail,
   ok,
@@ -36,18 +40,59 @@ export type ReplayFrame = {
   projection: RecipientProjection;
 };
 
-/**
- * Reconstructs every step of a saved ReplayRecord deterministically so clients
- * (such as Godot's Visual Replay Player) can scrub forward and rewind cleanly.
- */
-export function buildReplayTimeline<TState, TIntent>(params: {
+export type ReplayTimelineChunk = {
+  totalFrames: number;
+  startStep: number;
+  nextStartStep: number;
+  truncated: boolean;
+  topology?: BoardTopologySpec;
+  frames: ReplayFrame[];
+};
+
+export type BuildReplayTimelineParams<TState, TIntent> = {
   replay: ReplayRecord;
   module: GameModule<TState, TIntent>;
   format: FormatPolicy;
   catalog: CardCatalog;
+  catalogAlreadyOverridden?: boolean;
   viewer: SeatViewer;
   redactForViewer?: boolean;
-}): Outcome<ReplayFrame[]> {
+};
+
+export type BuildReplayTimelineChunkParams<TState, TIntent> =
+  BuildReplayTimelineParams<TState, TIntent> & {
+    startStep?: number;
+    maxFrames?: number;
+    maxBuildMs?: number;
+    includeLegalActions?: boolean;
+    omitFrameTopology?: boolean;
+  };
+
+/**
+ * Reconstructs every step of a saved ReplayRecord deterministically so clients
+ * (such as Godot's Visual Replay Player) can scrub forward and rewind cleanly.
+ */
+export function buildReplayTimeline<TState, TIntent>(
+  params: BuildReplayTimelineParams<TState, TIntent>,
+): Outcome<ReplayFrame[]> {
+  const chunk = buildReplayTimelineChunk({
+    ...params,
+    startStep: 0,
+    includeLegalActions: true,
+    omitFrameTopology: false,
+  });
+  if (!chunk.ok) return chunk;
+  return ok(chunk.value.frames);
+}
+
+/**
+ * Reconstructs a bounded slice of ReplayFrames using trusted replay mode,
+ * skipping projection on skipped prefix steps and optionally omitting
+ * legalActions or repeating per-frame board topology.
+ */
+export function buildReplayTimelineChunk<TState, TIntent>(
+  params: BuildReplayTimelineChunkParams<TState, TIntent>,
+): Outcome<ReplayTimelineChunk> {
   const { replay, module, format, catalog, viewer } = params;
   if (
     replay.packId !== module.packId ||
@@ -55,40 +100,135 @@ export function buildReplayTimeline<TState, TIntent>(params: {
     replay.formatId !== format.formatId
   )
     return fail("REPLAY_MISMATCH", "Replay pack or format mismatch");
+
+  const startStep = params.startStep ?? 0;
+  if (!Number.isInteger(startStep) || startStep < 0) {
+    return fail(
+      "INVALID_REPLAY_PARAMS",
+      "startStep must be a non-negative integer",
+    );
+  }
+  if (
+    params.maxFrames !== undefined &&
+    (!Number.isInteger(params.maxFrames) || params.maxFrames < 1)
+  ) {
+    return fail(
+      "INVALID_REPLAY_PARAMS",
+      "maxFrames must be a positive integer",
+    );
+  }
+  if (
+    params.maxBuildMs !== undefined &&
+    (typeof params.maxBuildMs !== "number" ||
+      !Number.isFinite(params.maxBuildMs) ||
+      params.maxBuildMs < 0)
+  ) {
+    return fail(
+      "INVALID_REPLAY_PARAMS",
+      "maxBuildMs must be a non-negative number",
+    );
+  }
+
+  const maxFrames = params.maxFrames ?? Number.POSITIVE_INFINITY;
+  const maxBuildMs = params.maxBuildMs ?? Number.POSITIVE_INFINITY;
+  const includeLegalActions = params.includeLegalActions === true;
+  const omitFrameTopology = params.omitFrameTopology === true;
+  const redactForViewer = params.redactForViewer !== false;
+
+  const totalSteps = replay.actions.length;
+  const totalFrames = totalSteps + 1;
+  if (startStep >= totalFrames) {
+    return ok({
+      totalFrames,
+      startStep,
+      nextStartStep: startStep,
+      truncated: false,
+      frames: [],
+    });
+  }
+
   const membership = replay.seed.seats.map((s) => ({
     userId: `replay-seat-${s.seatIndex}`,
     seatIndex: s.seatIndex,
   }));
+  const seatSet: Record<number, boolean> = Object.create(null);
+  for (const s of replay.seed.seats) seatSet[s.seatIndex] = true;
+
   const created = AuthorityOwner.create({
     module,
     seed: replay.seed,
     format,
     catalog,
+    ...(params.catalogAlreadyOverridden
+      ? { catalogAlreadyOverridden: true }
+      : {}),
     membership,
     maxLedgerRecords: Math.max(MAX_LEDGER_RECORDS, replay.actions.length + 16),
+    replayMode: true,
   });
   if (!created.ok) return created;
 
   const owner = created.value;
-  const totalSteps = replay.actions.length;
-  function project() {
-    const projection = owner.project(viewer);
-    if (params.redactForViewer !== false)
+  const startedAt = Date.now();
+  let chunkTopology: BoardTopologySpec | undefined;
+  const frames: ReplayFrame[] = [];
+
+  function projectFrame() {
+    const canOmitTopology = omitFrameTopology && chunkTopology !== undefined;
+    const projection = owner.project(viewer, {
+      skipLegalActions: !includeLegalActions,
+      omitTopology: canOmitTopology,
+    });
+    if (redactForViewer && projection.recentEvents.length > 0) {
       projection.recentEvents = projection.recentEvents.filter(
         visibleTo(projection, viewer),
       );
+    }
+    if (omitFrameTopology) {
+      if (chunkTopology === undefined) {
+        chunkTopology = projection.topology;
+      }
+      delete (projection as { topology?: BoardTopologySpec }).topology;
+    }
     return projection;
   }
-  const frames: ReplayFrame[] = [
-    {
+
+  if (startStep === 0) {
+    frames.push({
       stepIndex: 0,
       totalSteps,
       action: null,
-      projection: project(),
-    },
-  ];
+      projection: projectFrame(),
+    });
+    if (totalSteps === 0) {
+      if (!isDeepStrictEqual(owner.getGameOver(), replay.gameOver))
+        return fail("REPLAY_DIVERGENCE", "Final outcome differs");
+      return ok({
+        totalFrames,
+        startStep,
+        nextStartStep: 1,
+        truncated: false,
+        ...(omitFrameTopology && chunkTopology
+          ? { topology: chunkTopology }
+          : {}),
+        frames,
+      });
+    }
+    if (frames.length >= maxFrames || Date.now() - startedAt >= maxBuildMs) {
+      return ok({
+        totalFrames,
+        startStep,
+        nextStartStep: 1,
+        truncated: true,
+        ...(omitFrameTopology && chunkTopology
+          ? { topology: chunkTopology }
+          : {}),
+        frames,
+      });
+    }
+  }
 
-  for (let i = 0; i < replay.actions.length; i++) {
+  for (let i = 0; i < totalSteps; i++) {
     const act = replay.actions[i]!;
     let events: ReplayActionRecord["events"];
     if (act.terminate) {
@@ -96,87 +236,126 @@ export function buildReplayTimeline<TState, TIntent>(params: {
         return fail("REPLAY_DIVERGENCE", "Invalid termination");
       events = [owner.forceTerminal(act.terminate, act.timestampMs)];
     } else {
-      let seat;
-      for (const member of membership)
-        if (member.seatIndex === act.seatIndex) seat = member;
-      if (!seat) {
+      if (!seatSet[act.seatIndex]) {
         return fail(
           "REPLAY_DIVERGENCE",
           `Missing seat ${act.seatIndex} at step ${i}`,
         );
       }
-      const env: {
-        protocolVersion: "tcg-platform-v1";
-        matchId: string;
-        requestId: string;
-        expectedRevision: number;
-        concede?: boolean;
-        intent?: Record<string, unknown>;
-      } = {
-        protocolVersion: "tcg-platform-v1",
-        matchId: replay.seed.matchId,
-        requestId: `replay-step-${i + 1}`,
-        expectedRevision: owner.getRevision(),
-      };
-      if (act.concede === true) env.concede = true;
-      if (act.intent) env.intent = clone(act.intent);
-
-      const dispatched = owner.dispatch(seat.userId, env, act.timestampMs);
-      if (dispatched.receipt.result !== "accepted") {
+      const dispatched = owner.dispatchReplayStep({
+        seatIndex: act.seatIndex,
+        ...(act.concede !== undefined ? { concede: act.concede } : {}),
+        ...(act.intent !== undefined ? { intent: act.intent } : {}),
+        timestampMs: act.timestampMs,
+      });
+      if (!dispatched.ok) {
         return fail(
           "REPLAY_DIVERGENCE",
-          `Step ${i + 1} rejected: ${dispatched.receipt.code}`,
+          `Step ${i + 1} rejected: ${dispatched.errors[0]?.code ?? "RULE_REJECTED"}`,
         );
       }
-      events = dispatched.events;
+      events = dispatched.value.events;
     }
     if (
       owner.getRevision() !== act.revision ||
-      canonicalJson(events) !== canonicalJson(act.events)
+      !isDeepStrictEqual(events, act.events)
     )
       return fail(
         "REPLAY_DIVERGENCE",
         `Revision or events differ at step ${i + 1}`,
       );
-    const projection = project();
-    frames.push({
-      stepIndex: i + 1,
-      totalSteps,
-      action:
-        params.redactForViewer === false
-          ? clone(act)
-          : redact(act, projection, viewer),
-      projection,
-    });
+
+    const stepIndex = i + 1;
+    if (stepIndex >= startStep) {
+      const projection = projectFrame();
+      frames.push({
+        stepIndex,
+        totalSteps,
+        action:
+          params.redactForViewer === false
+            ? clone(act)
+            : redact(act, projection, viewer),
+        projection,
+      });
+      const nextStartStep = stepIndex + 1;
+      if (nextStartStep === totalFrames) {
+        if (!isDeepStrictEqual(owner.getGameOver(), replay.gameOver))
+          return fail("REPLAY_DIVERGENCE", "Final outcome differs");
+        return ok({
+          totalFrames,
+          startStep,
+          nextStartStep,
+          truncated: false,
+          ...(omitFrameTopology && chunkTopology
+            ? { topology: chunkTopology }
+            : {}),
+          frames,
+        });
+      }
+      if (frames.length >= maxFrames || Date.now() - startedAt >= maxBuildMs) {
+        return ok({
+          totalFrames,
+          startStep,
+          nextStartStep,
+          truncated: true,
+          ...(omitFrameTopology && chunkTopology
+            ? { topology: chunkTopology }
+            : {}),
+          frames,
+        });
+      }
+    }
   }
 
   if (!isDeepStrictEqual(owner.getGameOver(), replay.gameOver))
     return fail("REPLAY_DIVERGENCE", "Final outcome differs");
-  return ok(frames);
+  return ok({
+    totalFrames,
+    startStep,
+    nextStartStep: totalFrames,
+    truncated: false,
+    ...(omitFrameTopology && chunkTopology ? { topology: chunkTopology } : {}),
+    frames,
+  });
 }
 
 function redact(
   record: ReplayActionRecord,
   projection: RecipientProjection,
   viewer: SeatViewer,
-) {
-  const action = clone(record);
-  const team =
+): ReplayActionRecord {
+  const viewerTeam =
     viewer.kind === "seat" ? teamId(projection, viewer.seatIndex) : undefined;
-  action.events = action.events.filter(visibleTo(projection, viewer));
-  if (
-    action.intent &&
-    !(
-      viewer.kind === "seat" &&
-      (viewer.seatIndex === action.seatIndex ||
-        (team !== undefined && team === teamId(projection, action.seatIndex)))
-    )
-  ) {
-    if (typeof action.intent.kind === "string")
-      action.intent = { kind: action.intent.kind };
-    else delete action.intent;
+  const visible = visibleTo(projection, viewer, viewerTeam);
+  const events: MatchEvent[] = [];
+  for (let i = 0; i < record.events.length; i++) {
+    const ev = record.events[i]!;
+    if (visible(ev)) events.push(clone(ev));
   }
-  return action;
+  const canSeeIntent =
+    viewer.kind === "seat" &&
+    (viewer.seatIndex === record.seatIndex ||
+      (viewerTeam !== undefined &&
+        viewerTeam === teamId(projection, record.seatIndex)));
+  let intent: Record<string, unknown> | undefined;
+  if (record.intent) {
+    if (canSeeIntent) {
+      intent = clone(record.intent);
+    } else if (typeof record.intent.kind === "string") {
+      intent = { kind: record.intent.kind };
+    }
+  }
+  return {
+    revision: record.revision,
+    seatIndex: record.seatIndex,
+    ...(record.terminate !== undefined
+      ? { terminate: clone(record.terminate) }
+      : {}),
+    ...(record.concede !== undefined ? { concede: record.concede } : {}),
+    ...(intent !== undefined ? { intent } : {}),
+    events,
+    timestampMs: record.timestampMs,
+  };
 }
 function teamId(projection: RecipientProjection, index: number) {
   for (const team of projection.teams ?? [])
@@ -185,9 +364,17 @@ function teamId(projection: RecipientProjection, index: number) {
     if (seat.seatIndex === index) return seat.teamId;
   return undefined;
 }
-function visibleTo(projection: RecipientProjection, viewer: SeatViewer) {
+function visibleTo(
+  projection: RecipientProjection,
+  viewer: SeatViewer,
+  resolvedTeam?: string,
+) {
   const team =
-    viewer.kind === "seat" ? teamId(projection, viewer.seatIndex) : undefined;
+    resolvedTeam !== undefined
+      ? resolvedTeam
+      : viewer.kind === "seat"
+        ? teamId(projection, viewer.seatIndex)
+        : undefined;
   return ({ visibility: v }: MatchEvent) => {
     if (!v || v.kind === "public") return true;
     if (viewer.kind !== "seat") return false;

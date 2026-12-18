@@ -32,6 +32,7 @@ export function PacksTab({
   onRefreshPacks,
 }: Props) {
   const [saving, setSaving] = useState(false);
+  const [loadingDetail, setLoadingDetail] = useState(false);
   const [detail, setDetail] = useState<PackDetail | null>(null);
   const [subView, setSubView] = useState<SubView>("formats");
   const [selectedFormatId, setSelectedFormatId] = useState<string>("");
@@ -74,6 +75,7 @@ export function PacksTab({
       activePackRef.current !== packId;
     setMessage(null);
     setValidateResult(null);
+    setLoadingDetail(true);
     try {
       const d = await studioApi.getPackDetail(packId, controller.signal);
       if (stale()) return;
@@ -84,12 +86,25 @@ export function PacksTab({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      if (!stale()) setLoadingDetail(false);
     }
   };
 
   useEffect(() => {
     activePackRef.current = activePackId;
+    syncedPackRef.current = null;
+    formatDirty.current = false;
+    presetDirty.current = false;
+    boardDirty.current = false;
     setDetail(null);
+    setSelectedFormatId("");
+    setFormatJson("");
+    setSelectedPresetId("");
+    setPresetJson("");
+    setBoardJson("");
+    setValidateResult(null);
+    setMessage(null);
     setActiveJob(null);
     setJobLog("");
     if (activePackId) void loadDetail(activePackId);
@@ -339,7 +354,25 @@ export function PacksTab({
   return (
     <div className="stack">
       {message && (
-        <div className={`banner ${message.kind}`}>{message.text}</div>
+        <div
+          className={`banner ${message.kind} row-between`}
+          role={message.kind === "error" ? "alert" : "status"}
+        >
+          <span>{message.text}</span>
+          <div className="row">
+            {message.kind === "error" && activePackId && !detail && (
+              <button
+                className="sm"
+                onClick={() => void loadDetail(activePackId)}
+              >
+                Retry
+              </button>
+            )}
+            <button className="sm" onClick={() => setMessage(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
       )}
 
       <div className="panel">
@@ -372,8 +405,16 @@ export function PacksTab({
               {packs.map((p) => (
                 <tr
                   key={p.packId}
+                  tabIndex={0}
+                  aria-selected={p.packId === activePackId}
                   className={`selectable ${p.packId === activePackId ? "selected" : ""}`}
                   onClick={() => onSelectPack(p.packId)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onSelectPack(p.packId);
+                    }
+                  }}
                 >
                   <td>
                     <div style={{ fontWeight: 650 }}>
@@ -437,12 +478,24 @@ export function PacksTab({
                     <div className="row">
                       <button
                         className="sm primary"
+                        disabled={!p.trust.trusted}
+                        title={
+                          p.trust.trusted
+                            ? "Build pack"
+                            : "Trust pack scripts before running commands"
+                        }
                         onClick={() => void runPackJob("pack:build", p.packId)}
                       >
                         Build
                       </button>
                       <button
                         className="sm"
+                        disabled={!p.trust.trusted}
+                        title={
+                          p.trust.trusted
+                            ? "Run pack tests"
+                            : "Trust pack scripts before running commands"
+                        }
                         onClick={() => void runPackJob("pack:test", p.packId)}
                       >
                         Test
@@ -459,6 +512,14 @@ export function PacksTab({
                   </td>
                 </tr>
               ))}
+              {packs.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="muted">
+                    No packs discovered yet. Click &ldquo;+ Mount External
+                    Pack&rdquo; in the top bar to mount one.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
@@ -502,6 +563,13 @@ export function PacksTab({
         )}
       </div>
 
+      {loadingDetail && !detail && activePackId && (
+        <div className="panel muted">
+          Loading pack details for <span className="mono">{activePackId}</span>
+          ...
+        </div>
+      )}
+
       {detail && (
         <fieldset
           disabled={saving}
@@ -526,8 +594,10 @@ export function PacksTab({
             </div>
           </div>
 
-          <div className="subtabs">
+          <div className="subtabs" role="tablist" aria-label="Pack Sections">
             <button
+              role="tab"
+              aria-selected={subView === "formats"}
               className={`subtab ${subView === "formats" ? "active" : ""}`}
               onClick={() => setSubView("formats")}
             >
@@ -535,12 +605,16 @@ export function PacksTab({
               {detail.manifest.formats.length})
             </button>
             <button
+              role="tab"
+              aria-selected={subView === "presets"}
               className={`subtab ${subView === "presets" ? "active" : ""}`}
               onClick={() => setSubView("presets")}
             >
               Presets &amp; Deck Validator ({detail.manifest.presets.length})
             </button>
             <button
+              role="tab"
+              aria-selected={subView === "board"}
               className={`subtab ${subView === "board" ? "active" : ""}`}
               onClick={() => setSubView("board")}
             >
@@ -553,6 +627,7 @@ export function PacksTab({
               <div className="row-between">
                 <div className="row">
                   <select
+                    aria-label="Select Format"
                     style={{ width: 260 }}
                     value={selectedFormatId}
                     onChange={(e) => handleSelectFormat(e.target.value)}
@@ -565,13 +640,21 @@ export function PacksTab({
                   </select>
                   <input
                     type="text"
+                    aria-label="Ban or Limit Card ID"
                     style={{ width: 150 }}
                     placeholder="Ban/Limit Card ID"
                     value={banCardId}
                     onChange={(e) => setBanCardId(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && banCardId.trim()) {
+                        e.preventDefault();
+                        handleApplyBanEntry();
+                      }
+                    }}
                   />
                   <input
                     type="number"
+                    aria-label="Copy Limit"
                     style={{ width: 85 }}
                     title="0 = banned, 1..4 = limit, -1 = remove"
                     value={banLimit}
@@ -616,8 +699,16 @@ export function PacksTab({
                     {detail.presetValidations.map((pv) => (
                       <tr
                         key={`${pv.presetId}:${pv.formatId}`}
+                        tabIndex={0}
+                        aria-selected={pv.presetId === selectedPresetId}
                         className={`selectable ${pv.presetId === selectedPresetId ? "selected" : ""}`}
                         onClick={() => handleSelectPreset(pv.presetId)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            handleSelectPreset(pv.presetId);
+                          }
+                        }}
                       >
                         <td className="mono">{pv.presetId}</td>
                         <td className="mono">{pv.formatId}</td>
@@ -650,6 +741,7 @@ export function PacksTab({
 
               <div className="row-between">
                 <select
+                  aria-label="Select Preset"
                   style={{ width: 280 }}
                   value={selectedPresetId}
                   onChange={(e) => handleSelectPreset(e.target.value)}

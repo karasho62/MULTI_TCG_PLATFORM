@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { CardMetadata } from "@tcg/platform-kernel";
+import type { CardMetadata, PackManifest } from "@tcg/platform-kernel";
 import {
   JobManager,
   packMutex,
@@ -145,11 +145,14 @@ export function saveAuthoringStore(
   return next;
 }
 
-export function getDraftCardViews(pack: DiscoveredPack): {
+export function getDraftCardViews(
+  pack: DiscoveredPack,
+  preloadedManifest?: PackManifest,
+): {
   store: AuthoringStore;
   cards: DraftCardView[];
 } {
-  const manifest = readPackManifest(pack);
+  const manifest = preloadedManifest ?? readPackManifest(pack);
   const records = loadPackCardRecords(pack, manifest);
   const store = loadAuthoringStore(pack);
   const cards: DraftCardView[] = records.map((rec) => {
@@ -811,12 +814,15 @@ export async function compilePackCards(
         }
         // Reconcile drafts.json across ALL locked drafts so hooks can never delete drafts,
         // strip manualOverrides.lockedFields, or overwrite locked spec/script/status/engineMode.
+        const afterFileExists = fs.existsSync(draftsPath);
+        const afterRaw = afterFileExists ? fs.readFileSync(draftsPath) : null;
         const afterStore = loadAuthoringStore(pack);
         afterStore.revision = beforeStore.revision ?? 0;
         const selectedIds = new Set(selected.map((r) => r.card.cardId));
         const resultsMap = new Map<string, CompileOutcomeItem>();
         let updatedCount = 0;
         let proposedCount = 0;
+        let lockReconciled = false;
 
         for (const [id, lockedPrev] of lockedSnapshots.entries()) {
           const afterDraft = afterStore.drafts[id];
@@ -825,6 +831,7 @@ export async function compilePackCards(
           // 1. Hook deleted a locked draft -> restore it completely
           if (!afterDraft) {
             afterStore.drafts[id] = structuredClone(lockedPrev);
+            lockReconciled = true;
 
             if (selectedIds.has(id)) {
               resultsMap.set(id, {
@@ -887,6 +894,7 @@ export async function compilePackCards(
                 proposal,
               ],
             };
+            lockReconciled = true;
 
             proposedCount++;
             resultsMap.set(id, {
@@ -894,8 +902,13 @@ export async function compilePackCards(
               action: "proposed",
               reason: "Manual override lock preserved",
             });
-          } else {
+          } else if (
+            lockedFields.some((f) => !afterLocks.has(f)) ||
+            (lockedPrev.pendingProposals && !afterDraft.pendingProposals) ||
+            (lockedPrev.reviewNotes && !afterDraft.reviewNotes)
+          ) {
             // Hook stripped lockedFields without changing values -> restore lock metadata
+            lockReconciled = true;
             afterStore.drafts[id] = {
               ...afterDraft,
               ...(lockedPrev.pendingProposals
@@ -930,7 +943,17 @@ export async function compilePackCards(
           }
         }
 
-        saveAuthoringStore(pack, afterStore);
+        const hookTouchedDraftsFile =
+          afterRaw !== null &&
+          (beforeRaw === null || !beforeRaw.equals(afterRaw));
+        if (
+          lockReconciled ||
+          updatedCount > 0 ||
+          proposedCount > 0 ||
+          hookTouchedDraftsFile
+        ) {
+          saveAuthoringStore(pack, afterStore);
+        }
 
         return {
           packId: pack.packId,
@@ -1712,7 +1735,7 @@ export async function runPackAudit(
   } = {},
 ): Promise<PackAuditReport> {
   const manifest = readPackManifest(pack);
-  const { cards } = getDraftCardViews(pack);
+  const { cards } = getDraftCardViews(pack, manifest);
   const catalog = buildCardCatalog(
     manifest,
     cards.map((c) => ({

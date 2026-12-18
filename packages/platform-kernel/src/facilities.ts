@@ -154,18 +154,21 @@ export function sha256(text: string): string {
     .join("");
 }
 
+const hasOwnProp = Object.prototype.hasOwnProperty;
+
 export function clone<T>(value: T): T {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) {
-    const out: unknown[] = new Array(value.length);
-    for (let i = 0; i < value.length; i++) out[i] = clone(value[i]);
+    const len = value.length;
+    if (len === 0) return [] as unknown as T;
+    const out: unknown[] = new Array(len);
+    for (let i = 0; i < len; i++) out[i] = clone(value[i]);
     return out as unknown as T;
   }
   const src = value as Record<string, unknown>;
   const dst: Record<string, unknown> = {};
-  const keys = Object.keys(src);
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i]!;
+  for (const k in src) {
+    if (!hasOwnProp.call(src, k)) continue;
     const v = src[k];
     if (v === undefined) continue;
     if (k === "__proto__")
@@ -191,49 +194,70 @@ export function isDeepStrictEqual(a: unknown, b: unknown): boolean {
   if (arrA) {
     const la = a as unknown[];
     const lb = b as unknown[];
-    if (la.length !== lb.length) return false;
-    for (let i = 0; i < la.length; i++) {
+    const len = la.length;
+    if (len !== lb.length) return false;
+    for (let i = 0; i < len; i++) {
       if (!isDeepStrictEqual(la[i], lb[i])) return false;
     }
     return true;
   }
   const oa = a as Record<string, unknown>;
   const ob = b as Record<string, unknown>;
-  const ka = Object.keys(oa);
-  const kb = Object.keys(ob);
-  if (ka.length !== kb.length) return false;
-  for (let i = 0; i < ka.length; i++) {
-    const k = ka[i]!;
-    if (!Object.prototype.hasOwnProperty.call(ob, k)) return false;
+  let countA = 0;
+  for (const k in oa) {
+    if (!hasOwnProp.call(oa, k)) continue;
+    countA++;
+    if (!hasOwnProp.call(ob, k)) return false;
     if (!isDeepStrictEqual(oa[k], ob[k])) return false;
   }
-  return true;
+  let countB = 0;
+  for (const k in ob) {
+    if (hasOwnProp.call(ob, k)) countB++;
+  }
+  return countA === countB;
 }
 
 export function canonicalJson(value: unknown): string {
   const seen: unknown[] = [];
-  function encode(item: unknown): string {
-    if (item === null || typeof item !== "object") return JSON.stringify(item);
+  function encode(item: unknown): string | undefined {
+    if (item === null) return "null";
+    const t = typeof item;
+    if (t === "string") return JSON.stringify(item);
+    if (t === "number") return Number.isFinite(item) ? String(item) : "null";
+    if (t === "boolean") return item ? "true" : "false";
+    if (t !== "object") return undefined;
     if (seen.indexOf(item) >= 0)
       throw new TypeError("Circular reference in canonical JSON");
     seen.push(item);
-    const parts: string[] = [];
-    const array = Array.isArray(item);
-    if (array) {
-      for (let i = 0; i < item.length; i++)
-        parts.push(encode(item[i]) ?? "null");
-    } else {
-      const obj = item as Record<string, unknown>;
-      for (const key of Object.keys(obj).sort()) {
-        const encoded = encode(obj[key]);
-        if (encoded !== undefined)
-          parts.push(JSON.stringify(key) + ":" + encoded);
+    if (Array.isArray(item)) {
+      const len = item.length;
+      if (len === 0) {
+        seen.pop();
+        return "[]";
       }
+      const parts: string[] = new Array(len);
+      for (let i = 0; i < len; i++) parts[i] = encode(item[i]) ?? "null";
+      seen.pop();
+      return "[" + parts.join(",") + "]";
+    }
+    const obj = item as Record<string, unknown>;
+    const keys = Object.keys(obj);
+    if (keys.length === 0) {
+      seen.pop();
+      return "{}";
+    }
+    if (keys.length > 1) keys.sort();
+    const parts: string[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      const encoded = encode(obj[key]);
+      if (encoded !== undefined)
+        parts.push(JSON.stringify(key) + ":" + encoded);
     }
     seen.pop();
-    return array ? "[" + parts.join(",") + "]" : "{" + parts.join(",") + "}";
+    return "{" + parts.join(",") + "}";
   }
-  return encode(value);
+  return encode(value) ?? "undefined";
 }
 
 export function contentDigest(value: unknown): string {

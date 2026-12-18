@@ -144,6 +144,7 @@ function walkDir(dir, dst) {
 function preflightDir(src) {
   walkDir(src);
   let manifest;
+  let catalog;
   for (const name of REQUIRED_FILES) {
     const file = path.join(src, name);
     if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile())
@@ -155,10 +156,20 @@ function preflightDir(src) {
       else {
         const parsed = JSON.parse(data);
         if (name === "manifest.json") manifest = parsed;
+        if (name === "catalog.json") catalog = parsed;
       }
     } catch (err) {
       throw new Error(`Invalid ${file}: ${err.message}`, { cause: err });
     }
+  }
+  if (
+    catalog?.packId !== undefined &&
+    manifest?.packId !== undefined &&
+    catalog.packId !== manifest.packId
+  ) {
+    throw new Error(
+      `catalog.json packId "${catalog.packId}" does not match manifest.json packId "${manifest.packId}" in ${src}`,
+    );
   }
   return manifest;
 }
@@ -179,6 +190,8 @@ if (fs.lstatSync(OUT, { throwIfNoEntry: false })?.isSymbolicLink())
   throw new Error(`Symlink not allowed: ${OUT}`);
 const seen = new Set();
 const packs = sources.map((src) => {
+  if (!fs.lstatSync(src, { throwIfNoEntry: false }))
+    throw new Error(`Pack source directory does not exist: ${src}`);
   const real = fs.realpathSync(src);
   if (
     real === OUT ||
@@ -188,12 +201,10 @@ const packs = sources.map((src) => {
     throw new Error(`Pack source overlaps staging directory: ${src}`);
   const manifest = preflightDir(src);
   const { packId, packVersion, engineCompat } = manifest ?? {};
-  if (
-    typeof packId !== "string" ||
-    !SAFE_PACK_ID.test(packId) ||
-    seen.has(packId)
-  )
-    throw new Error(`Invalid or duplicate packId in ${src}`);
+  if (typeof packId !== "string" || !SAFE_PACK_ID.test(packId))
+    throw new Error(`Invalid packId "${String(packId)}" in ${src}`);
+  if (seen.has(packId))
+    throw new Error(`Duplicate packId "${packId}" in ${src}`);
   seen.add(packId);
   if (typeof packVersion !== "string" || !packVersion.trim())
     throw new Error(`Invalid packVersion in ${src}`);
@@ -223,8 +234,12 @@ for (const { src, dst, packId, packVersion } of packs) {
   });
 }
 const tmp = path.join(OUT, ".index.json.tmp");
-fs.writeFileSync(tmp, JSON.stringify(index, null, 2) + "\n", { flag: "wx" });
-fs.renameSync(tmp, path.join(OUT, "index.json"));
+try {
+  fs.writeFileSync(tmp, JSON.stringify(index, null, 2) + "\n", { flag: "wx" });
+  fs.renameSync(tmp, path.join(OUT, "index.json"));
+} finally {
+  fs.rmSync(tmp, { force: true });
+}
 console.log(
   `Staged ${packs.length} pack(s) into .local-packs/: ${packs.map((p) => p.packId).join(", ")}`,
 );

@@ -165,6 +165,9 @@ func _wire_signals() -> void:
 	session.authenticated.connect(func(_uid: String, uname: String):
 		_badge(uname, TcgThemeFactory.GLOW_LEGAL)
 	)
+	session.session_refreshed.connect(func(_uid: String, uname: String):
+		_badge("%s (Refreshed)" % (uname if uname != "" else "Session"), TcgThemeFactory.GLOW_LEGAL)
+	)
 	session.socket_connected.connect(func():
 		_badge(session.username if session.username != "" else "Connected", TcgThemeFactory.GLOW_LEGAL)
 	)
@@ -207,6 +210,11 @@ func _wire_signals() -> void:
 func _switch_page(page_id: String) -> void:
 	if page_id != "replays":
 		replay_scene.pause_playback()
+		replay_scene._inspector.close_art_dialog()
+	if page_id != "tabletop":
+		tabletop_scene._inspector.close_art_dialog()
+	if page_id != "deck_lab":
+		deck_lab_scene._inspector.close_art_dialog()
 	if page_id != "lobby":
 		lobby_scene.cancel_room_polling()
 	for pid in _pages:

@@ -220,14 +220,12 @@ test("ResourceShieldKit smart auto-pay prefers normal resources over consumable 
     ["r-1", "r-2", "ex-1"],
   );
 
-  const shields = buildInterleavedTeamStack(
-    [
-      ["A1", "A2", "A3", "A4"],
-      ["B1", "B2", "B3", "B4"],
-    ],
-    4,
-  );
-  assert.deepEqual(shields, ["A1", "B1", "A2", "B2", "A3", "B3", "A4", "B4"]);
+  const deckA = ["A1", "A2", "A3", "A4", "A5"];
+  const deckB = ["B1", "B2", "B3"];
+  const shields = buildInterleavedTeamStack([deckA, deckB], 4);
+  assert.deepEqual(shields, ["A1", "B1", "A2", "B2", "A3", "B3", "A4"]);
+  assert.deepEqual(deckA, ["A5"]);
+  assert.deepEqual(deckB, []);
 });
 
 test("StackKit priority window tracks multi-seat Action pass cycle and ContinuousLayer prunes expired modifiers", () => {
@@ -509,6 +507,21 @@ test("Continuation validates selections and payments atomically and copies accep
   const frame = makeFrame({ ...selection, min: 0 });
   rejectAnswers(frame, [null]);
   assert.ok(resumeContinuation(frame, "p", []));
+  const zeroCost = makeFrame(selection);
+  zeroCost.waitingPrompt = {
+    kind: "pay_cost",
+    seatIndex: 0,
+    label,
+    promptId: "p0",
+    amount: 0,
+    poolRefs: [a],
+    suggestedRefs: [],
+    allowManualOverride: true,
+    cancelable: false,
+  };
+  rejectAnswers(zeroCost, [null, undefined, [a]]);
+  assert.ok(resumeContinuation(zeroCost, "p0", []));
+  assert.deepEqual(zeroCost.bindings.pick, []);
 });
 test("Continuation requires an offered option or explicit cancellation", () => {
   const step = {
@@ -590,6 +603,36 @@ test("Eliminated controllers are skipped across tiers", () => {
   completeRunningTrigger(q);
   assert.equal(settleTriggerQueue(q, seats, 0), null);
   assert.equal(q.frames.length, 0);
+  assert.equal(q.items.length, 0);
+});
+test("Resolved and cancelled triggers are pruned once their enclosing frame pops", () => {
+  const q = createTriggerQueue();
+  const resolvedIds: string[] = [];
+  for (let i = 0; i < 60; i++) {
+    const batch = enqueueTriggerBatch(q, `b-${i}`, [
+      { ...observation, dedupKey: `k-${i}-1` },
+      {
+        ...observation,
+        dedupKey: `k-${i}-2`,
+        controllerSeat: 1,
+        tier: "burst",
+      },
+    ]);
+    assert.equal(batch.length, 2);
+    const first = settleTriggerQueue(q, seats, 0);
+    assert.equal(first?.id, batch[0]!.id);
+    assert.equal(batch[1]!.status, "cancelled");
+    resolvedIds.push(first!.id);
+    completeRunningTrigger(q);
+    // While enclosing frame has not popped yet, items remain until settleTriggerQueue pops it.
+    assert.ok(q.items.length <= 2);
+    assert.equal(settleTriggerQueue(q, seats, 0), null);
+    assert.equal(q.frames.length, 0);
+    assert.equal(q.items.length, 0);
+  }
+  assert.equal(resolvedIds.length, 60);
+  assert.equal(resolvedIds[0], "trig-1");
+  assert.equal(resolvedIds[59], "trig-119");
 });
 test("Priority actions cannot reopen empty or passed windows", () => {
   for (const participants of [[], seats]) {

@@ -763,7 +763,7 @@ describe("room and series safeguards", () => {
     assert.equal(attempts, 1);
     assert.equal(h.createdMatches.length, 0);
   });
-  it("preserves completed launches when a later board fails and prevents duplicate creates", () => {
+  it("rolls back status from launching when a board fails, preserves completed launches, and recovers on retry without duplicates", () => {
     const h = createMockNakama();
     const { nk } = h;
     const { seriesCode } = createTeamSeries(nk, "a", team);
@@ -777,10 +777,150 @@ describe("room and series safeguards", () => {
     const join = () =>
       joinTeamSeries(nk, "d", { seriesCode, team: "B", boardIndex: 1 });
     assert.throws(join, /board launch failed/);
-    const series = join();
-    assert.equal(series.status, "launching");
-    assert.equal(series.boards[0]!.matchId, h.createdMatches[0]!.matchId);
-    assert.equal(series.boards[1]!.matchId, null);
+    const afterFail = getTeamSeries(nk, seriesCode);
+    assert.equal(afterFail.status, "recruiting");
+    assert.equal(afterFail.boards[0]!.matchId, h.createdMatches[0]!.matchId);
+    assert.equal(afterFail.boards[1]!.matchId, null);
     assert.equal(h.createdMatches.length, 1);
+
+    // Retrying while board 1 still fails does not duplicate board 0
+    assert.throws(join, /board launch failed/);
+    assert.equal(getTeamSeries(nk, seriesCode).status, "recruiting");
+    assert.equal(h.createdMatches.length, 1);
+
+    // Once matchCreate recovers, retry launches only board 1 and moves to running
+    nk.matchCreate = create;
+    const recovered = join();
+    assert.equal(recovered.status, "running");
+    assert.equal(recovered.boards[0]!.matchId, h.createdMatches[0]!.matchId);
+    assert.equal(recovered.boards[1]!.matchId, h.createdMatches[1]!.matchId);
+    assert.equal(h.createdMatches.length, 2);
+  });
+
+  it("handles shared-win [0,1] board ties, 4-board tie-breaks, preserves launched board decks on retry, and rolls back failed rematch", () => {
+    const h = createMockNakama();
+    const { nk } = h;
+    const pack = loadPack(nk, "demo-elements");
+    const ember = pack.manifest.presets[0]!.deck;
+    const tide = pack.manifest.presets[1]!.deck;
+
+    // 4-board team series: 2 wins A, 1 win B, 1 shared-win [0,1] draw -> Team A wins 2-1
+    const s4 = createTeamSeries(nk, "a0", {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      boardCount: 4,
+      deck: ember,
+    });
+    for (const [id, t, i] of [
+      ["a1", "A", 1],
+      ["a2", "A", 2],
+      ["a3", "A", 3],
+      ["b0", "B", 0],
+      ["b1", "B", 1],
+      ["b2", "B", 2],
+      ["b3", "B", 3],
+    ] as const) {
+      joinTeamSeries(nk, id, {
+        seriesCode: s4.seriesCode,
+        team: t,
+        boardIndex: i,
+      });
+    }
+    reportTeamSeriesBoardResult(nk, s4.seriesCode, 0, {
+      reason: "simultaneous",
+      winningSeats: [0, 1],
+      losingSeats: [],
+    });
+    let st4 = getTeamSeries(nk, s4.seriesCode);
+    assert.equal(st4.boards[0]?.winnerTeam, "draw");
+    assert.equal(st4.scoreA, 0);
+    assert.equal(st4.scoreB, 0);
+    assert.equal(st4.status, "running");
+
+    reportTeamSeriesBoardResult(nk, s4.seriesCode, 1, {
+      reason: "ko",
+      winningSeats: [0],
+      losingSeats: [1],
+    });
+    reportTeamSeriesBoardResult(nk, s4.seriesCode, 2, {
+      reason: "ko",
+      winningSeats: [0],
+      losingSeats: [1],
+    });
+    // Still running because majority for 4 boards is 3
+    assert.equal(getTeamSeries(nk, s4.seriesCode).status, "running");
+    reportTeamSeriesBoardResult(nk, s4.seriesCode, 3, {
+      reason: "ko",
+      winningSeats: [1],
+      losingSeats: [0],
+    });
+    st4 = getTeamSeries(nk, s4.seriesCode);
+    assert.equal(st4.status, "finished");
+    assert.equal(st4.scoreA, 2);
+    assert.equal(st4.scoreB, 1);
+    assert.equal(st4.winnerTeam, "A");
+
+    // Partial launch failure preserves launched board 0's original deck even if a0 re-submits
+    const s2 = createTeamSeries(nk, "a0", {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      boardCount: 2,
+      deck: ember,
+    });
+    joinTeamSeries(nk, "b0", {
+      seriesCode: s2.seriesCode,
+      team: "B",
+      boardIndex: 0,
+    });
+    joinTeamSeries(nk, "a1", {
+      seriesCode: s2.seriesCode,
+      team: "A",
+      boardIndex: 1,
+    });
+    const origCreate = nk.matchCreate;
+    let createCalls = 0;
+    nk.matchCreate = (name, params) => {
+      if (++createCalls === 2) throw new Error("board-1-down");
+      return origCreate(name, params);
+    };
+    assert.throws(
+      () =>
+        joinTeamSeries(nk, "b1", {
+          seriesCode: s2.seriesCode,
+          team: "B",
+          boardIndex: 1,
+        }),
+      /board-1-down/,
+    );
+    nk.matchCreate = origCreate;
+    const afterRejoin = joinTeamSeries(nk, "a0", {
+      seriesCode: s2.seriesCode,
+      team: "A",
+      boardIndex: 0,
+      deck: tide,
+    });
+    assert.equal(afterRejoin.status, "running");
+    assert.deepEqual(afterRejoin.boards[0]?.teamADeck, ember);
+
+    // Failed rematch rolls back launchState to idle while preserving previous matchId
+    const room = createPrivateRoom(nk, "h0", "Host", duel);
+    const started = joinPrivateRoom(nk, "g1", "Guest", {
+      roomCode: room.roomCode,
+    });
+    const prevMatchId = started.matchId!;
+    nk.matchCreate = () => {
+      throw new Error("rematch-down");
+    };
+    assert.throws(
+      () => rematchPrivateRoom(nk, "h0", room.roomCode),
+      /rematch-down/,
+    );
+    const afterRematchFail = getPrivateRoom(nk, room.roomCode);
+    assert.equal(afterRematchFail.launchState, "idle");
+    assert.equal(afterRematchFail.matchId, prevMatchId);
+    nk.matchCreate = origCreate;
+    const recoveredRematch = rematchPrivateRoom(nk, "h0", room.roomCode);
+    assert.equal(recoveredRematch.launchState, "launched");
+    assert.notEqual(recoveredRematch.matchId, prevMatchId);
   });
 });

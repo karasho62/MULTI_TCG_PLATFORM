@@ -37,6 +37,8 @@ var _large_art := TextureRect.new()
 var _hud := PanelContainer.new()
 var _inspection := {}
 var _viewer := {}
+var _match_id := ""
+var _prompt_id := ""
 var _card_name: Label
 var _card_meta_line: Label
 var _card_text: RichTextLabel
@@ -247,8 +249,19 @@ func set_read_only(enabled: bool) -> void:
 	_card_text.custom_minimum_size.y = 145 if enabled else 88
 	_update_controls()
 
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree():
+		close_art_dialog()
+
+func close_art_dialog() -> void:
+	_art_dialog.hide()
+	_large_art.texture = null
+	_art_dialog.title = ""
+
 func set_interaction_locked(locked: bool) -> void:
 	_interaction_locked = locked
+	if locked:
+		close_art_dialog()
 	_update_controls()
 
 func _update_controls() -> void:
@@ -281,7 +294,7 @@ func _enlarge_art() -> void:
 
 func clear_inspection() -> void:
 	_inspection = {}
-	_art_dialog.hide()
+	close_art_dialog()
 	_enlarge.visible = false
 	_art_preview.texture = null
 	_art_status.text = ""
@@ -290,6 +303,8 @@ func clear_inspection() -> void:
 	_card_text.text = ""
 
 func reset_match() -> void:
+	_match_id = ""
+	_prompt_id = ""
 	clear_inspection()
 	update_match_state({}, false, 0)
 	_phase_label.text = "WAITING FOR MATCH"
@@ -353,15 +368,51 @@ func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: 
 	_hud.visible = not _read_only or not projection.is_empty()
 	var game_over: Variant = projection.get("gameOver")
 	var viewer := TcgUtils.as_dict(projection.get("viewer"))
+	var next_match_id := TcgUtils.as_string(projection.get("matchId"))
+	var match_changed := next_match_id != _match_id
+	var legal: Variant = projection.get("legalActions")
+	var prompt_dict := TcgUtils.as_dict(legal.get("prompt")) if legal is Dictionary else {}
+	var next_prompt_id := TcgUtils.as_nonempty_string(prompt_dict.get("promptId"))
 	if not _inspection.is_empty():
-		var ref := TcgUtils.as_dict(_inspection.entity.get("ref"))
-		var hit := TcgUtils.find_projection_entity(projection, ref)
-		var entity := TcgUtils.as_dict(hit.get("entity"))
-		if viewer != _viewer or projection.get("packId") != _inspection.pack_id or entity.is_empty() or TcgUtils.is_entity_hidden(entity):
+		if match_changed or viewer != _viewer or projection.get("packId") != _inspection.pack_id:
 			clear_inspection()
 		else:
-			var card_id := TcgUtils.as_string(entity.get("cardId"))
-			inspect_card(_inspection.pack_id, entity, _assets.get_card_meta(_inspection.pack_id, card_id))
+			var ref := TcgUtils.as_dict(_inspection.entity.get("ref"))
+			var hit := TcgUtils.find_projection_entity(projection, ref)
+			var entity := TcgUtils.as_dict(hit.get("entity"))
+			if not hit.is_empty() and not TcgUtils.is_entity_hidden(entity):
+				var card_id := TcgUtils.as_string(entity.get("cardId"))
+				inspect_card(_inspection.pack_id, entity, _assets.get_card_meta(_inspection.pack_id, card_id))
+			elif not hit.is_empty():
+				clear_inspection()
+			else:
+				var eid := TcgUtils.ref_id(ref)
+				var cand_meta := TcgUtils.as_dict(TcgUtils.as_dict(prompt_dict.get("candidateMeta")).get(eid))
+				var same_prompt := next_prompt_id != "" and next_prompt_id == _prompt_id
+				var ref_list := TcgUtils.as_array(prompt_dict.get("poolRefs" if prompt_dict.get("kind") == "pay_cost" else "candidateRefs"))
+				var ref_in_prompt := ref_list.is_empty() or ref_list.any(func(r: Variant) -> bool: return TcgUtils.same_entity_ref(r, ref))
+				var meta_identifies := TcgUtils.as_nonempty_string(cand_meta.get("cardId")) != "" or cand_meta.has("label")
+				if same_prompt and ref_in_prompt and meta_identifies and not TcgUtils.as_bool(cand_meta.get("hidden")):
+					var cid := TcgUtils.as_nonempty_string(cand_meta.get("cardId"))
+					var orient := TcgUtils.as_string(cand_meta.get("orientation"))
+					if orient == "face_down":
+						orient = ""
+					var next_ent := {
+						"ref": ref,
+						"cardId": cid,
+						"zoneId": TcgUtils.as_string(cand_meta.get("zoneId")),
+						"ownerSeat": TcgUtils.as_int(cand_meta.get("ownerSeat")),
+						"orientation": orient,
+						"stats": TcgUtils.as_dict(cand_meta.get("stats")),
+					}
+					var next_meta := _assets.get_card_meta(_inspection.pack_id, cid) if (_assets != null and cid != "") else {}
+					if next_meta.is_empty():
+						next_meta = {"cardId": cid, "name": cand_meta.get("label", cid)}
+					inspect_card(_inspection.pack_id, next_ent, next_meta)
+				else:
+					clear_inspection()
+	_match_id = next_match_id
+	_prompt_id = next_prompt_id
 	_viewer = viewer.duplicate()
 	# Standalone action lists can omit viewer information. Concede always requires a seat.
 	_spectator = viewer.get("kind") != "seat"
@@ -397,7 +448,6 @@ func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: 
 	for c in _quick_actions_box.get_children():
 		_quick_actions_box.remove_child(c)
 		c.queue_free()
-	var legal: Variant = projection.get("legalActions")
 	_can_end = false
 	_can_pass = false
 	_has_prompt = legal is Dictionary and legal.get("prompt") is Dictionary

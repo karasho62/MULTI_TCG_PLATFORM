@@ -10,6 +10,7 @@ import {
   validateSeatRing,
   chooseDefaultBotAction,
   MAX_REJECTED_LEDGER_RECORDS,
+  type ReplayFrame,
   type ReplayRecord,
   type WireIntentEnvelope,
   type ClockFacts,
@@ -19,6 +20,7 @@ import {
   applyFormatOverrides,
   buildNPatternOrder,
   buildReplayTimeline,
+  buildReplayTimelineChunk,
   computeCardSourceDigest,
   nextActiveSeat,
   nextTurnSeats,
@@ -990,4 +992,700 @@ test("phase changes settle time and distinct decision IDs renew same-seat prompt
   assert.deepEqual(clock.tick(facts, 300), [
     { kind: "decision", expiredAtMs: 200, seatIndex: 0 },
   ]);
+});
+
+test("chunked replay matches full replay for 4-seat 150-action match, respects redaction, skipLegalActions, compactTopology, and maxBuildMs", () => {
+  type State4 = { turn: number; active: number; scores: number[] };
+  type Intent4 = { kind: "score" | "pass"; secret?: string };
+  const mod4: GameModule<State4, Intent4> = {
+    packId: "four-seat",
+    packVersion: "1.0.0",
+    boardTopology: { layoutMode: "ffa_ring", cardZones: [] },
+    validateDeck: () => ok(true),
+    createInitialState: () => ok({ turn: 1, active: 0, scores: [0, 0, 0, 0] }),
+    dispatch(state, seatIndex, intent) {
+      if (seatIndex !== state.active)
+        return fail("NOT_ACTIVE", "Not active seat");
+      const next: State4 = {
+        turn: state.turn,
+        active: (state.active + 1) % 4,
+        scores: state.scores.slice(),
+      };
+      if (intent.kind === "score") {
+        next.scores[seatIndex]! += 1;
+      }
+      if (next.active === 0) next.turn += 1;
+      const done = next.turn > 38;
+      return ok({
+        state: next,
+        events: [
+          {
+            seq: 0,
+            kind: "turn_step",
+            actorSeat: seatIndex,
+            payload: { score: next.scores[seatIndex] },
+            visibility: { kind: "public" },
+          },
+          {
+            seq: 0,
+            kind: "private_note",
+            actorSeat: seatIndex,
+            payload: { secret: intent.secret ?? "hidden" },
+            visibility: { kind: "seat", seatIndex },
+          },
+        ],
+        gameOver: done
+          ? {
+              reason: "rounds_complete",
+              winningSeats: [0],
+              losingSeats: [1, 2, 3],
+            }
+          : null,
+      });
+    },
+    projectForSeat(state, viewer) {
+      const seatIndex = viewer.kind === "seat" ? viewer.seatIndex : -1;
+      return {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: "m4",
+        packId: "four-seat",
+        packVersion: "1.0.0",
+        formatId: "ffa4",
+        revision: 0,
+        turnNumber: state.turn,
+        phase: "main",
+        viewer,
+        seats: [0, 1, 2, 3].map((i) => ({
+          seatIndex: i,
+          playerId: `u${i}`,
+          eliminated: false,
+        })),
+        turn: {
+          activeSeats: [state.active],
+          turnDirection: "clockwise",
+          prioritySeats: [state.active],
+        },
+        topology: { layoutMode: "ffa_ring", cardZones: [] },
+        zones: [],
+        combat: null,
+        recentEvents: [],
+        legalActions:
+          seatIndex >= 0
+            ? {
+                seatIndex,
+                revision: 0,
+                actions: [
+                  {
+                    kind: "pass_or_advance",
+                    actionId: "pass",
+                    intentKind: "pass",
+                    label: { en: "Pass" },
+                  },
+                ],
+                prompt: null,
+                canConcede: true,
+              }
+            : null,
+        gameOver: null,
+      };
+    },
+    queryLegalActions: (_s, seatIndex) => ({
+      seatIndex,
+      revision: 0,
+      actions: [],
+      prompt: null,
+      canConcede: true,
+    }),
+    extractClockFacts: (s) => ({
+      terminal: false,
+      turnNumber: s.turn,
+      turnOwnerSeats: [s.active],
+      decisionSeats: [],
+      turnClockRunning: true,
+      decisionClockRunning: false,
+    }),
+  };
+
+  const { catalog, format } = deckFixture();
+  const format4: FormatPolicy = { ...format, formatId: "ffa4", seatCount: 4 };
+  const overridden = applyFormatOverrides(catalog, format4.overrides);
+  const seed = {
+    matchId: "m4",
+    packId: "four-seat",
+    packVersion: "1.0.0",
+    formatId: "ffa4",
+    randomSeed: "s4",
+    seats: [0, 1, 2, 3].map((i) => ({
+      seatIndex: i,
+      playerId: `u${i}`,
+      deck: { sections: { main: ["C-01", "C-01"] } },
+    })),
+  };
+  const membership = [0, 1, 2, 3].map((i) => ({
+    userId: `u${i}`,
+    seatIndex: i,
+  }));
+  const authRes = AuthorityOwner.create({
+    module: mod4,
+    seed,
+    format: format4,
+    catalog: overridden,
+    catalogAlreadyOverridden: true,
+    membership,
+  });
+  assert.ok(authRes.ok);
+  const auth = authRes.value;
+  assert.equal(
+    auth.project({ kind: "seat", seatIndex: 0 }, { skipLegalActions: true })
+      .legalActions,
+    null,
+  );
+
+  for (let i = 0; i < 150; i++) {
+    const seat = i % 4;
+    const out = auth.dispatch(`u${seat}`, {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: "m4",
+      requestId: `req-${i}`,
+      expectedRevision: i,
+      actingSeat: seat,
+      intent: {
+        kind: i % 2 === 0 ? "score" : "pass",
+        secret: `sec-${seat}-${i}`,
+      },
+    });
+    assert.equal(out.receipt.result, "accepted");
+  }
+  const replay: ReplayRecord = {
+    schema: "tcg-replay-1",
+    replayId: "rep-4p-150",
+    packId: mod4.packId,
+    packVersion: mod4.packVersion,
+    formatId: format4.formatId,
+    recordedAtMs: 1000,
+    seed,
+    actions: auth.getActionLog(),
+    gameOver: auth.getGameOver(),
+  };
+  assert.equal(replay.actions.length, 150);
+
+  const viewer = { kind: "seat" as const, seatIndex: 2 };
+  const full = buildReplayTimeline({
+    replay,
+    module: mod4,
+    format: format4,
+    catalog: overridden,
+    catalogAlreadyOverridden: true,
+    viewer,
+  });
+  assert.ok(full.ok);
+  if (!full.ok) throw new Error("expected full replay");
+  assert.equal(full.value.length, 151);
+
+  const stitched: ReplayFrame[] = [];
+  let cursor = 0;
+  while (true) {
+    const chunkRes = buildReplayTimelineChunk({
+      replay,
+      module: mod4,
+      format: format4,
+      catalog: overridden,
+      catalogAlreadyOverridden: true,
+      viewer,
+      startStep: cursor,
+      maxFrames: 40,
+      includeLegalActions: false,
+      omitFrameTopology: true,
+    });
+    assert.ok(chunkRes.ok);
+    if (!chunkRes.ok) throw new Error("expected chunk replay");
+    const chunk = chunkRes.value;
+    assert.equal(chunk.totalFrames, 151);
+    assert.ok(chunk.topology);
+    for (const f of chunk.frames) {
+      assert.equal("topology" in f.projection, false);
+      assert.equal(f.projection.legalActions, null);
+      // Reattach topology and check frame parity against full timeline
+      const fullFrame: ReplayFrame = full.value[f.stepIndex]!;
+      assert.equal(f.stepIndex, fullFrame.stepIndex);
+      assert.equal(f.totalSteps, fullFrame.totalSteps);
+      assert.deepEqual(f.action, fullFrame.action);
+      assert.deepEqual(
+        {
+          ...f.projection,
+          topology: chunk.topology,
+          legalActions: fullFrame.projection.legalActions,
+        },
+        fullFrame.projection,
+      );
+      if (f.action) {
+        if (f.action.seatIndex === 2) {
+          assert.equal(f.action.events.length, 2);
+          assert.equal(
+            (f.action.intent as { secret?: string }).secret,
+            `sec-2-${f.stepIndex - 1}`,
+          );
+        } else {
+          assert.equal(f.action.events.length, 1);
+          assert.equal("secret" in (f.action.intent ?? {}), false);
+        }
+      }
+      stitched.push(f);
+    }
+    if (!chunk.truncated) {
+      assert.equal(chunk.nextStartStep, 151);
+      break;
+    }
+    cursor = chunk.nextStartStep;
+  }
+  assert.equal(stitched.length, 151);
+
+  // maxBuildMs: 0 always emits at least 1 frame when startStep < totalFrames
+  const timedOut = buildReplayTimelineChunk({
+    replay,
+    module: mod4,
+    format: format4,
+    catalog: overridden,
+    catalogAlreadyOverridden: true,
+    viewer,
+    startStep: 50,
+    maxFrames: 100,
+    maxBuildMs: 0,
+  });
+  assert.ok(timedOut.ok);
+  assert.equal(timedOut.value.frames.length, 1);
+  assert.equal(timedOut.value.frames[0]!.stepIndex, 50);
+  assert.equal(timedOut.value.truncated, true);
+  assert.equal(timedOut.value.nextStartStep, 51);
+});
+
+test("practice bot scores passive play_or_act as 2, falls back to poolRefs on pay_cost, and cancels empty/insufficient cancelable prompts", () => {
+  const proj = start(scenario()).project(spectator);
+  const legal = proj.legalActions!;
+
+  // Passive play_or_act intentKinds score 2 (preferred over pass_or_advance=1, below active=50+)
+  for (const intentKind of [
+    "pass",
+    "end_turn",
+    "end_phase",
+    "decline",
+    "skip",
+  ]) {
+    const decision = chooseDefaultBotAction(
+      proj,
+      {
+        ...legal,
+        prompt: null,
+        actions: [
+          {
+            kind: "pass_or_advance",
+            actionId: "adv",
+            intentKind: "advance",
+            label: { en: "Advance" },
+          },
+          {
+            kind: "play_or_act",
+            actionId: "passive",
+            intentKind,
+            label: { en: intentKind },
+          },
+        ],
+      },
+      "seed-passive",
+    );
+    assert.equal(decision?.intent.kind, intentKind);
+  }
+  const activeDecision = chooseDefaultBotAction(
+    proj,
+    {
+      ...legal,
+      prompt: null,
+      actions: [
+        {
+          kind: "play_or_act",
+          actionId: "passive",
+          intentKind: "pass",
+          label: { en: "Pass" },
+        },
+        {
+          kind: "play_or_act",
+          actionId: "act",
+          intentKind: "custom_effect",
+          label: { en: "Act" },
+        },
+      ],
+    },
+    "seed-active",
+  );
+  assert.equal(activeDecision?.intent.kind, "custom_effect");
+
+  const r1 = { entityId: "R-1", generation: 0 };
+  const r2 = { entityId: "R-2", generation: 0 };
+
+  // pay_cost falls back to poolRefs.slice(0, amount) when suggestedRefs < amount
+  const fallbackPay = chooseDefaultBotAction(
+    proj,
+    {
+      ...legal,
+      prompt: {
+        kind: "pay_cost",
+        promptId: "pay-1",
+        seatIndex: 0,
+        label: { en: "Pay" },
+        amount: 2,
+        poolRefs: [r1, r2],
+        suggestedRefs: [r1],
+        allowManualOverride: true,
+        cancelable: false,
+      },
+    },
+    "seed-pay",
+  );
+  assert.deepEqual(fallbackPay?.intent, {
+    kind: "prompt_response",
+    promptId: "pay-1",
+    paymentRefs: [r1, r2],
+  });
+
+  // pay_cost insufficient poolRefs -> cancelled:true when cancelable, null otherwise
+  const cancelPay = chooseDefaultBotAction(
+    proj,
+    {
+      ...legal,
+      prompt: {
+        kind: "pay_cost",
+        promptId: "pay-2",
+        seatIndex: 0,
+        label: { en: "Pay" },
+        amount: 2,
+        poolRefs: [r1],
+        suggestedRefs: [],
+        allowManualOverride: true,
+        cancelable: true,
+      },
+    },
+    "seed-pay-cancel",
+  );
+  assert.deepEqual(cancelPay?.intent, {
+    kind: "prompt_response",
+    promptId: "pay-2",
+    cancelled: true,
+  });
+
+  // empty cancelable choose_option -> cancelled:true
+  const cancelOpt = chooseDefaultBotAction(
+    proj,
+    {
+      ...legal,
+      prompt: {
+        kind: "choose_option",
+        promptId: "opt-1",
+        seatIndex: 0,
+        label: { en: "Choose" },
+        options: [],
+        cancelable: true,
+      },
+    },
+    "seed-opt-cancel",
+  );
+  assert.deepEqual(cancelOpt?.intent, {
+    kind: "prompt_response",
+    promptId: "opt-1",
+    cancelled: true,
+  });
+
+  // insufficient cancelable select_entities -> cancelled:true; non-cancelable -> null
+  const cancelSel = chooseDefaultBotAction(
+    proj,
+    {
+      ...legal,
+      prompt: {
+        kind: "select_entities",
+        promptId: "sel-1",
+        seatIndex: 0,
+        label: { en: "Select" },
+        min: 2,
+        max: 2,
+        ordered: false,
+        candidateRefs: [r1],
+        cancelable: true,
+      },
+    },
+    "seed-sel-cancel",
+  );
+  assert.deepEqual(cancelSel?.intent, {
+    kind: "prompt_response",
+    promptId: "sel-1",
+    cancelled: true,
+  });
+  assert.equal(
+    chooseDefaultBotAction(
+      proj,
+      {
+        ...legal,
+        prompt: {
+          kind: "select_entities",
+          promptId: "sel-2",
+          seatIndex: 0,
+          label: { en: "Select" },
+          min: 2,
+          max: 2,
+          ordered: false,
+          candidateRefs: [r1],
+          cancelable: false,
+        },
+      },
+      "seed-sel-null",
+    ),
+    null,
+  );
+});
+
+test("replayMode dispatchReplayStep isolates state mutations on rejection/exception and matches 300-action multi-viewer parity", () => {
+  const config = scenario();
+  const origDispatch = config.module.dispatch;
+  let shouldThrow = true;
+  config.module.dispatch = (state, seat, intent, ctx) => {
+    if (shouldThrow) {
+      state.turn = 999;
+      if (intent.kind === "end") throw new Error("boom");
+      return fail("BAD", "mutated before fail");
+    }
+    return origDispatch(state, seat, intent, ctx);
+  };
+  const res = AuthorityOwner.create({ ...config, replayMode: true });
+  assert.ok(res.ok);
+  if (!res.ok) return;
+  const owner = res.value;
+  const r1 = owner.dispatchReplayStep({
+    seatIndex: 0,
+    intent: { kind: "hit" },
+    timestampMs: 1,
+  });
+  assert.equal(r1.ok, false);
+  const r2 = owner.dispatchReplayStep({
+    seatIndex: 0,
+    intent: { kind: "end" },
+    timestampMs: 2,
+  });
+  assert.equal(r2.ok, false);
+  assert.equal(owner.getRevision(), 0);
+  assert.equal(owner.project(spectator).turnNumber, 1);
+
+  shouldThrow = false;
+  const r3 = owner.dispatchReplayStep({
+    seatIndex: 0,
+    intent: { kind: "hit" },
+    timestampMs: 3,
+  });
+  assert.ok(r3.ok);
+  if (r3.ok) assert.equal(r3.value.revision, 1);
+
+  // 4-seat 300-action replay parity across every seat + spectator viewer
+  type State4 = { turn: number; active: number; scores: number[] };
+  type Intent4 = { kind: "score" | "pass"; secret?: string };
+  const mod4: GameModule<State4, Intent4> = {
+    packId: "four-300",
+    packVersion: "1.0.0",
+    boardTopology: { layoutMode: "ffa_ring", cardZones: [] },
+    validateDeck: () => ok(true),
+    createInitialState: () => ok({ turn: 1, active: 0, scores: [0, 0, 0, 0] }),
+    dispatch(state, seatIndex, intent) {
+      if (seatIndex !== state.active) return fail("NOT_ACTIVE", "Wrong seat");
+      const next: State4 = {
+        turn: state.turn,
+        active: (state.active + 1) % 4,
+        scores: state.scores.slice(),
+      };
+      if (intent.kind === "score") next.scores[seatIndex]! += 1;
+      if (next.active === 0) next.turn += 1;
+      return ok({
+        state: next,
+        events: [
+          {
+            seq: 0,
+            kind: "step",
+            actorSeat: seatIndex,
+            payload: { score: next.scores[seatIndex] },
+            visibility: { kind: "public" },
+          },
+          {
+            seq: 0,
+            kind: "priv",
+            actorSeat: seatIndex,
+            payload: { secret: intent.secret ?? "x" },
+            visibility: { kind: "seat", seatIndex },
+          },
+        ],
+        gameOver:
+          next.turn > 75
+            ? { reason: "done", winningSeats: [0], losingSeats: [1, 2, 3] }
+            : null,
+      });
+    },
+    projectForSeat(state, viewer) {
+      return {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: "m4-300",
+        packId: "four-300",
+        packVersion: "1.0.0",
+        formatId: "ffa4",
+        revision: 0,
+        turnNumber: state.turn,
+        phase: "main",
+        viewer,
+        seats: [0, 1, 2, 3].map((i) => ({
+          seatIndex: i,
+          playerId: `u${i}`,
+          eliminated: false,
+        })),
+        turn: {
+          activeSeats: [state.active],
+          turnDirection: "clockwise",
+          prioritySeats: [state.active],
+        },
+        topology: { layoutMode: "ffa_ring", cardZones: [] },
+        zones: [],
+        combat: null,
+        recentEvents: [],
+        legalActions:
+          viewer.kind === "seat"
+            ? {
+                seatIndex: viewer.seatIndex,
+                revision: 0,
+                actions: [],
+                prompt: null,
+                canConcede: true,
+              }
+            : null,
+        gameOver: null,
+      };
+    },
+    queryLegalActions: (_s, seatIndex) => ({
+      seatIndex,
+      revision: 0,
+      actions: [],
+      prompt: null,
+      canConcede: true,
+    }),
+    extractClockFacts: (s) => ({
+      terminal: false,
+      turnNumber: s.turn,
+      turnOwnerSeats: [s.active],
+      decisionSeats: [],
+      turnClockRunning: true,
+      decisionClockRunning: false,
+    }),
+  };
+  const { catalog, format } = deckFixture();
+  const format4: FormatPolicy = { ...format, formatId: "ffa4", seatCount: 4 };
+  const overridden = applyFormatOverrides(catalog, format4.overrides);
+  const seed4 = {
+    matchId: "m4-300",
+    packId: "four-300",
+    packVersion: "1.0.0",
+    formatId: "ffa4",
+    randomSeed: "s4-300",
+    seats: [0, 1, 2, 3].map((i) => ({
+      seatIndex: i,
+      playerId: `u${i}`,
+      deck: { sections: { main: ["C-01", "C-01"] } },
+    })),
+  };
+  const auth4Res = AuthorityOwner.create({
+    module: mod4,
+    seed: seed4,
+    format: format4,
+    catalog: overridden,
+    catalogAlreadyOverridden: true,
+    membership: [0, 1, 2, 3].map((i) => ({ userId: `u${i}`, seatIndex: i })),
+  });
+  assert.ok(auth4Res.ok);
+  if (!auth4Res.ok) return;
+  const auth4 = auth4Res.value;
+  for (let i = 0; i < 300; i++) {
+    const seat = i % 4;
+    const step = auth4.dispatch(`u${seat}`, {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: "m4-300",
+      requestId: `req-${i}`,
+      expectedRevision: i,
+      actingSeat: seat,
+      intent: {
+        kind: i % 2 === 0 ? "score" : "pass",
+        secret: `s-${seat}-${i}`,
+      },
+    });
+    assert.equal(step.receipt.result, "accepted");
+  }
+  const replay300: ReplayRecord = {
+    schema: "tcg-replay-1",
+    replayId: "rep-300",
+    packId: mod4.packId,
+    packVersion: mod4.packVersion,
+    formatId: format4.formatId,
+    recordedAtMs: 5000,
+    seed: seed4,
+    actions: auth4.getActionLog(),
+    gameOver: auth4.getGameOver(),
+  };
+  assert.equal(replay300.actions.length, 300);
+
+  const viewers = [
+    spectator,
+    ...[0, 1, 2, 3].map((seatIndex) => ({ kind: "seat" as const, seatIndex })),
+  ];
+  for (const v of viewers) {
+    const full = buildReplayTimeline({
+      replay: replay300,
+      module: mod4,
+      format: format4,
+      catalog: overridden,
+      catalogAlreadyOverridden: true,
+      viewer: v,
+    });
+    assert.ok(full.ok);
+    if (!full.ok) return;
+    assert.equal(full.value.length, 301);
+
+    let cursor = 0;
+    let count = 0;
+    while (true) {
+      const chunkRes = buildReplayTimelineChunk({
+        replay: replay300,
+        module: mod4,
+        format: format4,
+        catalog: overridden,
+        catalogAlreadyOverridden: true,
+        viewer: v,
+        startStep: cursor,
+        maxFrames: 60,
+        includeLegalActions: false,
+        omitFrameTopology: true,
+      });
+      assert.ok(chunkRes.ok);
+      if (!chunkRes.ok) return;
+      const chunk = chunkRes.value;
+      assert.equal(chunk.totalFrames, 301);
+      for (const f of chunk.frames) {
+        const expected: ReplayFrame = full.value[f.stepIndex]!;
+        assert.deepEqual(f.action, expected.action);
+        assert.deepEqual(
+          {
+            ...f.projection,
+            topology: chunk.topology,
+            legalActions: expected.projection.legalActions,
+          },
+          expected.projection,
+        );
+        count++;
+      }
+      if (!chunk.truncated) {
+        assert.equal(chunk.nextStartStep, 301);
+        break;
+      }
+      cursor = chunk.nextStartStep;
+    }
+    assert.equal(count, 301);
+  }
 });

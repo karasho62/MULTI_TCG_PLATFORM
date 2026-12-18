@@ -103,6 +103,30 @@ export function enqueueTriggerBatch(
   return added;
 }
 
+function pruneTerminalItems(queue: TriggerQueueState): void {
+  if (queue.items.length === 0) return;
+  if (queue.frames.length === 0) {
+    const hasActive = queue.items.some(
+      (item) => item.status === "waiting" || item.status === "running",
+    );
+    queue.items = hasActive
+      ? queue.items.filter(
+          (item) => item.status !== "resolved" && item.status !== "cancelled",
+        )
+      : [];
+    return;
+  }
+  const activeBatches: Record<string, boolean> = Object.create(null);
+  for (let i = 0; i < queue.frames.length; i++) {
+    activeBatches[queue.frames[i]!.batchId] = true;
+  }
+  queue.items = queue.items.filter(
+    (item) =>
+      (item.status !== "resolved" && item.status !== "cancelled") ||
+      activeBatches[item.batchId] === true,
+  );
+}
+
 function lookup(queue: TriggerQueueState, id: string) {
   for (const item of queue.items) if (item.id === id) return item;
   return null;
@@ -133,6 +157,7 @@ export function settleTriggerQueue(
     const top = queue.frames[queue.frames.length - 1]!;
     if (!top.runningId && top.waitingIds.length === 0) {
       queue.frames.pop();
+      pruneTerminalItems(queue);
       continue;
     }
     if (top.runningId) {
@@ -203,6 +228,7 @@ export function settleTriggerQueue(
     return null;
   }
   queue.pendingOrder = null;
+  pruneTerminalItems(queue);
   return null;
 }
 

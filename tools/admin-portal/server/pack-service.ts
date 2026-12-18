@@ -419,45 +419,90 @@ export function computeDistFreshness(
     fs.statSync(distManifest).mtimeMs,
     fs.statSync(distRules).mtimeMs,
   );
-  const sourcePaths = [
+  const directPaths = [
     pack.manifestPath,
     resolveInsideDir(pack.packDir, manifest.boardFile),
     resolveInsideDir(pack.packDir, manifest.rulesEntry),
     ...manifest.cardFiles.map((f) => resolveInsideDir(pack.packDir, f)),
   ];
+  if (getLatestMtimeMs(directPaths) > distTime) {
+    return { hasDist: true, distFreshness: "stale" };
+  }
   const visited = new Set<string>();
-  function scan(relative: string) {
-    let file: string;
+  function isDirTreeNewerThan(dirPath: string): boolean {
+    let stat: fs.Stats | undefined;
     try {
-      file = resolveInsideDir(pack.packDir, relative);
-    } catch (err) {
-      if (err instanceof StudioError && err.code === "PATH_TRAVERSAL") return;
+      stat = fs.statSync(dirPath, { throwIfNoEntry: false });
+    } catch {
+      return false;
+    }
+    if (stat?.isFile()) return stat.mtimeMs > distTime;
+    if (!stat?.isDirectory()) return false;
+    const real = fs.realpathSync(dirPath);
+    if (visited.has(real)) return false;
+    visited.add(real);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    for (const entry of entries) {
+      if (entry.name === "node_modules" || entry.name === "dist") continue;
+      let childPath: string;
+      if (entry.isSymbolicLink()) {
+        try {
+          childPath = resolveInsideDir(
+            pack.packDir,
+            path.relative(pack.packDir, path.join(dirPath, entry.name)),
+          );
+        } catch (err) {
+          if (err instanceof StudioError && err.code === "PATH_TRAVERSAL") {
+            continue;
+          }
+          throw err;
+        }
+      } else {
+        childPath = path.join(dirPath, entry.name);
+      }
+      if (entry.isDirectory() || entry.isSymbolicLink()) {
+        if (isDirTreeNewerThan(childPath)) return true;
+      } else if (entry.isFile()) {
+        try {
+          if (fs.statSync(childPath).mtimeMs > distTime) return true;
+        } catch {
+          // ignore missing file
+        }
+      }
+    }
+    return false;
+  }
+  let srcRoot: string | null = null;
+  try {
+    srcRoot = resolveInsideDir(pack.packDir, "src");
+  } catch (err) {
+    if (!(err instanceof StudioError && err.code === "PATH_TRAVERSAL")) {
       throw err;
     }
-    const stat = fs.statSync(file, { throwIfNoEntry: false });
-    if (stat?.isFile()) sourcePaths.push(file);
-    if (!stat?.isDirectory()) return;
-    const real = fs.realpathSync(file);
-    if (visited.has(real)) return;
-    visited.add(real);
-    for (const name of fs.readdirSync(file))
-      if (name !== "node_modules" && name !== "dist")
-        scan(path.join(relative, name));
   }
-  scan("src");
-  const srcTime = getLatestMtimeMs(sourcePaths);
+  const stale = srcRoot !== null && isDirTreeNewerThan(srcRoot);
   return {
     hasDist: true,
-    distFreshness: srcTime > distTime ? "stale" : "fresh",
+    distFreshness: stale ? "stale" : "fresh",
   };
 }
 
 export function buildPackSummary(
   pack: DiscoveredPack,
   registry: WorkspaceRegistry,
+  preloaded?: {
+    manifest: PackManifest;
+    cardCount: number;
+  },
 ): PackSummary {
-  const manifest = readPackManifest(pack);
-  const records = loadPackCardRecords(pack, manifest);
+  const manifest = preloaded?.manifest ?? readPackManifest(pack);
+  const cardCount =
+    preloaded?.cardCount ?? loadPackCardRecords(pack, manifest).length;
   const compat = checkEngineCompat(manifest.engineCompat);
   const { hasDist, distFreshness } = computeDistFreshness(pack, manifest);
   const assetNamespace =
@@ -471,7 +516,7 @@ export function buildPackSummary(
     name: manifest.name,
     source: pack.source,
     packDir: pack.packDir,
-    cardCount: records.length,
+    cardCount,
     formatCount: manifest.formats.length,
     presetCount: manifest.presets.length,
     locales: manifest.locales,
@@ -534,6 +579,7 @@ export function validateAllPresets(
 ): PresetValidationResult[] {
   const results: PresetValidationResult[] = [];
   const formatMap = new Map<string, FormatPolicy>();
+  const effectiveCatalogByFormat = new Map<string, CardCatalog>();
   for (const fmt of manifest.formats) {
     formatMap.set(fmt.formatId, fmt);
   }
@@ -559,7 +605,11 @@ export function validateAllPresets(
         });
         continue;
       }
-      const effectiveCatalog = applyFormatOverrides(catalog, format.overrides);
+      let effectiveCatalog = effectiveCatalogByFormat.get(formatId);
+      if (!effectiveCatalog) {
+        effectiveCatalog = applyFormatOverrides(catalog, format.overrides);
+        effectiveCatalogByFormat.set(formatId, effectiveCatalog);
+      }
       const outcome = validateDeckAgainstFormat(
         preset.deck,
         format,
@@ -584,7 +634,10 @@ export function getPackDetail(
   const board = readPackBoard(pack, manifest);
   const records = loadPackCardRecords(pack, manifest);
   const catalog = buildCardCatalog(manifest, records);
-  const summary = buildPackSummary(pack, registry);
+  const summary = buildPackSummary(pack, registry, {
+    manifest,
+    cardCount: records.length,
+  });
   const presetValidations = validateAllPresets(manifest, catalog);
 
   const setIds = new Set<string>();
@@ -954,6 +1007,21 @@ function isRegularFile(filePath: string): boolean {
   }
 }
 
+function findPackCardMetadata(
+  pack: DiscoveredPack,
+  manifest: PackManifest,
+  cardId: string,
+): CardMetadata | undefined {
+  for (const relFile of manifest.cardFiles) {
+    const full = resolveInsideDir(pack.packDir, relFile);
+    if (!fs.existsSync(full)) continue;
+    const envelope = readCardFileEnvelope(full);
+    const found = envelope.cards.find((c) => c.cardId === cardId);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 /**
  * Resolves a local card artwork image from the configured Godot user asset directory
  * (or optional pack-local assets directory), strictly guarding against path traversal
@@ -975,10 +1043,9 @@ export function resolveCardArtFile(
   }
 
   const manifest = readPackManifest(pack);
-  const records = loadPackCardRecords(pack, manifest);
-  const rec = records.find((r) => r.card.cardId === cardId);
-  const artKey = rec?.card.artKey?.trim() || cardId;
-  const setId = rec?.card.setId?.trim();
+  const card = findPackCardMetadata(pack, manifest, cardId);
+  const artKey = card?.artKey?.trim() || cardId;
+  const setId = card?.setId?.trim();
 
   const settings = registry.getSettings();
   const assetNamespace =

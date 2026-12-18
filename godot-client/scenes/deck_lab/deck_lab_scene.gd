@@ -28,6 +28,10 @@ var _pack_load_token := 0
 var _revision := 0
 var _list_token := 0
 var _pack_id: String = ""
+var _indexed_pack_id: String = ""
+var _catalog_entries: Array = []
+var _filtered_entries: Array = []
+var _filter_dirty := true
 var _format_id: String = ""
 var _deck_id: String = ""
 var _sections: Dictionary = {} # sectionId -> Array[String]
@@ -266,6 +270,10 @@ func bind_services(
 func load_pack(pack_id: String) -> void:
 	_pack_load_token += 1
 	_pack_id = pack_id
+	_indexed_pack_id = ""
+	_catalog_entries = []
+	_filtered_entries = []
+	_filter_dirty = true
 	_deck_id = ""
 	_sections = {}
 	_saved_decks = []
@@ -296,14 +304,14 @@ func load_pack(pack_id: String) -> void:
 		_reset_catalog()
 		return
 
-	# Populate filter dropdowns from catalog
+	# Populate filter dropdowns from pre-indexed catalog
+	_rebuild_catalog_index()
 	var colors_set := {}
 	var types_set := {}
-	for card in assets.list_cards(pack_id):
-		if card is Dictionary:
-			types_set[str(card.get("cardType", ""))] = true
-			for col in TcgUtils.as_array(card.get("colors")):
-				colors_set[str(col)] = true
+	for entry in _catalog_entries:
+		types_set[entry["type"]] = true
+		for col in entry["colors"]:
+			colors_set[str(col)] = true
 	_color_opt.clear()
 	_color_opt.add_item("All Colors")
 	var sorted_colors := colors_set.keys()
@@ -375,6 +383,7 @@ func _on_section_changed(idx: int) -> void:
 		_active_section_id = sid
 
 func _reset_catalog() -> void:
+	_filter_dirty = true
 	_catalog_page = 0
 	_render_catalog()
 
@@ -382,40 +391,74 @@ func _change_page(delta: int) -> void:
 	_catalog_page += delta
 	_render_catalog()
 
+func _rebuild_catalog_index() -> void:
+	_catalog_entries = []
+	_indexed_pack_id = _pack_id
+	_filter_dirty = true
+	if _pack_id == "" or assets == null:
+		return
+	for card in assets.list_cards(_pack_id):
+		if not (card is Dictionary):
+			continue
+		var cid := TcgUtils.as_nonempty_string(card.get("cardId"))
+		if cid == "" or TcgUtils.as_bool(card.get("isToken")):
+			continue
+		_catalog_entries.append({
+			"card": card,
+			"cid": cid,
+			"type": str(card.get("cardType", "")),
+			"colors": TcgUtils.as_array(card.get("colors")),
+			"search_blob": _build_search_blob(card, cid),
+		})
+
+func _build_search_blob(card: Dictionary, cid: String) -> String:
+	var parts := PackedStringArray([cid.to_lower()])
+	var name_val: Variant = card.get("name")
+	if name_val is Dictionary:
+		for k in name_val:
+			parts.append(str(name_val[k]).to_lower())
+	elif name_val != null:
+		parts.append(str(name_val).to_lower())
+	var text_val: Variant = card.get("text")
+	if text_val is Dictionary:
+		for k in text_val:
+			parts.append(str(text_val[k]).to_lower())
+	for tr in TcgUtils.as_array(card.get("traits")):
+		parts.append(str(tr).to_lower())
+	return "\n".join(parts)
+
 func _render_catalog() -> void:
 	for c in _catalog_grid.get_children():
 		_catalog_grid.remove_child(c)
 		c.queue_free()
 	if _pack_id == "" or assets == null or i18n == null or cosmetics == null:
 		return
-	var query := _search_edit.text.strip_edges().to_lower()
-	var color_filter := "" if _color_opt.selected <= 0 else _color_opt.get_item_text(_color_opt.selected)
-	var type_filter := "" if _type_opt.selected <= 0 else _type_opt.get_item_text(_type_opt.selected)
-
-	var filtered := []
-	for card in assets.list_cards(_pack_id):
-		if not (card is Dictionary):
-			continue
-		if TcgUtils.as_nonempty_string(card.get("cardId")) == "" or TcgUtils.as_bool(card.get("isToken")):
-			continue
-		if type_filter != "" and str(card.get("cardType", "")) != type_filter:
-			continue
-		if color_filter != "":
-			var cols := TcgUtils.as_array(card.get("colors"))
-			if not cols.has(color_filter):
+	if _indexed_pack_id != _pack_id:
+		_rebuild_catalog_index()
+	if _filter_dirty:
+		var query := _search_edit.text.strip_edges().to_lower()
+		var color_filter := "" if _color_opt.selected <= 0 else _color_opt.get_item_text(_color_opt.selected)
+		var type_filter := "" if _type_opt.selected <= 0 else _type_opt.get_item_text(_type_opt.selected)
+		_filtered_entries = []
+		for entry in _catalog_entries:
+			if type_filter != "" and entry["type"] != type_filter:
 				continue
-		if query != "" and not _matches_query(card, query):
-			continue
-		filtered.append(card)
+			if color_filter != "" and not (entry["colors"] as Array).has(color_filter):
+				continue
+			if query != "" and (entry["search_blob"] as String).find(query) < 0:
+				continue
+			_filtered_entries.append(entry)
+		_filter_dirty = false
 
-	var pages := maxi(1, ceili(float(filtered.size()) / CATALOG_PAGE_SIZE))
+	var pages := maxi(1, ceili(float(_filtered_entries.size()) / CATALOG_PAGE_SIZE))
 	_catalog_page = clampi(_catalog_page, 0, pages - 1)
 	_prev_btn.disabled = _catalog_page == 0
 	_next_btn.disabled = _catalog_page == pages - 1
 	_page_label.text = "%d / %d" % [_catalog_page + 1, pages]
 	var start := _catalog_page * CATALOG_PAGE_SIZE
-	for card in filtered.slice(start, start + CATALOG_PAGE_SIZE):
-		var cid := TcgUtils.as_nonempty_string(card.get("cardId"))
+	for entry in _filtered_entries.slice(start, start + CATALOG_PAGE_SIZE):
+		var card: Dictionary = entry["card"]
+		var cid: String = entry["cid"]
 		var fake_entity := {
 			"ref": {"entityId": "cat-" + cid},
 			"cardId": cid,
@@ -433,26 +476,6 @@ func _render_catalog() -> void:
 			add_card_to_deck(cid)
 		)
 		_catalog_grid.add_child(cv)
-
-func _matches_query(card: Dictionary, query: String) -> bool:
-	if str(card.get("cardId", "")).to_lower().find(query) >= 0:
-		return true
-	var name_val: Variant = card.get("name")
-	if name_val is Dictionary:
-		for k in name_val:
-			if str(name_val[k]).to_lower().find(query) >= 0:
-				return true
-	elif str(name_val).to_lower().find(query) >= 0:
-		return true
-	var text_val: Variant = card.get("text")
-	if text_val is Dictionary:
-		for k in text_val:
-			if str(text_val[k]).to_lower().find(query) >= 0:
-				return true
-	for tr in TcgUtils.as_array(card.get("traits")):
-		if str(tr).to_lower().find(query) >= 0:
-			return true
-	return false
 
 func _card_error(rule: Dictionary, id: String, copies: int) -> String:
 	var allowed := TcgUtils.as_array(rule.get("allowedCardTypes"))

@@ -1,7 +1,8 @@
 import {
-  buildReplayTimeline,
+  buildReplayTimelineChunk,
   clone,
   utf8ByteLength,
+  type BoardTopologySpec,
   type ReplayFrame,
   type ReplayRecord,
   type SeatViewer,
@@ -10,6 +11,7 @@ import { getFormatOrThrow, loadPack } from "./pack-registry.js";
 
 export const MAX_REPLAY_BYTES = 1024 * 1024;
 export const MAX_REPLAY_ACTIONS = 2048;
+export const DEFAULT_REPLAY_BUILD_BUDGET_MS = 4500;
 const REPLAY_COLLECTION = "tcg_replays";
 const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000000";
 
@@ -18,6 +20,7 @@ export type ReplaySummary = {
   packId: string;
   packVersion: string;
   formatId: string;
+  seatCount: number;
   recordedAtMs: number;
   actionCount: number;
   participants: string[];
@@ -34,6 +37,7 @@ export function saveMatchReplay(
     packId: replay.packId,
     packVersion: replay.packVersion,
     formatId: replay.formatId,
+    seatCount: replay.seed.seats.length,
     recordedAtMs: replay.recordedAtMs,
     actionCount: replay.actions.length,
     participants: participantUserIds.slice(),
@@ -142,47 +146,98 @@ export function getRedactedMatchReplay(
   return replay ? redactReplayForClient(replay) : null;
 }
 
+export type BuildMatchReplayFramesOptions = {
+  startStep?: number;
+  maxFrames?: number;
+  maxBuildMs?: number;
+  includeLegalActions?: boolean;
+  compactTopology?: boolean;
+};
+
 export function buildMatchReplayFrames(
   nk: nkruntime.Nakama,
   userId: string,
   replayId: string,
   viewer: SeatViewer,
+  options: BuildMatchReplayFramesOptions = {},
 ): {
   replayId: string;
   packId: string;
   formatId: string;
   seatCount: number;
+  totalFrames: number;
+  startStep: number;
+  nextStartStep: number;
+  truncated: boolean;
+  topology?: BoardTopologySpec;
   frames: ReplayFrame[];
 } {
+  if (
+    options.startStep !== undefined &&
+    (!Number.isInteger(options.startStep) || options.startStep < 0)
+  ) {
+    throw new Error("INVALID_START_STEP");
+  }
+  if (
+    options.maxFrames !== undefined &&
+    (!Number.isInteger(options.maxFrames) ||
+      options.maxFrames < 1 ||
+      options.maxFrames > 200)
+  ) {
+    throw new Error("INVALID_MAX_FRAMES");
+  }
+  if (
+    options.maxBuildMs !== undefined &&
+    (typeof options.maxBuildMs !== "number" ||
+      !Number.isFinite(options.maxBuildMs) ||
+      options.maxBuildMs < 0)
+  ) {
+    throw new Error("INVALID_MAX_BUILD_MS");
+  }
   const replay = getMatchReplay(nk, userId, replayId);
   if (!replay) throw new Error("REPLAY_NOT_FOUND");
   if (
     viewer.kind === "seat" &&
     (!Number.isInteger(viewer.seatIndex) ||
-      viewer.seatIndex < 0 ||
-      viewer.seatIndex >= replay.seed.seats.length)
+      !replay.seed.seats.some((s) => s.seatIndex === viewer.seatIndex))
   )
     throw new Error("INVALID_VIEWER_SEAT");
   const pack = loadPack(nk, replay.packId, replay.packVersion);
   const { format, effectiveCatalog } = getFormatOrThrow(pack, replay.formatId);
-  const timeline = buildReplayTimeline({
+  const timeline = buildReplayTimelineChunk({
     replay,
     module: pack.module,
     format,
     catalog: effectiveCatalog,
+    catalogAlreadyOverridden: true,
     viewer,
     redactForViewer: true,
+    ...(options.startStep !== undefined
+      ? { startStep: options.startStep }
+      : {}),
+    ...(options.maxFrames !== undefined
+      ? { maxFrames: options.maxFrames }
+      : {}),
+    maxBuildMs: options.maxBuildMs ?? DEFAULT_REPLAY_BUILD_BUDGET_MS,
+    includeLegalActions: options.includeLegalActions ?? false,
+    omitFrameTopology: options.compactTopology ?? false,
   });
   if (!timeline.ok) {
     throw new Error(
       `REPLAY_BUILD_FAILED:${timeline.errors.map((e) => e.message).join(";")}`,
     );
   }
+  const chunk = timeline.value;
   return {
     replayId: replay.replayId,
     packId: replay.packId,
     formatId: replay.formatId,
     seatCount: replay.seed.seats.length,
-    frames: timeline.value,
+    totalFrames: chunk.totalFrames,
+    startStep: chunk.startStep,
+    nextStartStep: chunk.nextStartStep,
+    truncated: chunk.truncated,
+    ...(chunk.topology ? { topology: chunk.topology } : {}),
+    frames: chunk.frames,
   };
 }

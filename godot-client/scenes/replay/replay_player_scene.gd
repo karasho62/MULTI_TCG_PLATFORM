@@ -23,12 +23,17 @@ var _action_label: Label
 var _surface: CardTableSurface
 var _inspector: InspectorPanel
 
+const REPLAY_CHUNK_SIZE := 50
+
 var _list_req_token := 0
-var _frames_req_token := 0
+var _load_seq := 0
+var _chunk_topology: Dictionary = {}
 var _replays: Array = []
 var _active_replay_id: String = ""
 var _frames: Array = []
 var _current_index: int = 0
+var _total_frames: int = 0
+var _loading_chunks: bool = false
 var _playing: bool = false
 var _playback_speed: float = 1.0
 var _accum: float = 0.0
@@ -148,10 +153,15 @@ func _build_ui() -> void:
 	_scrubber.min_value = 0
 	_scrubber.max_value = 0
 	_scrubber.step = 1
+	_scrubber.rounded = true
+	_scrubber.scrollable = true
+	_scrubber.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_scrubber.focus_mode = Control.FOCUS_ALL
 	_scrubber.value_changed.connect(func(v: float) -> void: seek_step(int(v)))
 	ctrl_v.add_child(_scrubber)
 	controls.add_child(ctrl_v)
 	center_v.add_child(controls)
+	_update_transport_controls()
 
 	_surface = CardTableSurface.new()
 	_surface.entity_hovered.connect(_on_entity_hovered)
@@ -175,7 +185,11 @@ func bind_services(
 	if session:
 		session.rpc_error.connect(_on_rpc_error)
 	i18n = p_i18n
+	if assets and assets.textures_cleared.is_connected(refresh_locale):
+		assets.textures_cleared.disconnect(refresh_locale)
 	assets = p_assets
+	if assets:
+		assets.textures_cleared.connect(refresh_locale)
 	cosmetics = p_cosmetics
 	_inspector.configure(i18n, assets, cosmetics)
 	refresh_locale()
@@ -208,7 +222,7 @@ func _rebuild_viewer_options(count: int) -> void:
 	_viewer_opt.select(previous if previous >= 0 and previous < _viewer_opt.item_count else 0)
 
 func refresh_replays() -> void:
-	if session == null or session.auth_token == "":
+	if session == null or not session.has_active_session():
 		return
 	_list_req_token += 1
 	var token := _list_req_token
@@ -251,18 +265,64 @@ func _fetch_replay_frames(replay_id: String) -> void:
 		return
 	var viewer_seat := _viewer_opt.selected - 1 # Index zero is the spectator.
 	_clear_replay_view("Loading replay frames...")
-	var token := _frames_req_token
+	_chunk_topology = {}
+	_loading_chunks = true
+	var seq := _load_seq
+	_fetch_replay_chunk(replay_id, viewer_seat, 0, seq)
+
+func _fetch_replay_chunk(replay_id: String, viewer_seat: int, start_step: int, seq: int) -> void:
+	var payload := {
+		"replayId": replay_id,
+		"viewerKind": "spectator" if viewer_seat < 0 else "seat",
+		"viewerSeat": viewer_seat,
+		"startStep": start_step,
+		"maxFrames": REPLAY_CHUNK_SIZE,
+		"includeLegalActions": false,
+		"compactTopology": true,
+	}
 	session.call_rpc(
 		"tcg_replay_frames",
-		{"replayId": replay_id, "viewerSeat": viewer_seat},
+		payload,
 		func(val: Variant) -> void:
-			if token != _frames_req_token:
+			if seq != _load_seq:
 				return
 			if not (val is Dictionary and val.get("frames") is Array):
 				_clear_replay_view("Replay error: Invalid frames")
 				return
-			_rebuild_viewer_options(TcgUtils.as_int(val.get("seatCount"), 4))
-			load_frames(val["frames"])
+			if start_step == 0:
+				_rebuild_viewer_options(TcgUtils.as_int(val.get("seatCount"), 4))
+			var chunk_topo := TcgUtils.as_dict(val.get("topology"))
+			if not chunk_topo.is_empty():
+				_chunk_topology = chunk_topo
+			var chunk_frames: Array = []
+			for f in val["frames"]:
+				if f is Dictionary and f.get("projection") is Dictionary:
+					var proj: Dictionary = f["projection"]
+					if not _chunk_topology.is_empty() and TcgUtils.as_dict(proj.get("topology")).is_empty():
+						proj["topology"] = _chunk_topology
+					chunk_frames.append(f)
+			var was_empty := _frames.is_empty()
+			_frames.append_array(chunk_frames)
+			var next_start: Variant = val.get("nextStartStep")
+			var total_frames := TcgUtils.as_int(val.get("totalFrames"), -1)
+			var is_truncated := TcgUtils.as_bool(val.get("truncated")) if val.has("truncated") else (total_frames > 0 and (next_start is int or next_start is float) and int(next_start) < total_frames)
+			var has_more := is_truncated and (next_start is int or next_start is float) and int(next_start) > start_step
+			_total_frames = maxi(_total_frames, maxi(total_frames, _frames.size()))
+			_loading_chunks = has_more
+			if _frames.is_empty() and not has_more:
+				_clear_replay_view("No replay frames available")
+				return
+			if not _frames.is_empty():
+				_scrubber.max_value = _frames.size() - 1
+				if was_empty:
+					_current_index = 0
+					_scrubber.set_value_no_signal(0)
+					_render_current_frame()
+				else:
+					_update_status_label()
+					_update_transport_controls()
+			if has_more:
+				_fetch_replay_chunk(replay_id, viewer_seat, int(next_start), seq)
 	)
 
 func pause_playback() -> void:
@@ -272,12 +332,16 @@ func pause_playback() -> void:
 		_play_btn.text = i18n.tr_key("replay.play")
 
 func _clear_replay_view(message: String) -> void:
-	_frames_req_token += 1
+	_load_seq += 1
+	_chunk_topology = {}
+	_total_frames = 0
+	_loading_chunks = false
 	pause_playback()
 	_frames = []
 	_current_index = 0
 	_scrubber.max_value = 0
-	_status_label.text = "Step 0 / 0"
+	_update_status_label()
+	_update_transport_controls()
 	_action_label.text = message
 	_surface.clear_board()
 	_inspector.clear_inspection()
@@ -287,6 +351,7 @@ func load_frames(frames: Array) -> void:
 	_frames = frames.filter(func(f): return f is Dictionary and f.get("projection") is Dictionary)
 	if _frames.is_empty():
 		return
+	_total_frames = _frames.size()
 	_scrubber.max_value = _frames.size() - 1
 	_scrubber.set_value_no_signal(0)
 	_render_current_frame()
@@ -304,9 +369,54 @@ func step_back() -> void:
 func seek_step(idx: int) -> void:
 	if _frames.is_empty():
 		return
-	_current_index = clampi(idx, 0, _frames.size() - 1)
+	var target := clampi(idx, 0, _frames.size() - 1)
+	if target == _current_index:
+		return
+	_current_index = target
 	_scrubber.set_value_no_signal(_current_index)
 	_render_current_frame()
+
+func _update_status_label() -> void:
+	if _frames.is_empty():
+		_status_label.text = "Step 0 / 0"
+	elif _loading_chunks and _total_frames > _frames.size():
+		_status_label.text = "Step %d / %d (loading %d/%d…)" % [_current_index, max(0, _frames.size() - 1), _frames.size(), _total_frames]
+	else:
+		_status_label.text = "Step %d / %d" % [_current_index, max(0, _frames.size() - 1)]
+
+func _update_transport_controls() -> void:
+	var empty := _frames.is_empty()
+	_play_btn.disabled = empty
+	_step_back_btn.disabled = empty or _current_index <= 0
+	_step_fwd_btn.disabled = empty or _current_index >= _frames.size() - 1
+	_scrubber.editable = not empty
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not is_visible_in_tree() or _frames.is_empty() or not (event is InputEventKey):
+		return
+	var key := event as InputEventKey
+	if not key.pressed or key.echo:
+		return
+	var vp := get_viewport()
+	if vp != null:
+		var focus_owner := vp.gui_get_focus_owner()
+		if focus_owner is LineEdit or focus_owner is TextEdit:
+			return
+	match key.keycode:
+		KEY_SPACE:
+			toggle_play()
+		KEY_LEFT:
+			step_back()
+		KEY_RIGHT:
+			step_forward()
+		KEY_HOME:
+			seek_step(0)
+		KEY_END:
+			seek_step(_frames.size() - 1)
+		_:
+			return
+	if vp != null:
+		vp.set_input_as_handled()
 
 func toggle_play() -> void:
 	if _frames.is_empty():
@@ -342,7 +452,8 @@ func _render_current_frame() -> void:
 		return
 	var frame: Dictionary = _frames[_current_index]
 	var proj := TcgUtils.as_dict(frame.get("projection"))
-	_status_label.text = "Step %d / %d" % [_current_index, max(0, _frames.size() - 1)]
+	_update_status_label()
+	_update_transport_controls()
 	var act: Variant = frame.get("action")
 	if act is Dictionary:
 		var intent: Variant = act.get("intent")
