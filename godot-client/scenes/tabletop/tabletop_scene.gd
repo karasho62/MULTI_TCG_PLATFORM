@@ -21,6 +21,7 @@ var _series_banner: PanelContainer
 var _series_label: Label
 var _wait_banner: PanelContainer
 var _wait_label: Label
+var _pending_hotseat_seat: int = -1
 var _last_projection: Dictionary = {}
 
 func _init() -> void:
@@ -174,7 +175,9 @@ func _on_session_match_changed(_id: String, _spectate: bool, _hotseat: bool) -> 
 	reset_for_match()
 
 func _on_hotseat_seat_confirmed(_seat: int) -> void:
+	_pending_hotseat_seat = -1
 	_set_locked(false)
+	_update_waiting_banner()
 
 func _on_session_ws_error(code: int, message: String) -> void:
 	var msg := "[WS Error] %d: %s" % [code, message]
@@ -197,6 +200,7 @@ func _set_locked(locked: bool) -> void:
 	_surface.set_interaction_locked(locked)
 
 func reset_for_match() -> void:
+	_pending_hotseat_seat = -1
 	_last_projection = {}
 	_surface.clear_board()
 	_inspector.reset_match()
@@ -205,18 +209,20 @@ func reset_for_match() -> void:
 	set_series_banner("")
 	_wait_banner.visible = false
 
-func _on_hotseat_switch_pending(_target_seat: int) -> void:
+func _on_hotseat_switch_pending(target_seat: int) -> void:
+	_pending_hotseat_seat = target_seat
 	_set_locked(true)
 	_last_projection = {}
 	_inspector.clear_inspection()
 	_surface.clear_board()
 	_prompt_overlay.show_prompt({}, i18n)
-	_wait_banner.visible = false
+	_update_waiting_banner()
 
 func apply_projection(projection: Dictionary) -> void:
 	if session != null and session.is_hotseat_mode and session.pending_hotseat_seat >= 0:
 		_on_hotseat_switch_pending(session.pending_hotseat_seat)
 		return
+	_pending_hotseat_seat = -1
 	if projection.is_empty():
 		reset_for_match()
 		return
@@ -254,6 +260,14 @@ func _rerender() -> void:
 	_update_waiting_banner()
 
 func _update_waiting_banner() -> void:
+	if _pending_hotseat_seat >= 0:
+		_wait_banner.visible = true
+		var seat_num := _pending_hotseat_seat + 1
+		if i18n != null:
+			_wait_label.text = i18n.tr_key("table.pass_device") % seat_num
+		else:
+			_wait_label.text = "Pass device to P%d — loading seat view…" % seat_num
+		return
 	if _last_projection.is_empty():
 		_wait_banner.visible = false
 		return
@@ -270,6 +284,7 @@ func _update_waiting_banner() -> void:
 func refresh_locale() -> void:
 	_inspector.refresh_locale()
 	_prompt_overlay.refresh_locale()
+	_update_waiting_banner()
 	_rerender()
 
 func _on_entity_hovered(entity: Dictionary, meta: Dictionary) -> void:

@@ -242,7 +242,11 @@ export async function buildGamePack(
   }
   if (Array.isArray(manifest.presets)) {
     const seenPresetIds: Record<string, boolean> = Object.create(null);
-    for (const preset of manifest.presets) {
+    for (let i = 0; i < manifest.presets.length; i++) {
+      const preset = manifest.presets[i];
+      if (!preset || typeof preset !== "object" || Array.isArray(preset)) {
+        throw new Error(`Invalid preset entry at index ${i}`);
+      }
       if (nonempty(preset?.id)) {
         if (seenPresetIds[preset.id]) {
           throw new Error(`Duplicate preset id: ${preset.id}`);

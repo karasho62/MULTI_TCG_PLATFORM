@@ -191,13 +191,19 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
   const copyValue = async (val: string) => {
     try {
       await navigator.clipboard.writeText(val);
-      if (loadRef.current?.signal.aborted) return;
+      if (!mountedRef.current) return;
       setCopiedText(val);
       if (copyTimerRef.current !== null)
         window.clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = window.setTimeout(() => setCopiedText(null), 1500);
+      copyTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) setCopiedText(null);
+      }, 1500);
     } catch {
-      // clipboard unavailable
+      if (mountedRef.current) {
+        setError(
+          "Clipboard unavailable — copy the value directly from the banner.",
+        );
+      }
     }
   };
 
@@ -242,20 +248,32 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
         </div>
 
         {loading && !status && (
-          <div className="muted">Checking Nakama endpoint status...</div>
+          <div className="muted" role="status" aria-live="polite">
+            Checking Nakama endpoint status...
+          </div>
         )}
 
         {status && !status.online && (
-          <div className="banner warn">
-            Nakama is offline at <span className="mono">{status.httpUrl}</span>.{" "}
-            Start the local stack with{" "}
-            <span className="mono">docker compose up -d --wait</span>, or adjust
-            the endpoint in Studio Settings.
-            {status.error && (
-              <div className="muted mono" style={{ marginTop: 4 }}>
-                {status.error}
-              </div>
-            )}
+          <div className="banner warn row-between" role="status">
+            <div>
+              Nakama is offline at{" "}
+              <span className="mono">{status.httpUrl}</span>. Start the local
+              stack with{" "}
+              <span className="mono">docker compose up -d --wait</span>, or
+              adjust the endpoint in Studio Settings.
+              {status.error && (
+                <div className="muted mono" style={{ marginTop: 4 }}>
+                  {status.error}
+                </div>
+              )}
+            </div>
+            <button
+              className="sm"
+              disabled={loading}
+              onClick={() => void refreshStatus()}
+            >
+              {loading ? "Checking..." : "Retry Connection"}
+            </button>
           </div>
         )}
 
@@ -422,6 +440,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               onKeyDown={(e) => {
                 if (
                   e.key === "Enter" &&
+                  !actionBusy &&
                   status?.online &&
                   lookupRoomCode.trim()
                 ) {
@@ -451,6 +470,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               onKeyDown={(e) => {
                 if (
                   e.key === "Enter" &&
+                  !actionBusy &&
                   status?.online &&
                   lookupSeriesCode.trim()
                 ) {
@@ -488,11 +508,13 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               pack.
             </div>
           </div>
-          <div className="row">
+          <div className="row" role="group" aria-label="Mounted Nakama Packs">
             {(status?.packs ?? []).map((p) => (
               <button
                 key={p.packId}
                 className={`sm ${inspectedPackId === p.packId ? "primary" : ""}`}
+                aria-pressed={inspectedPackId === p.packId}
+                aria-label={`Inspect pack ${p.packId}`}
                 disabled={actionBusy || loading || !status?.online}
                 onClick={() => void handleInspectPack(p.packId)}
               >
@@ -502,7 +524,12 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
           </div>
         </div>
         {inspectedPack && (
-          <div className="console">
+          <div
+            className="console"
+            role="region"
+            aria-label="Mounted Pack JSON"
+            aria-live="polite"
+          >
             {JSON.stringify(inspectedPack, null, 2)}
           </div>
         )}
@@ -540,7 +567,21 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
                   return (
                     <tr
                       key={id}
-                      className={isSelected ? "selected" : undefined}
+                      tabIndex={0}
+                      aria-selected={isSelected}
+                      className={`selectable ${isSelected ? "selected" : ""}`}
+                      onClick={() => {
+                        if (!actionBusy) void handleInspectReplay(id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (
+                          (e.key === "Enter" || e.key === " ") &&
+                          !actionBusy
+                        ) {
+                          e.preventDefault();
+                          void handleInspectReplay(id);
+                        }
+                      }}
                     >
                       <td className="mono">{id}</td>
                       <td>
@@ -551,8 +592,12 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
                       <td>
                         <button
                           className="sm"
+                          aria-label={`Inspect replay ${id}`}
                           disabled={actionBusy}
-                          onClick={() => void handleInspectReplay(id)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleInspectReplay(id);
+                          }}
                         >
                           Inspect JSON
                         </button>
@@ -570,7 +615,12 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               </tbody>
             </table>
           </div>
-          <div className="console">
+          <div
+            className="console"
+            role="region"
+            aria-label="Selected Replay JSON"
+            aria-live="polite"
+          >
             {selectedReplay
               ? JSON.stringify(selectedReplay, null, 2)
               : "Select a replay to inspect its deterministic seed and action stream."}

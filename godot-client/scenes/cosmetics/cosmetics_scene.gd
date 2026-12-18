@@ -12,6 +12,11 @@ var cosmetics: CosmeticsManager
 var assets: PackAssetLoader
 var i18n: TcgI18n
 
+var _hdr_lbl: Label
+var _pm_lbl: Label
+var _sl_lbl: Label
+var _art_lbl: Label
+var _reload_btn: Button
 var _playmat_opt: OptionButton
 var _sleeve_opt: OptionButton
 var _square_check: CheckButton
@@ -47,15 +52,15 @@ func _build_ui() -> void:
 	v.add_theme_constant_override("separation", 12)
 	panel.add_child(v)
 
-	var hdr := Label.new()
-	hdr.text = "COSMETICS & LOCAL ASSET PACKS"
-	hdr.add_theme_font_size_override("font_size", 14)
-	hdr.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
-	v.add_child(hdr)
+	_hdr_lbl = Label.new()
+	_hdr_lbl.text = "COSMETICS & LOCAL ASSET PACKS"
+	_hdr_lbl.add_theme_font_size_override("font_size", 14)
+	_hdr_lbl.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
+	v.add_child(_hdr_lbl)
 
-	var pm_lbl := Label.new()
-	pm_lbl.text = "Tabletop Playmat Theme"
-	v.add_child(pm_lbl)
+	_pm_lbl = Label.new()
+	_pm_lbl.text = "Tabletop Playmat Theme"
+	v.add_child(_pm_lbl)
 	_playmat_opt = OptionButton.new()
 	for pid in TcgThemeFactory.PLAYMAT_THEMES.keys():
 		_playmat_opt.add_item(str(TcgThemeFactory.PLAYMAT_THEMES[pid]["name"]))
@@ -63,9 +68,9 @@ func _build_ui() -> void:
 	_playmat_opt.item_selected.connect(_on_playmat_selected)
 	v.add_child(_playmat_opt)
 
-	var sl_lbl := Label.new()
-	sl_lbl.text = "Card Sleeve Design"
-	v.add_child(sl_lbl)
+	_sl_lbl = Label.new()
+	_sl_lbl.text = "Card Sleeve Design"
+	v.add_child(_sl_lbl)
 	_sleeve_opt = OptionButton.new()
 	for sid in TcgThemeFactory.SLEEVE_THEMES.keys():
 		_sleeve_opt.add_item(str(TcgThemeFactory.SLEEVE_THEMES[sid]["name"]))
@@ -104,9 +109,9 @@ func _build_ui() -> void:
 
 	v.add_child(HSeparator.new())
 
-	var art_lbl := Label.new()
-	art_lbl.text = "Local Card Artwork Directory (Zero Bundled IP Art)"
-	v.add_child(art_lbl)
+	_art_lbl = Label.new()
+	_art_lbl.text = "Local Card Artwork Directory (Zero Bundled IP Art)"
+	v.add_child(_art_lbl)
 
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 8)
@@ -115,11 +120,11 @@ func _build_ui() -> void:
 	_asset_root_edit.text = "user://asset-packs"
 	row.add_child(_asset_root_edit)
 
-	var reload_btn := Button.new()
-	reload_btn.text = "Apply & Reload Art"
-	TcgThemeFactory.style_button(reload_btn, true)
-	reload_btn.pressed.connect(_on_reload_art)
-	row.add_child(reload_btn)
+	_reload_btn = Button.new()
+	_reload_btn.text = "Apply & Reload Art"
+	TcgThemeFactory.style_button(_reload_btn, true)
+	_reload_btn.pressed.connect(_on_reload_art)
+	row.add_child(_reload_btn)
 	v.add_child(row)
 
 	_feedback_label = Label.new()
@@ -139,8 +144,14 @@ func bind_services(p_cosmetics: CosmeticsManager, p_assets: PackAssetLoader, p_i
 
 func refresh_locale() -> void:
 	if i18n:
+		_hdr_lbl.text = i18n.tr_key("cosmetics.title")
+		_pm_lbl.text = i18n.tr_key("cosmetics.playmat")
+		_sl_lbl.text = i18n.tr_key("cosmetics.sleeve")
 		_square_check.text = i18n.tr_key("table.square_cards")
 		_autopay_check.text = i18n.tr_key("table.auto_pay")
+		_mute_check.text = i18n.tr_key("cosmetics.mute_sfx")
+		_art_lbl.text = i18n.tr_key("cosmetics.art_dir")
+		_reload_btn.text = i18n.tr_key("cosmetics.reload_art")
 
 func _sync_from_state() -> void:
 	if cosmetics == null:

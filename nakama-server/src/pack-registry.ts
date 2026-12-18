@@ -45,8 +45,10 @@ export function invalidatePackCache(packId?: string): void {
 
 export function readPackIndex(nk: nkruntime.Nakama): PackIndexEntry[] {
   const raw = nk.fileRead("packs/index.json");
-  const parsed = JSON.parse(raw) as { packs?: PackIndexEntry[] };
-  return Array.isArray(parsed.packs) ? parsed.packs : [];
+  const parsed = JSON.parse(raw) as { packs?: PackIndexEntry[] } | null;
+  return parsed && typeof parsed === "object" && Array.isArray(parsed.packs)
+    ? parsed.packs
+    : [];
 }
 
 function isSafePackId(id: string) {
@@ -74,6 +76,8 @@ function readManifest(
   entry: PackIndexEntry,
   expected?: string,
 ) {
+  if (!entry || typeof entry !== "object")
+    throw new Error("INVALID_PACK_PATH:unknown");
   const { packId } = entry;
   if (
     !isSafePackId(packId) ||
@@ -119,13 +123,29 @@ export function loadPack(
   const board = JSON.parse(
     nk.fileRead(`${baseDir}/board.json`),
   ) as BoardTopologySpec;
+  if (!board || typeof board !== "object" || Array.isArray(board))
+    throw new Error(`INVALID_PACK_BOARD:${packId}`);
   const catalog = JSON.parse(
     nk.fileRead(`${baseDir}/catalog.json`),
   ) as CardCatalog;
+  if (
+    !catalog ||
+    typeof catalog !== "object" ||
+    Array.isArray(catalog) ||
+    (catalog.packId !== undefined && catalog.packId !== packId)
+  )
+    throw new Error(`INVALID_PACK_CATALOG:${packId}`);
   const clientPackJson = nk.fileRead(`${baseDir}/client-pack.json`);
+  const parsedClientPack = JSON.parse(clientPackJson) as unknown;
+  if (
+    !parsedClientPack ||
+    typeof parsedClientPack !== "object" ||
+    Array.isArray(parsedClientPack)
+  )
+    throw new Error(`INVALID_PACK_CLIENT:${packId}`);
   const clientPackRpcResponse = JSON.stringify({
     ok: true,
-    value: JSON.parse(clientPackJson),
+    value: parsedClientPack,
   });
   const rulesSource = nk.fileRead(entry.rulesPath);
 

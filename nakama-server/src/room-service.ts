@@ -390,8 +390,22 @@ export function rematchPrivateRoom(
         /* Gone matches cannot respond. */
       }
       if (signal) {
-        const state = JSON.parse(signal);
-        if (state.revision >= 0 && state.gameOver === null)
+        let state: { revision?: unknown; gameOver?: unknown } | null = null;
+        try {
+          state = JSON.parse(signal) as {
+            revision?: unknown;
+            gameOver?: unknown;
+          } | null;
+        } catch {
+          /* Ignore malformed signal payloads from terminated/non-JSON matches. */
+        }
+        if (
+          state &&
+          typeof state === "object" &&
+          typeof state.revision === "number" &&
+          state.revision >= 0 &&
+          state.gameOver === null
+        )
           throw new Error("MATCH_STILL_ACTIVE");
       }
     }

@@ -74,17 +74,20 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
     if (selected && selected.status !== "running") return;
     const unsub = subscribeToJobStream(activeJobId, {
       onSnapshot: (snap) => {
+        if (!mountedRef.current || jobRef.current !== activeJobId) return;
         setStreamOutput(appendBoundedLog("", snap.output));
         setStreamStatus(snap.status);
       },
       onChunk: (chunk) => {
+        if (!mountedRef.current || jobRef.current !== activeJobId) return;
         setStreamOutput((prev) => appendBoundedLog(prev, chunk));
       },
       onError: (err) => {
-        if (mountedRef.current) setError(err.message);
+        if (mountedRef.current && jobRef.current === activeJobId)
+          setError(err.message);
       },
       onDone: (done) => {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || jobRef.current !== activeJobId) return;
         setStreamStatus(done.status);
         void loadDoctor();
         onPacksChanged();
@@ -175,7 +178,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
         </div>
 
         {loading && !report && (
-          <div className="muted">
+          <div className="muted" role="status" aria-live="polite">
             Running platform and pack health checks...
           </div>
         )}
@@ -303,6 +306,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                     </span>
                     <button
                       className="sm"
+                      aria-label={`${p.trust.trusted ? "Revoke trust for" : "Trust scripts for"} ${p.packId}`}
                       disabled={trustingPackId === p.packId}
                       onClick={async (e) => {
                         e.stopPropagation();
@@ -424,6 +428,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                     <div className="row">
                       <button
                         className="sm"
+                        aria-label={`Run typecheck for ${p.packId}`}
                         disabled={!p.trust.trusted || taskBusy}
                         title={
                           !p.trust.trusted
@@ -440,6 +445,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                       </button>
                       <button
                         className="sm"
+                        aria-label={`Run test for ${p.packId}`}
                         disabled={!p.trust.trusted || taskBusy}
                         title={
                           !p.trust.trusted
@@ -454,6 +460,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                       </button>
                       <button
                         className="sm"
+                        aria-label={`Run build for ${p.packId}`}
                         disabled={!p.trust.trusted || taskBusy}
                         title={
                           !p.trust.trusted
@@ -498,6 +505,8 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
             )}
             {streamStatus && (
               <span
+                role="status"
+                aria-live="polite"
                 className={`pill ${
                   streamStatus === "succeeded"
                     ? "ok"
@@ -542,7 +551,13 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
             cwd: {activeJob.cwd}
           </div>
         )}
-        <div className="console" ref={consoleRef} role="log" aria-live="polite">
+        <div
+          className="console"
+          ref={consoleRef}
+          role="log"
+          aria-label="Live Job Output Console"
+          aria-live="polite"
+        >
           {streamOutput ||
             "Run any check or pack task above to stream live stdout/stderr here."}
         </div>

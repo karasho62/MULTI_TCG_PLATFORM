@@ -1089,3 +1089,98 @@ test("multi-seed invariant sweep across 1v1, 2v2, 3P FFA, and 4P FFA preserves a
     );
   }
 });
+
+test("ResourceShieldKit integration: safe shield counts and mixed normal/consumable payment validation", () => {
+  const { seed, ctx } = fixture("2v2", 4);
+  for (const countParam of [0, Number.POSITIVE_INFINITY]) {
+    const state = unwrap(
+      rules.createInitialState(
+        seed,
+        {
+          ...ctx.format,
+          params: { ...ctx.format.params, shieldsPerPlayer: countParam },
+        },
+        ctx.catalog,
+      ),
+    );
+    assert.equal(state.shields["alpha"]!.length, 0);
+    assert.equal(state.shields["beta"]!.length, 0);
+  }
+
+  const normalInit = unwrap(
+    rules.createInitialState(
+      seed,
+      {
+        ...ctx.format,
+        params: { ...ctx.format.params, shieldsPerPlayer: 2 },
+      },
+      ctx.catalog,
+    ),
+  );
+  assert.equal(normalInit.shields["alpha"]!.length, 4);
+  assert.equal(normalInit.shields["beta"]!.length, 4);
+
+  // Seat 1 in 1v1 starts with 1 consumable EX resource; add an active + rested normal resource
+  const oneVOne = fixture("1v1", 2);
+  const s1 = oneVOne.state;
+  s1.phase = "main";
+  s1.activeSeats = [1];
+  s1.resources[1]!.push({
+    ref: { entityId: "extra-normal", generation: 0 },
+    ownerSeat: 1,
+    active: true,
+    consumable: false,
+  });
+  const costOneMeta = Object.values(catalog.cards).find(
+    (c) => c.cardType === "creature" && (c.cost ?? 0) === 1,
+  )!;
+  assert.ok(costOneMeta);
+  const creatureRef: EntityRef = { entityId: "hand-cost-1", generation: 0 };
+  s1.hands[1]!.push({
+    ref: creatureRef,
+    cardId: costOneMeta.cardId,
+    ownerSeat: 1,
+  });
+
+  // Reject inactive or duplicate paymentRefs without mutating state
+  const restedRef: EntityRef = { entityId: "rested-res", generation: 0 };
+  s1.resources[1]!.push({
+    ref: restedRef,
+    ownerSeat: 1,
+    active: false,
+    consumable: false,
+  });
+  const beforeReject = structuredClone(s1);
+  rejected(
+    rules.dispatch(
+      s1,
+      1,
+      {
+        kind: "deploy",
+        sourceRef: creatureRef,
+        paymentRefs: [restedRef],
+      },
+      oneVOne.ctx,
+    ),
+    "INSUFFICIENT_MANA",
+  );
+  assert.deepEqual(s1, beforeReject);
+
+  // Auto-pay prefers resting normal resource before spending consumable EX token
+  const afterDeploy = unwrap(
+    rules.dispatch(
+      s1,
+      1,
+      { kind: "deploy", sourceRef: creatureRef },
+      oneVOne.ctx,
+    ),
+  );
+  const extraNormalAfter = afterDeploy.state.resources[1]!.find(
+    (r) => r.ref.entityId === "extra-normal",
+  );
+  const consumableAfter = afterDeploy.state.resources[1]!.find(
+    (r) => r.consumable,
+  );
+  assert.equal(extraNormalAfter?.active, false);
+  assert.equal(consumableAfter?.active, true);
+});
