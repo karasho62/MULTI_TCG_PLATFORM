@@ -145,6 +145,14 @@ export function completeRunningTrigger(queue: TriggerQueueState): void {
   const item = lookup(queue, top.runningId);
   if (item && item.status === "running") item.status = "resolved";
   top.runningId = null;
+  let popped = false;
+  while (queue.frames.length > 0) {
+    const f = queue.frames[queue.frames.length - 1]!;
+    if (f.runningId !== null || f.waitingIds.length > 0) break;
+    queue.frames.pop();
+    popped = true;
+  }
+  if (popped) pruneTerminalItems(queue);
 }
 
 export function settleTriggerQueue(
@@ -153,6 +161,11 @@ export function settleTriggerQueue(
   activeSeat: number,
   direction: TurnDirection = "clockwise",
 ): TriggerItem | null {
+  const byId: Record<string, TriggerItem> = Object.create(null);
+  for (let i = 0; i < queue.items.length; i++) {
+    const item = queue.items[i]!;
+    byId[item.id] = item;
+  }
   while (queue.frames.length > 0) {
     const top = queue.frames[queue.frames.length - 1]!;
     if (!top.runningId && top.waitingIds.length === 0) {
@@ -161,14 +174,17 @@ export function settleTriggerQueue(
       continue;
     }
     if (top.runningId) {
-      return lookup(queue, top.runningId);
+      return byId[top.runningId] ?? null;
     }
-    const waiting = top.waitingIds
-      .map((id) => lookup(queue, id))
-      .filter((t): t is TriggerItem => t !== null && t.status === "waiting");
+    const waiting: TriggerItem[] = [];
+    for (let i = 0; i < top.waitingIds.length; i++) {
+      const t = byId[top.waitingIds[i]!];
+      if (t && t.status === "waiting") waiting.push(t);
+    }
 
     if (waiting.length === 0) {
-      top.waitingIds = [];
+      queue.frames.pop();
+      pruneTerminalItems(queue);
       continue;
     }
 

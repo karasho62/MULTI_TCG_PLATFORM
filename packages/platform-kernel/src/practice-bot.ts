@@ -56,7 +56,7 @@ export function chooseDefaultBotAction(
 
   if (!chosen) return null;
   return {
-    intent: buildIntentFromAction(chosen),
+    intent: buildIntentFromAction(chosen, `${seed}:t:${legal.revision}`),
     reason: `heuristic:${chosen.kind}:${chosen.intentKind}`,
   };
 }
@@ -79,7 +79,10 @@ function scoreAction(action: LegalAction): number {
   return 50;
 }
 
-function buildIntentFromAction(action: LegalAction): Record<string, unknown> {
+function buildIntentFromAction(
+  action: LegalAction,
+  targetSeed: string,
+): Record<string, unknown> {
   const intent: Record<string, unknown> = {
     kind: action.intentKind,
     actionId: action.actionId,
@@ -89,14 +92,24 @@ function buildIntentFromAction(action: LegalAction): Record<string, unknown> {
     if (action.sourceRef) intent.sourceRef = action.sourceRef;
     if (action.targetZoneId) intent.targetZoneId = action.targetZoneId;
     if (action.validTargetRefs && action.validTargetRefs.length > 0) {
-      intent.targetRef = action.validTargetRefs[0];
+      intent.targetRef =
+        deterministicPick(action.validTargetRefs, targetSeed) ??
+        action.validTargetRefs[0];
     } else if (action.validTargetTeams && action.validTargetTeams.length > 0) {
-      intent.targetTeamId = action.validTargetTeams[0];
+      intent.targetTeamId =
+        deterministicPick(action.validTargetTeams, targetSeed) ??
+        action.validTargetTeams[0];
     } else if (action.validTargetSeats && action.validTargetSeats.length > 0) {
-      intent.targetSeat = action.validTargetSeats[0];
+      intent.targetSeat =
+        deterministicPick(action.validTargetSeats, targetSeed) ??
+        action.validTargetSeats[0];
     }
     if (action.requiresCost) {
-      intent.paymentRefs = action.requiresCost.suggestedRefs.slice();
+      const req = action.requiresCost;
+      intent.paymentRefs =
+        req.suggestedRefs.length >= req.amount
+          ? req.suggestedRefs.slice(0, req.amount)
+          : req.poolRefs.slice(0, req.amount);
     }
   }
   return intent;
@@ -171,7 +184,7 @@ function answerPrompt(prompt: PromptSpec, seed: string): BotDecision | null {
   // select_entities: pick min (or 1 if min=0 and max>0 and candidates exist)
   const count = Math.min(
     prompt.candidateRefs.length,
-    prompt.min > 0 ? prompt.min : Math.min(1, prompt.max),
+    prompt.min > 0 ? prompt.min : Math.min(1, Math.max(0, prompt.max)),
   );
   const selected = prompt.candidateRefs.slice(0, count);
   return {

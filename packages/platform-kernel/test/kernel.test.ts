@@ -1689,3 +1689,248 @@ test("replayMode dispatchReplayStep isolates state mutations on rejection/except
     assert.equal(count, 301);
   }
 });
+
+test("high-action-count (500-action) chunked replay handles tail slices, past-end startStep, concede/terminate, and param validation", () => {
+  const config = scenario();
+  const auth = start(config);
+  for (let i = 0; i < 499; i++) {
+    const seat = i % 2;
+    const res = auth.dispatch("u0", {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: "m1",
+      requestId: `h-${i}`,
+      expectedRevision: i,
+      actingSeat: seat,
+      intent: { kind: "end" },
+    });
+    assert.equal(res.receipt.result, "accepted");
+  }
+  // 500th action: forceTerminal
+  auth.forceTerminal(
+    { reason: "timeout", winningSeats: [0], losingSeats: [1] },
+    9999,
+  );
+  const replay: ReplayRecord = {
+    schema: "tcg-replay-1",
+    replayId: "rep-500",
+    packId: auth.packId,
+    packVersion: auth.packVersion,
+    formatId: auth.format.formatId,
+    recordedAtMs: 9999,
+    seed: auth.seed,
+    actions: auth.getActionLog(),
+    gameOver: auth.getGameOver(),
+  };
+  assert.equal(replay.actions.length, 500);
+
+  // Tail slice [490..500]
+  const tail = buildReplayTimelineChunk({
+    ...config,
+    replay,
+    viewer: spectator,
+    startStep: 490,
+    maxFrames: 50,
+    omitFrameTopology: true,
+  });
+  assert.ok(tail.ok);
+  if (!tail.ok) return;
+  assert.equal(tail.value.totalFrames, 501);
+  assert.equal(tail.value.frames.length, 11);
+  assert.equal(tail.value.frames[0]!.stepIndex, 490);
+  assert.equal(tail.value.frames[10]!.stepIndex, 500);
+  assert.equal(tail.value.nextStartStep, 501);
+  assert.equal(tail.value.truncated, false);
+  assert.deepEqual(tail.value.frames[10]!.projection.gameOver, replay.gameOver);
+
+  // Past-end startStep returns empty chunk without truncation
+  for (const s of [501, 600]) {
+    const pastEnd = buildReplayTimelineChunk({
+      ...config,
+      replay,
+      viewer: spectator,
+      startStep: s,
+    });
+    assert.ok(pastEnd.ok);
+    if (!pastEnd.ok) return;
+    assert.deepEqual(pastEnd.value.frames, []);
+    assert.equal(pastEnd.value.truncated, false);
+    assert.equal(pastEnd.value.nextStartStep, s);
+  }
+
+  // Invalid chunk params fail with INVALID_REPLAY_PARAMS
+  for (const bad of [{ startStep: -1 }, { maxFrames: 0 }, { maxBuildMs: -1 }]) {
+    const err = buildReplayTimelineChunk({
+      ...config,
+      replay,
+      viewer: spectator,
+      ...bad,
+    });
+    assert.equal(err.ok, false);
+    if (!err.ok) assert.equal(err.errors[0]?.code, "INVALID_REPLAY_PARAMS");
+  }
+
+  // Divergent gameOver detected when terminal chunk completes
+  const badGameOver: ReplayRecord = {
+    ...replay,
+    gameOver: { reason: "tampered", winningSeats: [1], losingSeats: [0] },
+  };
+  const div = buildReplayTimelineChunk({
+    ...config,
+    replay: badGameOver,
+    viewer: spectator,
+    startStep: 495,
+    maxFrames: 10,
+  });
+  assert.equal(div.ok, false);
+  if (!div.ok) assert.equal(div.errors[0]?.code, "REPLAY_DIVERGENCE");
+});
+
+test("LifecycleClockManager supports sparse seat indices across connect, disconnect, sync, and tick", () => {
+  const clock = new LifecycleClockManager([2, 8], 0, {
+    turnBudgetMs: 100,
+    decisionBudgetMs: 50,
+    reconnectBudgetMs: 120,
+  });
+  clock.markConnected(2, 0);
+  clock.markConnected(8, 0);
+  clock.setPhase("playing", 0);
+  const sparseFacts: ClockFacts = {
+    terminal: false,
+    turnNumber: 1,
+    turnOwnerSeats: [8],
+    turnClockRunning: true,
+    decisionSeats: [2],
+    decisionClockRunning: true,
+    decisionId: "d-1",
+  };
+  clock.syncFacts(sparseFacts, 0);
+  clock.syncFacts(sparseFacts, 30);
+  assert.equal(
+    clock.snapshot(sparseFacts, 30).seats[0]!.decisionRemainingMs,
+    20,
+  );
+  clock.markDisconnected(8, 30);
+  assert.deepEqual(clock.tick(sparseFacts, 60), [
+    { kind: "decision", seatIndex: 2, expiredAtMs: 50 },
+  ]);
+  const turnOnly: ClockFacts = {
+    terminal: false,
+    turnNumber: 1,
+    turnOwnerSeats: [8],
+    turnClockRunning: true,
+    decisionSeats: [],
+    decisionClockRunning: false,
+  };
+  clock.syncFacts(turnOnly, 60);
+  assert.deepEqual(clock.tick(turnOnly, 200), [
+    { kind: "disconnect", seatIndex: 8, expiredAtMs: 150 },
+  ]);
+});
+
+test("applyFormatOverrides isolates overridden entries with copy-on-write and practice bot handles play_or_act requiresCost fallback and multi-target picks", () => {
+  const { catalog } = deckFixture();
+  catalog.cards["C-03"] = { ...catalog.cards["C-01"]!, cardId: "C-03" };
+  assert.equal(applyFormatOverrides(catalog, {}), catalog);
+  assert.equal(
+    applyFormatOverrides(catalog, { MISSING: { cost: 9 } }),
+    catalog,
+  );
+  const patched = applyFormatOverrides(catalog, {
+    "C-01": { cost: 5, stats: { ap: 9 } },
+  });
+  assert.notEqual(patched, catalog);
+  assert.equal(patched.cards["C-01"]!.cost, 5);
+  assert.equal(patched.cards["C-01"]!.stats.ap, 9);
+  assert.equal(catalog.cards["C-01"]!.cost, 2);
+  assert.equal(patched.cards["C-03"], catalog.cards["C-03"]);
+
+  const {
+    miniModule,
+    seed,
+    format: miniFormat,
+    catalog: miniCatalog,
+  } = miniFixture();
+  const created = AuthorityOwner.create({
+    module: miniModule,
+    catalog: miniCatalog,
+    format: miniFormat,
+    seed,
+    membership: [
+      { userId: "u0", seatIndex: 0 },
+      { userId: "u1", seatIndex: 1 },
+    ],
+  });
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+  const proj = created.value.project({ kind: "seat", seatIndex: 0 });
+  const r1 = { entityId: "R-1", generation: 0 };
+  const r2 = { entityId: "R-2", generation: 0 };
+  const t1 = { entityId: "T-1", generation: 0 };
+  const t2 = { entityId: "T-2", generation: 0 };
+  const legal = proj.legalActions!;
+  const playAction = chooseDefaultBotAction(
+    proj,
+    {
+      ...legal,
+      prompt: null,
+      actions: [
+        {
+          kind: "play_or_act",
+          actionId: "cast-1",
+          intentKind: "cast_spell",
+          label: { en: "Cast" },
+          validTargetRefs: [t1, t2],
+          requiresCost: {
+            amount: 2,
+            poolRefs: [r1, r2],
+            suggestedRefs: [r1],
+            allowManualOverride: true,
+          },
+        },
+      ],
+    },
+    "seed-play-cost",
+  );
+  assert.deepEqual(playAction?.intent.paymentRefs, [r1, r2]);
+  const seenTargets = new Set<string>();
+  for (let i = 0; i < 12; i++) {
+    const pick = chooseDefaultBotAction(
+      proj,
+      {
+        ...legal,
+        prompt: null,
+        actions: [
+          {
+            kind: "play_or_act",
+            actionId: "atk",
+            intentKind: "attack",
+            label: { en: "Attack" },
+            validTargetTeams: ["team-a", "team-b", "team-c"],
+          },
+        ],
+      },
+      `seed-mp-${i}`,
+    );
+    seenTargets.add(String(pick?.intent.targetTeamId));
+  }
+  assert.ok(seenTargets.size >= 2);
+  const clampedSel = chooseDefaultBotAction(
+    proj,
+    {
+      ...legal,
+      prompt: {
+        kind: "select_entities",
+        promptId: "sel-neg",
+        seatIndex: 0,
+        label: { en: "Opt" },
+        min: 0,
+        max: -1,
+        ordered: false,
+        candidateRefs: [t1],
+        cancelable: true,
+      },
+    },
+    "seed-neg",
+  );
+  assert.deepEqual(clampedSel?.intent.selectedRefs, []);
+});

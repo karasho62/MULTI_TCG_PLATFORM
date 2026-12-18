@@ -78,3 +78,46 @@ export function recordPriorityAction(window: PriorityWindowState): {
   window.currentIndex = (window.currentIndex + 1) % window.order.length;
   return { nextSeat: currentPrioritySeat(window) };
 }
+
+/**
+ * Removes an eliminated seat from an active priority window, preserving the current
+ * holder (or advancing to the next remaining seat if the current holder left) and
+ * closing the window if no active seats remain or every remaining seat has passed.
+ */
+export function removePrioritySeat(
+  window: PriorityWindowState,
+  seatIndex: number,
+): { closed: boolean; nextSeat: number | null } {
+  if (isClosed(window)) {
+    window.closed = true;
+    return { closed: true, nextSeat: null };
+  }
+  const idx = window.order.indexOf(seatIndex);
+  if (idx < 0) {
+    return { closed: false, nextSeat: currentPrioritySeat(window) };
+  }
+  const oldLen = window.order.length;
+  const curIdx = window.currentIndex % oldLen;
+  const backDist = (curIdx - idx + oldLen) % oldLen;
+  if (backDist >= 1 && backDist <= window.consecutivePasses) {
+    window.consecutivePasses = Math.max(0, window.consecutivePasses - 1);
+  }
+  window.order.splice(idx, 1);
+  if (window.order.length === 0) {
+    window.currentIndex = 0;
+    window.closed = true;
+    return { closed: true, nextSeat: null };
+  }
+  if (idx < curIdx) {
+    window.currentIndex = curIdx - 1;
+  } else if (idx === curIdx) {
+    window.currentIndex = curIdx % window.order.length;
+  } else {
+    window.currentIndex = curIdx;
+  }
+  if (isClosed(window)) {
+    window.closed = true;
+    return { closed: true, nextSeat: null };
+  }
+  return { closed: false, nextSeat: currentPrioritySeat(window) };
+}

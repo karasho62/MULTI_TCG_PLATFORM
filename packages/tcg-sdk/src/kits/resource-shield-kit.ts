@@ -11,12 +11,12 @@ import {
 export type ResourceUnit = {
   ref: EntityRef;
   active: boolean;
-  consumable: boolean; // e.g. EX Resource consumed on spend vs normal resource rested
+  consumable: boolean; // e.g. consumable/token resource removed on spend vs normal resource rested
 };
 
 /**
  * Smart Auto-Pay suggestion: prefers resting normal active resources first,
- * spending consumable/EX resources only when needed (unless `preferConsumable` is set).
+ * spending consumable/token resources only when needed (unless `preferConsumable` is set).
  */
 export function suggestResourcePayment(
   resources: readonly ResourceUnit[],

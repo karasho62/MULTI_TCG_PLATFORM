@@ -41,6 +41,7 @@ import {
 } from "@tcg/platform-kernel";
 import {
   buildInterleavedTeamStack,
+  pruneModifiersByRemovedEntity,
   pruneModifiersByTurn,
   shuffleDeterministic,
   suggestResourcePayment,
@@ -511,6 +512,7 @@ function destroyUnit(
   events: MatchEvent[],
 ): void {
   state.units = state.units.filter((u) => !sameEntityRef(u.ref, unit.ref));
+  state.modifiers = pruneModifiersByRemovedEntity(state.modifiers, unit.ref);
   state.graves[unit.ownerSeat]!.push({
     ref: nextGeneration(unit.ref),
     cardId: unit.cardId,
