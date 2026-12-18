@@ -1,8 +1,10 @@
 import {
   StudioError,
+  isPlainObject,
   validateHttpUrl,
   parseUpstreamJson,
   readBoundedResponseText,
+  sanitizeErrorText,
 } from "./command-utils.js";
 import type {
   NakamaConnectionConfig,
@@ -44,16 +46,29 @@ function computeTokenExpiresAtMs(token: string, nowMs = Date.now()): number {
   return nowMs + FALLBACK_TOKEN_TTL_MS;
 }
 
-async function fetchWithNakamaTimeout(
+async function fetchNakamaText(
   url: string,
   init: RequestInit,
-): Promise<Response> {
+  secrets: ReadonlyArray<string | undefined> = [],
+): Promise<{ res: Response; text: string }> {
   try {
-    return await fetch(url, {
+    const res = await fetch(url, {
       ...init,
       signal: AbortSignal.timeout(NAKAMA_TIMEOUT_MS),
     });
+    const text = await readBoundedResponseText(res, 8 * 1024 * 1024);
+    return { res, text };
   } catch (err) {
+    if (err instanceof StudioError) {
+      if (err.code === "UPSTREAM_TIMEOUT" || err.code === "REQUEST_ABORTED") {
+        throw new StudioError(
+          504,
+          "NAKAMA_TIMEOUT",
+          `Nakama request timed out after ${NAKAMA_TIMEOUT_MS}ms`,
+        );
+      }
+      throw err;
+    }
     if (
       err instanceof Error &&
       (err.name === "TimeoutError" || err.name === "AbortError")
@@ -64,10 +79,11 @@ async function fetchWithNakamaTimeout(
         `Nakama request timed out after ${NAKAMA_TIMEOUT_MS}ms`,
       );
     }
+    const rawMsg = err instanceof Error ? err.message : String(err);
     throw new StudioError(
       502,
       "NAKAMA_UNREACHABLE",
-      `Unable to reach Nakama: ${err instanceof Error ? err.message : String(err)}`,
+      `Unable to reach Nakama: ${sanitizeErrorText(rawMsg, secrets)}`,
     );
   }
 }
@@ -77,14 +93,19 @@ async function authenticateStudioDevice(
   forceRefresh = false,
   failedToken?: string,
 ): Promise<string> {
-  validateHttpUrl(cfg.httpUrl, "nakama.httpUrl");
-  const endpointKey = `${cfg.httpUrl}|${cfg.serverKey}`;
+  const httpUrl = validateHttpUrl(cfg.httpUrl, "nakama.httpUrl");
+  const endpointKey = `${httpUrl}|${cfg.serverKey}`;
+  if (
+    forceRefresh &&
+    cachedAuth?.endpointKey === endpointKey &&
+    (failedToken === undefined || cachedAuth.token === failedToken)
+  ) {
+    cachedAuth = null;
+  }
   if (
     cachedAuth &&
     cachedAuth.endpointKey === endpointKey &&
-    Date.now() < cachedAuth.expiresAtMs &&
-    (!forceRefresh ||
-      (failedToken !== undefined && cachedAuth.token !== failedToken))
+    Date.now() < cachedAuth.expiresAtMs
   ) {
     return cachedAuth.token;
   }
@@ -94,8 +115,8 @@ async function authenticateStudioDevice(
 
   const basic = Buffer.from(`${cfg.serverKey}:`).toString("base64");
   const authPromise = (async () => {
-    const res = await fetchWithNakamaTimeout(
-      `${cfg.httpUrl}/v2/account/authenticate/device?create=true`,
+    const { res, text: raw } = await fetchNakamaText(
+      `${httpUrl}/v2/account/authenticate/device?create=true`,
       {
         method: "POST",
         headers: {
@@ -104,13 +125,13 @@ async function authenticateStudioDevice(
         },
         body: JSON.stringify({ id: STUDIO_DEVICE_ID }),
       },
+      [cfg.serverKey, basic],
     );
-    const raw = await readBoundedResponseText(res, 8 * 1024 * 1024);
     if (!res.ok) {
       throw new StudioError(
         502,
         "NAKAMA_AUTH_FAILED",
-        `Nakama device auth failed (HTTP ${res.status}): ${raw.slice(0, 300)}`,
+        `Nakama device auth failed (HTTP ${res.status}): ${sanitizeErrorText(raw, [cfg.serverKey, basic]).slice(0, 300)}`,
       );
     }
     const parsed = parseUpstreamJson(raw, "NAKAMA_RPC_MALFORMED") as {
@@ -154,9 +175,10 @@ export async function callNakamaRpc<T>(
   body: Record<string, unknown> = {},
   allowRetry = true,
 ): Promise<T> {
+  const httpUrl = validateHttpUrl(cfg.httpUrl, "nakama.httpUrl");
   const token = await authenticateStudioDevice(cfg, false);
-  const res = await fetchWithNakamaTimeout(
-    `${cfg.httpUrl}/v2/rpc/${encodeURIComponent(rpcId)}`,
+  const { res, text: rawText } = await fetchNakamaText(
+    `${httpUrl}/v2/rpc/${encodeURIComponent(rpcId)}`,
     {
       method: "POST",
       headers: {
@@ -165,6 +187,7 @@ export async function callNakamaRpc<T>(
       },
       body: JSON.stringify(JSON.stringify(body)),
     },
+    [cfg.serverKey, token],
   );
 
   if (res.status === 401 && allowRetry) {
@@ -172,12 +195,11 @@ export async function callNakamaRpc<T>(
     return callNakamaRpc<T>(cfg, rpcId, body, false);
   }
 
-  const rawText = await readBoundedResponseText(res, 8 * 1024 * 1024);
   if (!res.ok) {
     throw new StudioError(
       502,
       "NAKAMA_RPC_HTTP_ERROR",
-      `Nakama RPC '${rpcId}' failed (HTTP ${res.status}): ${rawText.slice(0, 300)}`,
+      `Nakama RPC '${rpcId}' failed (HTTP ${res.status}): ${sanitizeErrorText(rawText, [cfg.serverKey, token]).slice(0, 300)}`,
     );
   }
 
@@ -195,15 +217,19 @@ export async function callNakamaRpc<T>(
   const inner = parseUpstreamJson(
     outer.payload,
     "NAKAMA_RPC_MALFORMED",
-  ) as RpcEnvelope<T>;
-  if (!inner.ok) {
+  ) as Partial<RpcEnvelope<T>>;
+  if (inner.ok !== true) {
+    const errMsg =
+      "error" in inner && typeof inner.error === "string"
+        ? sanitizeErrorText(inner.error, [cfg.serverKey, token])
+        : "Unknown RPC error";
     throw new StudioError(
       400,
       "NAKAMA_RPC_ERROR",
-      `Nakama RPC '${rpcId}' returned error: ${inner.error}`,
+      `Nakama RPC '${rpcId}' returned error: ${errMsg}`,
     );
   }
-  return inner.value;
+  return inner.value as T;
 }
 
 export async function getNakamaStatus(
@@ -247,20 +273,29 @@ export async function getNakamaStatus(
       packs: [],
       error:
         err instanceof Error
-          ? err.message
+          ? sanitizeErrorText(err.message, [cfg.serverKey])
           : "Unable to reach Nakama HTTP endpoint",
     };
   }
+}
+
+function validateNakamaIdentifier(
+  raw: string,
+  code: string,
+  label: string,
+): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) {
+    throw new StudioError(400, code, `${label} is required`);
+  }
+  return trimmed;
 }
 
 export async function getNakamaPack(
   registry: WorkspaceRegistry,
   packId: string,
 ): Promise<Record<string, unknown>> {
-  const trimmed = packId.trim();
-  if (!trimmed) {
-    throw new StudioError(400, "INVALID_PACK_ID", "packId is required");
-  }
+  const trimmed = validateNakamaIdentifier(packId, "INVALID_PACK_ID", "packId");
   const cfg = registry.getSettings().nakama;
   return callNakamaRpc<Record<string, unknown>>(cfg, "tcg_get_pack", {
     packId: trimmed,
@@ -278,6 +313,13 @@ export async function createNakamaRoom(
     seatCount?: number;
   },
 ): Promise<Record<string, unknown>> {
+  if (!isPlainObject(input)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "Room creation payload must be a JSON object",
+    );
+  }
   const packId = typeof input.packId === "string" ? input.packId.trim() : "";
   const formatId =
     typeof input.formatId === "string" ? input.formatId.trim() : "";
@@ -300,6 +342,19 @@ export async function createNakamaRoom(
       "roomMode must be one of: hotseat, bot, multiplayer",
     );
   }
+  if (input.presetId !== undefined && typeof input.presetId !== "string") {
+    throw new StudioError(422, "VALIDATION_ERROR", "presetId must be a string");
+  }
+  if (
+    input.botPresetId !== undefined &&
+    typeof input.botPresetId !== "string"
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "botPresetId must be a string",
+    );
+  }
   if (
     input.seatCount !== undefined &&
     (typeof input.seatCount !== "number" ||
@@ -319,8 +374,8 @@ export async function createNakamaRoom(
     formatId,
     roomMode,
   };
-  if (input.presetId) payload.presetId = input.presetId;
-  if (input.botPresetId) payload.botPresetId = input.botPresetId;
+  if (input.presetId?.trim()) payload.presetId = input.presetId.trim();
+  if (input.botPresetId?.trim()) payload.botPresetId = input.botPresetId.trim();
   if (input.seatCount !== undefined) payload.seatCount = input.seatCount;
   return callNakamaRpc<Record<string, unknown>>(
     cfg,
@@ -333,10 +388,11 @@ export async function getNakamaRoomStatus(
   registry: WorkspaceRegistry,
   roomCode: string,
 ): Promise<Record<string, unknown>> {
-  const code = roomCode.trim().toUpperCase();
-  if (!code) {
-    throw new StudioError(400, "INVALID_ROOM_CODE", "Room code is required");
-  }
+  const code = validateNakamaIdentifier(
+    roomCode,
+    "INVALID_ROOM_CODE",
+    "Room code",
+  ).toUpperCase();
   const cfg = registry.getSettings().nakama;
   return callNakamaRpc<Record<string, unknown>>(cfg, "tcg_room_status", {
     roomCode: code,
@@ -347,14 +403,11 @@ export async function getNakamaSeriesStatus(
   registry: WorkspaceRegistry,
   seriesCode: string,
 ): Promise<Record<string, unknown>> {
-  const code = seriesCode.trim().toUpperCase();
-  if (!code) {
-    throw new StudioError(
-      400,
-      "INVALID_SERIES_CODE",
-      "Series code is required",
-    );
-  }
+  const code = validateNakamaIdentifier(
+    seriesCode,
+    "INVALID_SERIES_CODE",
+    "Series code",
+  ).toUpperCase();
   const cfg = registry.getSettings().nakama;
   return callNakamaRpc<Record<string, unknown>>(cfg, "tcg_series_status", {
     seriesCode: code,
@@ -376,10 +429,11 @@ export async function getNakamaReplay(
   registry: WorkspaceRegistry,
   replayId: string,
 ): Promise<Record<string, unknown>> {
-  const trimmed = replayId.trim();
-  if (!trimmed) {
-    throw new StudioError(400, "INVALID_REPLAY_ID", "replayId is required");
-  }
+  const trimmed = validateNakamaIdentifier(
+    replayId,
+    "INVALID_REPLAY_ID",
+    "replayId",
+  );
   const cfg = registry.getSettings().nakama;
   return callNakamaRpc<Record<string, unknown>>(cfg, "tcg_replay_get", {
     replayId: trimmed,

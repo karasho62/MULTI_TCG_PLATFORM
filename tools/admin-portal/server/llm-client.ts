@@ -8,6 +8,7 @@ import {
   validateHttpUrl,
   parseUpstreamJson,
   readBoundedResponseText,
+  sanitizeErrorText,
 } from "./command-utils.js";
 import type { LlmProviderConfig } from "./studio-types.js";
 import { resolveEffectiveLlmApiKey } from "./workspace-registry.js";
@@ -28,6 +29,7 @@ export type LlmGenerateRequest = {
   board: BoardTopologySpec;
   card: CardMetadata;
   instructions?: string;
+  signal?: AbortSignal;
 };
 
 function buildSystemPrompt(): string {
@@ -133,16 +135,40 @@ function normalizeLlmOutput(
   return result;
 }
 
-async function fetchWithLlmTimeout(
+async function fetchLlmText(
   url: string,
   init: RequestInit,
-): Promise<Response> {
+  apiKey: string,
+  signal?: AbortSignal,
+): Promise<{ res: Response; text: string }> {
+  const timeoutSignal = AbortSignal.timeout(LLM_TIMEOUT_MS);
+  const combinedSignal = signal
+    ? AbortSignal.any([timeoutSignal, signal])
+    : timeoutSignal;
   try {
-    return await fetch(url, {
+    const res = await fetch(url, {
       ...init,
-      signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
+      signal: combinedSignal,
     });
+    const text = await readBoundedResponseText(res, 4 * 1024 * 1024);
+    return { res, text };
   } catch (err) {
+    if (err instanceof StudioError) {
+      if (err.code === "UPSTREAM_TIMEOUT") {
+        throw new StudioError(
+          504,
+          "LLM_TIMEOUT",
+          `LLM API request timed out after ${LLM_TIMEOUT_MS}ms`,
+        );
+      }
+      if (err.code === "REQUEST_ABORTED") {
+        throw new StudioError(499, "LLM_ABORTED", "LLM API request aborted");
+      }
+      throw err;
+    }
+    if (signal?.aborted) {
+      throw new StudioError(499, "LLM_ABORTED", "LLM API request aborted");
+    }
     if (
       err instanceof Error &&
       (err.name === "TimeoutError" || err.name === "AbortError")
@@ -153,10 +179,11 @@ async function fetchWithLlmTimeout(
         `LLM API request timed out after ${LLM_TIMEOUT_MS}ms`,
       );
     }
+    const rawMsg = err instanceof Error ? err.message : String(err);
     throw new StudioError(
       502,
       "LLM_NETWORK_ERROR",
-      `LLM API request failed: ${err instanceof Error ? err.message : String(err)}`,
+      `LLM API request failed: ${sanitizeErrorText(rawMsg, [apiKey])}`,
     );
   }
 }
@@ -165,6 +192,14 @@ export async function generateCardRulesWithLlm(
   req: LlmGenerateRequest,
 ): Promise<LlmRuleGenerationOutput> {
   const baseUrl = validateHttpUrl(req.config.baseUrl, "llm.baseUrl");
+  const model = req.config.model?.trim() ?? "";
+  if (!model) {
+    throw new StudioError(
+      400,
+      "LLM_NOT_CONFIGURED",
+      "LLM model must be configured in Studio Settings",
+    );
+  }
   const apiKey = resolveEffectiveLlmApiKey(req.config);
   if (!apiKey) {
     const envHint =
@@ -188,28 +223,32 @@ export async function generateCardRulesWithLlm(
     const endpoint = baseUrl.endsWith("/chat/completions")
       ? baseUrl
       : `${baseUrl}/chat/completions`;
-    const res = await fetchWithLlmTimeout(endpoint, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
+    const { res, text } = await fetchLlmText(
+      endpoint,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.1,
+          response_format: { type: "json_object" },
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+        }),
       },
-      body: JSON.stringify({
-        model: req.config.model,
-        temperature: 0.1,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt },
-        ],
-      }),
-    });
-    const text = await readBoundedResponseText(res, 4 * 1024 * 1024);
+      apiKey,
+      req.signal,
+    );
     if (!res.ok) {
       throw new StudioError(
         502,
         "LLM_UPSTREAM_ERROR",
-        `OpenAI-compatible API error (HTTP ${res.status}): ${text.slice(0, 400)}`,
+        `OpenAI-compatible API error (HTTP ${res.status}): ${sanitizeErrorText(text, [apiKey]).slice(0, 400)}`,
       );
     }
     const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {
@@ -228,28 +267,32 @@ export async function generateCardRulesWithLlm(
 
   if (req.config.provider === "gemini") {
     const root = baseUrl || "https://generativelanguage.googleapis.com/v1beta";
-    const endpoint = `${root}/models/${encodeURIComponent(req.config.model)}:generateContent`;
-    const res = await fetchWithLlmTimeout(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-        generationConfig: {
-          temperature: 0.1,
-          responseMimeType: "application/json",
+    const endpoint = `${root}/models/${encodeURIComponent(model)}:generateContent`;
+    const { res, text } = await fetchLlmText(
+      endpoint,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
         },
-      }),
-    });
-    const text = await readBoundedResponseText(res, 4 * 1024 * 1024);
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: "application/json",
+          },
+        }),
+      },
+      apiKey,
+      req.signal,
+    );
     if (!res.ok) {
       throw new StudioError(
         502,
         "LLM_UPSTREAM_ERROR",
-        `Gemini API error (HTTP ${res.status}): ${text.slice(0, 400)}`,
+        `Gemini API error (HTTP ${res.status}): ${sanitizeErrorText(text, [apiKey]).slice(0, 400)}`,
       );
     }
     const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {
@@ -268,31 +311,43 @@ export async function generateCardRulesWithLlm(
     return normalizeLlmOutput(extractJsonObject(content));
   }
 
+  if (req.config.provider !== "anthropic") {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `Unsupported LLM provider '${String(req.config.provider)}'`,
+    );
+  }
+
   // Anthropic Messages API
   const endpoint = baseUrl.endsWith("/messages")
     ? baseUrl
     : `${baseUrl}/messages`;
-  const res = await fetchWithLlmTimeout(endpoint, {
-    method: "POST",
-    headers: {
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-      "Content-Type": "application/json",
+  const { res, text } = await fetchLlmText(
+    endpoint,
+    {
+      method: "POST",
+      headers: {
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 2048,
+        temperature: 0.1,
+        system: systemPrompt,
+        messages: [{ role: "user", content: userPrompt }],
+      }),
     },
-    body: JSON.stringify({
-      model: req.config.model,
-      max_tokens: 2048,
-      temperature: 0.1,
-      system: systemPrompt,
-      messages: [{ role: "user", content: userPrompt }],
-    }),
-  });
-  const text = await readBoundedResponseText(res, 4 * 1024 * 1024);
+    apiKey,
+    req.signal,
+  );
   if (!res.ok) {
     throw new StudioError(
       502,
       "LLM_UPSTREAM_ERROR",
-      `Anthropic API error (HTTP ${res.status}): ${text.slice(0, 400)}`,
+      `Anthropic API error (HTTP ${res.status}): ${sanitizeErrorText(text, [apiKey]).slice(0, 400)}`,
     );
   }
   const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {

@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DeckSubmission } from "@tcg/platform-kernel";
 import {
+  VALID_REVIEW_STATUSES,
   compilePackCards,
   batchVerifyDrafts,
   emitPackCode,
@@ -22,7 +23,12 @@ import {
   upsertCardDraft,
   type UpsertDraftInput,
 } from "./authoring-service.js";
-import { JobManager, StudioError, resolveInsideDir } from "./command-utils.js";
+import {
+  JobManager,
+  StudioError,
+  isPlainObject,
+  resolveInsideDir,
+} from "./command-utils.js";
 import { runDoctorReport, runDoctorTask } from "./doctor-service.js";
 import {
   createNakamaRoom,
@@ -134,11 +140,10 @@ function sendError(res: http.ServerResponse, err: unknown): void {
     sendJson(res, err.statusCode, body);
     return;
   }
-  const message = err instanceof Error ? err.message : "Internal server error";
   const body: ApiErrorBody = {
     error: {
       code: "INTERNAL_ERROR",
-      message,
+      message: "Internal server error",
     },
   };
   sendJson(res, 500, body);
@@ -229,8 +234,17 @@ async function readJsonBody(
 
 function decodeSegment(raw: string): string {
   try {
-    return decodeURIComponent(raw);
-  } catch {
+    const decoded = decodeURIComponent(raw);
+    if (decoded.includes("\0")) {
+      throw new StudioError(
+        400,
+        "INVALID_PATH_ENCODING",
+        "Invalid URL segment",
+      );
+    }
+    return decoded;
+  } catch (err) {
+    if (err instanceof StudioError) throw err;
     throw new StudioError(400, "INVALID_PATH_ENCODING", "Invalid URL segment");
   }
 }
@@ -345,6 +359,13 @@ export function createStudioApp(
     if (method === "POST" && pathname === "/api/doctor/run") {
       const body = await readJsonBody(req);
       const task = typeof body.task === "string" ? body.task : "";
+      if (body.packId !== undefined && typeof body.packId !== "string") {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          "packId must be a string",
+        );
+      }
       const packId =
         typeof body.packId === "string" && body.packId.trim() !== ""
           ? body.packId.trim()
@@ -357,6 +378,7 @@ export function createStudioApp(
     if (
       method === "POST" &&
       segments.length === 4 &&
+      segments[0] === "api" &&
       segments[1] === "jobs" &&
       segments[3] === "cancel"
     ) {
@@ -513,12 +535,15 @@ export function createStudioApp(
       // POST /api/packs/:packId/validate-deck
       if (method === "POST" && sub.length === 1 && sub[0] === "validate-deck") {
         const body = await readJsonBody(req);
-        const formatId = typeof body.formatId === "string" ? body.formatId : "";
-        if (
-          !body.deck ||
-          typeof body.deck !== "object" ||
-          Array.isArray(body.deck)
-        ) {
+        if (typeof body.formatId !== "string") {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "formatId must be a string",
+          );
+        }
+        const formatId = body.formatId;
+        if (!isPlainObject(body.deck)) {
           throw new StudioError(
             422,
             "VALIDATION_ERROR",
@@ -540,22 +565,40 @@ export function createStudioApp(
         const offsetRaw = url.searchParams.get("offset");
         const limitRaw = url.searchParams.get("limit");
 
+        if (offsetRaw !== null && !/^\d+$/.test(offsetRaw.trim())) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "offset must be a non-negative integer",
+          );
+        }
+        if (limitRaw !== null && !/^\d+$/.test(limitRaw.trim())) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "limit must be a non-negative integer",
+          );
+        }
+
         const records = loadPackCardLazyEntries(pack).filter(({ card }) => {
           if (setId && card.setId !== setId) return false;
           if (cardType && card.cardType !== cardType) return false;
-          if (color && !card.colors.includes(color)) return false;
+          const colors = Array.isArray(card.colors) ? card.colors : [];
+          if (color && !colors.includes(color)) return false;
           if (q) {
+            const traits = Array.isArray(card.traits) ? card.traits : [];
+            const keywords = Array.isArray(card.keywords) ? card.keywords : [];
             const hay = [
               card.cardId,
               card.setId,
-              card.name.en,
-              card.name.ja ?? "",
-              card.name.zh ?? "",
+              card.name?.en ?? "",
+              card.name?.ja ?? "",
+              card.name?.zh ?? "",
               card.text?.en ?? "",
               card.text?.ja ?? "",
               card.text?.zh ?? "",
-              ...card.traits,
-              ...card.keywords,
+              ...traits,
+              ...keywords,
             ]
               .join(" ")
               .toLowerCase();
@@ -567,18 +610,15 @@ export function createStudioApp(
         let paged = records;
         let offset = 0;
         if (offsetRaw !== null || limitRaw !== null) {
-          const parsedOffset =
-            offsetRaw !== null ? Number.parseInt(offsetRaw, 10) : 0;
-          const parsedLimit =
-            limitRaw !== null ? Number.parseInt(limitRaw, 10) : records.length;
           offset =
-            Number.isFinite(parsedOffset) && parsedOffset >= 0
-              ? parsedOffset
-              : 0;
-          const limit =
-            Number.isFinite(parsedLimit) && parsedLimit >= 0
-              ? Math.min(500, parsedLimit)
+            offsetRaw !== null ? Number.parseInt(offsetRaw.trim(), 10) : 0;
+          const parsedLimit =
+            limitRaw !== null
+              ? Number.parseInt(limitRaw.trim(), 10)
               : records.length;
+          const limit = Number.isFinite(parsedLimit)
+            ? Math.min(500, parsedLimit)
+            : 500;
           paged = records.slice(offset, offset + limit);
         }
 
@@ -674,12 +714,34 @@ export function createStudioApp(
           fromFile?: string;
         } = {};
         if (body.sets !== undefined) fetchInput.sets = body.sets as string[];
-        if (typeof body.withArt === "boolean")
+        if (body.withArt !== undefined) {
+          if (typeof body.withArt !== "boolean") {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              "withArt must be a boolean",
+            );
+          }
           fetchInput.withArt = body.withArt;
-        if (typeof body.checkUpdates === "boolean") {
+        }
+        if (body.checkUpdates !== undefined) {
+          if (typeof body.checkUpdates !== "boolean") {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              "checkUpdates must be a boolean",
+            );
+          }
           fetchInput.checkUpdates = body.checkUpdates;
         }
-        if (typeof body.fromFile === "string") {
+        if (body.fromFile !== undefined) {
+          if (typeof body.fromFile !== "string") {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              "fromFile must be a string",
+            );
+          }
           fetchInput.fromFile = body.fromFile;
         }
         const job = runFetchHook(pack, registry, jobManager, fetchInput);
@@ -696,7 +758,14 @@ export function createStudioApp(
       ) {
         const body = await readJsonBody(req);
         const extractInput: { fromFile?: string } = {};
-        if (typeof body.fromFile === "string") {
+        if (body.fromFile !== undefined) {
+          if (typeof body.fromFile !== "string") {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              "fromFile must be a string",
+            );
+          }
           extractInput.fromFile = body.fromFile;
         }
         const job = runArtExtractHook(pack, registry, jobManager, extractInput);
@@ -706,9 +775,22 @@ export function createStudioApp(
 
       // GET /api/packs/:packId/drafts
       if (method === "GET" && sub.length === 1 && sub[0] === "drafts") {
-        const includeStoreDrafts =
-          url.searchParams.get("includeStoreDrafts") === "1" ||
-          url.searchParams.get("includeStoreDrafts") === "true";
+        const includeRaw = url.searchParams.get("includeStoreDrafts");
+        if (
+          includeRaw !== null &&
+          includeRaw !== "" &&
+          includeRaw !== "1" &&
+          includeRaw !== "true" &&
+          includeRaw !== "0" &&
+          includeRaw !== "false"
+        ) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "includeStoreDrafts must be 1, true, 0, or false",
+          );
+        }
+        const includeStoreDrafts = includeRaw === "1" || includeRaw === "true";
         const result = getDraftCardViews(pack);
         sendJson(
           res,
@@ -735,6 +817,16 @@ export function createStudioApp(
         sub[1] === "batch-verify"
       ) {
         const body = await readJsonBody(req);
+        if (
+          body.acknowledgeSourceChange !== undefined &&
+          typeof body.acknowledgeSourceChange !== "boolean"
+        ) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "acknowledgeSourceChange must be a boolean",
+          );
+        }
         sendJson(
           res,
           200,
@@ -783,6 +875,23 @@ export function createStudioApp(
           body.cardIds !== undefined
             ? validateCardIdArray(body.cardIds)
             : undefined;
+        if (
+          body.includeDrafts !== undefined &&
+          typeof body.includeDrafts !== "boolean"
+        ) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "includeDrafts must be a boolean",
+          );
+        }
+        if (body.force !== undefined && typeof body.force !== "boolean") {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "force must be a boolean",
+          );
+        }
         const result = await emitPackCode(pack, {
           ...(cardIds !== undefined ? { cardIds } : {}),
           includeDrafts: body.includeDrafts === true,
@@ -800,20 +909,50 @@ export function createStudioApp(
         sub[1] === "llm-generate"
       ) {
         const body = await readJsonBody(req);
-        const cardIds = Array.isArray(body.cardIds)
-          ? body.cardIds.filter((id): id is string => typeof id === "string")
-          : [];
-        const llmInput: {
-          cardIds: string[];
-          dryRun?: boolean;
-          instructions?: string;
-        } = { cardIds };
-        if (typeof body.dryRun === "boolean") llmInput.dryRun = body.dryRun;
-        if (typeof body.instructions === "string") {
-          llmInput.instructions = body.instructions;
+        const cardIds =
+          body.cardIds !== undefined ? validateCardIdArray(body.cardIds) : [];
+        if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "dryRun must be a boolean",
+          );
         }
-        const result = await generatePackCardsWithLlm(registry, pack, llmInput);
-        sendJson(res, 200, result);
+        if (
+          body.instructions !== undefined &&
+          typeof body.instructions !== "string"
+        ) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "instructions must be a string",
+          );
+        }
+        const ac = new AbortController();
+        const onClose = () => {
+          if (!res.writableFinished) ac.abort();
+        };
+        res.once("close", onClose);
+        try {
+          const llmInput: {
+            cardIds: string[];
+            dryRun?: boolean;
+            instructions?: string;
+            signal: AbortSignal;
+          } = { cardIds, signal: ac.signal };
+          if (typeof body.dryRun === "boolean") llmInput.dryRun = body.dryRun;
+          if (typeof body.instructions === "string") {
+            llmInput.instructions = body.instructions;
+          }
+          const result = await generatePackCardsWithLlm(
+            registry,
+            pack,
+            llmInput,
+          );
+          sendJson(res, 200, result);
+        } finally {
+          res.off("close", onClose);
+        }
         return;
       }
 
@@ -843,24 +982,42 @@ export function createStudioApp(
           statusFilter?: ReviewStatus;
           instructions?: string;
         } = {};
-        if (Array.isArray(body.cardIds)) {
-          exportInput.cardIds = body.cardIds.filter(
-            (id): id is string => typeof id === "string",
-          );
+        if (body.cardIds !== undefined) {
+          exportInput.cardIds = validateCardIdArray(body.cardIds);
         }
-        if (typeof body.setId === "string" && body.setId.trim() !== "") {
-          exportInput.setId = body.setId.trim();
+        if (body.setId !== undefined) {
+          if (typeof body.setId !== "string") {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              "setId must be a string",
+            );
+          }
+          if (body.setId.trim() !== "") {
+            exportInput.setId = body.setId.trim();
+          }
         }
-        if (
-          body.statusFilter === "unparsed" ||
-          body.statusFilter === "draft" ||
-          body.statusFilter === "needs_review" ||
-          body.statusFilter === "verified" ||
-          body.statusFilter === "blocked"
-        ) {
-          exportInput.statusFilter = body.statusFilter;
+        if (body.statusFilter !== undefined) {
+          if (
+            typeof body.statusFilter !== "string" ||
+            !VALID_REVIEW_STATUSES.has(body.statusFilter as ReviewStatus)
+          ) {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              "statusFilter must be one of: unparsed, draft, needs_review, verified, blocked",
+            );
+          }
+          exportInput.statusFilter = body.statusFilter as ReviewStatus;
         }
-        if (typeof body.instructions === "string") {
+        if (body.instructions !== undefined) {
+          if (typeof body.instructions !== "string") {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              "instructions must be a string",
+            );
+          }
           exportInput.instructions = body.instructions;
         }
         const result = exportAgentBatch(pack, exportInput);
@@ -881,8 +1038,17 @@ export function createStudioApp(
           batchId?: string;
           items?: AgentBatchImportEntry[];
         } = {};
-        if (typeof body.batchId === "string" && body.batchId.trim() !== "") {
-          importInput.batchId = body.batchId.trim();
+        if (body.batchId !== undefined) {
+          if (typeof body.batchId !== "string") {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              "batchId must be a string",
+            );
+          }
+          if (body.batchId.trim() !== "") {
+            importInput.batchId = body.batchId.trim();
+          }
         }
         if (body.items !== undefined) {
           if (!Array.isArray(body.items)) {
@@ -1035,7 +1201,12 @@ export function createStudioApp(
         // Guard against encoded or literal path traversal ONLY on the pathname (not query string!)
         if (
           lowerPath.startsWith("/api/") &&
-          (lowerPath.includes("%2e%2e") || lowerPath.includes(".."))
+          (lowerPath.includes("%2e%2e") ||
+            lowerPath.includes("%2e.") ||
+            lowerPath.includes(".%2e") ||
+            lowerPath.includes("..") ||
+            lowerPath.includes("%00") ||
+            rawPath.includes("\0"))
         ) {
           throw new StudioError(
             400,
@@ -1044,7 +1215,12 @@ export function createStudioApp(
           );
         }
 
-        const url = new URL(rawUrl, "http://127.0.0.1");
+        let url: URL;
+        try {
+          url = new URL(rawUrl, "http://127.0.0.1");
+        } catch {
+          throw new StudioError(400, "INVALID_URL", "Malformed request URL");
+        }
         if (url.pathname.startsWith("/api/")) {
           await handleApiRequest(req, res, url);
           return;

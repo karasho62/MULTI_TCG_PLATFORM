@@ -24,6 +24,8 @@ import {
 import { checkEngineCompat, SDK_API_VERSION } from "@tcg/sdk";
 import {
   atomicWriteFileSync,
+  isPlainObject,
+  isStringArray,
   resolveInsideDirForWrite,
   StudioError,
   packMutex,
@@ -62,14 +64,6 @@ const VALID_ZONE_KINDS = new Set<ZoneKind>([
   "slot",
   "stack",
 ]);
-
-function isPlainObject(val: unknown): val is Record<string, unknown> {
-  return val !== null && typeof val === "object" && !Array.isArray(val);
-}
-
-function isStringArray(val: unknown): val is string[] {
-  return Array.isArray(val) && val.every((item) => typeof item === "string");
-}
 
 function validateLocalizedText(
   val: unknown,
@@ -140,9 +134,25 @@ export function computeCardSourceDigest(card: CardMetadata): string {
 }
 
 export function readPackManifest(pack: DiscoveredPack): PackManifest {
-  const raw = JSON.parse(
-    fs.readFileSync(resolveInsideDir(pack.packDir, "manifest.json"), "utf8"),
-  ) as PackManifest;
+  const manifestPath = resolveInsideDir(pack.packDir, "manifest.json");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as unknown;
+  } catch {
+    throw new StudioError(
+      422,
+      "INVALID_MANIFEST",
+      `Invalid JSON in ${pack.manifestPath}`,
+    );
+  }
+  if (!isPlainObject(parsed)) {
+    throw new StudioError(
+      422,
+      "INVALID_MANIFEST",
+      `Manifest must be a JSON object in ${pack.manifestPath}`,
+    );
+  }
+  const raw = parsed as PackManifest;
   if (raw.schema !== PACK_MANIFEST_SCHEMA || raw.packId !== pack.packId) {
     throw new StudioError(
       422,
@@ -165,7 +175,24 @@ export function readPackBoard(
       `Board file '${manifest.boardFile}' not found`,
     );
   }
-  return JSON.parse(fs.readFileSync(boardPath, "utf8")) as BoardTopologySpec;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(boardPath, "utf8")) as unknown;
+  } catch {
+    throw new StudioError(
+      422,
+      "INVALID_BOARD",
+      `Invalid JSON in board file '${manifest.boardFile}'`,
+    );
+  }
+  if (!isPlainObject(parsed)) {
+    throw new StudioError(
+      422,
+      "INVALID_BOARD",
+      `Board file '${manifest.boardFile}' must be a JSON object`,
+    );
+  }
+  return parsed as BoardTopologySpec;
 }
 
 export async function updatePackBoard(
@@ -325,16 +352,23 @@ export async function updatePackBoard(
       cardZones: validatedZones,
     };
     if (input.hexMap !== undefined) {
+      if (!isPlainObject(input.hexMap)) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          "hexMap must be an object when provided",
+        );
+      }
       nextBoard.hexMap = input.hexMap as NonNullable<
         BoardTopologySpec["hexMap"]
       >;
     }
     if (input.tracks !== undefined) {
-      if (!Array.isArray(input.tracks)) {
+      if (!Array.isArray(input.tracks) || !input.tracks.every(isPlainObject)) {
         throw new StudioError(
           422,
           "VALIDATION_ERROR",
-          "tracks must be an array when provided",
+          "tracks must be an array of objects when provided",
         );
       }
       nextBoard.tracks = input.tracks as NonNullable<
@@ -342,6 +376,13 @@ export async function updatePackBoard(
       >;
     }
     if (input.dicePool !== undefined) {
+      if (!isPlainObject(input.dicePool)) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          "dicePool must be an object when provided",
+        );
+      }
       nextBoard.dicePool = input.dicePool as NonNullable<
         BoardTopologySpec["dicePool"]
       >;
@@ -362,6 +403,8 @@ type CardFileEnvelope =
   | { shape: "object"; raw: Record<string, unknown>; cards: CardMetadata[] };
 
 type CachedCardFile = {
+  dev: number;
+  ino: number;
   mtimeMs: number;
   ctimeMs: number;
   size: number;
@@ -372,11 +415,52 @@ type CachedCardFile = {
 const MAX_CARD_FILE_CACHE = 64;
 const cardFileCache = new Map<string, CachedCardFile>();
 
+function parseCardFileEnvelope(filePath: string): CardFileEnvelope {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+  } catch {
+    throw new StudioError(
+      422,
+      "INVALID_CARD_FILE",
+      `Card file ${path.basename(filePath)} contains invalid JSON`,
+    );
+  }
+  if (Array.isArray(parsed)) {
+    return { shape: "array", cards: parsed as CardMetadata[] };
+  }
+  if (
+    parsed !== null &&
+    typeof parsed === "object" &&
+    Array.isArray((parsed as { cards?: unknown }).cards)
+  ) {
+    const obj = parsed as Record<string, unknown>;
+    return {
+      shape: "object",
+      raw: obj,
+      cards: obj.cards as CardMetadata[],
+    };
+  }
+  throw new StudioError(
+    422,
+    "INVALID_CARD_FILE",
+    `Card file ${path.basename(filePath)} must be a CardMetadata[] or { cards: CardMetadata[] }`,
+  );
+}
+
 function getCachedCardFile(filePath: string): CachedCardFile {
-  const stat = fs.statSync(filePath);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch (err) {
+    cardFileCache.delete(filePath);
+    throw err;
+  }
   const existing = cardFileCache.get(filePath);
   if (
     existing &&
+    existing.dev === stat.dev &&
+    existing.ino === stat.ino &&
     existing.mtimeMs === stat.mtimeMs &&
     existing.ctimeMs === stat.ctimeMs &&
     existing.size === stat.size
@@ -386,34 +470,22 @@ function getCachedCardFile(filePath: string): CachedCardFile {
     cardFileCache.set(filePath, existing);
     return existing;
   }
-  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
   let envelope: CardFileEnvelope;
-  if (Array.isArray(parsed)) {
-    envelope = { shape: "array", cards: parsed as CardMetadata[] };
-  } else if (
-    parsed !== null &&
-    typeof parsed === "object" &&
-    Array.isArray((parsed as { cards?: unknown }).cards)
-  ) {
-    const obj = parsed as Record<string, unknown>;
-    envelope = {
-      shape: "object",
-      raw: obj,
-      cards: obj.cards as CardMetadata[],
-    };
-  } else {
-    throw new StudioError(
-      422,
-      "INVALID_CARD_FILE",
-      `Card file ${path.basename(filePath)} must be a CardMetadata[] or { cards: CardMetadata[] }`,
-    );
+  try {
+    envelope = parseCardFileEnvelope(filePath);
+  } catch (err) {
+    cardFileCache.delete(filePath);
+    throw err;
   }
   const entry: CachedCardFile = {
+    dev: stat.dev,
+    ino: stat.ino,
     mtimeMs: stat.mtimeMs,
     ctimeMs: stat.ctimeMs,
     size: stat.size,
     envelope,
   };
+  cardFileCache.delete(filePath);
   cardFileCache.set(filePath, entry);
   if (cardFileCache.size > MAX_CARD_FILE_CACHE) {
     const oldestKey = cardFileCache.keys().next().value;
@@ -890,10 +962,13 @@ function validateFormatPolicy(raw: unknown, index: number): FormatPolicy {
     if (
       typeof sec.minCards !== "number" ||
       !Number.isFinite(sec.minCards) ||
+      sec.minCards < 0 ||
       typeof sec.maxCards !== "number" ||
       !Number.isFinite(sec.maxCards) ||
+      sec.maxCards < sec.minCards ||
       typeof sec.maxCopiesPerCard !== "number" ||
       !Number.isFinite(sec.maxCopiesPerCard) ||
+      sec.maxCopiesPerCard < 0 ||
       !isStringArray(sec.allowedCardTypes)
     ) {
       throw new StudioError(
@@ -1050,10 +1125,17 @@ export async function updatePackManifest(
       ...current,
     };
 
-    if (
-      typeof patch.packVersion === "string" &&
-      patch.packVersion.trim() !== ""
-    ) {
+    if (patch.packVersion !== undefined) {
+      if (
+        typeof patch.packVersion !== "string" ||
+        patch.packVersion.trim() === ""
+      ) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          "packVersion must be a non-empty string",
+        );
+      }
       next.packVersion = patch.packVersion.trim();
     }
     if (patch.name !== undefined) {
@@ -1069,10 +1151,33 @@ export async function updatePackManifest(
     if (patch.engineCompat !== undefined) {
       next.engineCompat = validateEngineCompat(patch.engineCompat);
     }
-    if (typeof patch.assetNamespace === "string") {
+    if (patch.assetNamespace !== undefined) {
+      if (typeof patch.assetNamespace !== "string") {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          "assetNamespace must be a string",
+        );
+      }
       const trimmed = patch.assetNamespace.trim();
-      if (trimmed) next.assetNamespace = trimmed;
-      else delete next.assetNamespace;
+      if (trimmed) {
+        if (
+          path.isAbsolute(trimmed) ||
+          trimmed.includes("..") ||
+          trimmed.includes("/") ||
+          trimmed.includes("\\") ||
+          trimmed.includes("\0")
+        ) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "assetNamespace must be a single safe path segment",
+          );
+        }
+        next.assetNamespace = trimmed;
+      } else {
+        delete next.assetNamespace;
+      }
     }
     if (patch.formats !== undefined) {
       if (!Array.isArray(patch.formats)) {
@@ -1325,28 +1430,7 @@ export async function updatePackCard(
     for (const relFile of manifest.cardFiles) {
       const full = resolveInsideDir(pack.packDir, relFile);
       if (!fs.existsSync(full)) continue;
-      const parsed = JSON.parse(fs.readFileSync(full, "utf8")) as unknown;
-      let envelope: CardFileEnvelope;
-      if (Array.isArray(parsed)) {
-        envelope = { shape: "array", cards: parsed as CardMetadata[] };
-      } else if (
-        parsed !== null &&
-        typeof parsed === "object" &&
-        Array.isArray((parsed as { cards?: unknown }).cards)
-      ) {
-        const obj = parsed as Record<string, unknown>;
-        envelope = {
-          shape: "object",
-          raw: obj,
-          cards: obj.cards as CardMetadata[],
-        };
-      } else {
-        throw new StudioError(
-          422,
-          "INVALID_CARD_FILE",
-          `Card file ${path.basename(full)} must be a CardMetadata[] or { cards: CardMetadata[] }`,
-        );
-      }
+      const envelope = parseCardFileEnvelope(full);
       const idx = envelope.cards.findIndex((c) => c.cardId === cardId);
       if (idx < 0) continue;
 
@@ -1478,7 +1562,13 @@ export function resolveCardArtFile(
   if (artKey.includes("/")) {
     tryPush(namespaceDir, artKey);
   }
-  if (setId && !setId.includes("..") && !setId.includes("/")) {
+  if (
+    setId &&
+    !setId.includes("..") &&
+    !setId.includes("/") &&
+    !setId.includes("\\") &&
+    !setId.includes("\0")
+  ) {
     tryPush(namespaceDir, setId, artKey);
     if (artKey !== cardId) {
       tryPush(namespaceDir, setId, cardId);
@@ -1496,7 +1586,7 @@ export function resolveCardArtFile(
   } catch {
     localAssetsDir = "";
   }
-  if (fs.existsSync(localAssetsDir)) {
+  if (localAssetsDir && fs.existsSync(localAssetsDir)) {
     if (setId) {
       tryPush(localAssetsDir, setId, artKey);
     }
