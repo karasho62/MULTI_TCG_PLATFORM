@@ -220,7 +220,14 @@ export async function buildGamePack(
         }
       }
     }
-    if (fmt.overrides && typeof fmt.overrides === "object") {
+    if (fmt.overrides !== undefined) {
+      if (
+        !fmt.overrides ||
+        typeof fmt.overrides !== "object" ||
+        Array.isArray(fmt.overrides)
+      ) {
+        throw new Error(`Invalid overrides in format '${formatLabel}'`);
+      }
       for (const cardId of Object.keys(fmt.overrides)) {
         if (!mergedCards[cardId]) {
           throw new Error(
@@ -229,6 +236,9 @@ export async function buildGamePack(
         }
       }
     }
+  }
+  if (manifest.presets !== undefined && !Array.isArray(manifest.presets)) {
+    throw new Error("Invalid presets in manifest");
   }
   if (Array.isArray(manifest.presets)) {
     const seenPresetIds: Record<string, boolean> = Object.create(null);

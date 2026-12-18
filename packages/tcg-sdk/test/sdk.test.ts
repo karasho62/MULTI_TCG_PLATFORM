@@ -926,6 +926,14 @@ test("Pack builder confines inputs, validates exports and emits portable ES5", a
       }),
       /Unknown formatId/,
     );
+    await assert.rejects(
+      build({ formats: [{ formatId: "f1", overrides: "bad" }] }),
+      /Invalid overrides/,
+    );
+    await assert.rejects(
+      build({ presets: "bad" }),
+      /Invalid presets in manifest/,
+    );
     write("cards.json", []);
     await assert.rejects(build(), /Missing cards in cards\.json/);
     for (const key of ["cardId", "setId", "cardType", "name"]) {
@@ -1058,4 +1066,174 @@ test("completeRunningTrigger prunes single-trigger sequential batches and StackK
     closed: true,
     nextSeat: null,
   });
+});
+
+test("property invariant sweep: TriggerScheduler pruning across seeded multi-seat eliminations and ContinuationStack cleanup", () => {
+  const runSchedulerSeed = (seedNum: number) => {
+    let rng = seedNum >>> 0;
+    const nextRand = () => {
+      rng = (Math.imul(1664525, rng) + 1013904223) >>> 0;
+      return rng;
+    };
+    const seats = [0, 1, 2, 3].map((seatIndex) => ({
+      seatIndex,
+      eliminated: false,
+      playerId: `p${seatIndex}`,
+    }));
+    const queue = createTriggerQueue(["burst", "ordinary"]);
+    const resolvedIds: string[] = [];
+
+    for (let round = 0; round < 60; round++) {
+      if (round === 20) seats[1]!.eliminated = true;
+      if (round === 40) seats[3]!.eliminated = true;
+      const batchCount = (nextRand() % 3) + 1;
+      const obs = [];
+      for (let j = 0; j < batchCount; j++) {
+        obs.push({
+          dedupKey: `r${round}-${j % 2 === 0 ? j : nextRand() % 2}`,
+          tier: nextRand() % 3 === 0 ? "burst" : "ordinary",
+          controllerSeat: nextRand() % 4,
+          sourceRef: { entityId: `s-${round}-${j}`, generation: 0 },
+          cardId: "C-1",
+          abilityId: "ab",
+        });
+      }
+      enqueueTriggerBatch(queue, `b-${round}`, obs);
+      let guard = 0;
+      while (queue.frames.length > 0 && guard++ < 200) {
+        const settled = settleTriggerQueue(queue, seats, round % 4);
+        if (settled) {
+          assert.equal(seats[settled.controllerSeat]!.eliminated, false);
+          resolvedIds.push(settled.id);
+          // Occasionally spawn a nested child batch before completing parent
+          if (guard === 1 && round % 7 === 0) {
+            enqueueTriggerBatch(queue, `child-${round}`, [
+              {
+                dedupKey: `c-${round}`,
+                tier: "burst",
+                controllerSeat: 0,
+                sourceRef: { entityId: `sc-${round}`, generation: 0 },
+                cardId: "C-2",
+                abilityId: "sub",
+              },
+            ]);
+            const child = settleTriggerQueue(queue, seats, 0);
+            assert.ok(child !== null);
+            assert.equal(child.batchId, `child-${round}`);
+            resolvedIds.push(child.id);
+            completeRunningTrigger(queue);
+          }
+          completeRunningTrigger(queue);
+        } else if (queue.pendingOrder) {
+          const choices = queue.pendingOrder.triggerIds;
+          const pick = choices[nextRand() % choices.length]!;
+          const chosen = chooseTriggerOrder(queue, pick);
+          assert.ok(chosen !== null);
+          assert.equal(seats[chosen.controllerSeat]!.eliminated, false);
+          resolvedIds.push(chosen.id);
+          completeRunningTrigger(queue);
+        }
+      }
+      assert.equal(queue.frames.length, 0);
+      assert.equal(queue.items.length, 0);
+      assert.equal(queue.pendingOrder, null);
+    }
+    return resolvedIds;
+  };
+
+  assert.deepEqual(runSchedulerSeed(1337), runSchedulerSeed(1337));
+  assert.ok(runSchedulerSeed(1337).length >= 40);
+
+  // ContinuationStack cleanup & rejected-answer non-corruption invariants
+  const rA: EntityRef = { entityId: "A", generation: 0 };
+  const rB: EntityRef = { entityId: "B", generation: 1 };
+  const frame = createContinuationFrame({
+    frameId: "cont-inv",
+    sourceRef: rA,
+    controllerSeat: 0,
+    cardId: "C-1",
+    abilityId: "ab",
+    steps: [
+      {
+        step: "choose_entities",
+        bind: "strictSkip",
+        seatIndex: 0,
+        label: { en: "Need 2" },
+        min: 2,
+        max: 2,
+        strictMin: true,
+        candidateRefs: [rA],
+      },
+      {
+        step: "choose_entities",
+        bind: "picked",
+        seatIndex: 0,
+        label: { en: "Pick 1" },
+        min: 1,
+        max: 1,
+        candidateRefs: [rA, rB],
+        cancelable: true,
+      },
+      fx.chooseOption("opt", 0, { en: "Opt" }, [
+        { id: "go", label: { en: "Go" } },
+      ]),
+      fx.when("opt", [fx.op("emit", { v: 1 }, "out")]),
+    ],
+  });
+  let seq = 0;
+  const ctx = {
+    state: { log: [] as string[] },
+    executeOp: (s: { log: string[] }, op: string) => {
+      s.log.push(op);
+      return op;
+    },
+    allocatePromptId: () => `p-${++seq}`,
+  };
+  // Verify pay_cost 0-cost [] + invalid-answer waitingPrompt preservation
+  frame.waitingPrompt = {
+    kind: "pay_cost",
+    promptId: "p-free",
+    seatIndex: 0,
+    label: { en: "Free" },
+    amount: 0,
+    poolRefs: [],
+    suggestedRefs: [],
+    allowManualOverride: false,
+    cancelable: false,
+  };
+  frame.waitingBind = "paid0";
+  assert.equal(resumeContinuation(frame, "p-free", "bad"), false);
+  assert.ok(frame.waitingPrompt !== null);
+  assert.equal(resumeContinuation(frame, "p-free", []), true);
+  assert.equal(frame.waitingPrompt, null);
+  assert.equal(frame.waitingBind, null);
+  assert.deepEqual(frame.bindings.paid0, []);
+
+  // strictMin skipped -> reaches cancelable choose_entities
+  const step2 = advanceContinuation(frame, ctx);
+  assert.equal(step2.done, false);
+  assert.deepEqual(frame.bindings.strictSkip, []);
+  assert.equal(step2.prompt?.kind, "select_entities");
+  // Duplicate/foreign refs rejected cleanly without clearing waitingPrompt
+  assert.equal(
+    resumeContinuation(frame, step2.prompt!.promptId, [
+      { entityId: "FOREIGN", generation: 0 },
+    ]),
+    false,
+  );
+  assert.ok(frame.waitingPrompt !== null);
+  // Cancelable null clears prompt & binds []
+  assert.equal(resumeContinuation(frame, step2.prompt!.promptId, null), true);
+  assert.equal(frame.waitingPrompt, null);
+  assert.deepEqual(frame.bindings.picked, []);
+
+  const step3 = advanceContinuation(frame, ctx);
+  assert.equal(step3.done, false);
+  assert.equal(step3.prompt?.kind, "choose_option");
+  assert.equal(resumeContinuation(frame, step3.prompt!.promptId, "go"), true);
+  const done = advanceContinuation(frame, ctx);
+  assert.equal(done.done, true);
+  assert.equal(done.prompt, null);
+  assert.deepEqual(ctx.state.log, ["emit"]);
+  assert.equal(frame.bindings.out, "emit");
 });

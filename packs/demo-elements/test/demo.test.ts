@@ -989,3 +989,103 @@ test("Support modifier is pruned immediately from state.modifiers when buffed un
   );
   assert.equal(killed.state.modifiers.length, 0);
 });
+
+test("multi-seed invariant sweep across 1v1, 2v2, 3P FFA, and 4P FFA preserves active seat/unit/damage/replay invariants", () => {
+  for (const [mode, count, seedTag] of [
+    ["1v1", 2, "w4-a"],
+    ["2v2", 4, "w4-b"],
+    ["ffa", 3, "w4-c"],
+    ["ffa", 4, "w4-d"],
+  ] as const) {
+    const { seed, ctx } = fixture(mode, count);
+    const seeded = { ...seed, randomSeed: `${seed.randomSeed}:${seedTag}` };
+    const auth = unwrap(
+      AuthorityOwner.create({
+        module: rules,
+        seed: seeded,
+        format: ctx.format,
+        catalog,
+        membership: seeded.seats.map((s) => ({
+          userId: s.playerId,
+          seatIndex: s.seatIndex,
+        })),
+      }),
+    );
+    let steps = 0;
+    while (!auth.getGameOver() && steps < 1000) {
+      let moved = false;
+      for (const s of seeded.seats) {
+        const proj = auth.project({ kind: "seat", seatIndex: s.seatIndex });
+        const dec = chooseDefaultBotAction(
+          proj,
+          proj.legalActions!,
+          `${seedTag}:${s.seatIndex}:${steps}`,
+        );
+        if (!dec) continue;
+        assert.equal(
+          auth.dispatch(s.playerId, {
+            protocolVersion: PLATFORM_PROTOCOL_VERSION,
+            matchId: seeded.matchId,
+            requestId: `${seedTag}-${steps}`,
+            expectedRevision: auth.getRevision(),
+            intent: dec.intent,
+          }).receipt.result,
+          "accepted",
+        );
+        moved = true;
+        break;
+      }
+      assert.ok(moved);
+      const spec = auth.project({ kind: "spectator" });
+      assert.ok(spec.turnNumber >= 1);
+      const eliminatedSet = new Set(
+        spec.seats.filter((s) => s.eliminated).map((s) => s.seatIndex),
+      );
+      for (const sIdx of spec.turn.activeSeats) {
+        assert.equal(eliminatedSet.has(sIdx), false);
+      }
+      const compact = auth.project(
+        { kind: "spectator" },
+        { skipLegalActions: true, omitTopology: true },
+      );
+      assert.equal("topology" in compact, false);
+      assert.equal(compact.legalActions, null);
+      assert.deepEqual(
+        {
+          ...compact,
+          topology: spec.topology,
+          legalActions: spec.legalActions,
+        },
+        spec,
+      );
+      steps++;
+    }
+    assert.ok(auth.getGameOver() !== null);
+    const replay: ReplayRecord = {
+      schema: "tcg-replay-1",
+      replayId: `inv-${seedTag}`,
+      packId: seeded.packId,
+      packVersion: seeded.packVersion,
+      formatId: seeded.formatId,
+      recordedAtMs: 3000,
+      seed: seeded,
+      actions: auth.getActionLog(),
+      gameOver: auth.getGameOver(),
+    };
+    const chunk = unwrap(
+      buildReplayTimelineChunk({
+        module: rules,
+        ...ctx,
+        replay,
+        viewer: { kind: "spectator" },
+        startStep: 0,
+        omitFrameTopology: true,
+      }),
+    );
+    assert.equal(chunk.frames.length, replay.actions.length + 1);
+    assert.deepEqual(
+      chunk.frames[chunk.frames.length - 1]!.projection.gameOver,
+      auth.getGameOver(),
+    );
+  }
+});
