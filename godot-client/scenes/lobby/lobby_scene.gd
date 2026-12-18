@@ -383,6 +383,8 @@ func _on_pack_changed(idx: int) -> void:
 		_selected_format_id = TcgUtils.as_nonempty_string(TcgUtils.as_dict(formats[0]).get("formatId"))
 	_rebuild_deck_options(p)
 
+	if session == null:
+		return
 	# Fetch client-safe presentation pack JSON + user's saved decks
 	session.call_rpc("tcg_get_pack", {"packId": _selected_pack_id}, func(pack_val: Variant) -> void:
 		if pack_token == _pack_req_token and pack_val is Dictionary and assets.register_client_pack(pack_val):
@@ -421,6 +423,7 @@ func _rebuild_deck_options(pack_summary: Dictionary) -> void:
 		if TcgUtils.as_bool(d.get("legal")) and format_id in ["", _selected_format_id]:
 			_deck_opt.add_item("[My Deck] " + TcgUtils.as_string(d.get("name", "")))
 			_deck_opt.set_item_metadata(_deck_opt.item_count - 1, {"kind": "deck", "id": TcgUtils.as_string(d.get("deckId", ""))})
+	_deck_opt.disabled = _deck_opt.item_count == 0
 
 func _selected_deck_payload() -> Dictionary:
 	var idx := _deck_opt.selected
@@ -434,7 +437,7 @@ func _selected_deck_payload() -> Dictionary:
 	return {}
 
 func _create_room(mode: String) -> void:
-	if _selected_pack_id == "":
+	if _selected_pack_id == "" or session == null:
 		_room_info_label.text = "Connect & select a pack first."
 		return
 	var req := {"packId": _selected_pack_id, "formatId": _selected_format_id, "roomMode": mode}

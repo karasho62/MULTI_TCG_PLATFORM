@@ -12,6 +12,7 @@ export function findGodotBinary() {
     process.env.GODOT_BIN,
     path.join(os.homedir(), ".local/bin/godot43"),
     "/Applications/Godot.app/Contents/MacOS/Godot",
+    path.join(os.homedir(), "Applications/Godot.app/Contents/MacOS/Godot"),
     "godot4",
     "godot",
   ].filter(Boolean);

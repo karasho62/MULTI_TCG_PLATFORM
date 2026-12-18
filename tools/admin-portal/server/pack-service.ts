@@ -996,6 +996,41 @@ function validatePresetDeckSpec(raw: unknown, index: number): PresetDeckSpec {
   return raw as PresetDeckSpec;
 }
 
+function validateEngineCompat(
+  raw: unknown,
+): NonNullable<PackManifest["engineCompat"]> {
+  if (!isPlainObject(raw)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "engineCompat must be a JSON object",
+    );
+  }
+  if (
+    typeof raw.protocolVersion !== "string" ||
+    !raw.protocolVersion.trim() ||
+    typeof raw.minSdkVersion !== "string" ||
+    !raw.minSdkVersion.trim()
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "engineCompat.protocolVersion and engineCompat.minSdkVersion must be non-empty strings",
+    );
+  }
+  if (
+    raw.maxSdkVersion !== undefined &&
+    typeof raw.maxSdkVersion !== "string"
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "engineCompat.maxSdkVersion must be a string when provided",
+    );
+  }
+  return raw as NonNullable<PackManifest["engineCompat"]>;
+}
+
 export async function updatePackManifest(
   pack: DiscoveredPack,
   patch: {
@@ -1032,7 +1067,7 @@ export async function updatePackManifest(
       );
     }
     if (patch.engineCompat !== undefined) {
-      next.engineCompat = patch.engineCompat;
+      next.engineCompat = validateEngineCompat(patch.engineCompat);
     }
     if (typeof patch.assetNamespace === "string") {
       const trimmed = patch.assetNamespace.trim();
@@ -1106,6 +1141,22 @@ export function validateDeckForPack(
   formatId: string,
   deck: DeckSubmission,
 ): { legal: boolean; errors: PresetValidationResult["errors"] } {
+  if (!isPlainObject(deck) || !isPlainObject(deck.sections)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "deck.sections must be a JSON object",
+    );
+  }
+  for (const [sectionId, cardIds] of Object.entries(deck.sections)) {
+    if (!isStringArray(cardIds)) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `deck.sections['${sectionId}'] must be an array of card IDs`,
+      );
+    }
+  }
   const manifest = readPackManifest(pack);
   const format = manifest.formats.find((f) => f.formatId === formatId);
   if (!format) {

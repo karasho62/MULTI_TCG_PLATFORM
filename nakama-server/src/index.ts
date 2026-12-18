@@ -1,4 +1,8 @@
-import { isPlainObject, type DeckSubmission } from "@tcg/platform-kernel";
+import {
+  isPlainObject,
+  PLATFORM_PROTOCOL_VERSION,
+  type DeckSubmission,
+} from "@tcg/platform-kernel";
 import {
   deleteUserDeck,
   listUserDecks,
@@ -24,6 +28,7 @@ import {
   buildMatchReplayFrames,
   getRedactedMatchReplay,
   listUserReplaysPage,
+  MAX_REPLAY_FRAMES_PER_CHUNK,
 } from "./replay-service.js";
 import {
   createPrivateRoom,
@@ -169,7 +174,7 @@ export const rpcHealth: nkruntime.RpcFunction = (_ctx, _logger, nk) => {
     const packs = listInstalledPacksSummary(nk, _logger);
     return rpcOk({
       service: "multi-tcg-platform",
-      protocolVersion: "tcg-platform-v1",
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
       packCount: packs.length,
       packs: packs.map((p) => `${p.packId}@${p.packVersion}`),
     });
@@ -347,7 +352,8 @@ export const rpcReplayFrames = authenticated((nk, userId, body) => {
     maxFrames = optionalInteger(body, "maxFrames", 1),
     includeLegalActions = optionalBoolean(body, "includeLegalActions"),
     compactTopology = optionalBoolean(body, "compactTopology");
-  if (maxFrames !== undefined && maxFrames > 200) invalid("maxFrames");
+  if (maxFrames !== undefined && maxFrames > MAX_REPLAY_FRAMES_PER_CHUNK)
+    invalid("maxFrames");
   return buildMatchReplayFrames(
     nk,
     userId,
@@ -401,9 +407,18 @@ export const matchmakerMatched: nkruntime.MatchmakerMatchedFunction = (
   const seats = matches.map((m, idx) => {
     const team = format.teams?.find((t) => t.seats.indexOf(idx) >= 0);
     const props = m.properties ?? {};
-    const presetId =
-      typeof props.presetId === "string" ? props.presetId : undefined;
-    const deckId = typeof props.deckId === "string" ? props.deckId : undefined;
+    if (
+      props.presetId !== undefined &&
+      (typeof props.presetId !== "string" || !props.presetId.trim())
+    )
+      invalid("presetId");
+    if (
+      props.deckId !== undefined &&
+      (typeof props.deckId !== "string" || !props.deckId.trim())
+    )
+      invalid("deckId");
+    const presetId = props.presetId;
+    const deckId = props.deckId;
     const deck = resolveDeckSelection(nk, m.presence.userId, packId, formatId, {
       ...(presetId ? { presetId } : {}),
       ...(deckId ? { deckId } : {}),

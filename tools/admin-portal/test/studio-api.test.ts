@@ -2732,4 +2732,128 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     assert.equal(unsafeTrustRes.status, 422);
     assert.equal(unsafeTrustRes.data.error.code, "INVALID_STUDIO_CONFIG");
   });
+
+  test("handles Wave 3 edge cases: unmounted errors, engineCompat/validate-deck guards, empty pagination, and GODOT_BIN discovery", async () => {
+    const missingPackRes = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/no-such-pack",
+    );
+    assert.equal(missingPackRes.status, 404);
+    assert.equal(missingPackRes.data.error.code, "PACK_NOT_FOUND");
+
+    const missingMountRes = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/mount",
+      {
+        method: "POST",
+        body: JSON.stringify({ path: path.join(tmpRoot, "does-not-exist") }),
+      },
+    );
+    assert.equal(missingMountRes.status, 400);
+    assert.equal(missingMountRes.data.error.code, "MANIFEST_NOT_FOUND");
+
+    const unmountedRes = await fetchJson<{ removed: boolean }>(
+      baseUrl,
+      "/api/packs/unmount",
+      {
+        method: "POST",
+        body: JSON.stringify({ path: path.join(tmpRoot, "never-mounted") }),
+      },
+    );
+    assert.equal(unmountedRes.status, 200);
+    assert.equal(unmountedRes.data.removed, false);
+
+    // engineCompat validation prevents bricking manifest.json on disk
+    const manifestPath = path.join(
+      platformRoot,
+      "packs",
+      "fixture-core",
+      "manifest.json",
+    );
+    const manifestBefore = fs.readFileSync(manifestPath, "utf8");
+    const badCompatRes = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-core/manifest",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          engineCompat: { protocolVersion: 1, minSdkVersion: "1.0.0" },
+        }),
+      },
+    );
+    assert.equal(badCompatRes.status, 422);
+    assert.equal(badCompatRes.data.error.code, "VALIDATION_ERROR");
+    assert.equal(fs.readFileSync(manifestPath, "utf8"), manifestBefore);
+
+    // validate-deck rejects malformed deck.sections cleanly
+    const badDeckSections = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-core/validate-deck",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          formatId: "fixture-1v1",
+          deck: { sections: null },
+        }),
+      },
+    );
+    assert.equal(badDeckSections.status, 422);
+    assert.equal(badDeckSections.data.error.code, "VALIDATION_ERROR");
+
+    const badDeckArray = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-core/validate-deck",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          formatId: "fixture-1v1",
+          deck: { sections: { main: [42] } },
+        }),
+      },
+    );
+    assert.equal(badDeckArray.status, 422);
+    assert.equal(badDeckArray.data.error.code, "VALIDATION_ERROR");
+
+    // Empty search and out-of-range pagination return clean empty slices
+    const emptySearch = await fetchJson<{ total: number; cards: unknown[] }>(
+      baseUrl,
+      "/api/packs/fixture-core/cards?q=no-such-card-xyz&offset=0&limit=25",
+    );
+    assert.equal(emptySearch.status, 200);
+    assert.equal(emptySearch.data.total, 0);
+    assert.deepEqual(emptySearch.data.cards, []);
+
+    const oobPage = await fetchJson<{
+      total: number;
+      offset: number;
+      limit: number;
+      cards: unknown[];
+    }>(baseUrl, "/api/packs/fixture-core/cards?offset=9999&limit=50");
+    assert.equal(oobPage.status, 200);
+    assert.ok(oobPage.data.total >= 2);
+    assert.equal(oobPage.data.offset, 9999);
+    assert.equal(oobPage.data.limit, 0);
+    assert.deepEqual(oobPage.data.cards, []);
+
+    // GODOT_BIN discovery honors compatible 4.3.x executables deterministically
+    const mockGodotBin = path.join(tmpRoot, "mock-godot43.sh");
+    fs.writeFileSync(
+      mockGodotBin,
+      "#!/usr/bin/env sh\necho '4.3.99.custom'\n",
+      { mode: 0o755 },
+    );
+    const prevGodotBin = process.env.GODOT_BIN;
+    process.env.GODOT_BIN = mockGodotBin;
+    try {
+      const docRes = await fetchJson<DoctorReport>(baseUrl, "/api/doctor");
+      assert.equal(docRes.status, 200);
+      const godotCheck = docRes.data.checks.find((c) => c.id === "godot");
+      assert.equal(godotCheck?.status, "ok");
+      assert.equal(godotCheck?.value, "4.3.99.custom");
+      assert.equal(godotCheck?.details, mockGodotBin);
+    } finally {
+      if (prevGodotBin === undefined) delete process.env.GODOT_BIN;
+      else process.env.GODOT_BIN = prevGodotBin;
+    }
+  });
 });

@@ -1934,3 +1934,318 @@ test("applyFormatOverrides isolates overridden entries with copy-on-write and pr
   );
   assert.deepEqual(clampedSel?.intent.selectedRefs, []);
 });
+
+test("deterministic replay edge cases (0-action replay, teammate vs opponent redaction, redactForViewer=false) and LifecycleClockManager snapshot isolation", () => {
+  const config = scenario();
+  const emptyReplay: ReplayRecord = {
+    schema: "tcg-replay-1",
+    replayId: "r-empty",
+    packId: config.module.packId,
+    packVersion: config.module.packVersion,
+    formatId: config.format.formatId,
+    recordedAtMs: 500,
+    seed: config.seed,
+    actions: [],
+    gameOver: null,
+  };
+  const emptyChunk = buildReplayTimelineChunk({
+    module: config.module,
+    format: config.format,
+    catalog: config.catalog,
+    replay: emptyReplay,
+    viewer: { kind: "spectator" },
+    startStep: 0,
+    maxFrames: 1,
+    includeLegalActions: false,
+    omitFrameTopology: true,
+  });
+  assert.equal(emptyChunk.ok, true);
+  if (!emptyChunk.ok) return;
+  assert.equal(emptyChunk.value.totalFrames, 1);
+  assert.equal(emptyChunk.value.nextStartStep, 1);
+  assert.equal(emptyChunk.value.truncated, false);
+  assert.ok(emptyChunk.value.topology);
+  assert.equal(emptyChunk.value.frames.length, 1);
+  assert.equal("topology" in emptyChunk.value.frames[0]!.projection, false);
+  assert.equal(emptyChunk.value.frames[0]!.projection.legalActions, null);
+
+  const pastEnd = buildReplayTimelineChunk({
+    module: config.module,
+    format: config.format,
+    catalog: config.catalog,
+    replay: emptyReplay,
+    viewer: { kind: "spectator" },
+    startStep: 1,
+    omitFrameTopology: true,
+  });
+  assert.equal(pastEnd.ok, true);
+  if (pastEnd.ok) {
+    assert.equal(pastEnd.value.frames.length, 0);
+    assert.equal(pastEnd.value.truncated, false);
+    assert.equal(pastEnd.value.topology, undefined);
+  }
+
+  const badZeroOutcome = buildReplayTimelineChunk({
+    module: config.module,
+    format: config.format,
+    catalog: config.catalog,
+    replay: {
+      ...emptyReplay,
+      gameOver: { reason: "timeout", winningSeats: [0], losingSeats: [1] },
+    },
+    viewer: { kind: "spectator" },
+  });
+  assert.equal(badZeroOutcome.ok, false);
+  if (!badZeroOutcome.ok)
+    assert.equal(badZeroOutcome.errors[0]?.code, "REPLAY_DIVERGENCE");
+
+  // Team vs opponent vs spectator redaction parity on a 2v2 replay
+  const baseCfg = scenario();
+  const teamModule: GameModule<
+    { n: number },
+    { kind: "secret_play"; card?: string }
+  > = {
+    packId: "team-mini",
+    packVersion: "1.0.0",
+    boardTopology: { layoutMode: "team_2v2", cardZones: [] },
+    validateDeck: () => ok(true),
+    createInitialState: () => ok({ n: 0 }),
+    dispatch(state, seatIndex, intent) {
+      return ok({
+        state: { n: state.n + 1 },
+        events: [
+          {
+            seq: 0,
+            kind: "team_secret",
+            actorSeat: seatIndex,
+            payload: { card: intent.card },
+            visibility: {
+              kind: "team",
+              teamId: seatIndex < 2 ? "team-a" : "team-b",
+            },
+          },
+          {
+            seq: 0,
+            kind: "seat_secret",
+            actorSeat: seatIndex,
+            payload: { card: intent.card },
+            visibility: { kind: "seat", seatIndex },
+          },
+        ],
+        gameOver: null,
+      });
+    },
+    projectForSeat(state, viewer) {
+      return {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: "m1",
+        packId: "team-mini",
+        packVersion: "1.0.0",
+        formatId: "f-2v2",
+        revision: state.n,
+        turnNumber: 1,
+        phase: "main",
+        viewer,
+        seats: [0, 1, 2, 3].map((seatIndex) => ({
+          seatIndex,
+          playerId: `p${seatIndex}`,
+          teamId: seatIndex < 2 ? "team-a" : "team-b",
+          eliminated: false,
+        })),
+        teams: [
+          { teamId: "team-a", seats: [0, 1], leaderSeat: 0 },
+          { teamId: "team-b", seats: [2, 3], leaderSeat: 2 },
+        ],
+        turn: {
+          activeSeats: [0, 1],
+          activeTeamId: "team-a",
+          turnDirection: "clockwise",
+          prioritySeats: [0],
+        },
+        topology: { layoutMode: "team_2v2", cardZones: [] },
+        zones: [],
+        combat: null,
+        recentEvents: [],
+        legalActions: {
+          seatIndex: viewer.kind === "seat" ? viewer.seatIndex : -1,
+          revision: state.n,
+          actions: [],
+          prompt: null,
+          canConcede: true,
+        },
+        gameOver: null,
+      };
+    },
+    queryLegalActions: (_s, seatIndex) => ({
+      seatIndex,
+      revision: 0,
+      actions: [],
+      prompt: null,
+      canConcede: true,
+    }),
+    extractClockFacts: () => ({
+      terminal: false,
+      turnNumber: 1,
+      turnOwnerSeats: [0, 1],
+      decisionSeats: [],
+      turnClockRunning: true,
+      decisionClockRunning: false,
+    }),
+  };
+  const teamFormat: FormatPolicy = {
+    ...baseCfg.format,
+    formatId: "f-2v2",
+    seatCount: 4,
+    teams: [
+      { teamId: "team-a", seats: [0, 1], leaderSeat: 0 },
+      { teamId: "team-b", seats: [2, 3], leaderSeat: 2 },
+    ],
+  };
+  const teamSeed = {
+    ...baseCfg.seed,
+    packId: "team-mini",
+    packVersion: "1.0.0",
+    formatId: "f-2v2",
+    seats: [0, 1, 2, 3].map((seatIndex) => ({
+      seatIndex,
+      playerId: `p${seatIndex}`,
+      teamId: seatIndex < 2 ? "team-a" : "team-b",
+      deck: { sections: {} },
+    })),
+  };
+  const teamConfig = {
+    module: teamModule,
+    format: teamFormat,
+    catalog: { ...baseCfg.catalog, packId: "team-mini", packVersion: "1.0.0" },
+    seed: teamSeed,
+    membership: [0, 1, 2, 3].map((seatIndex) => ({
+      userId: `u${seatIndex}`,
+      seatIndex,
+    })),
+  };
+  const createdAuth = AuthorityOwner.create(teamConfig);
+  assert.equal(createdAuth.ok, true);
+  if (!createdAuth.ok) return;
+  const auth = createdAuth.value;
+  const res = auth.dispatch("u0", {
+    protocolVersion: PLATFORM_PROTOCOL_VERSION,
+    matchId: "m1",
+    requestId: "team-act-1",
+    expectedRevision: 0,
+    intent: { kind: "secret_play", card: "hidden-card" },
+  });
+  assert.equal(res.receipt.result, "accepted");
+  const teamReplay: ReplayRecord = {
+    schema: "tcg-replay-1",
+    replayId: "r-team",
+    packId: teamConfig.module.packId,
+    packVersion: teamConfig.module.packVersion,
+    formatId: teamConfig.format.formatId,
+    recordedAtMs: 500,
+    seed: teamConfig.seed,
+    actions: auth.getActionLog(),
+    gameOver: null,
+  };
+  const teammateView = buildReplayTimelineChunk({
+    module: teamConfig.module,
+    format: teamConfig.format,
+    catalog: teamConfig.catalog,
+    replay: teamReplay,
+    viewer: { kind: "seat", seatIndex: 1 },
+  });
+  assert.equal(teammateView.ok, true);
+  if (teammateView.ok) {
+    assert.deepEqual(teammateView.value.frames[1]!.action?.intent, {
+      kind: "secret_play",
+      card: "hidden-card",
+    });
+    assert.equal(
+      teammateView.value.frames[1]!.action?.events.some(
+        (e) => e.kind === "team_secret",
+      ),
+      true,
+    );
+    assert.equal(
+      teammateView.value.frames[1]!.action?.events.some(
+        (e) => e.kind === "seat_secret",
+      ),
+      false,
+    );
+  }
+  const opponentView = buildReplayTimelineChunk({
+    module: teamConfig.module,
+    format: teamConfig.format,
+    catalog: teamConfig.catalog,
+    replay: teamReplay,
+    viewer: { kind: "seat", seatIndex: 2 },
+  });
+  assert.equal(opponentView.ok, true);
+  if (opponentView.ok) {
+    assert.deepEqual(opponentView.value.frames[1]!.action?.intent, {
+      kind: "secret_play",
+    });
+    assert.equal(
+      opponentView.value.frames[1]!.action?.events.some(
+        (e) => e.kind === "team_secret" || e.kind === "seat_secret",
+      ),
+      false,
+    );
+  }
+  const unredactedSpec = buildReplayTimelineChunk({
+    module: teamConfig.module,
+    format: teamConfig.format,
+    catalog: teamConfig.catalog,
+    replay: teamReplay,
+    viewer: { kind: "spectator" },
+    redactForViewer: false,
+  });
+  assert.equal(unredactedSpec.ok, true);
+  if (unredactedSpec.ok) {
+    assert.deepEqual(unredactedSpec.value.frames[1]!.action?.intent, {
+      kind: "secret_play",
+      card: "hidden-card",
+    });
+    assert.equal(
+      unredactedSpec.value.frames[1]!.action?.events.some(
+        (e) => e.kind === "seat_secret",
+      ),
+      true,
+    );
+  }
+
+  // LifecycleClockManager.snapshot determinism & terminal freeze
+  const clock = new LifecycleClockManager(2, 0, {
+    turnBudgetMs: 100,
+    decisionBudgetMs: 50,
+    reconnectBudgetMs: 80,
+  });
+  clock.markConnected(0, 0);
+  clock.markConnected(1, 0);
+  clock.setPhase("playing", 0);
+  const activeFacts: ClockFacts = {
+    terminal: false,
+    turnNumber: 1,
+    turnOwnerSeats: [0],
+    turnClockRunning: true,
+    decisionSeats: [],
+    decisionClockRunning: false,
+  };
+  clock.syncFacts(activeFacts, 0);
+  assert.deepEqual(clock.tick(activeFacts, 25), []);
+  const snapA = clock.snapshot(activeFacts, 50);
+  const snapB = clock.snapshot(activeFacts, 50);
+  const snapEarlier = clock.snapshot(activeFacts, 10);
+  assert.deepEqual(snapA, snapB);
+  assert.equal(snapA.serverNowMs, 50);
+  assert.equal(snapEarlier.serverNowMs, 25);
+  assert.equal(snapA.seats[0]!.turnRemainingMs, 75);
+  assert.equal(snapEarlier.seats[0]!.turnRemainingMs, 75);
+  // Repeating snapshot did not mutate underlying lastTickMs or turnRemainingMs
+  assert.deepEqual(clock.tick(activeFacts, 90), []);
+  const terminalFacts: ClockFacts = { ...activeFacts, terminal: true };
+  assert.deepEqual(clock.tick(terminalFacts, 200), []);
+  assert.equal(
+    clock.snapshot(terminalFacts, 200).seats[0]!.turnRemainingMs,
+    10,
+  );
+});

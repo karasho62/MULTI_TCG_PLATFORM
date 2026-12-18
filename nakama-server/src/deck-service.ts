@@ -164,7 +164,8 @@ export function resolveDeckSelection(
   const { format, effectiveCatalog } = getFormatOrThrow(pack, formatId);
 
   let chosen: DeckSubmission | null = null;
-  if (selection.deck) {
+  if (selection.deck !== undefined) {
+    if (!isPlainObject(selection.deck)) throw new Error("INVALID_DECK");
     chosen = selection.deck;
   } else if (selection.deckId) {
     const rows = nk.storageRead([

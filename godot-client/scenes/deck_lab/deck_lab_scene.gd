@@ -141,6 +141,10 @@ func _build_ui() -> void:
 	dv.add_child(dtitle)
 
 	_format_opt = OptionButton.new()
+	_format_opt.clip_text = true
+	_format_opt.fit_to_longest_item = false
+	_format_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_format_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_format_opt.item_selected.connect(_on_format_changed)
 	dv.add_child(_format_opt)
 
@@ -527,6 +531,7 @@ func _mark_dirty() -> void:
 	_revision += 1
 	var errors := validate_local_deck()
 	_status_label.text = "Unsaved draft" + (": " + errors[0] if not errors.is_empty() else "")
+	_status_label.tooltip_text = "\n".join(errors)
 	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LINK)
 
 func add_card_to_deck(card_id: String, section_id: String = "") -> void:

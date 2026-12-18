@@ -261,9 +261,10 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
           {activeJobId && streamStatus === "running" && (
             <button
               className="danger"
+              disabled={cancelingJob}
               onClick={() => void handleCancelActiveJob()}
             >
-              Cancel Running Job
+              {cancelingJob ? "Cancelling..." : "Cancel Running Job"}
             </button>
           )}
         </div>

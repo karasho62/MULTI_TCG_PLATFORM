@@ -71,6 +71,7 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 	await _test_multi_resolution_layouts(assets)
 	await _test_large_deck_lab_catalog()
 	await _test_wave2_hardening(assets)
+	await _test_wave3_ux_and_stress(assets)
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -2424,3 +2425,192 @@ func _test_wave2_hardening(assets: PackAssetLoader) -> void:
 		and po._options_box.get_child_count() == 16 and po._scroll.custom_minimum_size.y == 220.0,
 		"PromptOverlay updates submit label on mandatory prompt and caps 16-candidate scroll height at 220px")
 	po.queue_free()
+
+func _test_wave3_ux_and_stress(assets: PackAssetLoader) -> void:
+	# 1. All FACTION_COLORS (including black & brown) render distinct header bars in CardView
+	var w3_pack := {
+		"manifest": {
+			"packId": "syn-w3",
+			"name": {"en": "Synthetic Wave 3", "ja": "合成ウェーブ3", "zh": "合成第三波"},
+			"formats": [{"formatId": "f-long", "name": {"en": "Ultra Long Synthetic Competitive Tournament Format Name Beyond Forty Characters"}}],
+		},
+		"catalog": {"cards": {}},
+	}
+	var all_factions := ["blue", "azure", "green", "emerald", "red", "crimson", "white", "ivory", "purple", "yellow", "black", "brown"]
+	var colorless_col := TcgThemeFactory.faction_color("colorless")
+	for f in all_factions:
+		_assert(TcgThemeFactory.FACTION_COLORS.has(f) and TcgThemeFactory.faction_color(f) != colorless_col,
+			"FACTION_COLORS defines distinct non-colorless entry for %s" % f)
+		w3_pack["catalog"]["cards"]["C-" + f] = {
+			"cardId": "C-" + f,
+			"cardType": "unit",
+			"colors": [f],
+			"level": 2,
+			"cost": 1,
+			"name": {
+				"en": "Long Synthetic Unit Name Exceeding Standard Card Frame Width (%s)" % f,
+				"ja": "非常に長い合成ユニットカード名・全角テスト用テキスト（%s）" % f,
+				"zh": "超长合成单位卡牌名称测试文本防止标题溢出框体（%s）" % f,
+			},
+			"stats": {"ap": 3, "hp": 3},
+		}
+	assets.register_client_pack(w3_pack)
+
+	var i18n := TcgI18n.new()
+	var cos := CosmeticsManager.new()
+	cos.settings_path = SETTINGS
+	for f in all_factions:
+		var cv := CardView.new()
+		root.add_child(cv)
+		cv.setup("syn-w3", {"ref": {"entityId": "u-" + f}, "cardId": "C-" + f, "entityKind": "card", "stats": {"ap": 3, "hp": 3}}, i18n, assets, cos)
+		var hdr_sb := cv._header_bar.get_theme_stylebox("panel") as StyleBoxFlat
+		_assert(hdr_sb != null and hdr_sb.border_color == TcgThemeFactory.faction_color(f)
+			and cv._title_label.clip_text and cv._title_label.text_overrun_behavior == TextServer.OVERRUN_TRIM_ELLIPSIS,
+			"CardView renders %s header border color and ellipsis clipping" % f)
+		cv.queue_free()
+
+	# 2. Multi-seat 3P FFA (eliminated seat + CCW) & 2v2 layout at 1280x720
+	var ffa_vp := SubViewport.new()
+	ffa_vp.size = Vector2i(1280, 720)
+	root.add_child(ffa_vp)
+	var ffa_surface := CardTableSurface.new()
+	ffa_vp.add_child(ffa_surface)
+	ffa_surface.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var cid0 := str(assets.list_cards("demo-elements")[0]["cardId"])
+	var ffa_proj := {
+		"packId": "syn-w3",
+		"matchId": "ffa-3p",
+		"revision": 7,
+		"turnNumber": 4,
+		"phase": "main",
+		"turn": {"turnDirection": "counterclockwise", "activeSeat": 0},
+		"viewer": {"kind": "seat", "seatIndex": 0},
+		"seats": [{"seatIndex": 0, "eliminated": false}, {"seatIndex": 1, "eliminated": true}, {"seatIndex": 2, "eliminated": false}],
+		"teams": [
+			{"teamId": "seat-0", "seats": [0], "leaderSeat": 0},
+			{"teamId": "seat-1", "seats": [1], "leaderSeat": 1},
+			{"teamId": "seat-2", "seats": [2], "leaderSeat": 2},
+		],
+		"topology": {
+			"layoutMode": "ffa_ring",
+			"cardZones": [
+				{"zoneId": "front", "anchor": "front_row", "visibility": "public", "label": {"en": "Frontline Zone Long Header"}},
+				{"zoneId": "hand", "visibility": "owner_only"},
+			],
+		},
+		"zones": [
+			{"zoneId": "front", "ownerSeat": 0, "ownerScope": "seat", "visibility": "public", "entities": [{"ref": {"entityId": "f0", "generation": 1}, "cardId": "C-black", "entityKind": "card", "stats": {"ap": 3, "hp": 3}}]},
+			{"zoneId": "front", "ownerSeat": 1, "ownerScope": "seat", "visibility": "public", "entities": []},
+			{"zoneId": "front", "ownerSeat": 2, "ownerScope": "seat", "visibility": "public", "entities": [{"ref": {"entityId": "f2", "generation": 1}, "cardId": "C-brown", "entityKind": "card", "stats": {"ap": 4, "hp": 2}}]},
+			{"zoneId": "hand", "ownerSeat": 0, "ownerScope": "seat", "visibility": "owner_only", "count": 1, "entities": [{"ref": {"entityId": "h0", "generation": 1}, "cardId": "C-blue", "entityKind": "card"}]},
+		],
+		"legalActions": {"actions": []},
+	}
+	ffa_surface.render_projection(ffa_proj, i18n, assets, cos, [], {}, false)
+	await process_frame
+	await process_frame
+	_assert(ffa_surface._opponents_box.get_child_count() == 2 and "CCW" in ffa_surface._direction_badge.text,
+		"3P FFA renders both opponent panels and CCW badge")
+	var opp0 := ffa_surface._opponents_box.get_child(0) as Control
+	_assert(opp0.modulate.a < 0.9 and ffa_surface._opponents_box.size.x <= 1280.0,
+		"3P FFA dims eliminated opponent seat and fits within 1280x720")
+	# 2v2 perspective & teammate hand rendering on the same surface
+	var proj_2v2 := _make_sample_projection("team_2v2", "demo-elements", cid0)
+	ffa_surface.render_projection(proj_2v2, i18n, assets, cos, [], {}, false)
+	_assert("TEAM_2V2" in ffa_surface._direction_badge.text and ffa_surface._teammate_hand_panel.visible,
+		"2v2 renders TEAM_2V2 status and visible teammate hand strip")
+	ffa_vp.queue_free()
+
+	# 3. Long locale strings + empty/offline pack fallback in LobbyScene & DeckLabScene
+	var dl_vp := SubViewport.new()
+	dl_vp.size = Vector2i(1280, 720)
+	root.add_child(dl_vp)
+	var dl := DeckLabScene.new()
+	dl_vp.add_child(dl)
+	dl.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	dl.bind_services(null, i18n, assets, cos)
+	dl.load_pack("syn-w3")
+	await process_frame
+	await process_frame
+	var deck_panel := dl.get_child(0).get_child(1) as Control
+	_assert(dl._format_opt.clip_text and not dl._format_opt.fit_to_longest_item and deck_panel.size.x <= 340.0,
+		"DeckLab _format_opt clips ultra-long format names without expanding deck_panel (%.1fpx)" % deck_panel.size.x)
+	# Empty/offline pack fallback
+	dl.load_pack("nonexistent-offline-pack")
+	_assert(dl._page_label.text == "1 / 1 (0)" and dl._catalog_grid.get_child_count() == 0,
+		"DeckLab gracefully handles empty/offline pack without errors")
+	# Multi-error validation tooltip
+	dl._format_meta = {"deckRules": {"sections": [{"sectionId": "main", "minCards": 5, "maxCards": 10}, {"sectionId": "side", "minCards": 2, "maxCards": 4}]}}
+	dl._sections = {"main": [], "side": []}
+	dl._mark_dirty()
+	_assert("main requires" in dl._status_label.tooltip_text and "side requires" in dl._status_label.tooltip_text,
+		"DeckLab exposes all validation errors in _status_label tooltip")
+	dl_vp.queue_free()
+
+	var off_lobby := LobbyScene.new()
+	root.add_child(off_lobby)
+	off_lobby.bind_services(null, i18n, assets)
+	off_lobby._packs_summary = [{"packId": "empty-pack", "name": {"en": "Empty Offline Pack"}, "formats": [], "presets": []}]
+	off_lobby._pack_opt.add_item("Empty Offline Pack")
+	off_lobby._on_pack_changed(0)
+	_assert(off_lobby._deck_opt.item_count == 0 and off_lobby._deck_opt.disabled,
+		"LobbyScene disables _deck_opt cleanly when empty/offline pack has 0 presets and no session")
+	off_lobby._create_room("bot")
+	_assert("Connect" in off_lobby._room_info_label.text,
+		"LobbyScene rejects room creation gracefully when offline without session")
+	off_lobby.queue_free()
+
+	# 4. ReplayPlayerScene long action truncation, viewer-switch cancellation & terminate edge cases
+	var rp_vp := SubViewport.new()
+	rp_vp.size = Vector2i(1280, 720)
+	root.add_child(rp_vp)
+	var rp := ReplayPlayerScene.new()
+	rp_vp.add_child(rp)
+	rp.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var rps := _session()
+	rps.auth_token = "ok"
+	rp.bind_services(rps, i18n, assets, cos)
+	rp._replays = [{"replayId": "r-long", "packId": "syn-w3", "formatId": "VeryLongFormatNameForTooltipCoverage", "actionCount": 12, "seatCount": 3}]
+	rp._on_replay_selected(0)
+	var chunk0 := {
+		"replayId": "r-long",
+		"seatCount": 3,
+		"totalFrames": 2,
+		"startStep": 0,
+		"nextStartStep": 1,
+		"truncated": true,
+		"frames": [{"stepIndex": 0, "action": null, "projection": ffa_proj.duplicate(true)}],
+	}
+	rps.reply(0, chunk0)
+	_assert(rp._viewer_opt.item_count == 4 and rp._loading_chunks,
+		"3P replay builds Spectator + P1..P3 viewer options during chunked load")
+	# Switching viewer mid-stream cancels stale chunk 1 from old viewer
+	rp._viewer_opt.select(1)
+	rp._fetch_replay_frames("r-long")
+	rps.reply(1, {"replayId": "r-long", "seatCount": 3, "totalFrames": 2, "startStep": 1, "nextStartStep": 2, "truncated": false,
+		"frames": [{"stepIndex": 1, "action": {"seatIndex": 2, "intent": {"kind": "pass"}}, "projection": ffa_proj.duplicate(true)}]})
+	_assert(rp._frames.size() == 0 and rp._loading_chunks,
+		"Viewer perspective switch mid-stream discards stale chunk responses from previous viewer")
+	rps.reply(2, {
+		"replayId": "r-long",
+		"seatCount": 3,
+		"totalFrames": 2,
+		"startStep": 0,
+		"nextStartStep": 2,
+		"truncated": false,
+		"frames": [
+			{"stepIndex": 0, "action": {"seatIndex": -1, "intent": {"kind": "setup_sync"}}, "projection": ffa_proj.duplicate(true)},
+			{"stepIndex": 1, "action": {"seatIndex": -1, "terminate": {"reason": ""}}, "projection": ffa_proj.duplicate(true)},
+		],
+	})
+	_assert(rp._action_label.text == "System -> setup_sync" and rp._action_label.tooltip_text == "System -> setup_sync",
+		"System negative-seat replay action formats cleanly and populates tooltip")
+	rp.step_forward()
+	_assert(rp._action_label.text == "Match Terminated",
+		"Empty terminate reason formats cleanly as 'Match Terminated'")
+	await process_frame
+	await process_frame
+	_assert(rp._action_label.clip_text and rp._action_label.size.x > 0.0 and rp.size.x <= 1280.0,
+		"ReplayPlayerScene _action_label clips cleanly inside 1280x720 transport bar")
+	rp_vp.queue_free()
+	rps.queue_free()
