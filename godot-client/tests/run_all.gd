@@ -75,6 +75,7 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 	await _test_wave4_a11y_and_sync(assets)
 	_test_wave5_i18n_and_hotseat(assets)
 	await _test_wave6_i18n_and_session(assets)
+	await _test_wave7_ux_focus_and_lifecycle(assets)
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -1362,15 +1363,32 @@ func _test_art_paths() -> void:
 		_assert(loader.get_card_texture("test", "id") == null and loader._texture_cache.is_empty(), "Reject art key " + invalid)
 		card.artKey = "safe"
 		_assert(loader.get_card_texture("test", "id", invalid) == null and loader._texture_cache.is_empty(), "Reject override " + invalid)
+	var tmp_art_root := "user://art-paths-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
+	var tmp_ns_dir := ProjectSettings.globalize_path(tmp_art_root.path_join("test"))
+	DirAccess.make_dir_recursive_absolute(tmp_ns_dir)
+	var sample_img := Image.create(48, 48, false, Image.FORMAT_RGBA8)
+	sample_img.fill(Color.STEEL_BLUE)
+	for art_name in ["safe", "a", "b", "c"]:
+		sample_img.save_png(tmp_ns_dir.path_join(art_name + ".png"))
+	loader.asset_root = tmp_art_root
 	for ns in ["", null]:
 		loader.clear_texture_cache()
 		manifest.assetNamespace = ns
-		loader.get_card_texture("test", "id")
-		_assert(loader._cache_order.size() == 1 and loader._cache_order[0].ends_with("/test/safe"), "Fallback namespace for %s" % ns)
+		var loaded_ns_tex := loader.get_card_texture("test", "id")
+		var keys := loader._texture_cache.keys()
+		_assert(loaded_ns_tex != null and keys.size() == 1 and str(keys[0]).ends_with("/test/safe"), "Fallback namespace for %s" % ns)
+	loader.clear_texture_cache()
 	loader.max_texture_cache_entries = 2
 	for key in ["a", "b", "a", "c"]:
 		loader.get_card_texture("test", "id", key)
-	_assert(loader._texture_cache.size() == 2 and loader._cache_order[0].ends_with("/a") and loader._cache_order[1].ends_with("/c"), "Evict least recently used art")
+	var cache_keys := loader._texture_cache.keys()
+	_assert(cache_keys.size() == 2 and str(cache_keys[0]).ends_with("/a") and str(cache_keys[1]).ends_with("/c"), "Evict least recently used art")
+	_assert(loader.get_card_texture("test", "id", "missing_art") == null and loader._texture_cache.size() == 2 and loader._miss_cache.size() == 1,
+		"Negative misses stay isolated in _miss_cache without evicting decoded _texture_cache")
+	for art_name in ["safe", "a", "b", "c"]:
+		DirAccess.remove_absolute(tmp_ns_dir.path_join(art_name + ".png"))
+	DirAccess.remove_absolute(tmp_ns_dir)
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp_art_root))
 
 func _test_table_prompts(assets: PackAssetLoader) -> void:
 	var service := _session()
@@ -1773,7 +1791,7 @@ func _test_pr12_fixes(assets: PackAssetLoader) -> void:
 	var jpg_root := "user://jpg-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	var jpg_dir := ProjectSettings.globalize_path(jpg_root.path_join("jpack"))
 	DirAccess.make_dir_recursive_absolute(jpg_dir)
-	var img := Image.create(16, 16, false, Image.FORMAT_RGB8)
+	var img := Image.create(48, 48, false, Image.FORMAT_RGB8)
 	img.fill(Color.DARK_GREEN)
 	var base_jpg := img.save_jpg_to_buffer()
 	var comment := "MultiTCG.local-render.v1:test\n".to_utf8_buffer()
@@ -3025,3 +3043,365 @@ func _test_wave6_i18n_and_session(assets: PackAssetLoader) -> void:
 
 	b_vp.queue_free()
 	bs.queue_free()
+
+func _test_wave7_ux_focus_and_lifecycle(assets: PackAssetLoader) -> void:
+	# 1. Core hardening checks: PackAssetLoader (.jpeg, MIN_IMAGE_DIM=48, :v1:<tail>), CosmeticsManager, TcgUtils, TcgI18n
+	var w7_root := "user://w7-art-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
+	var w7_dir := ProjectSettings.globalize_path(w7_root.path_join("w7pack"))
+	DirAccess.make_dir_recursive_absolute(w7_dir)
+	var ok_img := Image.create(48, 48, false, Image.FORMAT_RGB8)
+	ok_img.fill(Color.DARK_CYAN)
+	var jpeg_bytes := ok_img.save_jpg_to_buffer()
+	var jf := FileAccess.open(w7_dir.path_join("good.jpeg"), FileAccess.WRITE)
+	jf.store_buffer(jpeg_bytes)
+	jf.close()
+	var empty_tail_comment := "MultiTCG.local-render.v1:\n".to_utf8_buffer()
+	var bad_com_path := w7_dir.path_join("empty_tail.jpg")
+	var bf := FileAccess.open(bad_com_path, FileAccess.WRITE)
+	bf.store_buffer(jpeg_bytes.slice(0, 2))
+	bf.store_buffer(PackedByteArray([0xff, 0xfe, 0, empty_tail_comment.size() + 2]))
+	bf.store_buffer(empty_tail_comment)
+	bf.store_buffer(jpeg_bytes.slice(2))
+	bf.close()
+	var tiny_img := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+	tiny_img.fill(Color.RED)
+	tiny_img.save_png(w7_dir.path_join("tiny.png"))
+
+	var w7_loader := PackAssetLoader.new()
+	w7_loader.asset_root = w7_root
+	w7_loader.register_client_pack({
+		"manifest": {"packId": "w7pack"},
+		"catalog": {"cards": {
+			"c_jpeg": {"cardId": "c_jpeg", "artKey": "good"},
+			"c_tiny": {"cardId": "c_tiny", "artKey": "tiny"},
+			"c_tail": {"cardId": "c_tail", "artKey": "empty_tail"},
+		}},
+	})
+	_assert(w7_loader.get_card_texture("w7pack", "c_jpeg") != null, "PackAssetLoader loads .jpeg files >= 48x48")
+	_assert(w7_loader.get_card_texture("w7pack", "c_tiny") == null, "PackAssetLoader rejects < 48x48 images")
+	var tail_tex := w7_loader.get_card_texture("w7pack", "c_tail")
+	_assert(tail_tex != null and not PackAssetLoader.is_text_render(tail_tex),
+		"PackAssetLoader requires non-empty :v1:<tail> to mark local text-render artwork")
+	for f in ["good.jpeg", "empty_tail.jpg", "tiny.png"]:
+		DirAccess.remove_absolute(w7_dir.path_join(f))
+	DirAccess.remove_absolute(w7_dir)
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(w7_root))
+
+	var cos_test := CosmeticsManager.new()
+	cos_test.settings_path = "user://nonexistent-w7-%d.cfg" % Time.get_ticks_usec()
+	cos_test.reduced_motion = true
+	cos_test.load_settings()
+	_assert(not cos_test.reduced_motion and CosmeticsManager._sanitize_asset_root("../bad\n") == "user://asset-packs",
+		"CosmeticsManager resets defaults on load and sanitizes traversal/control paths")
+	var bad_cos := CosmeticsManager.new()
+	bad_cos.settings_path = "user://w7-missing-dir-%d/sub/settings.cfg" % Time.get_ticks_usec()
+	var cos_emitted := [0]
+	bad_cos.cosmetics_changed.connect(func() -> void: cos_emitted[0] += 1)
+	bad_cos.set_reduced_motion(true)
+	_assert(bad_cos.last_save_error != OK and cos_emitted[0] == 0,
+		"CosmeticsManager suppresses cosmetics_changed when save_settings fails")
+
+	_assert(TcgUtils.as_int(NAN, 7) == 7 and TcgUtils.as_int(INF, 9) == 9,
+		"TcgUtils.as_int guards NAN and INF")
+	_assert(TcgUtils.is_zone_concealed({"viewer": {"kind": "seat", "seatIndex": 0}}, {"zoneId": "z", "ownerSeat": 1, "visibility": "mystery_vis"}),
+		"TcgUtils.is_zone_concealed fails closed on unknown visibility strings")
+
+	var tr7 := TcgI18n.new()
+	_assert(tr7.resolve_text(null) == "" and tr7.resolve_text({"zz": "Alt", "aa": "First"}) == "First",
+		"TcgI18n.resolve_text returns empty for null and picks sorted non-empty fallback")
+	for loc in TcgI18n.LOCALES:
+		tr7.set_locale(loc)
+		for key in ["cosmetics.reduced_motion", "app.dismiss_error", "table.choose_action"]:
+			_assert(tr7.tr_key(key) != key, "i18n %s provides translation for %s" % [loc, key])
+
+	# 2. TcgSession #250 item 2 hardening: pending_hotseat_seat reset on WS error/reject, attempt_id guard, auth-close refresh
+	var hs_sess := _session()
+	hs_sess.join_match("m-w7-hs", false, true)
+	var hs_confirmed := []
+	hs_sess.hotseat_seat_confirmed.connect(func(s: int) -> void: hs_confirmed.append(s))
+	hs_sess.request_sync(1)
+	_assert(hs_sess.pending_hotseat_seat == 1, "Hotseat request_sync(1) sets pending_hotseat_seat")
+	hs_sess._handle_ws_frame(JSON.stringify({"error": {"code": 400, "message": "seat rejected"}}))
+	_assert(hs_sess.pending_hotseat_seat == -1 and hs_confirmed.size() == 1,
+		"WS error clears pending_hotseat_seat and confirms unlock")
+	hs_sess.request_sync(1)
+	hs_sess._handle_ws_frame(JSON.stringify({
+		"match_data": {
+			"match_id": "m-w7-hs",
+			"op_code": TcgSession.OP_RECEIPT,
+			"data": Marshalls.utf8_to_base64(JSON.stringify({"result": "rejected", "code": "NOT_MEMBER", "message": "denied"})),
+		}
+	}))
+	_assert(hs_sess.pending_hotseat_seat == -1, "Rejected NOT_MEMBER OP_RECEIPT clears pending_hotseat_seat")
+
+	# Per-seat has_received_human_prompt in hotseat
+	var cards7 := assets.list_cards("demo-elements")
+	var cid7: String = cards7[0]["cardId"]
+	var make_hs_proj := func(seat_i: int, rev: int, prompt: Dictionary) -> Dictionary:
+		var p := _make_sample_projection("1v1", "demo-elements", cid7)
+		p["matchId"] = "m-w7-hs"
+		p["revision"] = rev
+		p["viewer"] = {"kind": "seat", "seatIndex": seat_i}
+		p["legalActions"] = {"actions": [], "prompt": prompt}
+		return p
+	hs_sess._handle_ws_frame(JSON.stringify({
+		"match_data": {"match_id": "m-w7-hs", "op_code": TcgSession.OP_PROJECTION, "data": Marshalls.utf8_to_base64(JSON.stringify(make_hs_proj.call(0, 1, {"promptId": "p0", "kind": "choose_option"})))}
+	}))
+	var seat0_prompted := hs_sess.has_received_human_prompt
+	hs_sess._handle_ws_frame(JSON.stringify({
+		"match_data": {"match_id": "m-w7-hs", "op_code": TcgSession.OP_PROJECTION, "data": Marshalls.utf8_to_base64(JSON.stringify(make_hs_proj.call(1, 1, {})))}
+	}))
+	_assert(seat0_prompted and not hs_sess.has_received_human_prompt and hs_sess.awaiting_opening_opponent and hs_sess._human_prompt_seats.size() == 1 and hs_sess._human_prompt_seats.has(0) and not hs_sess._human_prompt_seats.has(1),
+		"Hotseat tracks has_received_human_prompt per seat without seat 0 suppressing seat 1")
+
+	# _fail_refresh attempt_id guard
+	hs_sess.refresh_token = ""
+	hs_sess._auth_attempt_id = 5
+	var auth_fail_count := [0]
+	hs_sess.auth_failed.connect(func(_r: String) -> void: auth_fail_count[0] += 1)
+	hs_sess._fail_refresh("stale", false, 4)
+	_assert(auth_fail_count[0] == 0, "Stale _fail_refresh attempt_id does not emit auth_failed")
+	hs_sess.queue_free()
+
+	# 3. CardTableSurface #250 item 3 & thin-client anchor lookup (#105 B.6)
+	var surf := CardTableSurface.new()
+	root.add_child(surf)
+	var surf_cos := CosmeticsManager.new()
+	surf_cos.settings_path = SETTINGS
+	surf_cos.load_settings()
+	var surf_proj := _make_sample_projection("1v1", "demo-elements", cid7)
+	surf_proj["revision"] = 7
+	var tgt_action := {
+		"intentKind": "attack",
+		"sourceRef": {"entityId": "h-a"},
+		"validTargetRefs": [{"entityId": "opp-unit", "generation": 1}],
+		"validTargetTeams": ["seat-1"],
+	}
+	surf_proj["legalActions"] = {"actions": [tgt_action], "prompt": {}}
+	surf.render_projection(surf_proj, tr7, assets, surf_cos, [], {}, false)
+	surf.begin_action_target_selection(tgt_action)
+	_assert(not surf._pending_targeted_action.is_empty(), "Targeting action active before duplicate sync")
+	surf.render_projection(surf_proj.duplicate(true), tr7, assets, surf_cos, [], {}, false)
+	_assert(not surf._pending_targeted_action.is_empty(),
+		"Duplicate same-revision OP_SYNC preserves _pending_targeted_action")
+	var next_proj := surf_proj.duplicate(true)
+	next_proj["revision"] = 8
+	surf.render_projection(next_proj, tr7, assets, surf_cos, [], {}, false)
+	_assert(surf._pending_targeted_action.is_empty(),
+		"Advancing revision clears _pending_targeted_action")
+
+	# Thin-client anchor zone lookup with custom zoneIds
+	var custom_proj := {
+		"matchId": "m-anchor",
+		"packId": "demo-elements",
+		"turnNumber": 1,
+		"phase": "main",
+		"viewer": {"kind": "seat", "seatIndex": 0},
+		"teams": [{"teamId": "A", "seats": [0]}, {"teamId": "B", "seats": [1]}],
+		"seats": [{"seatIndex": 0, "teamId": "A"}, {"seatIndex": 1, "teamId": "B"}],
+		"topology": {
+			"layoutMode": "1v1",
+			"cardZones": [
+				{"zoneId": "front", "anchor": "front_row", "visibility": "public", "owner": "seat", "label": {"en": "Front"}},
+				{"zoneId": "life_cards", "anchor": "shields", "visibility": "hidden", "owner": "seat"},
+				{"zoneId": "command_core", "anchor": "base", "visibility": "public", "owner": "seat"},
+				{"zoneId": "energy_pool", "anchor": "resources", "visibility": "public", "owner": "seat"},
+				{"zoneId": "discard_pile", "anchor": "trash", "visibility": "public", "owner": "seat"},
+			],
+		},
+		"zones": [
+			{"zoneId": "front", "ownerSeat": 0, "visibility": "public", "entities": []},
+			{"zoneId": "front", "ownerSeat": 1, "visibility": "public", "entities": []},
+			{"zoneId": "life_cards", "ownerSeat": 0, "teamId": "A", "count": 4, "visibility": "hidden", "entities": []},
+			{"zoneId": "life_cards", "ownerSeat": 1, "teamId": "B", "count": 3, "visibility": "hidden", "entities": []},
+			{"zoneId": "command_core", "ownerSeat": 0, "teamId": "A", "count": 1, "visibility": "public", "entities": [{"ref": {"entityId": "b0", "generation": 1}, "cardId": cid7, "stats": {"hp": 5}, "counters": {"damage": 1}}]},
+			{"zoneId": "command_core", "ownerSeat": 1, "teamId": "B", "count": 1, "visibility": "public", "entities": [{"ref": {"entityId": "b1", "generation": 1}, "cardId": cid7, "stats": {"hp": 6}, "counters": {"damage": 0}}]},
+			{"zoneId": "energy_pool", "ownerSeat": 0, "teamId": "A", "count": 2, "visibility": "public", "entities": [{"ref": {"entityId": "r0", "generation": 1}, "orientation": "active", "entityKind": "resource"}, {"ref": {"entityId": "r1", "generation": 1}, "orientation": "active", "entityKind": "token"}]},
+			{"zoneId": "energy_pool", "ownerSeat": 1, "teamId": "B", "count": 1, "visibility": "public", "entities": [{"ref": {"entityId": "r2", "generation": 1}, "orientation": "rested", "entityKind": "resource"}]},
+			{"zoneId": "discard_pile", "ownerSeat": 0, "teamId": "A", "count": 5, "visibility": "public", "entities": []},
+			{"zoneId": "discard_pile", "ownerSeat": 1, "teamId": "B", "count": 2, "visibility": "public", "entities": []},
+		],
+		"legalActions": {"actions": [], "prompt": {}},
+	}
+	surf.render_projection(custom_proj, tr7, assets, surf_cos, [], {}, false)
+	await process_frame
+	var surf_labels := _visible_labels(surf)
+	_assert(surf_labels.any(func(s: String) -> bool: return "4" in s and "4/5" in s)
+		and surf_labels.any(func(s: String) -> bool: return "2/2 (EX:1)" in s and "5" in s),
+		"CardTableSurface resolves custom zoneIds via topology.cardZones[].anchor for shields/base/resources/trash")
+	root.remove_child(surf)
+	surf.queue_free()
+
+	# 4. Live 1280x720 SubViewport focus, keyboard, arrow, scrubber coalescing, and reduced-motion UX checks
+	var ux_vp := SubViewport.new()
+	ux_vp.size = Vector2i(1280, 720)
+	ux_vp.gui_disable_input = false
+	root.add_child(ux_vp)
+
+	# 4a. CardView keyboard focus, reduced motion, generic stats, and exit cleanup
+	var cv := CardView.new()
+	var cv_cos := CosmeticsManager.new()
+	cv_cos.settings_path = SETTINGS
+	cv_cos.reduced_motion = true
+	var cv_hovered := [0]
+	var cv_clicked := [0]
+	cv.card_hovered.connect(func(_e: Dictionary, _m: Dictionary) -> void: cv_hovered[0] += 1)
+	cv.card_clicked.connect(func(_e: Dictionary, _m: Dictionary) -> void: cv_clicked[0] += 1)
+	ux_vp.add_child(cv)
+	cv.setup("demo-elements", {
+		"ref": {"entityId": "cv-focus", "generation": 1},
+		"cardId": cid7,
+		"stats": {"atk": 3, "def": 2},
+	}, tr7, assets, cv_cos, true, false)
+	_assert(cv._stats_label.text == "atk:3 · def:2", "CardView formats generic non-ap/hp scalar stats")
+	await process_frame
+	cv.grab_focus()
+	await process_frame
+	_assert(cv.focus_mode == Control.FOCUS_ALL and cv.z_index == 10 and cv.scale == Vector2.ONE and cv_hovered[0] >= 1,
+		"CardView focus raises z_index, emits card_hovered, and respects reduced_motion scale")
+	var acc_ev := InputEventAction.new()
+	acc_ev.action = "ui_accept"
+	acc_ev.pressed = true
+	ux_vp.push_input(acc_ev)
+	await process_frame
+	_assert(cv_clicked[0] == 1, "CardView activates via keyboard ui_accept")
+	cv.hide()
+	await process_frame
+	_assert(cv.z_index == 0 and cv.scale == Vector2.ONE, "CardView resets z_index/scale when hidden")
+	ux_vp.remove_child(cv)
+	cv.queue_free()
+
+	# 4b. TabletopScene + TargetingArrow + PromptOverlay Esc/Focus + InspectorPanel widths
+	var tbl := TabletopScene.new()
+	tbl.set_anchors_preset(Control.PRESET_FULL_RECT)
+	ux_vp.add_child(tbl)
+	var tbl_sess := _session()
+	tbl_sess.join_match("m-w7-tbl")
+	tbl.bind_services(tbl_sess, tr7, assets, surf_cos)
+	tbl.apply_projection(surf_proj)
+	await process_frame
+	await process_frame
+	_assert(tbl._inspector.size.x <= 350.0, "InspectorPanel stays <= 350px wide at 1280x720")
+	tbl._surface.begin_action_target_selection(tgt_action)
+	await process_frame
+	_assert(tbl._arrow.active, "TargetingArrow activates on begin_action_target_selection")
+	var mm := InputEventMouseMotion.new()
+	mm.position = Vector2(420, 180)
+	mm.global_position = Vector2(420, 180)
+	ux_vp.push_input(mm)
+	await process_frame
+	_assert(tbl._arrow.end_pos.distance_to(Vector2(420, 180) - tbl._arrow.global_position) < 2.0,
+		"TargetingArrow follows mouse motion while active")
+	tbl.hide()
+	await process_frame
+	_assert(not tbl._arrow.active, "TargetingArrow clears when TabletopScene hides")
+	tbl.show()
+	await process_frame
+
+	# PromptOverlay focus + Esc cancel
+	var prompt_proj := surf_proj.duplicate(true)
+	prompt_proj["revision"] = 9
+	prompt_proj["legalActions"] = {"actions": [], "prompt": {
+		"promptId": "p-esc",
+		"kind": "select_entities",
+		"min": 0,
+		"max": 1,
+		"cancelable": true,
+		"candidateRefs": [{"entityId": "cand-a", "generation": 1}],
+		"candidateMeta": {"cand-a": {"cardId": cid7, "label": {"en": "Candidate A"}}},
+	}}
+	tbl.apply_projection(prompt_proj)
+	await process_frame
+	await process_frame
+	_assert(ux_vp.gui_get_focus_owner() == tbl._prompt_overlay._options_box.get_child(0),
+		"PromptOverlay grabs initial focus on first candidate")
+	var esc_ev := InputEventKey.new()
+	esc_ev.keycode = KEY_ESCAPE
+	esc_ev.pressed = true
+	ux_vp.push_input(esc_ev)
+	await process_frame
+	_assert(tbl_sess.sent.size() == 1 and tbl_sess.sent[0].payload.get("intent", {}).get("cancelled") == true,
+		"PromptOverlay Esc sends cancelled prompt_response")
+	ux_vp.remove_child(tbl)
+	tbl.queue_free()
+	tbl_sess.queue_free()
+
+	# 4c. ReplayPlayerScene scrubber coalescing + transport focus Space/Right
+	var rp7 := ReplayPlayerScene.new()
+	rp7.set_anchors_preset(Control.PRESET_FULL_RECT)
+	ux_vp.add_child(rp7)
+	rp7.bind_services(null, tr7, assets, surf_cos)
+	var frames7 := []
+	for step_i in range(6):
+		var fp := _make_sample_projection("1v1", "demo-elements", cid7)
+		fp["turnNumber"] = step_i + 1
+		frames7.append({"projection": fp, "action": {"seatIndex": 0, "intent": {"kind": "pass"}}})
+	rp7.load_frames(frames7)
+	await process_frame
+	await process_frame
+	var before_renders := rp7._render_count
+	rp7._scrubber.value = 1
+	rp7._scrubber.value = 3
+	rp7._scrubber.value = 5
+	_assert(rp7._render_count == before_renders and rp7._current_index == 5,
+		"ReplayPlayerScene scrubber defers heavy board rebuild while updating index immediately")
+	await process_frame
+	_assert(rp7._render_count == before_renders + 1 and rp7._current_index == 5,
+		"ReplayPlayerScene scrubber coalesces rapid updates to 1 frame render")
+	rp7._play_btn.grab_focus()
+	await process_frame
+	var sp_ev := InputEventKey.new()
+	sp_ev.keycode = KEY_SPACE
+	sp_ev.pressed = true
+	ux_vp.push_input(sp_ev)
+	await process_frame
+	_assert(rp7._playing == true, "ReplayPlayerScene KEY_SPACE with focused _play_btn toggles once without double-trigger")
+	rp7.pause_playback()
+	rp7.seek_step(2)
+	rp7._play_btn.grab_focus()
+	await process_frame
+	var rt_ev := InputEventKey.new()
+	rt_ev.keycode = KEY_RIGHT
+	rt_ev.pressed = true
+	ux_vp.push_input(rt_ev)
+	await process_frame
+	_assert(rp7._current_index == 3 and ux_vp.gui_get_focus_owner() == rp7._play_btn,
+		"ReplayPlayerScene KEY_RIGHT while transport focused steps forward without shifting button focus")
+	ux_vp.remove_child(rp7)
+	rp7.queue_free()
+
+	# 4d. CosmeticsScene scroll, reduced_motion, non-clobbering input edit; AppShell badge & theme focus style
+	var cs7 := CosmeticsScene.new()
+	cs7.set_anchors_preset(Control.PRESET_FULL_RECT)
+	ux_vp.add_child(cs7)
+	cs7.bind_services(surf_cos, assets, tr7)
+	await process_frame
+	cs7._asset_root_edit.text = "user://unapplied-edit"
+	cs7._reduced_motion_check.button_pressed = true
+	await process_frame
+	_assert(cs7.get_child(0) is ScrollContainer and cs7._asset_root_edit.text == "user://unapplied-edit" and surf_cos.reduced_motion,
+		"CosmeticsScene wraps content in ScrollContainer and toggles reduced_motion without clobbering unapplied asset root")
+	ux_vp.remove_child(cs7)
+	cs7.queue_free()
+
+	var app7 := AppShell.new()
+	app7.settings_path_override = SETTINGS
+	app7.profile_path_override = PROFILE
+	ux_vp.add_child(app7)
+	await process_frame
+	app7.session.auth_failed.emit("expired")
+	_assert("▲" in app7._conn_badge.text, "AppShell shows high-contrast glyph ▲ on auth_failed")
+	app7.session.ws_error.emit(401, "unauthorized")
+	_assert(app7._error_bar.visible, "AppShell shows _error_bar on ws_error")
+	app7._switch_page("cosmetics")
+	_assert(not app7._error_bar.visible, "AppShell hides _error_bar on page switch")
+	var test_btn := Button.new()
+	TcgThemeFactory.style_button(test_btn, true)
+	_assert(test_btn.has_theme_stylebox_override("focus") and test_btn.has_theme_stylebox_override("disabled"),
+		"TcgThemeFactory.style_button provides distinct focus and disabled StyleBoxes")
+	test_btn.queue_free()
+	ux_vp.remove_child(app7)
+	app7.queue_free()
+
+	ux_vp.queue_free()
+	await process_frame

@@ -21,6 +21,7 @@ var replay_scene: ReplayPlayerScene
 var cosmetics_scene: CosmeticsScene
 
 var _title_lbl: Label
+var _dismiss_error_btn: Button
 var _nav_buttons: Dictionary = {}
 var _lang_buttons: Dictionary = {}
 var _conn_badge: Label
@@ -68,12 +69,12 @@ func _build_shell() -> void:
 		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL, TcgThemeFactory.BORDER_SUBTLE, 0, 1, 8),
 	)
 	var hb := HBoxContainer.new()
-	hb.add_theme_constant_override("separation", 8)
+	hb.add_theme_constant_override("separation", 6)
 	top_bar.add_child(hb)
 
 	_title_lbl = Label.new()
 	_title_lbl.text = "MULTI-TCG TABLETOP"
-	_title_lbl.add_theme_font_size_override("font_size", 15)
+	_title_lbl.add_theme_font_size_override("font_size", 14)
 	_title_lbl.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
 	hb.add_child(_title_lbl)
 
@@ -91,7 +92,11 @@ func _build_shell() -> void:
 	hb.add_child(sp)
 
 	_conn_badge = Label.new()
-	_conn_badge.text = "● Offline"
+	_conn_badge.text = "○ Offline"
+	_conn_badge.custom_minimum_size = Vector2(96, 0)
+	_conn_badge.clip_text = true
+	_conn_badge.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_conn_badge.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	_conn_badge.add_theme_font_size_override("font_size", 11)
 	_conn_badge.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 	hb.add_child(_conn_badge)
@@ -107,15 +112,21 @@ func _build_shell() -> void:
 		_lang_buttons[loc] = lbtn
 
 	vbox.add_child(top_bar)
+	_error_bar.add_theme_stylebox_override(
+		"panel",
+		TcgThemeFactory.make_panel_style(Color(0.28, 0.08, 0.12, 0.96), TcgThemeFactory.GLOW_ATTACK, 6, 1, 8),
+	)
 	var errors := HBoxContainer.new()
+	errors.add_theme_constant_override("separation", 8)
 	_error_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_error_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_error_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK)
+	_error_label.add_theme_color_override("font_color", Color("#fee2e2"))
 	errors.add_child(_error_label)
-	var dismiss := Button.new()
-	dismiss.text = "×"
-	dismiss.pressed.connect(_error_bar.hide)
-	errors.add_child(dismiss)
+	_dismiss_error_btn = Button.new()
+	_dismiss_error_btn.text = "×"
+	TcgThemeFactory.style_button(_dismiss_error_btn, false)
+	_dismiss_error_btn.pressed.connect(_error_bar.hide)
+	errors.add_child(_dismiss_error_btn)
 	_error_bar.add_child(errors)
 	_error_bar.hide()
 	vbox.add_child(_error_bar)
@@ -157,27 +168,28 @@ func _show_error(message: String) -> void:
 	_error_label.text = message
 	_error_bar.show()
 
-func _badge(message: String, color: Color) -> void:
-	_conn_badge.text = "● " + message
+func _badge(message: String, color: Color, glyph: String = "●") -> void:
+	_conn_badge.text = "%s %s" % [glyph, message]
+	_conn_badge.tooltip_text = _conn_badge.text
 	_conn_badge.add_theme_color_override("font_color", color)
 
 func _update_conn_badge() -> void:
 	match _conn_state:
 		"authenticated":
-			_badge(_conn_user if _conn_user != "" else i18n.tr_key("lobby.connected"), TcgThemeFactory.GLOW_LEGAL)
+			_badge(_conn_user if _conn_user != "" else i18n.tr_key("lobby.connected"), TcgThemeFactory.GLOW_LEGAL, "●")
 		"refreshed":
 			var who := _conn_user if _conn_user != "" else i18n.tr_key("status.session")
-			_badge("%s (%s)" % [who, i18n.tr_key("status.refreshed")], TcgThemeFactory.GLOW_LEGAL)
+			_badge("%s (%s)" % [who, i18n.tr_key("status.refreshed")], TcgThemeFactory.GLOW_LEGAL, "●")
 		"connected":
-			_badge(_conn_user if _conn_user != "" else i18n.tr_key("lobby.connected"), TcgThemeFactory.GLOW_LEGAL)
+			_badge(_conn_user if _conn_user != "" else i18n.tr_key("lobby.connected"), TcgThemeFactory.GLOW_LEGAL, "●")
 		"reconnecting":
-			_badge(i18n.tr_key("status.reconnecting"), Color("#fbbf24"))
+			_badge(i18n.tr_key("status.reconnecting"), Color("#fbbf24"), "◐")
 		"disconnected":
-			_badge(i18n.tr_key("status.disconnected"), TcgThemeFactory.GLOW_ATTACK)
+			_badge(i18n.tr_key("status.disconnected"), TcgThemeFactory.GLOW_ATTACK, "○")
 		"auth_failed":
-			_badge(i18n.tr_key("status.auth_failed"), TcgThemeFactory.GLOW_ATTACK)
+			_badge(i18n.tr_key("status.auth_failed"), TcgThemeFactory.GLOW_ATTACK, "▲")
 		_:
-			_badge(i18n.tr_key("status.offline"), TcgThemeFactory.TEXT_MUTED)
+			_badge(i18n.tr_key("status.offline"), TcgThemeFactory.TEXT_MUTED, "○")
 
 func _wire_signals() -> void:
 	session.rpc_error.connect(func(id: String, msg: String): _show_error("[%s] %s" % [id, msg]))
@@ -195,6 +207,7 @@ func _wire_signals() -> void:
 	session.socket_connected.connect(func():
 		_conn_state = "connected"
 		_conn_user = session.username
+		_error_bar.hide()
 		_update_conn_badge()
 	)
 	session.socket_disconnected.connect(func():
@@ -235,6 +248,7 @@ func _wire_signals() -> void:
 	)
 
 func _switch_page(page_id: String) -> void:
+	_error_bar.hide()
 	if page_id != "replays":
 		replay_scene.pause_playback()
 		replay_scene._inspector.close_art_dialog()
@@ -266,6 +280,8 @@ func _refresh_locale() -> void:
 	(_nav_buttons["deck_lab"] as Button).text = i18n.tr_key("nav.deck_lab")
 	(_nav_buttons["replays"] as Button).text = i18n.tr_key("nav.replays")
 	(_nav_buttons["cosmetics"] as Button).text = i18n.tr_key("nav.cosmetics")
+	if _dismiss_error_btn != null:
+		_dismiss_error_btn.tooltip_text = i18n.tr_key("app.dismiss_error")
 	_update_conn_badge()
 	tabletop_scene.refresh_locale()
 	deck_lab_scene.refresh_locale()

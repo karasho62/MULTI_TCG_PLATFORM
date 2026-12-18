@@ -35,6 +35,15 @@ func _init() -> void:
 	_sfx_player = AudioStreamPlayer.new()
 	add_child(_sfx_player)
 
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_EXIT_TREE or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree()):
+		if _banner_tween != null and _banner_tween.is_valid():
+			_banner_tween.kill()
+		_banner_tween = null
+		if _banner != null:
+			_banner.visible = false
+			_banner.modulate = Color.WHITE
+
 func show_banner(text: String, accent: Color = TcgThemeFactory.BORDER_ACCENT) -> void:
 	_banner_label.text = text
 	_banner.add_theme_stylebox_override(
@@ -44,13 +53,22 @@ func show_banner(text: String, accent: Color = TcgThemeFactory.BORDER_ACCENT) ->
 	if _banner_tween != null and _banner_tween.is_valid():
 		_banner_tween.kill()
 	_banner.visible = true
-	_banner.modulate = Color(1, 1, 1, 0)
-	if is_inside_tree():
+	var reduced := cosmetics != null and cosmetics.reduced_motion
+	if not is_inside_tree():
+		_banner.modulate = Color.WHITE
+		return
+	if reduced:
+		_banner.modulate = Color.WHITE
 		_banner_tween = create_tween()
-		_banner_tween.tween_property(_banner, "modulate:a", 1.0, 0.14)
-		_banner_tween.tween_interval(0.75)
-		_banner_tween.tween_property(_banner, "modulate:a", 0.0, 0.25)
+		_banner_tween.tween_interval(0.9)
 		_banner_tween.tween_callback(func() -> void: _banner.visible = false)
+		return
+	_banner.modulate = Color(1, 1, 1, 0)
+	_banner_tween = create_tween()
+	_banner_tween.tween_property(_banner, "modulate:a", 1.0, 0.14)
+	_banner_tween.tween_interval(0.75)
+	_banner_tween.tween_property(_banner, "modulate:a", 0.0, 0.25)
+	_banner_tween.tween_callback(func() -> void: _banner.visible = false)
 
 func play_tone(freq_hz: float = 520.0, duration_sec: float = 0.07) -> void:
 	if cosmetics != null and cosmetics.sfx_muted:

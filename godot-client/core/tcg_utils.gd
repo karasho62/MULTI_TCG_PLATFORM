@@ -24,7 +24,9 @@ static func as_bool(val: Variant, default_val: bool = false) -> bool:
 	return default_val
 
 static func as_int(val: Variant, default_val: int = 0) -> int:
-	if val is int or val is float or (val is String and val.is_valid_int()):
+	if val is float:
+		return int(val) if is_finite(val) else default_val
+	if val is int or (val is String and val.is_valid_int()):
 		return int(val)
 	return default_val
 
@@ -83,6 +85,9 @@ static func is_zone_concealed(projection: Dictionary, zone: Dictionary) -> bool:
 				break
 	if "hidden" in visibility:
 		return true
+	for v in visibility:
+		if not (v in ["", "public", "hidden", "owner_only", "team"]):
+			return true
 	if "owner_only" not in visibility and "team" not in visibility:
 		return false
 	var viewer := as_dict(projection.get("viewer"))
@@ -118,7 +123,9 @@ static func find_projection_entity(projection: Dictionary, ref: Dictionary) -> D
 			}
 	return {}
 
-static func _find_in_entities(entities: Array, ref: Dictionary, inside_attachment: bool = false, parent_hidden: bool = false) -> Dictionary:
+static func _find_in_entities(entities: Array, ref: Dictionary, inside_attachment: bool = false, parent_hidden: bool = false, depth: int = 0) -> Dictionary:
+	if depth > 8:
+		return {}
 	for entity in entities:
 		if not entity is Dictionary:
 			continue
@@ -130,7 +137,7 @@ static func _find_in_entities(entities: Array, ref: Dictionary, inside_attachmen
 			}
 		var attachments := as_array(entity.get("attachments"))
 		if not attachments.is_empty():
-			var hit := _find_in_entities(attachments, ref, true, parent_hidden or is_entity_hidden(entity))
+			var hit := _find_in_entities(attachments, ref, true, parent_hidden or is_entity_hidden(entity), depth + 1)
 			if not hit.is_empty():
 				return hit
 	return {}

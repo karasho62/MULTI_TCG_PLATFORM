@@ -45,11 +45,19 @@ var _loading_chunks: bool = false
 var _playing: bool = false
 var _playback_speed: float = 1.0
 var _accum: float = 0.0
+var _pending_scrub_render: bool = false
+var _render_count: int = 0
 
 func _init() -> void:
 	size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_build_ui()
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_EXIT_TREE:
+		_load_seq += 1
+		_pending_scrub_render = false
+		pause_playback()
 
 func _build_ui() -> void:
 	var root := HBoxContainer.new()
@@ -59,7 +67,7 @@ func _build_ui() -> void:
 
 	# Left sidebar: saved replays list
 	var left_panel := PanelContainer.new()
-	left_panel.custom_minimum_size = Vector2(260, 0)
+	left_panel.custom_minimum_size = Vector2(210, 0)
 	left_panel.add_theme_stylebox_override(
 		"panel",
 		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL, TcgThemeFactory.BORDER_SUBTLE, 8, 1, 10),
@@ -75,6 +83,9 @@ func _build_ui() -> void:
 
 	var refresh_btn := Button.new()
 	refresh_btn.text = "Refresh Server Replays"
+	refresh_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	refresh_btn.clip_text = true
+	refresh_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(refresh_btn, false)
 	refresh_btn.pressed.connect(refresh_replays)
 	_refresh_btn = refresh_btn
@@ -93,6 +104,10 @@ func _build_ui() -> void:
 	left_v.add_child(viewer_lbl)
 
 	_viewer_opt = OptionButton.new()
+	_viewer_opt.clip_text = true
+	_viewer_opt.fit_to_longest_item = false
+	_viewer_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_viewer_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_rebuild_viewer_options(4)
 	_viewer_opt.item_selected.connect(func(_idx: int) -> void:
 		if _active_replay_id != "":
@@ -146,21 +161,23 @@ func _build_ui() -> void:
 
 	_status_label = Label.new()
 	_status_label.text = "Step 0 / 0"
+	_status_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_status_label.clip_text = true
+	_status_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_status_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
 	row.add_child(_status_label)
 
+	ctrl_v.add_child(row)
+
 	_action_label = Label.new()
 	_action_label.text = "Select a replay to inspect"
-	_action_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_action_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
 	_action_label.clip_text = true
 	_action_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_action_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_action_label.custom_minimum_size.x = 160
 	_action_label.tooltip_text = _action_label.text
 	_action_label.add_theme_color_override("font_color", Color("#93c5fd"))
-	row.add_child(_action_label)
-
-	ctrl_v.add_child(row)
+	ctrl_v.add_child(_action_label)
 
 	_scrubber = HSlider.new()
 	_scrubber.min_value = 0
@@ -170,7 +187,7 @@ func _build_ui() -> void:
 	_scrubber.scrollable = true
 	_scrubber.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_scrubber.focus_mode = Control.FOCUS_ALL
-	_scrubber.value_changed.connect(func(v: float) -> void: seek_step(int(v)))
+	_scrubber.value_changed.connect(_on_scrubber_changed)
 	ctrl_v.add_child(_scrubber)
 	controls.add_child(ctrl_v)
 	center_v.add_child(controls)
@@ -394,6 +411,7 @@ func _clear_replay_view_state(state: String, arg: Variant = null) -> void:
 	_chunk_topology = {}
 	_total_frames = 0
 	_loading_chunks = false
+	_pending_scrub_render = false
 	pause_playback()
 	_frames = []
 	_current_index = 0
@@ -431,11 +449,24 @@ func seek_step(idx: int) -> void:
 	if _frames.is_empty():
 		return
 	var target := clampi(idx, 0, _frames.size() - 1)
-	if target == _current_index:
+	if target == _current_index and not _pending_scrub_render:
 		return
+	_pending_scrub_render = false
 	_current_index = target
 	_scrubber.set_value_no_signal(_current_index)
 	_render_current_frame()
+
+func _on_scrubber_changed(val: float) -> void:
+	if _frames.is_empty():
+		return
+	var target := clampi(int(val), 0, _frames.size() - 1)
+	if target == _current_index and not _pending_scrub_render:
+		return
+	_current_index = target
+	_scrubber.set_value_no_signal(_current_index)
+	_update_status_label()
+	_update_transport_controls()
+	_pending_scrub_render = true
 
 func _update_status_label() -> void:
 	if _frames.is_empty():
@@ -452,7 +483,18 @@ func _update_transport_controls() -> void:
 	_step_fwd_btn.disabled = empty or _current_index >= _frames.size() - 1
 	_scrubber.editable = not empty
 
+func _input(event: InputEvent) -> void:
+	var vp := get_viewport()
+	if vp == null:
+		return
+	var focus_owner := vp.gui_get_focus_owner()
+	if focus_owner in [_play_btn, _step_back_btn, _step_fwd_btn, _speed_btn]:
+		_handle_shortcut_key(event)
+
 func _unhandled_input(event: InputEvent) -> void:
+	_handle_shortcut_key(event)
+
+func _handle_shortcut_key(event: InputEvent) -> void:
 	if not is_visible_in_tree() or _frames.is_empty() or not (event is InputEventKey):
 		return
 	var key := event as InputEventKey
@@ -465,6 +507,8 @@ func _unhandled_input(event: InputEvent) -> void:
 		var focus_owner := vp.gui_get_focus_owner()
 		if focus_owner != null:
 			if focus_owner is LineEdit or focus_owner is TextEdit or focus_owner is SpinBox or focus_owner is OptionButton or focus_owner is ItemList or focus_owner.get_parent() is SpinBox:
+				return
+			if focus_owner is Range and key.keycode in [KEY_LEFT, KEY_RIGHT, KEY_HOME, KEY_END]:
 				return
 			var p: Node = focus_owner
 			while p != null:
@@ -504,6 +548,9 @@ func _process(delta: float) -> void:
 		if _playing:
 			pause_playback()
 		return
+	if _pending_scrub_render:
+		_pending_scrub_render = false
+		_render_current_frame()
 	if not _playing or _frames.is_empty():
 		return
 	_accum += delta * _playback_speed
@@ -519,6 +566,7 @@ func _process(delta: float) -> void:
 func _render_current_frame() -> void:
 	if _frames.is_empty() or i18n == null or assets == null or cosmetics == null:
 		return
+	_render_count += 1
 	var frame: Dictionary = _frames[_current_index]
 	var proj := TcgUtils.as_dict(frame.get("projection"))
 	_update_status_label()

@@ -29,6 +29,15 @@ func _init() -> void:
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_build_ui()
 
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_EXIT_TREE or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree()):
+		if _arrow != null:
+			_arrow.clear_arrow()
+
+func _input(event: InputEvent) -> void:
+	if _arrow != null and _arrow.active and event is InputEventMouseMotion:
+		_arrow.update_target((event as InputEventMouseMotion).global_position)
+
 func _build_ui() -> void:
 	var hbox := HBoxContainer.new()
 	hbox.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -49,6 +58,7 @@ func _build_ui() -> void:
 		TcgThemeFactory.make_panel_style(Color("#1e293b"), TcgThemeFactory.GLOW_LINK, 6, 1, 6),
 	)
 	_series_label = Label.new()
+	_series_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_series_label.add_theme_color_override("font_color", Color("#fde68a"))
 	_series_banner.add_child(_series_label)
 	left_col.add_child(_series_banner)
@@ -61,6 +71,7 @@ func _build_ui() -> void:
 	)
 	_wait_label = Label.new()
 	_wait_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_wait_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_wait_label.add_theme_color_override("font_color", Color("#93c5fd"))
 	_wait_banner.add_child(_wait_label)
 	left_col.add_child(_wait_banner)
@@ -102,6 +113,8 @@ func _build_ui() -> void:
 
 	_arrow = TargetingArrow.new()
 	add_child(_arrow)
+	_surface.targeting_started.connect(_arrow.begin_arrow)
+	_surface.targeting_ended.connect(_arrow.clear_arrow)
 
 	_fx_bus = AnimationAudioBus.new()
 	add_child(_fx_bus)
@@ -204,12 +217,16 @@ func set_series_banner(text: String) -> void:
 	_series_banner.visible = text != ""
 
 func _set_locked(locked: bool) -> void:
+	if locked and _arrow != null:
+		_arrow.clear_arrow()
 	_inspector.set_interaction_locked(locked)
 	_surface.set_interaction_locked(locked)
 
 func reset_for_match() -> void:
 	_pending_hotseat_seat = -1
 	_last_projection = {}
+	if _arrow != null:
+		_arrow.clear_arrow()
 	_surface.clear_board()
 	_inspector.reset_match()
 	_prompt_overlay.show_prompt({}, i18n)
@@ -221,6 +238,8 @@ func _on_hotseat_switch_pending(target_seat: int) -> void:
 	_pending_hotseat_seat = target_seat
 	_set_locked(true)
 	_last_projection = {}
+	if _arrow != null:
+		_arrow.clear_arrow()
 	_inspector.clear_inspection()
 	_surface.clear_board()
 	_prompt_overlay.show_prompt({}, i18n)
@@ -247,6 +266,8 @@ func apply_projection(projection: Dictionary) -> void:
 	var prompt := TcgUtils.as_dict(legal.get("prompt"))
 	if TcgUtils.as_dict(projection.get("viewer")).get("kind") == "spectator":
 		prompt = {}
+	if not prompt.is_empty() and _arrow != null:
+		_arrow.clear_arrow()
 	_prompt_overlay.show_prompt(prompt, i18n, [], _last_projection, assets, cosmetics.smart_auto_pay if cosmetics != null else true)
 	_rerender()
 

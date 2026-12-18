@@ -44,6 +44,7 @@ var _badges_box: HBoxContainer
 var _sleeve_overlay: PanelContainer
 var _sleeve_crest: Label
 var _rest_applied: bool = false
+var _base_panel_style: StyleBoxFlat
 
 const DRAG_THRESHOLD := 8.0
 var _pointer_down := false
@@ -53,8 +54,17 @@ var _hover_tween: Tween
 
 func _init() -> void:
 	mouse_filter = Control.MOUSE_FILTER_STOP
+	focus_mode = Control.FOCUS_ALL
 	clip_contents = false
 	_build_visual_tree()
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_EXIT_TREE or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree()):
+		if _hover_tween != null and _hover_tween.is_valid():
+			_hover_tween.kill()
+		_hover_tween = null
+		scale = Vector2.ONE
+		z_index = 0
 
 func _build_visual_tree() -> void:
 	_face.add_theme_constant_override("separation", 3)
@@ -164,6 +174,8 @@ func _build_visual_tree() -> void:
 
 	mouse_entered.connect(_on_hover_enter)
 	mouse_exited.connect(_on_hover_exit)
+	focus_entered.connect(_on_focus_enter)
+	focus_exited.connect(_on_focus_exit)
 
 func setup(
 	p_pack_id: String,
@@ -182,6 +194,7 @@ func setup(
 		_hover_tween.kill()
 	_hover_tween = null
 	scale = Vector2.ONE
+	z_index = 0
 	_pointer_down = false
 	_drag_started = false
 	pack_id = p_pack_id
@@ -218,8 +231,10 @@ func setup(
 		_attach_label.text = ""
 		_attach_strip.visible = false
 		for c in _badges_box.get_children():
+			_badges_box.remove_child(c)
 			c.queue_free()
 		modulate = Color.WHITE
+		pivot_offset = custom_minimum_size * 0.5
 		rotation_degrees = 0.0
 		_rest_applied = false
 		card_meta = {}
@@ -236,10 +251,8 @@ func setup(
 		)
 		_sleeve_crest.text = TcgUtils.as_string(slv["crest"])
 		_sleeve_crest.add_theme_color_override("font_color", slv["border"])
-		add_theme_stylebox_override(
-			"panel",
-			TcgThemeFactory.make_panel_style(slv["bg"], slv["border"], 8, 1, 2),
-		)
+		_base_panel_style = TcgThemeFactory.make_panel_style(slv["bg"], slv["border"], 8, 1, 2)
+		add_theme_stylebox_override("panel", _base_panel_style)
 		return
 
 	var card_id := TcgUtils.as_string(entity.get("cardId", ""))
@@ -265,10 +278,8 @@ func setup(
 		border_col = TcgThemeFactory.GLOW_LINK
 		border_w = 2
 
-	add_theme_stylebox_override(
-		"panel",
-		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL_ELEVATED, border_col, 8, border_w, 4),
-	)
+	_base_panel_style = TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL_ELEVATED, border_col, 8, border_w, 4)
+	add_theme_stylebox_override("panel", _base_panel_style)
 	var hdr_bg := Color("#111827") if primary_key == "black" else primary_color.darkened(0.25)
 	_header_bar.add_theme_stylebox_override(
 		"panel",
@@ -307,6 +318,7 @@ func setup(
 
 	# Badges
 	for c in _badges_box.get_children():
+		_badges_box.remove_child(c)
 		c.queue_free()
 	var badges := TcgUtils.as_array(entity.get("badges", []))
 	var max_badges := 2 if is_square_mode else 3
@@ -337,7 +349,16 @@ func setup(
 	elif stats.has("apBonus") or stats.has("hpBonus"):
 		_stats_label.text = "+%d / +%d" % [TcgUtils.as_int(stats.get("apBonus", 0)), TcgUtils.as_int(stats.get("hpBonus", 0))]
 	else:
-		_stats_label.text = ""
+		var keys: Array = stats.keys()
+		keys.sort()
+		var parts: Array[String] = []
+		for k in keys:
+			var v: Variant = stats[k]
+			if v is int or v is float or (v is String and str(v) != ""):
+				parts.append("%s:%s" % [str(k), str(int(v)) if v is float and is_zero_approx(v - roundf(v)) else str(v)])
+				if parts.size() >= 2:
+					break
+		_stats_label.text = " · ".join(parts)
 	_damage_badge.text = "-%d" % dmg if dmg > 0 else ""
 	_stats_label.get_parent().visible = _stats_label.text != "" or _damage_badge.text != ""
 
@@ -375,21 +396,52 @@ func setup(
 	_rest_applied = rested
 
 func _on_hover_enter() -> void:
+	z_index = 10
 	if not TcgUtils.is_entity_hidden(entity):
 		card_hovered.emit(entity, card_meta)
 	_scale_to(Vector2(1.06, 1.06))
 
 func _on_hover_exit() -> void:
+	if not has_focus():
+		z_index = 0
+		_scale_to(Vector2.ONE)
+
+func _on_focus_enter() -> void:
+	z_index = 10
+	if _base_panel_style != null:
+		var focus_sb := _base_panel_style.duplicate() as StyleBoxFlat
+		focus_sb.border_color = Color("#f8fafc")
+		focus_sb.set_border_width_all(maxi(2, focus_sb.border_width_left))
+		add_theme_stylebox_override("panel", focus_sb)
+	if not TcgUtils.is_entity_hidden(entity):
+		card_hovered.emit(entity, card_meta)
+	_scale_to(Vector2(1.06, 1.06))
+
+func _on_focus_exit() -> void:
+	z_index = 0
+	if _base_panel_style != null:
+		add_theme_stylebox_override("panel", _base_panel_style)
 	_scale_to(Vector2.ONE)
 
 func _scale_to(target: Vector2) -> void:
 	if _hover_tween != null and _hover_tween.is_valid():
 		_hover_tween.kill()
+	_hover_tween = null
+	if _cosmetics != null and _cosmetics.reduced_motion:
+		scale = Vector2.ONE
+		return
 	if is_inside_tree():
 		_hover_tween = create_tween()
 		_hover_tween.tween_property(self, "scale", target, 0.10)
 
 func _gui_input(event: InputEvent) -> void:
+	if event.is_action_pressed("ui_accept"):
+		accept_event()
+		if TcgUtils.is_entity_hidden(entity):
+			card_clicked.emit(_hidden_target(), {})
+		else:
+			card_clicked.emit(entity, card_meta)
+		return
 	if not event is InputEventMouseButton or event.button_index != MOUSE_BUTTON_LEFT:
 		return
 	if event.pressed:
