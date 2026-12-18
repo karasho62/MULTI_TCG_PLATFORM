@@ -1848,6 +1848,152 @@ describe("room and series safeguards", () => {
     assert.equal(getPrivateRoom(nk, "ZOLD2").roomCode, "ZOLD2");
     assert.equal(getTeamSeries(nk, "ZSERRUN").status, "running");
   });
+
+  it("uses updatedAtMs activity TTL for pruning and tracks casExhaustions + cas_exhausted telemetry", () => {
+    resetRoomServiceMetricsForTests();
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const nowMs = 5_000_000_000;
+
+    // Seed old-created rooms/series with fresh updatedAtMs vs legacy without updatedAtMs
+    h.nk.storageWrite([
+      {
+        collection: "tcg_rooms",
+        key: "ZACTV1",
+        userId: "00000000-0000-0000-0000-000000000000",
+        value: {
+          roomCode: "ZACTV1",
+          packId: "demo-elements",
+          formatId: "demo-1v1",
+          roomMode: "multiplayer",
+          hostUserId: "h1",
+          seats: [],
+          matchId: "dead-1",
+          createdAtMs: nowMs - DEFAULT_FINISHED_ROOM_TTL_MS - 10_000,
+          updatedAtMs: nowMs - 1_000,
+        },
+      },
+      {
+        collection: "tcg_team_series",
+        key: "ZACTS1",
+        userId: "00000000-0000-0000-0000-000000000000",
+        value: {
+          seriesCode: "ZACTS1",
+          packId: "demo-elements",
+          formatId: "demo-3on3",
+          hostUserId: "h1",
+          boardCount: 2,
+          boards: [],
+          status: "finished",
+          scoreA: 2,
+          scoreB: 0,
+          winnerTeam: "A",
+          createdAtMs: nowMs - DEFAULT_FINISHED_ROOM_TTL_MS - 10_000,
+          updatedAtMs: nowMs - 1_000,
+        },
+      },
+      {
+        collection: "tcg_team_series",
+        key: "ZOLDS1",
+        userId: "00000000-0000-0000-0000-000000000000",
+        value: {
+          seriesCode: "ZOLDS1",
+          packId: "demo-elements",
+          formatId: "demo-3on3",
+          hostUserId: "h1",
+          boardCount: 2,
+          boards: [],
+          status: "finished",
+          scoreA: 2,
+          scoreB: 0,
+          winnerTeam: "A",
+          createdAtMs: nowMs - DEFAULT_FINISHED_ROOM_TTL_MS - 10_000,
+        },
+      },
+    ]);
+
+    const sweep = pruneStaleRoomsAndSeries(h.nk, nowMs, {
+      maxDeletes: MAX_OPS_PRUNE_DELETES,
+      maxScanPages: 5,
+    });
+    assert.equal(sweep.deletedRooms, 0);
+    assert.equal(sweep.deletedSeries, 1);
+    assert.equal(getPrivateRoom(h.nk, "ZACTV1").roomCode, "ZACTV1");
+    assert.equal(getTeamSeries(h.nk, "ZACTS1").seriesCode, "ZACTS1");
+    assert.throws(() => getTeamSeries(h.nk, "ZOLDS1"), /SERIES_NOT_FOUND/);
+
+    // Verify joinPrivateRoom hoists resolveSeatDeck outside CAS retries
+    const room = createPrivateRoom(h.nk, "h1", "Alice", {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      roomMode: "multiplayer",
+    });
+    const origWrite = h.nk.storageWrite;
+    let joinWrites = 0;
+    h.nk.storageWrite = (reqs) => {
+      if (reqs[0]?.collection === "tcg_rooms" && joinWrites < 2) {
+        joinWrites++;
+        throw new Error("version check failed");
+      }
+      return origWrite(reqs);
+    };
+    const origRead = h.nk.fileRead;
+    let packIndexReads = 0;
+    clearPackCacheForTests();
+    h.nk.fileRead = (p) => {
+      if (p === "packs/index.json") packIndexReads++;
+      return origRead(p);
+    };
+    joinPrivateRoom(h.nk, "p2", "Bob", {
+      roomCode: room.roomCode,
+      presetId: "demo-tide-gale",
+    });
+    h.nk.storageWrite = origWrite;
+    h.nk.fileRead = origRead;
+    assert.equal(joinWrites, 2);
+    assert.equal(packIndexReads, 1);
+
+    // Exhaust SERIES_CAS_RETRIES on reportTeamSeriesBoardResult -> casExhaustions === 1 + cas_exhausted log
+    const series = createTeamSeries(h.nk, "s-host", {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      boardCount: 2,
+    });
+    h.nk.storageWrite([
+      {
+        collection: "tcg_team_series",
+        key: series.seriesCode,
+        userId: "00000000-0000-0000-0000-000000000000",
+        value: { ...series, status: "running" },
+      },
+    ]);
+    h.nk.storageWrite = (reqs) => {
+      if (reqs[0]?.collection === "tcg_team_series") {
+        throw new Error("Storage write rejected: version check failed");
+      }
+      return origWrite(reqs);
+    };
+    assert.throws(
+      () =>
+        reportTeamSeriesBoardResult(
+          h.nk,
+          series.seriesCode,
+          0,
+          { winningSeats: [0], losingSeats: [1], reason: "normal" },
+          undefined,
+          logger,
+        ),
+      /version check failed/,
+    );
+    h.nk.storageWrite = origWrite;
+    assert.equal(getRoomServiceMetrics().casExhaustions, 1);
+    assert.equal(
+      logger.entries.some(
+        (e) => e.level === "error" && e.args[0] === "cas_exhausted",
+      ),
+      true,
+    );
+  });
 });
 
 function seriesCodeForRetry(code: string): string {

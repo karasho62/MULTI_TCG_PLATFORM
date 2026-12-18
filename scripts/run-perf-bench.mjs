@@ -38,6 +38,20 @@ export function resolveBudgetMultiplier(env = process.env) {
   return num;
 }
 
+export function resolveSoftWarnMultiplier(env = process.env) {
+  const raw = env?.PERF_SOFT_WARN_MULTIPLIER;
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return 1.0;
+  }
+  const num = Number(String(raw).trim());
+  if (!Number.isFinite(num) || num <= 0) {
+    throw new Error(
+      `Invalid PERF_SOFT_WARN_MULTIPLIER "${String(raw)}": expected positive finite number > 0`,
+    );
+  }
+  return num;
+}
+
 export function resolveSuiteTimeoutMs(env = process.env) {
   const raw = env?.PERF_SUITE_TIMEOUT_MS;
   if (raw === undefined || raw === null || String(raw).trim() === "") {
@@ -109,6 +123,7 @@ export function parseBenchArgs(argv, env = process.env) {
   }
   if (!opts.help && !opts.skip) {
     resolveBudgetMultiplier(env);
+    resolveSoftWarnMultiplier(env);
     resolveSuiteTimeoutMs(env);
   }
   return opts;
@@ -137,6 +152,7 @@ export function runBenchRunner(options = {}) {
   const root = path.resolve(options.root || DEFAULT_ROOT);
   const env = options.env || process.env;
   const multiplier = resolveBudgetMultiplier(env);
+  const softWarnMultiplier = resolveSoftWarnMultiplier(env);
   const timeoutMs = resolveSuiteTimeoutMs(env);
   const selected =
     options.suites && options.suites.length > 0
@@ -195,7 +211,11 @@ export function runBenchRunner(options = {}) {
       const medianMs = c?.medianMs ?? c?.p50Ms ?? 0;
       const softWarnMs = c?.softWarnMs ?? c?.softBudgetMs ?? 0;
       const hardFailMs = c?.hardFailMs ?? c?.hardBudgetMs ?? 0;
-      const effectiveSoftWarnMs = c?.effectiveSoftWarnMs ?? softWarnMs;
+      const effectiveSoftWarnMs =
+        c?.effectiveSoftWarnMs ??
+        (softWarnMs > 0
+          ? Number((softWarnMs * softWarnMultiplier).toFixed(3))
+          : 0);
       const effectiveHardFailMs =
         c?.effectiveHardFailMs ??
         (hardFailMs > 0 ? Number((hardFailMs * multiplier).toFixed(3)) : 0);
@@ -307,6 +327,7 @@ export function runBenchRunner(options = {}) {
     ok,
     strict: options.strict === true,
     multiplier,
+    softWarnMultiplier,
     summary: {
       totalSuites: results.length,
       passedSuites,

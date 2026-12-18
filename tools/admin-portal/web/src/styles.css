@@ -345,6 +345,7 @@ button.sm {
 }
 
 input[type="text"],
+input[type="search"],
 input[type="password"],
 input[type="number"],
 select,
@@ -1064,7 +1065,11 @@ tr.selected td:first-child {
     font-weight: 700;
   }
 
-  button[aria-disabled="true"] {
+  button[aria-disabled="true"],
+  button:disabled,
+  input:disabled,
+  select:disabled,
+  textarea:disabled {
     color: GrayText;
     border: 1px solid GrayText;
   }

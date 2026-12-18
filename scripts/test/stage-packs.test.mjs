@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   checkPackBundleSizes,
   parseBundleSizeThresholds,
+  parseStageArgs,
   stagePacks,
 } from "../stage-packs.mjs";
 
@@ -500,4 +501,124 @@ test("stagePacks emits non-blocking soft bundle-size warnings from @tcg/sdk thre
   );
   assert.equal(cli.status, 0, cli.stderr);
   assert.match(cli.stderr, /WARN: Pack "large-pack" rules\.es5\.js/);
+});
+
+test("stage-packs supports --json tcg-ops-report-1, --strict-warnings, and rejects fractional bundle thresholds", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "stage-w15-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const packDir = path.join(tmp, "strict-pack");
+  const outDir = path.join(tmp, "out");
+  makeValidPack(packDir, {
+    packId: "strict-pack",
+    rules:
+      "exports.pack = { packId: 'strict-pack', payload: '" +
+      "a".repeat(128) +
+      "' };\n",
+  });
+
+  const parsed = parseStageArgs([
+    "--skip-demo",
+    "--json",
+    "--strict-warnings",
+    "--out",
+    outDir,
+  ]);
+  assert.equal(parsed.json, true);
+  assert.equal(parsed.strictWarnings, true);
+
+  assert.throws(
+    () => parseBundleSizeThresholds({ rulesWarnBytes: 1.5 }, {}),
+    /Invalid bundle size warning threshold/,
+  );
+  assert.throws(
+    () =>
+      parseBundleSizeThresholds({}, { TCG_RULES_BUNDLE_WARN_BYTES: "64.5" }),
+    /Invalid TCG_RULES_BUNDLE_WARN_BYTES/,
+  );
+  assert.throws(
+    () => parseBundleSizeThresholds({}, { TCG_CLIENT_PACK_WARN_BYTES: "64.9" }),
+    /Invalid TCG_CLIENT_PACK_WARN_BYTES/,
+  );
+
+  // Clean --json success report
+  const okJson = spawnSync(
+    process.execPath,
+    [
+      STAGE_SCRIPT,
+      "--skip-demo",
+      "--out",
+      outDir,
+      "--strict-warnings",
+      "--json",
+    ],
+    {
+      encoding: "utf8",
+      env: { ...process.env, TCG_PACKS: packDir },
+    },
+  );
+  assert.equal(okJson.status, 0, okJson.stderr);
+  const report = JSON.parse(okJson.stdout);
+  assert.equal(report.schema, "tcg-ops-report-1");
+  assert.equal(report.ok, true);
+  assert.equal(report.packs.length, 1);
+  assert.deepEqual(report.warnings, []);
+
+  // --strict-warnings + --json fails cleanly with STAGE_STRICT_WARNINGS_FAILED when budget exceeded
+  const warnFailJson = spawnSync(
+    process.execPath,
+    [
+      STAGE_SCRIPT,
+      "--skip-demo",
+      "--out",
+      outDir,
+      "--strict-warnings",
+      "--json",
+    ],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        TCG_PACKS: packDir,
+        TCG_RULES_BUNDLE_WARN_BYTES: "64",
+      },
+    },
+  );
+  assert.equal(warnFailJson.status, 1);
+  const strictErr = JSON.parse(warnFailJson.stdout);
+  assert.equal(strictErr.schema, "tcg-ops-report-1");
+  assert.equal(strictErr.ok, false);
+  assert.equal(strictErr.code, "STAGE_STRICT_WARNINGS_FAILED");
+  assert.ok(strictErr.warnings.length >= 1);
+
+  // CLI flag error + --json returns exit 2 and STAGE_CLI_ERROR envelope
+  const cliErrJson = spawnSync(
+    process.execPath,
+    [STAGE_SCRIPT, "--unknown-flag", "--json"],
+    { encoding: "utf8" },
+  );
+  assert.equal(cliErrJson.status, 2);
+  const cliErr = JSON.parse(cliErrJson.stdout);
+  assert.equal(cliErr.schema, "tcg-ops-report-1");
+  assert.equal(cliErr.ok, false);
+  assert.equal(cliErr.code, "STAGE_CLI_ERROR");
+
+  // Runtime staging error + --json returns exit 1 and STAGE_PACKS_FAILED envelope
+  const runErrJson = spawnSync(
+    process.execPath,
+    [STAGE_SCRIPT, "--skip-demo", "--out", outDir, "--json"],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        TCG_PACKS: packDir,
+        TCG_RULES_BUNDLE_WARN_BYTES: "64.5",
+      },
+    },
+  );
+  assert.equal(runErrJson.status, 1);
+  const runErr = JSON.parse(runErrJson.stdout);
+  assert.equal(runErr.schema, "tcg-ops-report-1");
+  assert.equal(runErr.ok, false);
+  assert.equal(runErr.code, "STAGE_PACKS_FAILED");
 });

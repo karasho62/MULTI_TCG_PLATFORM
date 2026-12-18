@@ -18,6 +18,36 @@ export type ResourceUnit = {
  * Smart Auto-Pay suggestion: prefers resting normal active resources first,
  * spending consumable/token resources only when needed (unless `preferConsumable` is set).
  */
+/**
+ * Partitions active valid `ResourceUnit` references into deduplicated `normal`
+ * and `consumable` pools preserving original order.
+ */
+export function partitionActiveResources(resources: readonly ResourceUnit[]): {
+  normal: EntityRef[];
+  consumable: EntityRef[];
+} {
+  const normal: EntityRef[] = [];
+  const consumable: EntityRef[] = [];
+  if (!Array.isArray(resources) || resources.length === 0) {
+    return { normal, consumable };
+  }
+  const seen: Record<string, boolean> = Object.create(null);
+  for (let i = 0; i < resources.length; i++) {
+    const r = resources[i];
+    if (!r || !r.active || !isEntityRef(r.ref)) continue;
+    const key = `${r.ref.entityId}\0${r.ref.generation}`;
+    if (seen[key]) continue;
+    seen[key] = true;
+    const copy: EntityRef = {
+      entityId: r.ref.entityId,
+      generation: r.ref.generation,
+    };
+    if (r.consumable) consumable.push(copy);
+    else normal.push(copy);
+  }
+  return { normal, consumable };
+}
+
 export function suggestResourcePayment(
   resources: readonly ResourceUnit[],
   cost: number,
@@ -51,30 +81,17 @@ export function suggestResourcePayment(
         ]
       : null;
   }
-  const normal: EntityRef[] = [];
-  const consumable: EntityRef[] = [];
-  const seen: Record<string, boolean> = Object.create(null);
-  for (let i = 0; i < resources.length; i++) {
-    const r = resources[i]!;
-    if (!r.active || !isEntityRef(r.ref)) continue;
-    const key = `${r.ref.entityId}\0${r.ref.generation}`;
-    if (seen[key]) continue;
-    seen[key] = true;
-    if (r.consumable) consumable.push(r.ref);
-    else normal.push(r.ref);
-  }
+  const { normal, consumable } = partitionActiveResources(resources);
   if (normal.length + consumable.length < cost) return null;
   const primary = preferConsumable ? consumable : normal;
   const secondary = preferConsumable ? normal : consumable;
   const out: EntityRef[] = new Array(cost);
   const pLen = Math.min(cost, primary.length);
   for (let i = 0; i < pLen; i++) {
-    const ref = primary[i]!;
-    out[i] = { entityId: ref.entityId, generation: ref.generation };
+    out[i] = primary[i]!;
   }
   for (let i = pLen; i < cost; i++) {
-    const ref = secondary[i - pLen]!;
-    out[i] = { entityId: ref.entityId, generation: ref.generation };
+    out[i] = secondary[i - pLen]!;
   }
   return out;
 }

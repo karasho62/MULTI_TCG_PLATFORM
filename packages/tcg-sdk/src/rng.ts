@@ -96,7 +96,7 @@ export function nextRngUint(
   state: RngStreamState,
   bound: number,
 ): { value: number; state: RngStreamState } {
-  if (!state || typeof state !== "object") {
+  if (!state || typeof state !== "object" || Array.isArray(state)) {
     throw new TypeError("Invalid RNG state");
   }
   checkString(state.seed, "seed");
@@ -134,7 +134,10 @@ export function shuffleWithRng<T>(
   if (!Array.isArray(items)) {
     throw new TypeError("Invalid items: expected array");
   }
-  const cur = createRngState(state?.seed, state?.domain, state?.counter);
+  if (!state || typeof state !== "object" || Array.isArray(state)) {
+    throw new TypeError("Invalid RNG state");
+  }
+  const cur = createRngState(state.seed, state.domain, state.counter);
   const out = items.slice();
   const preimagePrefix = makePreimagePrefix(cur.seed, cur.domain);
   let counter = cur.counter;
@@ -159,7 +162,10 @@ export function rollDiceWithRng(
 ): { value: number[]; state: RngStreamState } {
   checkInteger(sides, 1, MAX_BOUND, "sides");
   checkInteger(count, 0, 100000, "count");
-  const cur = createRngState(state?.seed, state?.domain, state?.counter);
+  if (!state || typeof state !== "object" || Array.isArray(state)) {
+    throw new TypeError("Invalid RNG state");
+  }
+  const cur = createRngState(state.seed, state.domain, state.counter);
   const preimagePrefix = makePreimagePrefix(cur.seed, cur.domain);
   let counter = cur.counter;
   const results: number[] = new Array(count);

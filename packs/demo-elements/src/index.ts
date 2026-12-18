@@ -2376,17 +2376,10 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
           ? "ffa_ring"
           : "1v1";
 
-    let firstAliveSeat = 0;
-    if (state.activeSeats[0] !== undefined) {
-      firstAliveSeat = state.activeSeats[0];
-    } else {
-      for (let i = 0; i < state.seats.length; i++) {
-        if (!state.seats[i]!.eliminated) {
-          firstAliveSeat = state.seats[i]!.seatIndex;
-          break;
-        }
-      }
-    }
+    const firstAliveSeat = computeFirstAliveSeat(
+      state.seats,
+      state.activeSeats,
+    );
 
     return {
       protocolVersion: PLATFORM_PROTOCOL_VERSION,
@@ -2440,5 +2433,25 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
     return facts;
   },
 };
+
+export function computeFirstAliveSeat(
+  seats: readonly SeatStatus[],
+  activeSeats: readonly number[],
+): number {
+  for (let a = 0; a < activeSeats.length; a++) {
+    const candidate = activeSeats[a]!;
+    for (let i = 0; i < seats.length; i++) {
+      if (seats[i]!.seatIndex === candidate && !seats[i]!.eliminated) {
+        return candidate;
+      }
+    }
+  }
+  for (let i = 0; i < seats.length; i++) {
+    if (!seats[i]!.eliminated) {
+      return seats[i]!.seatIndex;
+    }
+  }
+  return 0;
+}
 
 export default demoElementsModule;

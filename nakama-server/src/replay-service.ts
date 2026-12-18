@@ -31,6 +31,7 @@ const REPLAY_COLLECTION = "tcg_replays";
 const USER_REPLAYS_COLLECTION = "tcg_user_replays";
 const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000000";
 const MAX_CHECKPOINT_CACHE = 16;
+export const CHECKPOINT_BUCKET_STRIDE = 64;
 
 type CachedCheckpointEntry = {
   cacheKey: string;
@@ -48,6 +49,7 @@ let opsReplaysPrunedOrphans = 0;
 let opsReplaysPrunedExpired = 0;
 let opsReplayPruneCasSkips = 0;
 let opsReplayPruneCalls = 0;
+let replayTooLargeRejections = 0;
 
 export function clearReplayCheckpointCacheForTests(): void {
   for (const k of Object.keys(checkpointCache)) {
@@ -100,12 +102,14 @@ export function getReplayServiceMetrics(): {
   opsReplaysPrunedExpired: number;
   opsReplayPruneCasSkips: number;
   opsReplayPruneCalls: number;
+  replayTooLargeRejections: number;
 } {
   return {
     opsReplaysPrunedOrphans,
     opsReplaysPrunedExpired,
     opsReplayPruneCasSkips,
     opsReplayPruneCalls,
+    replayTooLargeRejections,
   };
 }
 
@@ -114,6 +118,7 @@ export function resetReplayServiceMetricsForTests(): void {
   opsReplaysPrunedExpired = 0;
   opsReplayPruneCasSkips = 0;
   opsReplayPruneCalls = 0;
+  replayTooLargeRejections = 0;
 }
 
 function touchCheckpointOrder(cacheKey: string): void {
@@ -124,8 +129,18 @@ function touchCheckpointOrder(cacheKey: string): void {
   }
 }
 
-function replayCacheKey(replay: ReplayRecord): string {
+function replayBaseCacheKey(replay: ReplayRecord): string {
   return `${replay.replayId}:${replay.packId}:${replay.packVersion}:${replay.recordedAtMs}:${replay.actions.length}`;
+}
+
+function replayCacheKey(
+  replay: ReplayRecord,
+  completedActions: number,
+): string {
+  const bucket = Math.floor(
+    Math.max(0, completedActions) / CHECKPOINT_BUCKET_STRIDE,
+  );
+  return `${replayBaseCacheKey(replay)}:b${bucket}`;
 }
 
 function disposeReplayCheckpointsById(replayId: string): number {
@@ -149,16 +164,28 @@ function getCachedCheckpoint(
 ): ReplayCheckpoint | undefined {
   if (startStep <= 0) return undefined;
   pruneExpiredCheckpoints(nowMs);
-  const cacheKey = replayCacheKey(replay);
-  const entry = checkpointCache[cacheKey];
-  if (!entry || entry.checkpoint.completedActions > startStep) {
+  const prefix = `${replayBaseCacheKey(replay)}:b`;
+  let bestEntry: CachedCheckpointEntry | undefined;
+  for (let i = 0; i < checkpointOrder.length; i++) {
+    const key = checkpointOrder[i]!;
+    if (key.indexOf(prefix) !== 0) continue;
+    const entry = checkpointCache[key];
+    if (!entry || entry.checkpoint.completedActions > startStep) continue;
+    if (
+      !bestEntry ||
+      entry.checkpoint.completedActions > bestEntry.checkpoint.completedActions
+    ) {
+      bestEntry = entry;
+    }
+  }
+  if (!bestEntry) {
     checkpointCacheMisses++;
     return undefined;
   }
   checkpointCacheHits++;
-  entry.lastAccessedAtMs = nowMs;
-  touchCheckpointOrder(cacheKey);
-  return entry.checkpoint;
+  bestEntry.lastAccessedAtMs = nowMs;
+  touchCheckpointOrder(bestEntry.cacheKey);
+  return bestEntry.checkpoint;
 }
 
 function storeCachedCheckpoint(
@@ -168,7 +195,7 @@ function storeCachedCheckpoint(
 ): void {
   if (!checkpoint) return;
   pruneExpiredCheckpoints(nowMs);
-  const cacheKey = replayCacheKey(replay);
+  const cacheKey = replayCacheKey(replay, checkpoint.completedActions);
   const prev = checkpointCache[cacheKey];
   if (!prev) {
     checkpointOrder.push(cacheKey);
@@ -223,7 +250,12 @@ export function saveMatchReplay(
     throw new Error("INVALID_REPLAY");
   if (options.requireTerminal && !isPlainObject(replay.gameOver))
     throw new Error("REPLAY_INCOMPLETE");
-  if (typeof replay.replayId !== "string" || !replay.replayId.trim())
+  if (
+    typeof replay.replayId !== "string" ||
+    !replay.replayId.trim() ||
+    /\s|[\u0000-\u001f\u007f]/.test(replay.replayId) ||
+    !isIdentifier(replay.replayId, 160)
+  )
     throw new Error("INVALID_REPLAY_ID");
   const max = 9999999999999;
   const safeRecordedAtMs = isFiniteNumber(replay.recordedAtMs)
@@ -273,9 +305,14 @@ export function saveMatchReplay(
   if (
     summary.actionCount > MAX_REPLAY_ACTIONS ||
     utf8ByteLength(JSON.stringify({ summary, replay })) > MAX_REPLAY_BYTES
-  )
+  ) {
+    replayTooLargeRejections++;
     throw new Error("REPLAY_TOO_LARGE");
-  const revTs = ("0000000000000" + (max - safeRecordedAtMs)).slice(-13);
+  }
+  const revIndexKey = formatReverseTimestampKey(
+    safeRecordedAtMs,
+    replay.replayId,
+  );
   const writes: nkruntime.StorageWriteRequest[] = [
     {
       collection: REPLAY_COLLECTION,
@@ -301,7 +338,7 @@ export function saveMatchReplay(
     uniqueUsers.push(uid);
     writes.push({
       collection: USER_REPLAYS_COLLECTION,
-      key: `${revTs}__${replay.replayId}`,
+      key: revIndexKey,
       userId: uid,
       value: summary,
       permissionRead: 1,

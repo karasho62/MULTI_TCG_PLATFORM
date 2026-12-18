@@ -37,6 +37,7 @@ export type PrivateRoomRecord = {
   seriesCode?: string;
   boardIndex?: number;
   createdAtMs: number;
+  updatedAtMs?: number;
 };
 
 export type TeamSeriesBoard = {
@@ -64,6 +65,7 @@ export type TeamSeriesRecord = {
   scoreB: number;
   winnerTeam: "A" | "B" | "draw" | null;
   createdAtMs: number;
+  updatedAtMs?: number;
 };
 
 function generateRoomCode(nk: nkruntime.Nakama): string {
@@ -85,6 +87,7 @@ export const DEFAULT_ABANDONED_ROOM_TTL_MS = 6 * 3600_000;
 export const MAX_OPS_PRUNE_DELETES = 100;
 
 let casRetryCount = 0;
+let casExhaustions = 0;
 let staleLaunchRecoveries = 0;
 let seriesRestartRecoveries = 0;
 let opsRoomsPruned = 0;
@@ -94,6 +97,7 @@ let opsRoomPruneCasSkips = 0;
 
 export function getRoomServiceMetrics(): {
   casRetries: number;
+  casExhaustions: number;
   staleLaunchRecoveries: number;
   seriesRestartRecoveries: number;
   opsRoomsPruned: number;
@@ -103,6 +107,7 @@ export function getRoomServiceMetrics(): {
 } {
   return {
     casRetries: casRetryCount,
+    casExhaustions,
     staleLaunchRecoveries,
     seriesRestartRecoveries,
     opsRoomsPruned,
@@ -114,6 +119,7 @@ export function getRoomServiceMetrics(): {
 
 export function resetRoomServiceMetricsForTests(): void {
   casRetryCount = 0;
+  casExhaustions = 0;
   staleLaunchRecoveries = 0;
   seriesRestartRecoveries = 0;
   opsRoomsPruned = 0;
@@ -190,7 +196,18 @@ function retryCas<T>(
     try {
       return attempt();
     } catch (error) {
-      if (i >= limit || !isVersionConflictError(error)) throw error;
+      if (i >= limit) {
+        if (isVersionConflictError(error)) {
+          casExhaustions++;
+          logStructured(logger, "error", "cas_exhausted", {
+            op: opName ?? "room_cas",
+            attempts: i,
+            limit,
+          });
+        }
+        throw error;
+      }
+      if (!isVersionConflictError(error)) throw error;
       casRetryCount++;
       if (!warnedContention && i >= Math.ceil(limit / 2)) {
         warnedContention = true;
@@ -244,6 +261,7 @@ function writeRoom(
   room: PrivateRoomRecord,
   version: string,
 ) {
+  room.updatedAtMs = Date.now();
   return writeEntry(nk, ROOM_COLLECTION, room.roomCode, room, version);
 }
 
@@ -252,6 +270,7 @@ function writeSeries(
   series: TeamSeriesRecord,
   version: string,
 ) {
+  series.updatedAtMs = Date.now();
   return writeEntry(nk, SERIES_COLLECTION, series.seriesCode, series, version);
 }
 
@@ -486,65 +505,129 @@ export function joinPrivateRoom(
     deck?: DeckSubmission;
   },
 ): PrivateRoomRecord {
-  const result = retryCas(() => {
-    const entry = readRoomEntry(nk, input.roomCode);
-    if (!entry) throw new Error("ROOM_NOT_FOUND");
-    const room = entry.value;
-    const nowMs = Date.now();
-    let recoveredStaleLaunch = false;
-    if (
-      room.matchId === null &&
-      room.launchState === "launching" &&
-      isRoomMember(room, userId) &&
-      isLaunchStale(room, nowMs)
-    ) {
-      room.launchState = "idle";
-      delete room.launchingAtMs;
-      recoveredStaleLaunch = true;
+  let cachedJoinDeckKey: string | null = null;
+  let cachedJoinDeck: DeckSubmission | null = null;
+  const resolveJoinDeckOnce = (
+    packId: string,
+    formatId: string,
+    existingDeck: DeckSubmission | null,
+  ): DeckSubmission => {
+    const key = `${packId}\0${formatId}\0${existingDeck ? "existing" : "new"}`;
+    if (cachedJoinDeck !== null && cachedJoinDeckKey === key) {
+      return cachedJoinDeck;
     }
-    if (room.matchId !== null || room.launchState === "launching") {
-      if (!isRoomMember(room, userId)) throw new Error("ROOM_ALREADY_STARTED");
-      return { room, recoveredStaleLaunch };
-    }
-    if (input.seatIndex !== undefined && !isSafeInt(input.seatIndex))
-      throw new Error("SEAT_UNAVAILABLE");
-    const existing = room.seats.find((s) => s.userId === userId);
-    const deck = resolveSeatDeck(
+    const resolved = resolveSeatDeck(
       nk,
       userId,
-      room.packId,
-      room.formatId,
-      existing?.deck ?? null,
+      packId,
+      formatId,
+      existingDeck,
       input,
     );
-    if (existing) {
+    cachedJoinDeckKey = key;
+    cachedJoinDeck = resolved;
+    return resolved;
+  };
+  const preEntry = readRoomEntry(nk, input.roomCode);
+  if (preEntry) {
+    const preRoom = preEntry.value;
+    const preStale =
+      preRoom.matchId === null &&
+      preRoom.launchState === "launching" &&
+      isRoomMember(preRoom, userId) &&
+      isLaunchStale(preRoom, Date.now());
+    const preCanValidate =
+      (preRoom.matchId === null && preRoom.launchState !== "launching") ||
+      preStale;
+    if (
+      preCanValidate &&
+      (input.seatIndex === undefined || isSafeInt(input.seatIndex))
+    ) {
+      const preExisting = preRoom.seats.find((s) => s.userId === userId);
+      if (preExisting) {
+        if (
+          input.seatIndex === undefined ||
+          preExisting.seatIndex === input.seatIndex
+        ) {
+          resolveJoinDeckOnce(
+            preRoom.packId,
+            preRoom.formatId,
+            preExisting.deck,
+          );
+        }
+      } else {
+        const preSlot =
+          input.seatIndex !== undefined
+            ? preRoom.seats.find((s) => s.seatIndex === input.seatIndex)
+            : preRoom.seats.find((s) => s.userId === null);
+        if (preSlot && preSlot.userId === null) {
+          resolveJoinDeckOnce(preRoom.packId, preRoom.formatId, null);
+        }
+      }
+    }
+  }
+  const result = retryCas(
+    () => {
+      const entry = readRoomEntry(nk, input.roomCode);
+      if (!entry) throw new Error("ROOM_NOT_FOUND");
+      const room = entry.value;
+      const nowMs = Date.now();
+      let recoveredStaleLaunch = false;
       if (
-        input.seatIndex !== undefined &&
-        existing.seatIndex !== input.seatIndex
-      )
-        throw new Error("ALREADY_SEATED");
-      existing.deck = deck;
-      existing.ready = true;
-      existing.displayName = displayName || existing.displayName;
-    } else {
-      const slot =
-        input.seatIndex !== undefined
-          ? room.seats.find((s) => s.seatIndex === input.seatIndex)
-          : room.seats.find((s) => s.userId === null);
-      if (!slot || slot.userId !== null) throw new Error("SEAT_UNAVAILABLE");
-      slot.userId = userId;
-      slot.displayName = displayName || `Player ${slot.seatIndex + 1}`;
-      slot.deck = deck;
-      slot.ready = true;
-    }
+        room.matchId === null &&
+        room.launchState === "launching" &&
+        isRoomMember(room, userId) &&
+        isLaunchStale(room, nowMs)
+      ) {
+        room.launchState = "idle";
+        delete room.launchingAtMs;
+        recoveredStaleLaunch = true;
+      }
+      if (room.matchId !== null || room.launchState === "launching") {
+        if (!isRoomMember(room, userId))
+          throw new Error("ROOM_ALREADY_STARTED");
+        return { room, recoveredStaleLaunch };
+      }
+      if (input.seatIndex !== undefined && !isSafeInt(input.seatIndex))
+        throw new Error("SEAT_UNAVAILABLE");
+      const existing = room.seats.find((s) => s.userId === userId);
+      const deck = resolveJoinDeckOnce(
+        room.packId,
+        room.formatId,
+        existing?.deck ?? null,
+      );
+      if (existing) {
+        if (
+          input.seatIndex !== undefined &&
+          existing.seatIndex !== input.seatIndex
+        )
+          throw new Error("ALREADY_SEATED");
+        existing.deck = deck;
+        existing.ready = true;
+        existing.displayName = displayName || existing.displayName;
+      } else {
+        const slot =
+          input.seatIndex !== undefined
+            ? room.seats.find((s) => s.seatIndex === input.seatIndex)
+            : room.seats.find((s) => s.userId === null);
+        if (!slot || slot.userId !== null) throw new Error("SEAT_UNAVAILABLE");
+        slot.userId = userId;
+        slot.displayName = displayName || `Player ${slot.seatIndex + 1}`;
+        slot.deck = deck;
+        slot.ready = true;
+      }
 
-    if (ready(room)) {
-      room.launchState = "launching";
-      room.launchingAtMs = nowMs;
-    }
-    const version = writeRoom(nk, room, entry.version);
-    return { room, version, recoveredStaleLaunch };
-  });
+      if (ready(room)) {
+        room.launchState = "launching";
+        room.launchingAtMs = nowMs;
+      }
+      const version = writeRoom(nk, room, entry.version);
+      return { room, version, recoveredStaleLaunch };
+    },
+    MAX_CAS_RETRIES,
+    undefined,
+    "room_join",
+  );
   if (result.recoveredStaleLaunch) staleLaunchRecoveries++;
   return result.version && result.room.launchState === "launching"
     ? finishLaunch(nk, result.room, result.version)
@@ -736,161 +819,174 @@ export function joinTeamSeries(
   },
   logger?: nkruntime.Logger,
 ): TeamSeriesRecord {
-  const result = retryCas(() => {
-    const entry = readSeriesEntry(nk, input.seriesCode);
-    if (!entry) throw new Error("SERIES_NOT_FOUND");
-    const series = entry.value;
-    const nowMs = Date.now();
-    let recoveredStaleLaunch = false;
-    let recoveredSeriesRestart = false;
-    let finalizedCount = 0;
-    let restartedCount = 0;
-    if (series.status === "launching") {
-      if (!isSeriesMember(series, userId))
-        throw new Error("SERIES_ALREADY_STARTED");
-      if (!isLaunchStale(series, nowMs)) {
-        return {
-          series,
-          launch: false,
-          recoveredStaleLaunch,
-          recoveredSeriesRestart,
-          finalizedCount,
-          restartedCount,
-        };
-      }
-      series.status = "recruiting";
-      delete series.launchingAtMs;
-      recoveredStaleLaunch = true;
+  let cachedSeriesDeckKey: string | null = null;
+  let cachedSeriesDeck: DeckSubmission | null = null;
+  const resolveSeriesDeckOnce = (
+    packId: string,
+    formatId: string,
+    existingDeck: DeckSubmission | null,
+  ): DeckSubmission => {
+    const key = `${packId}\0${formatId}\0${existingDeck ? "existing" : "new"}`;
+    if (cachedSeriesDeck !== null && cachedSeriesDeckKey === key) {
+      return cachedSeriesDeck;
     }
-    if (series.status === "running") {
-      if (!isSeriesMember(series, userId))
-        throw new Error("SERIES_ALREADY_STARTED");
-      if (!input.recover) {
-        return {
-          series,
-          launch: false,
-          recoveredStaleLaunch,
-          recoveredSeriesRestart,
-          finalizedCount,
-          restartedCount,
-        };
-      }
-      let needsRestartRecovery = false;
-      for (const b of series.boards) {
-        if (b.winnerTeam !== null) continue;
-        if (b.matchId === null) {
-          needsRestartRecovery = true;
-          restartedCount++;
-          continue;
-        }
-        const probe = inspectMatchState(nk, b.matchId);
-        if (probe.gameOver) {
-          if (
-            applyBoardGameOverToSeries(
-              series,
-              b.boardIndex,
-              probe.gameOver,
-              b.matchId,
-            )
-          ) {
-            finalizedCount++;
-          }
-        } else if (!probe.alive) {
-          b.matchId = null;
-          needsRestartRecovery = true;
-          restartedCount++;
-        }
-      }
-      if ((series.status as string) === "finished") {
-        if (finalizedCount > 0) writeSeries(nk, series, entry.version);
-        return {
-          series,
-          launch: false,
-          recoveredStaleLaunch,
-          recoveredSeriesRestart,
-          finalizedCount,
-          restartedCount,
-        };
-      }
-      if (!needsRestartRecovery) {
-        if (finalizedCount > 0) writeSeries(nk, series, entry.version);
-        return {
-          series,
-          launch: false,
-          recoveredStaleLaunch,
-          recoveredSeriesRestart,
-          finalizedCount,
-          restartedCount,
-        };
-      }
-      recoveredSeriesRestart = true;
-      series.status = "launching";
-      series.launchingAtMs = nowMs;
-      writeSeries(nk, series, entry.version);
-      return {
-        series,
-        launch: true,
-        recoveredStaleLaunch,
-        recoveredSeriesRestart,
-        finalizedCount,
-        restartedCount,
-      };
-    }
-    if (series.status !== "recruiting") {
-      if (!isSeriesMember(series, userId))
-        throw new Error("SERIES_ALREADY_STARTED");
-      return {
-        series,
-        launch: false,
-        recoveredStaleLaunch,
-        recoveredSeriesRestart,
-        finalizedCount,
-        restartedCount,
-      };
-    }
-    if (input.recover) {
-      if (!isSeriesMember(series, userId))
-        throw new Error("SERIES_ALREADY_STARTED");
-      const allSeatsFilled = series.boards.every(
-        (b) => b.teamAUserId && b.teamBUserId && b.teamADeck && b.teamBDeck,
+    const resolved = resolveSeatDeck(
+      nk,
+      userId,
+      packId,
+      formatId,
+      existingDeck,
+      input,
+    );
+    cachedSeriesDeckKey = key;
+    cachedSeriesDeck = resolved;
+    return resolved;
+  };
+  if (
+    (input.team === "A" || input.team === "B") &&
+    isSafeInt(input.boardIndex)
+  ) {
+    const preEntry = readSeriesEntry(nk, input.seriesCode);
+    const preSeries = preEntry?.value;
+    const preBoard = preSeries?.boards[input.boardIndex];
+    if (
+      preSeries &&
+      preBoard &&
+      preBoard.matchId === null &&
+      preSeries.status !== "finished" &&
+      preSeries.status !== "running" &&
+      (preSeries.status !== "launching" ||
+        (isSeriesMember(preSeries, userId) &&
+          isLaunchStale(preSeries, Date.now())))
+    ) {
+      const preOccupant =
+        input.team === "A" ? preBoard.teamAUserId : preBoard.teamBUserId;
+      const alreadySeatedElsewhere = preSeries.boards.some(
+        (b) =>
+          (b.teamAUserId === userId &&
+            (b !== preBoard || input.team !== "A")) ||
+          (b.teamBUserId === userId && (b !== preBoard || input.team !== "B")),
       );
-      if (!allSeatsFilled) {
-        if (recoveredStaleLaunch) writeSeries(nk, series, entry.version);
-        return {
-          series,
-          launch: false,
-          recoveredStaleLaunch,
-          recoveredSeriesRestart,
-          finalizedCount,
-          restartedCount,
-        };
+      if (
+        !alreadySeatedElsewhere &&
+        (preOccupant === null || preOccupant === userId)
+      ) {
+        const preExistingDeck =
+          input.team === "A" ? preBoard.teamADeck : preBoard.teamBDeck;
+        resolveSeriesDeckOnce(
+          preSeries.packId,
+          preSeries.formatId,
+          preOccupant === userId ? preExistingDeck : null,
+        );
       }
-      for (const b of series.boards) {
-        if (b.winnerTeam !== null || b.matchId === null) {
-          if (b.winnerTeam === null && b.matchId === null) restartedCount++;
-          continue;
+    }
+  }
+  const result = retryCas(
+    () => {
+      const entry = readSeriesEntry(nk, input.seriesCode);
+      if (!entry) throw new Error("SERIES_NOT_FOUND");
+      const series = entry.value;
+      const nowMs = Date.now();
+      let recoveredStaleLaunch = false;
+      let recoveredSeriesRestart = false;
+      let finalizedCount = 0;
+      let restartedCount = 0;
+      if (series.status === "launching") {
+        if (!isSeriesMember(series, userId))
+          throw new Error("SERIES_ALREADY_STARTED");
+        if (!isLaunchStale(series, nowMs)) {
+          return {
+            series,
+            launch: false,
+            recoveredStaleLaunch,
+            recoveredSeriesRestart,
+            finalizedCount,
+            restartedCount,
+          };
         }
-        const probe = inspectMatchState(nk, b.matchId);
-        if (probe.gameOver) {
-          if (
-            applyBoardGameOverToSeries(
-              series,
-              b.boardIndex,
-              probe.gameOver,
-              b.matchId,
-            )
-          ) {
-            finalizedCount++;
+        series.status = "recruiting";
+        delete series.launchingAtMs;
+        recoveredStaleLaunch = true;
+      }
+      if (series.status === "running") {
+        if (!isSeriesMember(series, userId))
+          throw new Error("SERIES_ALREADY_STARTED");
+        if (!input.recover) {
+          return {
+            series,
+            launch: false,
+            recoveredStaleLaunch,
+            recoveredSeriesRestart,
+            finalizedCount,
+            restartedCount,
+          };
+        }
+        let needsRestartRecovery = false;
+        for (const b of series.boards) {
+          if (b.winnerTeam !== null) continue;
+          if (b.matchId === null) {
+            needsRestartRecovery = true;
+            restartedCount++;
+            continue;
           }
-        } else if (!probe.alive) {
-          b.matchId = null;
-          restartedCount++;
+          const probe = inspectMatchState(nk, b.matchId);
+          if (probe.gameOver) {
+            if (
+              applyBoardGameOverToSeries(
+                series,
+                b.boardIndex,
+                probe.gameOver,
+                b.matchId,
+              )
+            ) {
+              finalizedCount++;
+            }
+          } else if (!probe.alive) {
+            b.matchId = null;
+            needsRestartRecovery = true;
+            restartedCount++;
+          }
         }
-      }
-      if ((series.status as string) === "finished") {
+        if ((series.status as string) === "finished") {
+          if (finalizedCount > 0) writeSeries(nk, series, entry.version);
+          return {
+            series,
+            launch: false,
+            recoveredStaleLaunch,
+            recoveredSeriesRestart,
+            finalizedCount,
+            restartedCount,
+          };
+        }
+        if (!needsRestartRecovery) {
+          if (finalizedCount > 0) writeSeries(nk, series, entry.version);
+          return {
+            series,
+            launch: false,
+            recoveredStaleLaunch,
+            recoveredSeriesRestart,
+            finalizedCount,
+            restartedCount,
+          };
+        }
+        recoveredSeriesRestart = true;
+        series.status = "launching";
+        series.launchingAtMs = nowMs;
         writeSeries(nk, series, entry.version);
         return {
           series,
+          launch: true,
+          recoveredStaleLaunch,
+          recoveredSeriesRestart,
+          finalizedCount,
+          restartedCount,
+        };
+      }
+      if (series.status !== "recruiting") {
+        if (!isSeriesMember(series, userId))
+          throw new Error("SERIES_ALREADY_STARTED");
+        return {
+          series,
           launch: false,
           recoveredStaleLaunch,
           recoveredSeriesRestart,
@@ -898,78 +994,130 @@ export function joinTeamSeries(
           restartedCount,
         };
       }
-      series.status = "launching";
-      series.launchingAtMs = nowMs;
+      if (input.recover) {
+        if (!isSeriesMember(series, userId))
+          throw new Error("SERIES_ALREADY_STARTED");
+        const allSeatsFilled = series.boards.every(
+          (b) => b.teamAUserId && b.teamBUserId && b.teamADeck && b.teamBDeck,
+        );
+        if (!allSeatsFilled) {
+          if (recoveredStaleLaunch) writeSeries(nk, series, entry.version);
+          return {
+            series,
+            launch: false,
+            recoveredStaleLaunch,
+            recoveredSeriesRestart,
+            finalizedCount,
+            restartedCount,
+          };
+        }
+        for (const b of series.boards) {
+          if (b.winnerTeam !== null || b.matchId === null) {
+            if (b.winnerTeam === null && b.matchId === null) restartedCount++;
+            continue;
+          }
+          const probe = inspectMatchState(nk, b.matchId);
+          if (probe.gameOver) {
+            if (
+              applyBoardGameOverToSeries(
+                series,
+                b.boardIndex,
+                probe.gameOver,
+                b.matchId,
+              )
+            ) {
+              finalizedCount++;
+            }
+          } else if (!probe.alive) {
+            b.matchId = null;
+            restartedCount++;
+          }
+        }
+        if ((series.status as string) === "finished") {
+          writeSeries(nk, series, entry.version);
+          return {
+            series,
+            launch: false,
+            recoveredStaleLaunch,
+            recoveredSeriesRestart,
+            finalizedCount,
+            restartedCount,
+          };
+        }
+        series.status = "launching";
+        series.launchingAtMs = nowMs;
+        writeSeries(nk, series, entry.version);
+        return {
+          series,
+          launch: true,
+          recoveredStaleLaunch,
+          recoveredSeriesRestart,
+          finalizedCount,
+          restartedCount,
+        };
+      }
+      if (input.team !== "A" && input.team !== "B")
+        throw new Error("INVALID_TEAM");
+      if (!isSafeInt(input.boardIndex)) throw new Error("INVALID_BOARD_INDEX");
+      const board = series.boards[input.boardIndex];
+      if (!board) throw new Error("INVALID_BOARD_INDEX");
+      const occupant =
+        input.team === "A" ? board.teamAUserId : board.teamBUserId;
+      if (occupant !== null && occupant !== userId)
+        throw new Error("SEAT_UNAVAILABLE");
+      if (
+        series.boards.some(
+          (b) =>
+            (b.teamAUserId === userId && (b !== board || input.team !== "A")) ||
+            (b.teamBUserId === userId && (b !== board || input.team !== "B")),
+        )
+      )
+        throw new Error("ALREADY_SEATED");
+      const hasDeckSelection =
+        input.deck !== undefined ||
+        input.deckId !== undefined ||
+        input.presetId !== undefined;
+      if (board.matchId !== null && hasDeckSelection) {
+        throw new Error("BOARD_ALREADY_LAUNCHED");
+      }
+      if (board.matchId === null) {
+        const existingDeck =
+          input.team === "A" ? board.teamADeck : board.teamBDeck;
+        const deck = resolveSeriesDeckOnce(
+          series.packId,
+          series.formatId,
+          occupant === userId ? existingDeck : null,
+        );
+        if (input.team === "A") {
+          board.teamAUserId = userId;
+          board.teamADeck = deck;
+        } else {
+          board.teamBUserId = userId;
+          board.teamBDeck = deck;
+        }
+      }
+
+      const readyToLaunch = series.boards.every(
+        (b) => b.teamAUserId && b.teamBUserId && b.teamADeck && b.teamBDeck,
+      );
+      if (readyToLaunch) {
+        series.status = "launching";
+        series.launchingAtMs = nowMs;
+      }
       writeSeries(nk, series, entry.version);
       return {
         series,
-        launch: true,
+        launch: readyToLaunch,
         recoveredStaleLaunch,
         recoveredSeriesRestart,
         finalizedCount,
         restartedCount,
       };
-    }
-    if (input.team !== "A" && input.team !== "B")
-      throw new Error("INVALID_TEAM");
-    if (!isSafeInt(input.boardIndex)) throw new Error("INVALID_BOARD_INDEX");
-    const board = series.boards[input.boardIndex];
-    if (!board) throw new Error("INVALID_BOARD_INDEX");
-    const occupant = input.team === "A" ? board.teamAUserId : board.teamBUserId;
-    if (occupant !== null && occupant !== userId)
-      throw new Error("SEAT_UNAVAILABLE");
-    if (
-      series.boards.some(
-        (b) =>
-          (b.teamAUserId === userId && (b !== board || input.team !== "A")) ||
-          (b.teamBUserId === userId && (b !== board || input.team !== "B")),
-      )
-    )
-      throw new Error("ALREADY_SEATED");
-    const hasDeckSelection =
-      input.deck !== undefined ||
-      input.deckId !== undefined ||
-      input.presetId !== undefined;
-    if (board.matchId !== null && hasDeckSelection) {
-      throw new Error("BOARD_ALREADY_LAUNCHED");
-    }
-    if (board.matchId === null) {
-      const existingDeck =
-        input.team === "A" ? board.teamADeck : board.teamBDeck;
-      const deck = resolveSeatDeck(
-        nk,
-        userId,
-        series.packId,
-        series.formatId,
-        occupant === userId ? existingDeck : null,
-        input,
-      );
-      if (input.team === "A") {
-        board.teamAUserId = userId;
-        board.teamADeck = deck;
-      } else {
-        board.teamBUserId = userId;
-        board.teamBDeck = deck;
-      }
-    }
-
-    const readyToLaunch = series.boards.every(
-      (b) => b.teamAUserId && b.teamBUserId && b.teamADeck && b.teamBDeck,
-    );
-    if (readyToLaunch) {
-      series.status = "launching";
-      series.launchingAtMs = nowMs;
-    }
-    writeSeries(nk, series, entry.version);
-    return {
-      series,
-      launch: readyToLaunch,
-      recoveredStaleLaunch,
-      recoveredSeriesRestart,
-      finalizedCount,
-      restartedCount,
-    };
-  });
+    },
+    MAX_CAS_RETRIES,
+    logger,
+    "series_join",
+  );
   if (result.recoveredStaleLaunch) staleLaunchRecoveries++;
   if (result.recoveredSeriesRestart) seriesRestartRecoveries++;
   const { series } = result;
@@ -1539,7 +1687,11 @@ export function pruneStaleRoomsAndSeries(
       }
       if (room.matchId && isMatchAlive(nk, room.matchId)) return false;
       const ttl = room.matchId !== null ? finishedTtlMs : abandonedTtlMs;
-      return nowMs - room.createdAtMs >= ttl;
+      const roomActivityMs =
+        typeof room.updatedAtMs === "number"
+          ? room.updatedAtMs
+          : room.createdAtMs;
+      return nowMs - roomActivityMs >= ttl;
     },
   );
 
@@ -1559,7 +1711,11 @@ export function pruneStaleRoomsAndSeries(
         return false;
       }
       const ttl = series.status === "finished" ? finishedTtlMs : abandonedTtlMs;
-      return nowMs - series.createdAtMs >= ttl;
+      const seriesActivityMs =
+        typeof series.updatedAtMs === "number"
+          ? series.updatedAtMs
+          : series.createdAtMs;
+      return nowMs - seriesActivityMs >= ttl;
     },
   );
 

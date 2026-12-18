@@ -839,7 +839,7 @@ function validateStrictReplayId(replayId: string): string {
     throw new StudioError(
       400,
       "INVALID_REPLAY_ID",
-      "replayId contains invalid characters or exceeds 128 characters",
+      "replayId contains invalid characters or exceeds 160 characters",
     );
   }
   return trimmed;

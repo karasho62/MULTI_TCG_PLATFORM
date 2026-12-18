@@ -395,7 +395,7 @@ export function PacksTab({
   const [packPage, setPackPage] = useState(0);
   const [presetPage, setPresetPage] = useState(0);
   const [pendingSwitchConfirm, setPendingSwitchConfirm] = useState<{
-    kind: "format" | "preset";
+    kind: "format" | "preset" | "board" | "pack";
     nextId: string;
     currentId: string;
   } | null>(null);
@@ -553,6 +553,93 @@ export function PacksTab({
       boardDirty.current = false;
     }
   }, [detail, activePackId]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (formatDirty.current || presetDirty.current || boardDirty.current) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
+  const resolveDiagnosticTarget = useCallback((rawPath?: string) => {
+    const p = (rawPath ?? "").toLowerCase();
+    if (p.includes("/format") || p.startsWith("format")) {
+      return {
+        subView: "formats" as SubView,
+        textareaId: "pack-format-json",
+        labelKey: "packs.diag.target_formats" as const,
+      };
+    }
+    if (p.includes("/board") || p.startsWith("board")) {
+      return {
+        subView: "board" as SubView,
+        textareaId: "pack-board-json",
+        labelKey: "packs.diag.target_board" as const,
+      };
+    }
+    return {
+      subView: "presets" as SubView,
+      textareaId: "pack-preset-json",
+      labelKey: "packs.diag.target_presets" as const,
+    };
+  }, []);
+
+  const jumpToDiagnosticTarget = useCallback(
+    (targetSubView: SubView, textareaId: string) => {
+      setSubView(targetSubView);
+      const focusTarget = () => focusTextareaSafely(textareaId);
+      if (typeof window !== "undefined" && window.requestAnimationFrame) {
+        window.requestAnimationFrame(focusTarget);
+      } else {
+        focusTarget();
+      }
+    },
+    [],
+  );
+
+  const handleRequestSelectPack = useCallback(
+    (nextPackId: string) => {
+      if (
+        nextPackId !== activePackId &&
+        (formatDirty.current || presetDirty.current || boardDirty.current)
+      ) {
+        setPendingSwitchConfirm({
+          kind: "pack",
+          nextId: nextPackId,
+          currentId: activePackId ?? "",
+        });
+        return;
+      }
+      setPendingSwitchConfirm(null);
+      onSelectPack(nextPackId);
+    },
+    [activePackId, onSelectPack],
+  );
+
+  const handleRequestSubView = useCallback(
+    (nextSubView: SubView) => {
+      if (
+        subView === "board" &&
+        nextSubView !== "board" &&
+        boardDirty.current
+      ) {
+        setPendingSwitchConfirm({
+          kind: "board",
+          nextId: nextSubView,
+          currentId: "board",
+        });
+        return;
+      }
+      setPendingSwitchConfirm(null);
+      setSubView(nextSubView);
+    },
+    [subView],
+  );
 
   const jobBusy = startingJob || activeJob?.status === "running";
 
@@ -863,6 +950,55 @@ export function PacksTab({
     }
   };
 
+  const handleValidateActivePreset = async () => {
+    if (!detail || validating) return;
+    const activePreset = detail.manifest.presets.find(
+      (p) => p.id === selectedPresetId,
+    );
+    if (!activePreset) {
+      await handleValidateEditedPreset();
+      return;
+    }
+    const targetPackId = detail.summary.packId;
+    setMessage(null);
+    setValidateResult(null);
+    setFieldErrors((prev) => {
+      const { presetJson: _, ...rest } = prev;
+      return rest;
+    });
+    setValidating(true);
+    try {
+      const fmtId =
+        activePreset.formatIds[0] ?? detail.manifest.formats[0]?.formatId ?? "";
+      const res = await studioApi.validateDeck(
+        targetPackId,
+        fmtId,
+        activePreset.deck,
+      );
+      if (!mountedRef.current || activePackRef.current !== targetPackId) return;
+      setValidateResult(res);
+      setStatusAnnouncement(
+        t("packs.announced.validated_presets", {
+          legal: res.legal ? 1 : 0,
+          total: 1,
+        }),
+      );
+    } catch (err) {
+      if (mountedRef.current && activePackRef.current === targetPackId) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorRetry(() => () => void handleValidateActivePreset());
+        setRetryPackId(targetPackId);
+        setMessage({
+          kind: "error",
+          text: msg,
+          error: err,
+        });
+      }
+    } finally {
+      if (mountedRef.current) setValidating(false);
+    }
+  };
+
   const handleSaveBoard = async () => {
     if (!detail || detail.summary.writable === false) return;
     const targetPackId = detail.summary.packId;
@@ -1064,13 +1200,13 @@ export function PacksTab({
                   onFocus={() => setFocusedPackId(p.packId)}
                   onClick={() => {
                     setFocusedPackId(p.packId);
-                    onSelectPack(p.packId);
+                    handleRequestSelectPack(p.packId);
                   }}
                   onKeyDown={(e) => {
                     if (e.target !== e.currentTarget) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      onSelectPack(p.packId);
+                      handleRequestSelectPack(p.packId);
                       return;
                     }
                     let nextIdx = -1;
@@ -1386,6 +1522,53 @@ export function PacksTab({
                 </div>
               )}
 
+              {pendingSwitchConfirm?.kind === "pack" && (
+                <div
+                  className="banner warn row-between"
+                  role="alertdialog"
+                  aria-label={t("packs.dirty.pack_confirm", {
+                    packId: pendingSwitchConfirm.currentId,
+                  })}
+                  style={{ marginBottom: 12 }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setPendingSwitchConfirm(null);
+                    }
+                  }}
+                >
+                  <span>
+                    {t("packs.dirty.pack_confirm", {
+                      packId: pendingSwitchConfirm.currentId,
+                    })}
+                  </span>
+                  <div className="row" style={{ gap: 6 }}>
+                    <button
+                      type="button"
+                      className="sm"
+                      autoFocus
+                      onClick={() => setPendingSwitchConfirm(null)}
+                    >
+                      {t("packs.dirty.stay_btn")}
+                    </button>
+                    <button
+                      type="button"
+                      className="sm danger"
+                      onClick={() => {
+                        const nextPackId = pendingSwitchConfirm.nextId;
+                        setPendingSwitchConfirm(null);
+                        formatDirty.current = false;
+                        presetDirty.current = false;
+                        boardDirty.current = false;
+                        onSelectPack(nextPackId);
+                      }}
+                    >
+                      {t("packs.dirty.discard_btn")}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div
                 className="subtabs"
                 role="tablist"
@@ -1403,8 +1586,12 @@ export function PacksTab({
                   if (nextIdx >= 0) {
                     e.preventDefault();
                     const nextView = SUBVIEW_ORDER[nextIdx]!;
-                    setSubView(nextView);
-                    document.getElementById(`pack-subtab-${nextView}`)?.focus();
+                    handleRequestSubView(nextView);
+                    if (subView !== "board" || !boardDirty.current) {
+                      document
+                        .getElementById(`pack-subtab-${nextView}`)
+                        ?.focus();
+                    }
                   }
                 }}
               >
@@ -1416,7 +1603,7 @@ export function PacksTab({
                   aria-controls="pack-subpanel-formats"
                   tabIndex={subView === "formats" ? 0 : -1}
                   className={`subtab ${subView === "formats" ? "active" : ""}`}
-                  onClick={() => setSubView("formats")}
+                  onClick={() => handleRequestSubView("formats")}
                 >
                   {t("packs.subtab_label.formats", {
                     count: detail.manifest.formats.length,
@@ -1430,7 +1617,7 @@ export function PacksTab({
                   aria-controls="pack-subpanel-presets"
                   tabIndex={subView === "presets" ? 0 : -1}
                   className={`subtab ${subView === "presets" ? "active" : ""}`}
-                  onClick={() => setSubView("presets")}
+                  onClick={() => handleRequestSubView("presets")}
                 >
                   {t("packs.subtab_label.presets", {
                     count: detail.manifest.presets.length,
@@ -1444,7 +1631,7 @@ export function PacksTab({
                   aria-controls="pack-subpanel-board"
                   tabIndex={subView === "board" ? 0 : -1}
                   className={`subtab ${subView === "board" ? "active" : ""}`}
-                  onClick={() => setSubView("board")}
+                  onClick={() => handleRequestSubView("board")}
                 >
                   {t("packs.subtab_label.board", {
                     count: detail.board.cardZones.length,
@@ -1611,7 +1798,19 @@ export function PacksTab({
                   />
                   {fieldErrors.formatJson && (
                     <div id="pack-format-json-error" className="field-error">
-                      {fieldErrors.formatJson}
+                      <span>{fieldErrors.formatJson} </span>
+                      <button
+                        type="button"
+                        className="sm ghost"
+                        onClick={() =>
+                          jumpToDiagnosticTarget("formats", "pack-format-json")
+                        }
+                      >
+                        {t("packs.diag.jump_label", {
+                          target: t("packs.diag.target_formats"),
+                          path: "/formats",
+                        })}
+                      </button>
                     </div>
                   )}
                 </div>
@@ -1847,6 +2046,16 @@ export function PacksTab({
                         aria-disabled={saving || validating}
                         onClick={() => {
                           if (!saving && !validating)
+                            void handleValidateActivePreset();
+                        }}
+                      >
+                        {t("packs.presets.validate_active_btn")}
+                      </button>
+                      <button
+                        type="button"
+                        aria-disabled={saving || validating}
+                        onClick={() => {
+                          if (!saving && !validating)
                             void handleValidateEditedPreset();
                         }}
                       >
@@ -1874,13 +2083,46 @@ export function PacksTab({
                     <div
                       role="status"
                       aria-live="polite"
-                      className={`banner ${validateResult.legal ? "ok" : "error"}`}
+                      className={`banner ${validateResult.legal ? "ok" : "error"} stack`}
+                      style={{ gap: 6 }}
                     >
-                      {validateResult.legal
-                        ? t("packs.presets.legal_banner")
-                        : validateResult.errors
-                            .map((e) => `[${e.code}] ${e.message}`)
-                            .join(" | ")}
+                      {validateResult.legal ? (
+                        t("packs.presets.legal_banner")
+                      ) : (
+                        <>
+                          <div>
+                            {validateResult.errors
+                              .map((e) => `[${e.code}] ${e.message}`)
+                              .join(" | ")}
+                          </div>
+                          <div
+                            className="row"
+                            style={{ gap: 6, flexWrap: "wrap" }}
+                          >
+                            {validateResult.errors.map((e, idx) => {
+                              const target = resolveDiagnosticTarget(e.path);
+                              return (
+                                <button
+                                  key={`${e.code}-${idx}`}
+                                  type="button"
+                                  className="sm ghost"
+                                  onClick={() =>
+                                    jumpToDiagnosticTarget(
+                                      target.subView,
+                                      target.textareaId,
+                                    )
+                                  }
+                                >
+                                  {t("packs.diag.jump_label", {
+                                    target: t(target.labelKey),
+                                    path: e.path || "/",
+                                  })}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </>
+                      )}
                     </div>
                   )}
 
@@ -1909,7 +2151,19 @@ export function PacksTab({
                   />
                   {fieldErrors.presetJson && (
                     <div id="pack-preset-json-error" className="field-error">
-                      {fieldErrors.presetJson}
+                      <span>{fieldErrors.presetJson} </span>
+                      <button
+                        type="button"
+                        className="sm ghost"
+                        onClick={() =>
+                          jumpToDiagnosticTarget("presets", "pack-preset-json")
+                        }
+                      >
+                        {t("packs.diag.jump_label", {
+                          target: t("packs.diag.target_presets"),
+                          path: "/presets",
+                        })}
+                      </button>
                     </div>
                   )}
                 </div>
@@ -1964,6 +2218,45 @@ export function PacksTab({
                           })}
                     </button>
                   </div>
+                  {pendingSwitchConfirm?.kind === "board" && (
+                    <div
+                      className="banner warn row-between"
+                      role="alertdialog"
+                      aria-label={t("packs.dirty.board_confirm")}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          setPendingSwitchConfirm(null);
+                        }
+                      }}
+                    >
+                      <span>{t("packs.dirty.board_confirm")}</span>
+                      <div className="row" style={{ gap: 6 }}>
+                        <button
+                          type="button"
+                          className="sm"
+                          autoFocus
+                          onClick={() => setPendingSwitchConfirm(null)}
+                        >
+                          {t("packs.dirty.stay_btn")}
+                        </button>
+                        <button
+                          type="button"
+                          className="sm danger"
+                          onClick={() => {
+                            const nextSubView =
+                              pendingSwitchConfirm.nextId as SubView;
+                            setPendingSwitchConfirm(null);
+                            boardDirty.current = false;
+                            setBoardJson(JSON.stringify(detail.board, null, 2));
+                            setSubView(nextSubView);
+                          }}
+                        >
+                          {t("packs.dirty.discard_btn")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div className="table-wrap">
                     <table aria-label={t("packs.board.table_aria")}>
                       <thead>
@@ -2059,7 +2352,19 @@ export function PacksTab({
                     />
                     {fieldErrors.boardJson && (
                       <div id="pack-board-json-error" className="field-error">
-                        {fieldErrors.boardJson}
+                        <span>{fieldErrors.boardJson} </span>
+                        <button
+                          type="button"
+                          className="sm ghost"
+                          onClick={() =>
+                            jumpToDiagnosticTarget("board", "pack-board-json")
+                          }
+                        >
+                          {t("packs.diag.jump_label", {
+                            target: t("packs.diag.target_board"),
+                            path: "/board",
+                          })}
+                        </button>
                       </div>
                     )}
                   </div>

@@ -677,6 +677,75 @@ export async function runSdkBenchmarks(): Promise<{
     );
   }
 
+  if (matchesFilter("B2j")) {
+    const sdkW15 = await import("../src/index.js");
+    const b2jResources = Array.from({ length: 24 }, (_, idx) => ({
+      ref: { entityId: `b2j-res-${idx}`, generation: 0 },
+      active: idx % 3 !== 0,
+      consumable: idx % 4 === 0,
+    }));
+    const b2jFrames = Array.from({ length: 8 }, (_, idx) =>
+      sdkW15.createContinuationFrame({
+        frameId: `frame-${idx}`,
+        sourceRef: { entityId: `b2j-u-${idx}`, generation: 0 },
+        controllerSeat: 0,
+        cardId: "B2J-1",
+        abilityId: "main",
+        steps: [],
+      }),
+    );
+    const b2jSeats = Array.from({ length: 8 }, (_, seatIndex) => ({
+      seatIndex,
+      playerId: `b2j-p${seatIndex}`,
+      eliminated: false,
+    }));
+    const b2jBaseWin = sdkW15.openPriorityWindow({
+      windowId: "main",
+      seats: b2jSeats,
+      startSeat: 0,
+      includeStart: true,
+    });
+    let b2jOps = 0;
+
+    cases.push(
+      await measureBenchCase(
+        {
+          id: "B2j",
+          label:
+            "Wave 15 partitionActiveResources(24) + removePrioritySeat + createContinuationStack/peek x1000",
+          softWarnMs: 25,
+          hardFailMs: 60,
+          run: () => {
+            b2jOps = 0;
+            for (let i = 0; i < 1000; i++) {
+              const part = sdkW15.partitionActiveResources(b2jResources);
+              const win = { ...b2jBaseWin, order: b2jBaseWin.order.slice() };
+              sdkW15.recordPriorityPass(win);
+              const trimmed = sdkW15.removePrioritySeat(win, i & 7);
+              const stack = sdkW15.createContinuationStack(b2jFrames);
+              const top = sdkW15.peekContinuationFrame(stack);
+              if (
+                part.normal.length + part.consumable.length === 16 &&
+                !trimmed.closed &&
+                win.order.length === 7 &&
+                top
+              ) {
+                b2jOps++;
+              }
+            }
+          },
+          checkInvariant: () => {
+            if (b2jOps !== 1000) {
+              return `Expected 1000 Wave 15 SDK ops, got ${b2jOps}`;
+            }
+            return null;
+          },
+        },
+        multiplier,
+      ),
+    );
+  }
+
   let tmpRoot: string | null = null;
   try {
     if (matchesFilter("B4a")) {

@@ -35,8 +35,10 @@ func _init() -> void:
 	_banner.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_banner.anchor_left = 0.15
 	_banner.anchor_right = 0.85
-	_banner.anchor_top = 0.42
-	_banner.anchor_bottom = 0.52
+	_banner.anchor_top = 0.38
+	_banner.anchor_bottom = 0.56
+	_banner.grow_vertical = Control.GROW_DIRECTION_BOTH
+	_banner.custom_minimum_size = Vector2(0, roundi(56.0 * maxf(1.0, TcgThemeFactory.ui_scale)))
 	_banner_label = Label.new()
 	_banner_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_banner_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -71,6 +73,8 @@ func _notification(what: int) -> void:
 			_banner.modulate = Color.WHITE
 
 func _on_cosmetics_changed() -> void:
+	if _banner != null:
+		_banner.custom_minimum_size = Vector2(0, roundi(56.0 * maxf(1.0, TcgThemeFactory.ui_scale)))
 	if _banner_label != null:
 		_banner_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(22))
 	if cosmetics != null and cosmetics.reduced_motion and _banner != null and _banner.visible:
@@ -98,7 +102,7 @@ func _display_banner(text: String, accent: Color) -> void:
 	_banner_label.text = text
 	_banner.add_theme_stylebox_override(
 		"panel",
-		TcgThemeFactory.make_panel_style(Color(0.06, 0.09, 0.16, 0.92), accent, 10, 2, 10),
+		TcgThemeFactory.make_panel_style(Color(TcgThemeFactory.panel_bg(), 0.94), accent, 10, 2, 10),
 	)
 	if _banner_tween != null and _banner_tween.is_valid():
 		_banner_tween.kill()

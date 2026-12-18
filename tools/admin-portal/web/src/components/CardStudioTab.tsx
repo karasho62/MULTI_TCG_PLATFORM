@@ -21,7 +21,12 @@ import type {
   ReviewStatus,
 } from "../../../server/studio-types.js";
 import type { LocaleCode } from "@tcg/platform-kernel";
-import { isAbortError, studioApi, type DraftsQueryParams } from "../api.js";
+import {
+  StudioApiError,
+  isAbortError,
+  studioApi,
+  type DraftsQueryParams,
+} from "../api.js";
 import { useI18n, type UiMessageKey } from "../i18n.js";
 import { useDebouncedValue } from "../useDebouncedValue.js";
 import { useDialogFocus } from "../useDialogFocus.js";
@@ -150,15 +155,47 @@ function writeSavedCatalogFilters(
   }
 }
 
-function readFileAsBase64(file: File): Promise<string> {
+export const MAX_INBOX_UPLOAD_BYTES = 16 * 1024 * 1024;
+
+function readFileAsBase64(file: File, signal?: AbortSignal): Promise<string> {
+  if (file.size > MAX_INBOX_UPLOAD_BYTES) {
+    return Promise.reject(
+      new StudioApiError({
+        status: 413,
+        code: "PAYLOAD_TOO_LARGE",
+        message: `File "${file.name}" exceeds the ${MAX_INBOX_UPLOAD_BYTES / (1024 * 1024)} MiB upload limit.`,
+      }),
+    );
+  }
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
+    const onAbort = () => {
+      try {
+        reader.abort();
+      } catch {
+        /* ignore */
+      }
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const cleanup = () => signal?.removeEventListener("abort", onAbort);
+    signal?.addEventListener("abort", onAbort, { once: true });
     reader.onload = () => {
+      cleanup();
       const result = String(reader.result ?? "");
       const idx = result.indexOf(",");
       resolve(idx >= 0 ? result.slice(idx + 1) : result);
     };
-    reader.onerror = () => reject(new Error("Failed to read file"));
+    reader.onerror = () => {
+      cleanup();
+      reject(new Error("Failed to read file"));
+    };
+    reader.onabort = () => {
+      cleanup();
+      reject(new DOMException("Aborted", "AbortError"));
+    };
     reader.readAsDataURL(file);
   });
 }
@@ -288,7 +325,7 @@ export function CardStudioTab({
   >(null);
   const selectAllAbortRef = useRef<AbortController | null>(null);
   const filterGenRef = useRef(0);
-  const restoredPackRef = useRef<string | null>(packId);
+  const [filtersPackId, setFiltersPackId] = useState<string | null>(packId);
   const selectedIdsCountRef = useRef(0);
   selectedIdsCountRef.current = selectedIds.size;
   const emitDialogRef = useRef<HTMLDivElement | null>(null);
@@ -504,7 +541,7 @@ export function CardStudioTab({
     setInbox(null);
     setBatches([]);
     const restored = readSavedCatalogFilters(packId);
-    restoredPackRef.current = packId;
+    setFiltersPackId(packId);
     setQuery(restored.query);
     setSetFilter(restored.setFilter);
     setTypeFilter(restored.typeFilter);
@@ -560,7 +597,7 @@ export function CardStudioTab({
   }, [packId]);
 
   useEffect(() => {
-    if (!packId || restoredPackRef.current !== packId) return;
+    if (!packId || filtersPackId !== packId) return;
     writeSavedCatalogFilters(packId, {
       query,
       setFilter,
@@ -572,6 +609,7 @@ export function CardStudioTab({
     });
   }, [
     packId,
+    filtersPackId,
     query,
     setFilter,
     typeFilter,
@@ -806,7 +844,20 @@ export function CardStudioTab({
       for (const file of Array.from(fileList)) {
         if (!mountedRef.current || activePackRef.current !== targetPackId)
           return;
-        const base64 = await readFileAsBase64(file);
+        if (file.size > MAX_INBOX_UPLOAD_BYTES) {
+          throw new StudioApiError({
+            status: 413,
+            code: "PAYLOAD_TOO_LARGE",
+            message: t("studio.inbox.file_too_large", {
+              name: file.name,
+              maxMb: MAX_INBOX_UPLOAD_BYTES / (1024 * 1024),
+            }),
+          });
+        }
+        const base64 = await readFileAsBase64(
+          file,
+          loadAbortRef.current?.signal,
+        );
         if (!mountedRef.current || activePackRef.current !== targetPackId)
           return;
         const res = await studioApi.uploadInboxFile(targetPackId, {
@@ -824,7 +875,12 @@ export function CardStudioTab({
         text: `Uploaded ${fileList.length} file(s) into pack inbox.`,
       });
     } catch (err) {
-      if (!mountedRef.current || activePackRef.current !== targetPackId) return;
+      if (
+        !mountedRef.current ||
+        activePackRef.current !== targetPackId ||
+        isAbortError(err)
+      )
+        return;
       setBanner({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
@@ -1082,8 +1138,10 @@ export function CardStudioTab({
                 Array.isArray((parsed as { items?: unknown }).items)
               ? (parsed as { items: unknown[] }).items
               : null;
-          if (!items) {
-            throw new Error("Expected a JSON array or { items: [...] } object");
+          if (!items || items.length === 0) {
+            throw new Error(
+              "Expected a non-empty JSON array or { items: [...] } object",
+            );
           }
           payload = { items: items as AgentBatchImportEntry[] };
         } else {
@@ -1918,12 +1976,25 @@ export function CardStudioTab({
     setImportError(null);
   }, []);
 
+  const hasUnsavedCardChanges =
+    Boolean(packId) && (locDirty || draftDirtyFields.size > 0 || locksDirty);
+
+  useEffect(() => {
+    if (!hasUnsavedCardChanges || typeof window === "undefined") return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [hasUnsavedCardChanges]);
+
   if (!packId) {
     return <div className="panel">{t("studio.select_pack_prompt")}</div>;
   }
 
   const trusted = detail?.summary.trust.trusted ?? false;
-  const hasUnsavedChanges = locDirty || draftDirtyFields.size > 0 || locksDirty;
+  const hasUnsavedChanges = hasUnsavedCardChanges;
 
   const handleRequestSelectCard = useCallback(
     (nextId: string) => {
@@ -2421,6 +2492,13 @@ export function CardStudioTab({
           className="banner warn row-between"
           role="alertdialog"
           aria-label={t("studio.reviewer.unsaved_badge")}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setPendingCardSwitchId(null);
+              document.getElementById("card-loc-name-en")?.focus();
+            }
+          }}
         >
           <span>
             {t("studio.dirty.banner", { cardId: activeCardView.card.cardId })}

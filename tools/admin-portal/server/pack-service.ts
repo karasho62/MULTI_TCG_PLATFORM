@@ -420,6 +420,7 @@ type CachedCardFile = {
   mtimeMs: number;
   ctimeMs: number;
   size: number;
+  approxBytes?: number;
   envelope: CardFileEnvelope;
   digests?: Array<string | undefined>;
   searchHaystacks?: Array<string | undefined>;
@@ -466,6 +467,8 @@ type CatalogIndexEntry = {
 };
 
 const MAX_CARD_FILE_CACHE = 64;
+const MAX_CARD_FILE_CACHE_BYTES = 128 * 1024 * 1024;
+let cardFileCacheMaxBytes = MAX_CARD_FILE_CACHE_BYTES;
 const cardFileCache = new Map<string, CachedCardFile>();
 const MAX_CATALOG_INDEX_CACHE = 16;
 const catalogIndexCache = new Map<string, CatalogIndexEntry>();
@@ -505,13 +508,62 @@ const distStageSha256Cache = new Map<
   }
 >();
 
+function estimateCardFileBytes(entry: CachedCardFile): number {
+  return Math.max(512, entry.size * 3);
+}
+
+function putCardFileCacheEntry(filePath: string, entry: CachedCardFile): void {
+  entry.approxBytes = estimateCardFileBytes(entry);
+  cardFileCache.delete(filePath);
+  cardFileCache.set(filePath, entry);
+  let totalBytes = 0;
+  for (const cached of cardFileCache.values()) {
+    totalBytes += cached.approxBytes ?? estimateCardFileBytes(cached);
+  }
+  while (
+    cardFileCache.size > MAX_CARD_FILE_CACHE ||
+    (cardFileCache.size > 1 && totalBytes > cardFileCacheMaxBytes)
+  ) {
+    const oldest = cardFileCache.entries().next();
+    if (oldest.done) break;
+    const [oldKey, oldVal] = oldest.value;
+    cardFileCache.delete(oldKey);
+    totalBytes -= oldVal.approxBytes ?? estimateCardFileBytes(oldVal);
+  }
+}
+
+export function setMaxCardFileCacheBytesForTests(
+  maxBytes: number | null,
+): void {
+  cardFileCacheMaxBytes =
+    maxBytes !== null && Number.isFinite(maxBytes) && maxBytes > 0
+      ? Math.trunc(maxBytes)
+      : MAX_CARD_FILE_CACHE_BYTES;
+}
+
 export function getPackCacheStats(): {
   cardFiles: number;
   catalogIndexes: number;
+  cardFileBytes: number;
+  distCaches: {
+    distFreshness: number;
+    distContentSha256: number;
+    distStageSha256: number;
+  };
 } {
+  let cardFileBytes = 0;
+  for (const cached of cardFileCache.values()) {
+    cardFileBytes += cached.approxBytes ?? estimateCardFileBytes(cached);
+  }
   return {
     cardFiles: cardFileCache.size,
     catalogIndexes: catalogIndexCache.size,
+    cardFileBytes,
+    distCaches: {
+      distFreshness: distFreshnessCache.size,
+      distContentSha256: distContentSha256Cache.size,
+      distStageSha256: distStageSha256Cache.size,
+    },
   };
 }
 
@@ -811,12 +863,7 @@ function getCachedCardFile(filePath: string): CachedCardFile {
     size: stat.size,
     envelope,
   };
-  cardFileCache.delete(filePath);
-  cardFileCache.set(filePath, entry);
-  if (cardFileCache.size > MAX_CARD_FILE_CACHE) {
-    const oldestKey = cardFileCache.keys().next().value;
-    if (oldestKey !== undefined) cardFileCache.delete(oldestKey);
-  }
+  putCardFileCacheEntry(filePath, entry);
   return entry;
 }
 
@@ -2249,8 +2296,7 @@ export async function updatePackCard(
           ...(cached.byCardId ? { byCardId: cached.byCardId } : {}),
         };
         if (full !== writePath) cardFileCache.delete(full);
-        cardFileCache.delete(writePath);
-        cardFileCache.set(writePath, patchedEntry);
+        putCardFileCacheEntry(writePath, patchedEntry);
 
         const nextSig = `${st.dev}:${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
         const existingIndex = catalogIndexCache.get(cacheKey);
@@ -2431,10 +2477,10 @@ export function resolveCardArtFile(
   }
 
   const candidateBases: { rootDir: string; candidate: string }[] = [];
-  const tryPush = (dir: string, ...segs: string[]): void => {
+  const tryPush = (anchorDir: string, dir: string, ...segs: string[]): void => {
     try {
       candidateBases.push({
-        rootDir: dir,
+        rootDir: anchorDir,
         candidate: resolveInsideDir(dir, ...segs),
       });
     } catch {
@@ -2447,7 +2493,7 @@ export function resolveCardArtFile(
     return null;
   }
   if (artKey.includes("/")) {
-    tryPush(namespaceDir, artKey);
+    tryPush(baseDir, namespaceDir, artKey);
   }
   if (
     setId &&
@@ -2456,14 +2502,14 @@ export function resolveCardArtFile(
     !setId.includes("\\") &&
     !setId.includes("\0")
   ) {
-    tryPush(namespaceDir, setId, artKey);
+    tryPush(baseDir, namespaceDir, setId, artKey);
     if (artKey !== cardId) {
-      tryPush(namespaceDir, setId, cardId);
+      tryPush(baseDir, namespaceDir, setId, cardId);
     }
   }
-  tryPush(namespaceDir, artKey);
+  tryPush(baseDir, namespaceDir, artKey);
   if (artKey !== cardId) {
-    tryPush(namespaceDir, cardId);
+    tryPush(baseDir, namespaceDir, cardId);
   }
 
   // Optional pack-local assets directory
@@ -2475,9 +2521,9 @@ export function resolveCardArtFile(
   }
   if (localAssetsDir && fs.existsSync(localAssetsDir)) {
     if (setId) {
-      tryPush(localAssetsDir, setId, artKey);
+      tryPush(pack.packDir, localAssetsDir, setId, artKey);
     }
-    tryPush(localAssetsDir, artKey);
+    tryPush(pack.packDir, localAssetsDir, artKey);
   }
 
   for (const { rootDir, candidate: base } of candidateBases) {

@@ -48,19 +48,52 @@ export type Es5ParseFunction = (
   options: acorn.Options,
 ) => acorn.Program;
 
+export type Es5AstIssue = {
+  ok: false;
+  code: "ES5_STDLIB_FORBIDDEN";
+  message: string;
+  line?: number;
+  column?: number;
+  snippet?: string;
+};
+
+/**
+ * Configuration options for collecting multiple ES5 runtime stdlib issues.
+ */
+export type CollectEs5RuntimeStdlibOptions = ValidateEs5RuntimeStdlibOptions & {
+  /** Maximum number of stdlib issues to collect before stopping (default `20`). */
+  readonly maxIssues?: number;
+};
+
 /**
  * Structured diagnostic result from non-throwing ES5 Goja runtime stdlib checks.
  */
-export type DiagnoseEs5RuntimeStdlibResult =
-  | { ok: true }
+export type DiagnoseEs5RuntimeStdlibResult = { ok: true } | Es5AstIssue;
+
+/**
+ * Structured diagnostic result from non-throwing ES5 parsing + stdlib checks.
+ */
+export type DiagnoseEs5SourceResult =
+  | { ok: true; issues: [] }
   | {
       ok: false;
-      code: "ES5_STDLIB_FORBIDDEN";
+      code: "ES5_SYNTAX_ERROR";
       message: string;
       line?: number;
       column?: number;
       snippet?: string;
-    };
+      issues: [];
+    }
+  | (Es5AstIssue & { issues: Es5AstIssue[] });
+
+/**
+ * Walks the compiled ES5 AST and collects up to `maxIssues` structured
+ * diagnostics for unguarded ES6+ runtime APIs or non-ES5 RegExp flags.
+ */
+export function collectEs5RuntimeStdlibIssues(
+  ast: acorn.Program,
+  options?: CollectEs5RuntimeStdlibOptions,
+): Es5AstIssue[];
 
 /**
  * Walks the compiled ES5 AST and returns structured diagnostics when unguarded
@@ -70,6 +103,16 @@ export function diagnoseEs5RuntimeStdlib(
   ast: acorn.Program,
   options?: ValidateEs5RuntimeStdlibOptions,
 ): DiagnoseEs5RuntimeStdlibResult;
+
+/**
+ * Parses ES5 script source and returns structured syntax or Goja runtime stdlib
+ * diagnostics without throwing on invalid input source.
+ */
+export function diagnoseEs5Source(
+  code: string,
+  parseFn: Es5ParseFunction,
+  options?: CollectEs5RuntimeStdlibOptions,
+): DiagnoseEs5SourceResult;
 
 /**
  * Walks the compiled ES5 AST and rejects unguarded ES6+ runtime globals,

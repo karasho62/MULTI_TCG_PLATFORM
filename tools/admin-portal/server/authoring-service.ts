@@ -20,6 +20,7 @@ import {
   runSubprocess,
   sanitizeErrorText,
   sanitizeFilename,
+  stripProtoKeys,
   withReadOnlyPackGuard,
 } from "./command-utils.js";
 import { generateCardRulesWithLlm } from "./llm-client.js";
@@ -77,6 +78,19 @@ const VALID_ENGINE_MODES = new Set<"declarative" | "script" | "hybrid">([
   "declarative",
   "script",
   "hybrid",
+]);
+
+const MAX_SCRIPT_SNIPPET_CHARS = 65_536;
+const MAX_REVIEW_NOTES_CHARS = 8_192;
+const MAX_UNPARSED_CLAUSES = 128;
+const MAX_UNPARSED_CLAUSE_CHARS = 1_024;
+const MAX_LOCKED_FIELDS = 16;
+const MAX_PENDING_PROPOSALS_PER_CARD = 10;
+const VALID_LOCKED_FIELDS = new Set([
+  "declarativeSpec",
+  "scriptSnippet",
+  "engineMode",
+  "status",
 ]);
 
 function validateUpsertDraftInput(input: UpsertDraftInput): void {
@@ -163,6 +177,16 @@ function validateUpsertDraftInput(input: UpsertDraftInput): void {
     );
   }
   if (
+    typeof input.scriptSnippet === "string" &&
+    input.scriptSnippet.length > MAX_SCRIPT_SNIPPET_CHARS
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `scriptSnippet cannot exceed ${MAX_SCRIPT_SNIPPET_CHARS} characters`,
+    );
+  }
+  if (
     input.unparsedClauses !== undefined &&
     !isStringArray(input.unparsedClauses)
   ) {
@@ -171,6 +195,24 @@ function validateUpsertDraftInput(input: UpsertDraftInput): void {
       "VALIDATION_ERROR",
       "unparsedClauses must be an array of strings",
     );
+  }
+  if (Array.isArray(input.unparsedClauses)) {
+    if (input.unparsedClauses.length > MAX_UNPARSED_CLAUSES) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `unparsedClauses cannot exceed ${MAX_UNPARSED_CLAUSES} entries`,
+      );
+    }
+    for (let i = 0; i < input.unparsedClauses.length; i++) {
+      if (input.unparsedClauses[i]!.length > MAX_UNPARSED_CLAUSE_CHARS) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          `unparsedClauses[${i}] cannot exceed ${MAX_UNPARSED_CLAUSE_CHARS} characters`,
+        );
+      }
+    }
   }
   if (
     input.reviewNotes !== undefined &&
@@ -182,12 +224,40 @@ function validateUpsertDraftInput(input: UpsertDraftInput): void {
       "reviewNotes must be a string",
     );
   }
+  if (
+    typeof input.reviewNotes === "string" &&
+    input.reviewNotes.length > MAX_REVIEW_NOTES_CHARS
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `reviewNotes cannot exceed ${MAX_REVIEW_NOTES_CHARS} characters`,
+    );
+  }
   if (input.lockedFields !== undefined && !isStringArray(input.lockedFields)) {
     throw new StudioError(
       422,
       "VALIDATION_ERROR",
       "lockedFields must be an array of strings",
     );
+  }
+  if (Array.isArray(input.lockedFields)) {
+    if (input.lockedFields.length > MAX_LOCKED_FIELDS) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `lockedFields cannot exceed ${MAX_LOCKED_FIELDS} entries`,
+      );
+    }
+    for (const field of input.lockedFields) {
+      if (!VALID_LOCKED_FIELDS.has(field)) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          `Unsupported lockedFields entry '${field}'`,
+        );
+      }
+    }
   }
   if (
     input.acceptProposalIndex !== undefined &&
@@ -1082,7 +1152,10 @@ export async function upsertCardDraft(
       if (autoLock) locked.add("engineMode");
     }
     if (input.declarativeSpec !== undefined) {
-      draft.declarativeSpec = input.declarativeSpec;
+      draft.declarativeSpec =
+        input.declarativeSpec === null
+          ? null
+          : stripProtoKeys(input.declarativeSpec);
       if (autoLock) locked.add("declarativeSpec");
     }
     if (input.scriptSnippet !== undefined) {
@@ -1164,10 +1237,17 @@ export function applyGeneratedProposalToStore(
   const now = sharedNow ?? new Date().toISOString();
   const digestMismatch =
     incoming.sourceDigest !== undefined && incoming.sourceDigest !== digest;
+  const sanitizedIncoming =
+    incoming.declarativeSpec !== undefined && incoming.declarativeSpec !== null
+      ? {
+          ...incoming,
+          declarativeSpec: stripProtoKeys(incoming.declarativeSpec),
+        }
+      : incoming;
   const proposal: AuthoringProposal = {
-    ...incoming,
+    ...sanitizedIncoming,
     createdAt: now,
-    sourceDigest: incoming.sourceDigest ?? digest,
+    sourceDigest: sanitizedIncoming.sourceDigest ?? digest,
   };
   const existing = store.drafts[card.cardId];
   const stale =
@@ -1208,7 +1288,16 @@ export function applyGeneratedProposalToStore(
       touchesLockedStatus ||
       stale
     ) {
-      const nextProposals = [...(existing.pendingProposals ?? []), proposal];
+      const combinedProposals = [
+        ...(existing.pendingProposals ?? []),
+        proposal,
+      ];
+      const nextProposals =
+        combinedProposals.length > MAX_PENDING_PROPOSALS_PER_CARD
+          ? combinedProposals.slice(
+              combinedProposals.length - MAX_PENDING_PROPOSALS_PER_CARD,
+            )
+          : combinedProposals;
       const updated: AuthoringCardDraft = {
         ...existing,
         pendingProposals: nextProposals,
@@ -2018,6 +2107,14 @@ export async function generatePackCardsWithLlm(
     uniqueCardIds,
     LLM_BATCH_CONCURRENCY,
     async (cardId): Promise<LlmCardGenerationOutcome> => {
+      if (firstCircuitOpenError) {
+        return {
+          cardId,
+          action: "error",
+          errorCode: "LLM_CIRCUIT_OPEN",
+          error: firstCircuitOpenError.message,
+        };
+      }
       const rec = recordMap.get(cardId);
       if (!rec) {
         return {
@@ -2193,6 +2290,13 @@ export async function generatePackCardsWithLlm(
         }
       : undefined;
 
+  let succeededCount = 0;
+  let failedCount = 0;
+  for (const outcome of outcomes) {
+    if (outcome.action === "error") failedCount++;
+    else succeededCount++;
+  }
+
   return {
     packId: pack.packId,
     provider: settings.llm.provider,
@@ -2208,6 +2312,12 @@ export async function generatePackCardsWithLlm(
     ...(resolvedModelSet.size > 0
       ? { resolvedModels: Array.from(resolvedModelSet) }
       : {}),
+    summary: {
+      requested: uniqueCardIds.length,
+      succeeded: succeededCount,
+      failed: failedCount,
+      stoppedByCircuit: Boolean(firstCircuitOpenError),
+    },
   };
 }
 

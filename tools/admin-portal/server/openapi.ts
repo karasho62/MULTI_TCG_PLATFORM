@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { PACK_TASK_NAMES, PLATFORM_TASK_NAMES } from "./doctor-service.js";
 
 type OpenApiMethod = "get" | "post" | "put" | "delete";
 
@@ -24,8 +25,8 @@ const intR = (minimum: number, maximum: number) => ({
 });
 
 export const OPENAPI_ROUTE_SPECS: readonly OpenApiRouteTuple[] = [
-  ["get", "/api/health", "Meta", "Health"],
-  ["get", "/api/openapi.json", "Meta", "OpenAPI spec"],
+  ["get", "/api/health", "Meta", "Health", "HealthReport"],
+  ["get", "/api/openapi.json", "Meta", "OpenAPI spec", "Obj"],
   ["get", "/api/settings", "Settings", "Read settings", "PublicStudioSettings"],
   [
     "put",
@@ -286,6 +287,22 @@ export function getOpenApiSpec(): Record<string, unknown> {
   }
   const str = { type: "string" };
   const anyObj = { type: "object" };
+  const fieldKinds: Record<string, Record<string, unknown>> = {
+    s: str,
+    b: { type: "boolean" },
+    i0: int0,
+    o: anyObj,
+    as: { type: "array", items: str },
+    ao: { type: "array", items: anyObj },
+  };
+  const specObj = (spec: string, req?: string) => {
+    const props: Record<string, unknown> = {};
+    for (const part of spec.split(",")) {
+      const [k, t] = part.split(":");
+      props[k!] = fieldKinds[t!] ?? anyObj;
+    }
+    return obj(props, req ? req.split(",") : undefined);
+  };
   cachedSpec = {
     openapi: "3.1.0",
     info: { title: "Multi-TCG Pack Studio API", version: "1.0.0" },
@@ -294,10 +311,26 @@ export function getOpenApiSpec(): Record<string, unknown> {
     components: {
       schemas: {
         Obj: anyObj,
-        PublicStudioSettings: anyObj,
-        DoctorReport: anyObj,
-        PackDetail: anyObj,
-        NakamaStatusReport: anyObj,
+        HealthReport: specObj(
+          "ok:b,service:s,timestamp:s,packsCount:i0,stagedPacksCount:i0,activeSseStreams:i0,oldestRunningJobAgeMs:i0,packMutex:o,truncatedJobs:i0,reapedOrphanJobs:i0,cacheCounts:o",
+          "ok,service,timestamp",
+        ),
+        PublicStudioSettings: specObj(
+          "mountedPackPaths:as,godotAssetDir:s,nakama:o,llm:o",
+          "mountedPackPaths,godotAssetDir,nakama,llm",
+        ),
+        DoctorReport: specObj(
+          "generatedAt:s,platformRoot:s,protocolVersion:s,sdkApiVersion:s,runtime:o,checks:ao,stagedPacks:ao,packs:ao",
+          "generatedAt,platformRoot,protocolVersion,sdkApiVersion,checks,stagedPacks,packs",
+        ),
+        PackDetail: specObj(
+          "summary:o,manifest:o,board:o,presetValidations:ao,sets:as,cardTypes:as,colors:as",
+          "summary,manifest,board,presetValidations,sets,cardTypes,colors",
+        ),
+        NakamaStatusReport: specObj(
+          "online:b,httpUrl:s,consoleUrl:s,checkedAt:s,service:s,protocolVersion:s,packCount:i0,packRefs:as,packs:ao,caches:o,metrics:o,error:s",
+          "online,httpUrl,consoleUrl,checkedAt,packCount,packRefs,packs",
+        ),
         ApiErrorBody: obj(
           {
             error: obj(
@@ -311,14 +344,26 @@ export function getOpenApiSpec(): Record<string, unknown> {
           {
             jobId: str,
             task: str,
-            status: str,
+            status: {
+              type: "string",
+              enum: ["running", "succeeded", "failed"],
+            },
             exitCode: { type: ["integer", "null"] },
           },
           ["jobId", "task", "status"],
         ),
         MountPath: obj({ path: str }, ["path"]),
         CardIds: obj({ cardIds: { type: "array", items: str } }, ["cardIds"]),
-        DoctorRun: obj({ task: str, packId: str }, ["task"]),
+        DoctorRun: obj(
+          {
+            task: {
+              type: "string",
+              enum: [...PLATFORM_TASK_NAMES, ...PACK_TASK_NAMES],
+            },
+            packId: str,
+          },
+          ["task"],
+        ),
         LlmGenerate: obj(
           {
             cardIds: { type: "array", minItems: 1, maxItems: 50, items: str },

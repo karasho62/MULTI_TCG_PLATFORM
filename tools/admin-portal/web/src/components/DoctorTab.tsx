@@ -39,6 +39,14 @@ const PackMatrixRow = memo(function PackMatrixRow({
 }: PackMatrixRowProps) {
   const { t } = useI18n();
   const packReadOnly = p.writable === false;
+  const shaMismatch = Boolean(
+    p.distContentSha256 &&
+    p.stagedContentSha256 &&
+    p.distContentSha256 !== p.stagedContentSha256,
+  );
+  const needsRestage = Boolean(
+    p.orphan || p.stagingStatus === "stale" || shaMismatch,
+  );
   const gateTooltip = (task: string) => {
     if (!canRunWorkspaceTasks) return t("doctor.container_gate_disabled");
     if (!p.trust.trusted) return t("doctor.matrix.trust_tooltip");
@@ -122,6 +130,25 @@ const PackMatrixRow = memo(function PackMatrixRow({
           <span className="pill warn" style={{ marginLeft: 4 }}>
             {t("doctor.staging.orphan")}
           </span>
+        )}
+        {needsRestage && canRunWorkspaceTasks && (
+          <button
+            type="button"
+            className="sm"
+            style={{ marginLeft: 6 }}
+            aria-label={t("doctor.matrix.restage_aria", { packId: p.packId })}
+            aria-disabled={taskBusy}
+            title={
+              taskBusy
+                ? t("doctor.matrix.busy_tooltip")
+                : t("doctor.matrix.run_tooltip", { task: "stage:packs" })
+            }
+            onClick={() => {
+              if (!taskBusy) onTriggerTask("stage:packs", p.packId);
+            }}
+          >
+            {t("doctor.matrix.restage_btn")}
+          </button>
         )}
       </td>
       <td style={{ maxWidth: 340 }}>
@@ -409,8 +436,10 @@ export function DoctorTab({
   const [errorRetry, setErrorRetry] = useState<(() => void) | null>(null);
   const [retryPackId, setRetryPackId] = useState<string | null>(null);
   const [statusAnnouncement, setStatusAnnouncement] = useState("");
+  const [copiedDiagnostics, setCopiedDiagnostics] = useState(false);
 
   const mountedRef = useRef(false);
+  const copyTimerRef = useRef<number | null>(null);
   const hasLoadedRef = useRef(false);
   const loadRef = useRef<AbortController | null>(null);
   const loadGenRef = useRef(0);
@@ -476,8 +505,36 @@ export function DoctorTab({
     return () => {
       mountedRef.current = false;
       loadRef.current?.abort();
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
     };
   }, [loadDoctor]);
+
+  const handleCopyDiagnosticsJson = useCallback(async () => {
+    if (!report) return;
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
+      if (!mountedRef.current) return;
+      setCopiedDiagnostics(true);
+      setStatusAnnouncement(t("doctor.copied_json"));
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) setCopiedDiagnostics(false);
+      }, 1500);
+    } catch {
+      if (mountedRef.current) {
+        const msg = t("common.clipboard_unavailable");
+        setErrorBanner({ kind: "error", text: msg });
+        setStatusAnnouncement(msg);
+      }
+    }
+  }, [report, t]);
 
   const activeJob = useMemo(
     () => jobs.find((j) => j.jobId === activeJobId) ?? null,
@@ -646,6 +703,16 @@ export function DoctorTab({
                 {t("app.openapi_button")}
               </button>
             )}
+            {report && (
+              <button
+                type="button"
+                onClick={() => void handleCopyDiagnosticsJson()}
+              >
+                {copiedDiagnostics
+                  ? t("common.copied")
+                  : t("doctor.copy_json_btn")}
+              </button>
+            )}
             <button
               type="button"
               aria-disabled={loading}
@@ -708,6 +775,9 @@ export function DoctorTab({
                 report.runtime.activeJobs !== undefined ||
                 report.runtime.historyJobs !== undefined ||
                 report.runtime.oldestRunningJobAgeMs !== undefined ||
+                report.runtime.packMutex !== undefined ||
+                report.runtime.truncatedJobs !== undefined ||
+                report.runtime.reapedOrphanJobs !== undefined ||
                 report.runtime.cacheCounts !== undefined ||
                 report.runtime.llmStats !== undefined) && (
                 <div
@@ -757,11 +827,51 @@ export function DoctorTab({
                     </span>
                   )}
                   {report.runtime.cacheCounts && (
+                    <>
+                      <span className="pill">
+                        {t("doctor.runtime.caches", {
+                          files: report.runtime.cacheCounts.cardFiles,
+                          indexes: report.runtime.cacheCounts.catalogIndexes,
+                          stores: report.runtime.cacheCounts.authoringStores,
+                        })}
+                      </span>
+                      {report.runtime.cacheCounts.cardFileBytes !==
+                        undefined && (
+                        <span className="pill">
+                          {t("doctor.runtime.card_cache_mb", {
+                            mb: (
+                              report.runtime.cacheCounts.cardFileBytes /
+                              (1024 * 1024)
+                            ).toFixed(1),
+                            dist: report.runtime.cacheCounts.distCaches
+                              ? report.runtime.cacheCounts.distCaches
+                                  .distFreshness +
+                                report.runtime.cacheCounts.distCaches
+                                  .distContentSha256 +
+                                report.runtime.cacheCounts.distCaches
+                                  .distStageSha256
+                              : 0,
+                          })}
+                        </span>
+                      )}
+                    </>
+                  )}
+                  {report.runtime.packMutex && (
+                    <span
+                      className={`pill ${report.runtime.packMutex.waitingCount > 0 ? "warn" : ""}`}
+                    >
+                      {t("doctor.runtime.pack_mutex", {
+                        active: report.runtime.packMutex.activeLocks,
+                        waiting: report.runtime.packMutex.waitingCount,
+                      })}
+                    </span>
+                  )}
+                  {(report.runtime.truncatedJobs !== undefined ||
+                    report.runtime.reapedOrphanJobs !== undefined) && (
                     <span className="pill">
-                      {t("doctor.runtime.caches", {
-                        files: report.runtime.cacheCounts.cardFiles,
-                        indexes: report.runtime.cacheCounts.catalogIndexes,
-                        stores: report.runtime.cacheCounts.authoringStores,
+                      {t("doctor.runtime.job_cleanup", {
+                        truncated: report.runtime.truncatedJobs ?? 0,
+                        reaped: report.runtime.reapedOrphanJobs ?? 0,
                       })}
                     </span>
                   )}

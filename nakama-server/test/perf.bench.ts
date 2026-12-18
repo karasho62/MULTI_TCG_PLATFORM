@@ -253,137 +253,176 @@ function registerFast4pPack(h: ReturnType<typeof createMockNakama>) {
   return { deck };
 }
 
+function lazy<T>(init: () => T): () => T {
+  let computed = false;
+  let value: T;
+  return () => {
+    if (!computed) {
+      value = init();
+      computed = true;
+    }
+    return value;
+  };
+}
+
+function lazyBenchFn(factory: () => () => void): () => void {
+  let inner: (() => void) | null = null;
+  return () => {
+    if (!inner) inner = factory();
+    return inner();
+  };
+}
+
 async function main() {
-  const h2k = createMockNakama({ includeDemoElements: false });
-  const { deck: deck2k } = register2kSyntheticPack(h2k, "syn-2k", 2000);
-  const preloadedB4b = loadPack(h2k.nk, "syn-2k");
-  const preloadedB4bFmt = getFormatOrThrow(preloadedB4b, "syn-1v1");
-
-  const hReplay = createMockNakama({ includeDemoElements: false });
-  const { deck: fastDeck } = registerFast4pPack(hReplay);
-  const fastPack = loadPack(hReplay.nk, "fast-4p");
-  const fastFmt = getFormatOrThrow(fastPack, "ffa-4");
-  const fastSeed = {
-    matchId: "fast-500",
-    packId: fastPack.manifest.packId,
-    packVersion: fastPack.manifest.packVersion,
-    formatId: fastFmt.format.formatId,
-    randomSeed: "fast-500-seed",
-    seats: [0, 1, 2, 3].map((i) => ({
-      seatIndex: i,
-      playerId: `u${i}`,
-      displayName: `P${i}`,
-      deck: fastDeck,
-    })),
-  };
-  const authRes = AuthorityOwner.create({
-    module: fastPack.module,
-    seed: fastSeed,
-    format: fastFmt.format,
-    catalog: fastFmt.effectiveCatalog,
-    catalogAlreadyOverridden: true,
-    membership: [0, 1, 2, 3].map((i) => ({ userId: `u${i}`, seatIndex: i })),
+  const getB4b = lazy(() => {
+    const h2k = createMockNakama({ includeDemoElements: false });
+    const { deck: deck2k } = register2kSyntheticPack(h2k, "syn-2k", 2000);
+    const preloadedB4b = loadPack(h2k.nk, "syn-2k");
+    const preloadedB4bFmt = getFormatOrThrow(preloadedB4b, "syn-1v1");
+    return { h2k, deck2k, preloadedB4b, preloadedB4bFmt };
   });
-  if (!authRes.ok) throw new Error("fast-4p init failed");
-  for (let s = 0; s < 500; s++) {
-    authRes.value.dispatch(`u${s % 4}`, {
-      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+
+  const getReplay500 = lazy(() => {
+    const hReplay = createMockNakama({ includeDemoElements: false });
+    const { deck: fastDeck } = registerFast4pPack(hReplay);
+    const fastPack = loadPack(hReplay.nk, "fast-4p");
+    const fastFmt = getFormatOrThrow(fastPack, "ffa-4");
+    const fastSeed = {
       matchId: "fast-500",
-      requestId: `fast-${s}`,
-      expectedRevision: s,
-      intent: { kind: "step" },
-    });
-  }
-  const replay500: ReplayRecord = {
-    schema: "tcg-replay-1",
-    replayId: "rep-fast-500",
-    packId: fastPack.manifest.packId,
-    packVersion: fastPack.manifest.packVersion,
-    formatId: fastFmt.format.formatId,
-    recordedAtMs: 12_000,
-    seed: fastSeed,
-    actions: authRes.value.getActionLog(),
-    gameOver: null,
-  };
-  saveMatchReplay(hReplay.nk, replay500, ["u0", "u1", "u2", "u3"]);
-
-  const hDemo = createMockNakama();
-  const demoPack = loadPack(hDemo.nk, "demo-elements");
-  const ember = demoPack.manifest.presets[0]!.deck;
-  const tide = demoPack.manifest.presets[1]!.deck;
-
-  const createInitializedB5cMatch = (idx: number) => {
-    const logger = createMockLogger();
-    const d = createMockDispatcher();
-    const matchId = `bench-ffa-${idx}.test`;
-    const ctx = createMockContext({ matchId });
-    const init = matchInit(ctx, logger, hDemo.nk, {
-      packId: "demo-elements",
-      formatId: "demo-ffa",
-      roomCode: "BFFA",
-      roomMode: "multiplayer",
-      hostUserId: "u0",
-      randomSeed: `bench-ffa-seed-${idx}`,
+      packId: fastPack.manifest.packId,
+      packVersion: fastPack.manifest.packVersion,
+      formatId: fastFmt.format.formatId,
+      randomSeed: "fast-500-seed",
       seats: [0, 1, 2, 3].map((i) => ({
         seatIndex: i,
-        userId: `u${i}`,
+        playerId: `u${i}`,
         displayName: `P${i}`,
-        isBot: false,
-        deck: i % 2 === 0 ? ember : tide,
+        deck: fastDeck,
       })),
-    });
-    const presences = [0, 1, 2, 3].map((i) =>
-      createMockPresence(`u${i}`, { sessionId: `sb-${idx}-${i}` }),
-    );
-    matchJoin(ctx, logger, hDemo.nk, d, 1, init.state, presences);
-    let rev = 0;
-    const firstProj = JSON.parse(
-      d.messages.find((m) => m.opCode === 3)!.rawData!,
-    ) as {
-      legalActions?: {
-        prompt?: { promptId: string } | null;
-      } | null;
     };
-    if (firstProj.legalActions?.prompt) {
-      matchLoop(ctx, logger, hDemo.nk, d, 2, init.state, [
-        createMatchMessage(presences[0]!, OP_INTENT, {
-          protocolVersion: PLATFORM_PROTOCOL_VERSION,
-          matchId,
-          requestId: `b-dir-${idx}`,
-          expectedRevision: rev++,
-          intent: {
-            kind: "prompt_response",
-            promptId: firstProj.legalActions.prompt.promptId,
-            optionId: "clockwise",
-          },
-        }),
-      ]);
+    const authRes = AuthorityOwner.create({
+      module: fastPack.module,
+      seed: fastSeed,
+      format: fastFmt.format,
+      catalog: fastFmt.effectiveCatalog,
+      catalogAlreadyOverridden: true,
+      membership: [0, 1, 2, 3].map((i) => ({ userId: `u${i}`, seatIndex: i })),
+    });
+    if (!authRes.ok) throw new Error("fast-4p init failed");
+    for (let s = 0; s < 500; s++) {
+      authRes.value.dispatch(`u${s % 4}`, {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: "fast-500",
+        requestId: `fast-${s}`,
+        expectedRevision: s,
+        intent: { kind: "step" },
+      });
     }
-    return { ctx, logger, d, matchId, init, presences, rev };
-  };
-  const readyB5cMatches = [0, 1, 2, 3].map((idx) =>
-    createInitializedB5cMatch(idx),
-  );
-  const usedB5cMatches: ReturnType<typeof createInitializedB5cMatch>[] = [];
+    const replay500: ReplayRecord = {
+      schema: "tcg-replay-1",
+      replayId: "rep-fast-500",
+      packId: fastPack.manifest.packId,
+      packVersion: fastPack.manifest.packVersion,
+      formatId: fastFmt.format.formatId,
+      recordedAtMs: 12_000,
+      seed: fastSeed,
+      actions: authRes.value.getActionLog(),
+      gameOver: null,
+    };
+    saveMatchReplay(hReplay.nk, replay500, ["u0", "u1", "u2", "u3"]);
+    return { hReplay, replay500 };
+  });
+
+  const getDemo = lazy(() => {
+    const hDemo = createMockNakama();
+    const demoPack = loadPack(hDemo.nk, "demo-elements");
+    const ember = demoPack.manifest.presets[0]!.deck;
+    const tide = demoPack.manifest.presets[1]!.deck;
+    const createInitializedB5cMatch = (idx: number) => {
+      const logger = createMockLogger();
+      const d = createMockDispatcher();
+      const matchId = `bench-ffa-${idx}.test`;
+      const ctx = createMockContext({ matchId });
+      const init = matchInit(ctx, logger, hDemo.nk, {
+        packId: "demo-elements",
+        formatId: "demo-ffa",
+        roomCode: "BFFA",
+        roomMode: "multiplayer",
+        hostUserId: "u0",
+        randomSeed: `bench-ffa-seed-${idx}`,
+        seats: [0, 1, 2, 3].map((i) => ({
+          seatIndex: i,
+          userId: `u${i}`,
+          displayName: `P${i}`,
+          isBot: false,
+          deck: i % 2 === 0 ? ember : tide,
+        })),
+      });
+      const presences = [0, 1, 2, 3].map((i) =>
+        createMockPresence(`u${i}`, { sessionId: `sb-${idx}-${i}` }),
+      );
+      matchJoin(ctx, logger, hDemo.nk, d, 1, init.state, presences);
+      let rev = 0;
+      const firstProj = JSON.parse(
+        d.messages.find((m) => m.opCode === 3)!.rawData!,
+      ) as {
+        legalActions?: {
+          prompt?: { promptId: string } | null;
+        } | null;
+      };
+      if (firstProj.legalActions?.prompt) {
+        matchLoop(ctx, logger, hDemo.nk, d, 2, init.state, [
+          createMatchMessage(presences[0]!, OP_INTENT, {
+            protocolVersion: PLATFORM_PROTOCOL_VERSION,
+            matchId,
+            requestId: `b-dir-${idx}`,
+            expectedRevision: rev++,
+            intent: {
+              kind: "prompt_response",
+              promptId: firstProj.legalActions.prompt.promptId,
+              optionId: "clockwise",
+            },
+          }),
+        ]);
+      }
+      return { ctx, logger, d, matchId, init, presences, rev };
+    };
+    return { hDemo, ember, tide, createInitializedB5cMatch };
+  });
+
+  type B5cMatch = ReturnType<
+    ReturnType<typeof getDemo>["createInitializedB5cMatch"]
+  >;
+  const getB5cPool = lazy(() => {
+    const { createInitializedB5cMatch } = getDemo();
+    return [0, 1, 2, 3].map((idx) => createInitializedB5cMatch(idx));
+  });
+  const usedB5cMatches: B5cMatch[] = [];
+  let b5cPoolActive = false;
   let nextB5cIdx = 4;
-  const hDeck = createMockNakama();
-  const hDeckAlt = register2kSyntheticPack(hDeck, "other-200", 40);
-  for (let i = 0; i < 190; i++) {
-    saveUserDeck(hDeck.nk, "u-bench", {
-      deckId: `o-${i}`,
-      packId: "other-200",
-      formatId: "syn-1v1",
-      deck: hDeckAlt.deck,
-    });
-  }
-  for (let i = 0; i < 10; i++) {
-    saveUserDeck(hDeck.nk, "u-bench", {
-      deckId: `d-${i}`,
-      packId: "demo-elements",
-      formatId: "demo-1v1",
-      deck: ember,
-    });
-  }
+
+  const getDeckBench = lazy(() => {
+    const { ember } = getDemo();
+    const hDeck = createMockNakama();
+    const hDeckAlt = register2kSyntheticPack(hDeck, "other-200", 40);
+    for (let i = 0; i < 190; i++) {
+      saveUserDeck(hDeck.nk, "u-bench", {
+        deckId: `o-${i}`,
+        packId: "other-200",
+        formatId: "syn-1v1",
+        deck: hDeckAlt.deck,
+      });
+    }
+    for (let i = 0; i < 10; i++) {
+      saveUserDeck(hDeck.nk, "u-bench", {
+        deckId: `d-${i}`,
+        packId: "demo-elements",
+        formatId: "demo-1v1",
+        deck: ember,
+      });
+    }
+    return hDeck;
+  });
   let deckListCalls = 0;
 
   const cases: BenchCaseSpec[] = [
@@ -395,6 +434,7 @@ async function main() {
       warmupRuns: 1,
       samples: 3,
       fn: () => {
+        const { h2k } = getB4b();
         clearPackCacheForTests();
         const loaded = loadPack(h2k.nk, "syn-2k");
         if (!loaded.manifest.formats.length) {
@@ -410,6 +450,7 @@ async function main() {
       warmupRuns: 2,
       samples: 5,
       fn: () => {
+        const { h2k } = getB4b();
         for (let i = 0; i < 1000; i++) {
           loadPack(h2k.nk, "syn-2k");
         }
@@ -423,6 +464,7 @@ async function main() {
       warmupRuns: 2,
       samples: 5,
       fn: () => {
+        const { deck2k, preloadedB4b, preloadedB4bFmt } = getB4b();
         for (let i = 0; i < 1000; i++) {
           const out = preloadedB4b.module.validateDeck(
             deck2k,
@@ -439,6 +481,7 @@ async function main() {
       softWarnMs: 2,
       hardFailMs: 4,
       fn: () => {
+        const { hReplay } = getReplay500();
         const rep = getRedactedMatchReplay(hReplay.nk, "u0", "rep-fast-500");
         if (!rep || rep.seed.randomSeed !== "[REDACTED]") {
           throw new Error("Expected redacted replay");
@@ -453,6 +496,7 @@ async function main() {
       warmupRuns: 1,
       samples: 3,
       fn: () => {
+        const { hReplay } = getReplay500();
         clearReplayCheckpointCacheForTests();
         let step = 0;
         let chunks = 0;
@@ -481,8 +525,10 @@ async function main() {
       warmupRuns: 1,
       samples: 3,
       fn: () => {
-        const m =
-          readyB5cMatches.shift() ?? createInitializedB5cMatch(nextB5cIdx++);
+        const { hDemo, createInitializedB5cMatch } = getDemo();
+        const pool = getB5cPool();
+        b5cPoolActive = true;
+        const m = pool.shift() ?? createInitializedB5cMatch(nextB5cIdx++);
         usedB5cMatches.push(m);
         for (let step = 0; step < 60; step++) {
           m.d.clear();
@@ -499,11 +545,14 @@ async function main() {
         }
       },
       check: () => {
-        for (const m of [...usedB5cMatches, ...readyB5cMatches]) {
+        if (!b5cPoolActive) return;
+        const { hDemo } = getDemo();
+        const pool = getB5cPool();
+        for (const m of [...usedB5cMatches, ...pool]) {
           matchTerminate(m.ctx, m.logger, hDemo.nk, m.d, 99, m.init.state, 0);
         }
         usedB5cMatches.length = 0;
-        readyB5cMatches.length = 0;
+        pool.length = 0;
       },
     },
     {
@@ -512,6 +561,7 @@ async function main() {
       softWarnMs: 2,
       hardFailMs: 10,
       fn: () => {
+        const hDeck = getDeckBench();
         const origList = hDeck.nk.storageList;
         deckListCalls = 0;
         hDeck.nk.storageList = (...args) => {
@@ -547,6 +597,7 @@ async function main() {
       warmupRuns: 1,
       samples: 5,
       fn: () => {
+        const { hDemo, ember, tide } = getDemo();
         const logger = createMockLogger();
         const d = createMockDispatcher();
         const matchId = "bench-spec-32.test";
@@ -637,6 +688,7 @@ async function main() {
       warmupRuns: 2,
       samples: 8,
       fn: () => {
+        const { hDemo, ember, tide } = getDemo();
         const logger = createMockLogger();
         const d = createMockDispatcher();
         const matchId = "bench-sync-flood.test";
@@ -698,7 +750,7 @@ async function main() {
       hardFailMs: 1200,
       warmupRuns: 1,
       samples: 3,
-      fn: (() => {
+      fn: lazyBenchFn(() => {
         const h16 = createMockNakama();
         for (let i = 0; i < 16; i++) {
           register2kSyntheticPack(h16, `syn-2k-${i}`);
@@ -718,7 +770,7 @@ async function main() {
             );
           }
         };
-      })(),
+      }),
     },
     {
       id: "B5h",
@@ -728,6 +780,7 @@ async function main() {
       warmupRuns: 1,
       samples: 5,
       fn: () => {
+        const { hDemo, ember, tide } = getDemo();
         const logger = createMockLogger();
         const d = createMockDispatcher();
         const matchId = "bench-dup-sync.test";
@@ -816,7 +869,8 @@ async function main() {
       name: "listUserReplaysPage(packId) under 90 mixed-pack replays",
       softWarnMs: 2,
       hardFailMs: 10,
-      fn: (() => {
+      fn: lazyBenchFn(() => {
+        const { replay500 } = getReplay500();
         const hMix = createMockNakama({ includeDemoElements: false });
         for (let i = 0; i < 90; i++) {
           const pid = i % 9 === 0 ? "target-pack" : `noise-pack-${i % 4}`;
@@ -854,14 +908,14 @@ async function main() {
             hMix.nk.storageList = origList;
           }
         };
-      })(),
+      }),
     },
     {
       id: "B5j",
       name: "listInstalledPacksReport (16 healthy + 1 invalid) x50",
       softWarnMs: 10,
       hardFailMs: 40,
-      fn: (() => {
+      fn: lazyBenchFn(() => {
         const hMixed = createMockNakama({ includeDemoElements: false });
         for (let i = 0; i < 16; i++) {
           register2kSyntheticPack(hMixed, `m-pack-${i}`, 20);
@@ -887,7 +941,7 @@ async function main() {
             }
           }
         };
-      })(),
+      }),
     },
     {
       id: "B5k",
@@ -896,7 +950,8 @@ async function main() {
       hardFailMs: 160,
       warmupRuns: 1,
       samples: 5,
-      fn: (() => {
+      fn: lazyBenchFn(() => {
+        const { replay500 } = getReplay500();
         const hDel = createMockNakama({ includeDemoElements: false });
         registerFast4pPack(hDel);
         const fastActions = replay500.actions.slice(0, 2);
@@ -932,7 +987,7 @@ async function main() {
             );
           }
         };
-      })(),
+      }),
       check: () => {
         const st = getReplayCheckpointCacheStats();
         if (st.count !== 0) {
@@ -948,7 +1003,7 @@ async function main() {
       name: "listInstalledPacksReport (16 contentSha256-indexed packs) x50",
       softWarnMs: 5,
       hardFailMs: 25,
-      fn: (() => {
+      fn: lazyBenchFn(() => {
         const hSha = createMockNakama({ includeDemoElements: false });
         for (let i = 0; i < 16; i++) {
           register2kSyntheticPack(hSha, `sha-pack-${i}`, 20);
@@ -970,7 +1025,7 @@ async function main() {
             }
           }
         };
-      })(),
+      }),
     },
     {
       id: "B5m",
@@ -989,6 +1044,7 @@ async function main() {
         }> = [];
         return {
           fn: () => {
+            const { hDemo, ember, tide } = getDemo();
             if (active.length === 0) {
               for (let i = 0; i < 32; i++) {
                 const matchId = `b5m-${i}.test`;
@@ -1034,6 +1090,8 @@ async function main() {
             }
           },
           check: () => {
+            if (active.length === 0) return;
+            const { hDemo } = getDemo();
             const count = active.length;
             while (active.length > 0) {
               const m = active.pop()!;
@@ -1049,7 +1107,8 @@ async function main() {
       name: "listUserReplaysPage(outcome+date) under 90 mixed-outcome replays",
       softWarnMs: 5,
       hardFailMs: 25,
-      fn: (() => {
+      fn: lazyBenchFn(() => {
+        const { replay500 } = getReplay500();
         const hOut = createMockNakama({ includeDemoElements: false });
         for (let i = 0; i < 90; i++) {
           const outcomeWin = i % 5 === 0;
@@ -1099,14 +1158,16 @@ async function main() {
             hOut.nk.storageRead = origRead;
           }
         };
-      })(),
+      }),
     },
     {
       id: "B5o",
       name: "formatPrometheusMetrics + cardinality cap (80 packs capped at 64 + histogram)",
       softWarnMs: 8,
       hardFailMs: 30,
-      fn: (() => {
+      warmupRuns: 3,
+      samples: 7,
+      fn: lazyBenchFn(() => {
         const h80 = createMockNakama({ includeDemoElements: false });
         const logger = createMockLogger();
         const manifestEntries: Array<Record<string, unknown>> = [];
@@ -1177,7 +1238,7 @@ async function main() {
             );
           }
         };
-      })(),
+      }),
     },
     {
       id: "B5p",
@@ -1186,7 +1247,8 @@ async function main() {
       hardFailMs: 75,
       warmupRuns: 1,
       samples: 5,
-      fn: (() => {
+      fn: lazyBenchFn(() => {
+        const { replay500 } = getReplay500();
         const hB5p = createMockNakama({ includeDemoElements: false });
         registerFast4pPack(hB5p);
         loadPack(hB5p.nk, "fast-4p");
@@ -1238,7 +1300,7 @@ async function main() {
             );
           }
         };
-      })(),
+      }),
     },
     {
       id: "B5q",
@@ -1247,7 +1309,8 @@ async function main() {
       hardFailMs: 45,
       warmupRuns: 1,
       samples: 5,
-      fn: (() => {
+      fn: lazyBenchFn(() => {
+        const { replay500 } = getReplay500();
         const hPrune = createMockNakama({ includeDemoElements: false });
         const fakeNowMs = 1_000_000;
         const smallRep: ReplayRecord = {
@@ -1360,7 +1423,7 @@ async function main() {
             hPrune.nk.storageRead = origRead;
           }
         };
-      })(),
+      }),
     },
   ];
 

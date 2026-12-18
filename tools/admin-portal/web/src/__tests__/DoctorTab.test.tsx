@@ -366,4 +366,103 @@ describe("DoctorTab Wave 10 telemetry, guards, errorRetry & stream focus", () =>
     );
     expect(onOpenApiExplorer).toHaveBeenCalledTimes(1);
   });
+
+  it("renders inline Re-stage on orphan rows, Copy Diagnostics JSON with fallback, and Wave 15 runtime telemetry pills", async () => {
+    const user = userEvent.setup();
+    const runTaskSpy = vi.spyOn(studioApi, "runDoctorTask").mockResolvedValue({
+      jobId: "job-stage-1",
+      task: "stage:packs",
+      label: "Stage Packs",
+      command: "node scripts/stage-packs.mjs",
+      cwd: "/workspace",
+      status: "running",
+      exitCode: null,
+      startedAt: "2026-01-01T00:00:00Z",
+      output: "",
+    });
+    const report = makeDoctorReport({
+      checks: [
+        { id: "bad", label: "Broken Check", status: "error", value: "fail" },
+      ],
+      runtime: makeRuntime({
+        mode: "workspace",
+        hasNpm: true,
+        hasPackageJson: true,
+        cacheCounts: {
+          cardFiles: 40,
+          catalogIndexes: 3,
+          authoringStores: 2,
+          cardFileBytes: 5 * 1024 * 1024,
+          distCaches: {
+            distFreshness: 1,
+            distContentSha256: 1,
+            distStageSha256: 0,
+          },
+        },
+        packMutex: { activeLocks: 1, waitingCount: 2 },
+        truncatedJobs: 3,
+        reapedOrphanJobs: 1,
+      }),
+    });
+    report.packs[0] = {
+      ...report.packs[0]!,
+      stagingStatus: "stale",
+      orphan: true,
+    };
+    vi.spyOn(studioApi, "getDoctor").mockResolvedValue(report);
+    vi.spyOn(studioApi, "listJobs").mockResolvedValue({ jobs: [] });
+    const writeTextSpy = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Clipboard denied"))
+      .mockResolvedValueOnce(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: writeTextSpy },
+    });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <DoctorTab activePackId="demo-elements" onPacksChanged={vi.fn()} />
+      </I18nProvider>,
+    );
+
+    const errorPill = (await screen.findByText("ERROR")).closest(".pill");
+    expect(errorPill).toHaveClass("error");
+
+    expect(
+      screen.getByText(/Card Cache: 5\.0 MB \(2 dist\)/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Pack Mutex: 1 active \/ 2 waiting/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Job Cleanup: 3 truncated \/ 1 reaped/),
+    ).toBeInTheDocument();
+
+    // Re-stage orphan row triggers stage:packs
+    const restageBtn = screen.getByRole("button", {
+      name: UI_STRINGS["doctor.matrix.restage_aria"].en.replace(
+        "{packId}",
+        "demo-elements",
+      ),
+    });
+    await user.click(restageBtn);
+    expect(runTaskSpy).toHaveBeenCalledWith("stage:packs", "demo-elements");
+
+    // Copy Diagnostics JSON handles clipboard fallback cleanly then succeeds
+    const copyBtn = screen.getByRole("button", {
+      name: UI_STRINGS["doctor.copy_json_btn"].en,
+    });
+    await user.click(copyBtn);
+    expect(writeTextSpy).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      UI_STRINGS["common.clipboard_unavailable"].en,
+    );
+
+    await user.click(copyBtn);
+    expect(writeTextSpy).toHaveBeenCalledTimes(2);
+    expect(
+      screen.getByRole("button", { name: UI_STRINGS["common.copied"].en }),
+    ).toBeInTheDocument();
+  });
 });

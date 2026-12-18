@@ -92,7 +92,8 @@ func _build_ui() -> void:
 	pm_row.add_theme_constant_override("separation", 8)
 	_pm_lbl = Label.new()
 	_pm_lbl.text = "Tabletop Playmat Theme"
-	_pm_lbl.custom_minimum_size = Vector2(180, 0)
+	_pm_lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(12))
+	_pm_lbl.custom_minimum_size = Vector2(roundi(180.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 	pm_row.add_child(_pm_lbl)
 	_playmat_opt = OptionButton.new()
 	_playmat_opt.clip_text = true
@@ -111,7 +112,8 @@ func _build_ui() -> void:
 	sl_row.add_theme_constant_override("separation", 8)
 	_sl_lbl = Label.new()
 	_sl_lbl.text = "Card Sleeve Design"
-	_sl_lbl.custom_minimum_size = Vector2(180, 0)
+	_sl_lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(12))
+	_sl_lbl.custom_minimum_size = Vector2(roundi(180.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 	sl_row.add_child(_sl_lbl)
 	_sleeve_opt = OptionButton.new()
 	_sleeve_opt.clip_text = true
@@ -293,6 +295,8 @@ func _build_ui() -> void:
 		if cosmetics:
 			cosmetics.reset_defaults()
 			_sync_from_state()
+			_asset_root_edit.text = cosmetics.custom_asset_root
+			_last_synced_asset_root = cosmetics.custom_asset_root
 			refresh_locale()
 			_check_save_feedback()
 			cosmetics_updated.emit()
@@ -307,6 +311,7 @@ func _build_ui() -> void:
 		if idx + 1 < chain.size():
 			chain[idx].focus_neighbor_bottom = chain[idx].get_path_to(chain[idx + 1])
 	_playmat_opt.focus_neighbor_top = _playmat_opt.get_path_to(_reset_btn)
+	_reset_btn.focus_neighbor_bottom = _reset_btn.get_path_to(_playmat_opt)
 	_asset_root_edit.focus_neighbor_right = _asset_root_edit.get_path_to(_reload_btn)
 	_reload_btn.focus_neighbor_left = _reload_btn.get_path_to(_asset_root_edit)
 	_reload_btn.focus_neighbor_top = _reload_btn.get_path_to(_reduced_motion_check)
@@ -326,12 +331,13 @@ func _update_panel_width() -> void:
 	if _panel == null or size.x <= 0.0:
 		return
 	var avail := maxf(240.0, size.x - 48.0)
-	if avail < 560.0:
+	var target_w := 560.0 * maxf(1.0, TcgThemeFactory.ui_scale)
+	if avail < target_w:
 		_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		_panel.custom_minimum_size = Vector2(0, 0)
 	else:
 		_panel.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-		_panel.custom_minimum_size = Vector2(560, 0)
+		_panel.custom_minimum_size = Vector2(roundi(target_w), 0)
 
 func bind_services(p_cosmetics: CosmeticsManager, p_assets: PackAssetLoader, p_i18n: TcgI18n) -> void:
 	if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_sync_from_state):
@@ -371,22 +377,43 @@ func refresh_locale() -> void:
 		_art_lbl.text = i18n.tr_key("cosmetics.art_dir")
 		_reload_btn.text = i18n.tr_key("cosmetics.reload_art")
 		_volume_slider.tooltip_text = i18n.tr_key("cosmetics.sfx_volume_tooltip")
+		_playmat_opt.tooltip_text = i18n.tr_key("cosmetics.tooltip_playmat")
+		_sleeve_opt.tooltip_text = i18n.tr_key("cosmetics.tooltip_sleeve")
+		_square_check.tooltip_text = i18n.tr_key("cosmetics.tooltip_square")
+		_autopay_check.tooltip_text = i18n.tr_key("cosmetics.tooltip_autopay")
+		_mute_check.tooltip_text = i18n.tr_key("cosmetics.tooltip_mute")
+		_ui_scale_opt.tooltip_text = i18n.tr_key("cosmetics.tooltip_ui_scale")
+		_high_contrast_check.tooltip_text = i18n.tr_key("cosmetics.tooltip_high_contrast")
+		_reduced_motion_check.tooltip_text = i18n.tr_key("cosmetics.tooltip_reduced_motion")
+		_asset_root_edit.tooltip_text = i18n.tr_key("cosmetics.tooltip_asset_root")
+		_reload_btn.tooltip_text = i18n.tr_key("cosmetics.tooltip_reload_art")
 		if _reset_btn != null:
 			_reset_btn.text = i18n.tr_key("cosmetics.reset_defaults")
+			_reset_btn.tooltip_text = i18n.tr_key("cosmetics.tooltip_reset")
+	var body_font := TcgThemeFactory.scaled_font(12)
+	var scale_x := maxf(1.0, TcgThemeFactory.ui_scale)
 	if _hdr_lbl != null:
 		_hdr_lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(14))
+	for body_lbl in [_pm_lbl, _sl_lbl, _volume_lbl, _ui_scale_lbl, _art_lbl, _feedback_label]:
+		if body_lbl != null:
+			body_lbl.add_theme_font_size_override("font_size", body_font)
+	if _pm_lbl != null:
+		_pm_lbl.custom_minimum_size = Vector2(roundi(180.0 * scale_x), 0)
+	if _sl_lbl != null:
+		_sl_lbl.custom_minimum_size = Vector2(roundi(180.0 * scale_x), 0)
 	if _volume_lbl != null:
-		_volume_lbl.custom_minimum_size = Vector2(roundi(150.0 * TcgThemeFactory.ui_scale), 0)
+		_volume_lbl.custom_minimum_size = Vector2(roundi(150.0 * scale_x), 0)
 	if _volume_slider != null:
-		_volume_slider.custom_minimum_size = Vector2(roundi(180.0 * TcgThemeFactory.ui_scale), 20)
+		_volume_slider.custom_minimum_size = Vector2(roundi(180.0 * scale_x), 20)
 	if _ui_scale_opt != null:
-		_ui_scale_opt.custom_minimum_size = Vector2(roundi(110.0 * TcgThemeFactory.ui_scale), 0)
+		_ui_scale_opt.custom_minimum_size = Vector2(roundi(110.0 * scale_x), 0)
 	if _reload_btn != null:
-		_reload_btn.custom_minimum_size = Vector2(roundi(140.0 * TcgThemeFactory.ui_scale), 0)
+		_reload_btn.custom_minimum_size = Vector2(roundi(140.0 * scale_x), 0)
 	if _reset_btn != null:
-		_reset_btn.custom_minimum_size = Vector2(roundi(140.0 * TcgThemeFactory.ui_scale), 0)
+		_reset_btn.custom_minimum_size = Vector2(roundi(140.0 * scale_x), 0)
 	if _panel != null:
 		_panel.add_theme_stylebox_override("panel", TcgThemeFactory.make_panel_style(TcgThemeFactory.panel_bg(), TcgThemeFactory.border_subtle(), 12, 1, 20))
+	_update_panel_width()
 	TcgThemeFactory.style_option(_playmat_opt)
 	TcgThemeFactory.style_option(_sleeve_opt)
 	TcgThemeFactory.style_option(_ui_scale_opt)

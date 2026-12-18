@@ -34,14 +34,19 @@ import {
 } from "./es5-ast-guard.mjs";
 export { PACK_CATALOG_SCHEMA } from "@tcg/platform-kernel";
 export {
+  collectEs5RuntimeStdlibIssues,
   DEFAULT_CLIENT_PACK_WARN_BYTES,
   DEFAULT_RULES_BUNDLE_WARN_BYTES,
   diagnoseEs5RuntimeStdlib,
+  diagnoseEs5Source,
   ES5_PARSE_OPTIONS,
   extractAstSnippet,
   parseAndValidateEs5,
   validateEs5RuntimeStdlib,
+  type CollectEs5RuntimeStdlibOptions,
   type DiagnoseEs5RuntimeStdlibResult,
+  type DiagnoseEs5SourceResult,
+  type Es5AstIssue,
   type Es5ParseFunction,
   type ValidateEs5RuntimeStdlibOptions,
 } from "./es5-ast-guard.mjs";
@@ -143,6 +148,7 @@ const VALID_TURN_SCHEDULES = [
 ];
 const VALID_ROOM_KINDS = ["single_table", "team_series"];
 const SAFE_IDENT_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const SAFE_CARD_OR_SET_IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 
 function nonempty(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
@@ -181,11 +187,16 @@ function validateLocalizedText(
       `Invalid localized text for ${field}.en: expected non-empty string`,
     );
   }
-  if (value.ja !== undefined && typeof value.ja !== "string") {
-    throw new Error(`Invalid localized text for ${field}.ja: expected string`);
-  }
-  if (value.zh !== undefined && typeof value.zh !== "string") {
-    throw new Error(`Invalid localized text for ${field}.zh: expected string`);
+  for (const loc of Object.keys(value)) {
+    if (
+      UNSAFE_JSON_PROTO_KEYS.has(loc) ||
+      VALID_LOCALES.indexOf(loc) < 0 ||
+      typeof value[loc] !== "string"
+    ) {
+      throw new Error(
+        `Invalid localized text for ${field}.${loc}: expected string locale in ${VALID_LOCALES.join("/")}`,
+      );
+    }
   }
 }
 
@@ -563,6 +574,20 @@ export async function buildGamePack(
         );
       }
       const cardId = cardRaw.cardId;
+      if (
+        UNSAFE_JSON_PROTO_KEYS.has(cardId) ||
+        !SAFE_CARD_OR_SET_IDENT_RE.test(cardId)
+      ) {
+        throw new Error(`Invalid cardId '${cardId}' in ${relCardFile}`);
+      }
+      if (
+        UNSAFE_JSON_PROTO_KEYS.has(cardRaw.setId) ||
+        !SAFE_CARD_OR_SET_IDENT_RE.test(cardRaw.setId)
+      ) {
+        throw new Error(
+          `Invalid setId '${cardRaw.setId}' for card '${cardId}' in ${relCardFile}`,
+        );
+      }
       assertNoUnsafeProtoKeys(
         cardRaw,
         `card '${cardId}' metadata in ${relCardFile}`,
@@ -622,7 +647,11 @@ export async function buildGamePack(
     const fmtTyped = fmt as unknown as Partial<FormatPolicy>;
     const formatLabel =
       typeof fmtTyped.formatId === "string" ? fmtTyped.formatId : "";
-    if (!nonempty(fmtTyped.formatId)) {
+    if (
+      !nonempty(fmtTyped.formatId) ||
+      UNSAFE_JSON_PROTO_KEYS.has(fmtTyped.formatId) ||
+      !SAFE_IDENT_RE.test(fmtTyped.formatId)
+    ) {
       throw new Error(`Invalid or missing formatId at index ${i}`);
     }
     if (seenFormatIds[fmtTyped.formatId]) {
@@ -957,10 +986,23 @@ export async function buildGamePack(
       {
         name: "inject-tcg-sdk",
         setup(build) {
-          build.onResolve({ filter: /^@tcg\/platform-kernel$/ }, () => ({
-            path: "tcg-kernel",
-            namespace: "injected-sdk",
-          }));
+          build.onResolve(
+            { filter: /^@tcg\/platform-kernel(?:\/(?:facilities|replay))?$/ },
+            () => ({
+              path: "tcg-kernel",
+              namespace: "injected-sdk",
+            }),
+          );
+          build.onResolve(
+            { filter: /^@tcg\/sdk\/(?:pack-builder|es5-ast-guard)$/ },
+            (args) => ({
+              errors: [
+                {
+                  text: `Pack rules cannot bundle build-time subpath '${args.path}'`,
+                },
+              ],
+            }),
+          );
           build.onResolve({ filter: /^@tcg\/sdk$/ }, () => ({
             path: "tcg-sdk",
             namespace: "injected-sdk",

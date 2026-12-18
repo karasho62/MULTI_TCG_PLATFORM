@@ -682,9 +682,69 @@ export function timeoutContinuation(
 export function createContinuationStack(
   initialFrames?: readonly ContinuationFrame[],
 ): ContinuationStack {
-  return {
-    frames: initialFrames ? initialFrames.slice() : [],
-  };
+  if (initialFrames !== undefined && !Array.isArray(initialFrames)) {
+    throw createContinuationError(
+      "INVALID_CONTINUATION_STATE",
+      "initialFrames must be an array",
+      {
+        frameId: "",
+        cardId: "",
+        abilityId: "",
+        stepIndex: 0,
+      },
+    );
+  }
+  const frames: ContinuationFrame[] = [];
+  if (initialFrames) {
+    const seenFrameIds: Record<string, boolean> = Object.create(null);
+    for (let i = 0; i < initialFrames.length; i++) {
+      const f = initialFrames[i];
+      if (
+        !f ||
+        typeof f !== "object" ||
+        typeof f.frameId !== "string" ||
+        f.frameId.length === 0
+      ) {
+        throw createContinuationError(
+          "INVALID_CONTINUATION_STATE",
+          `Invalid continuation frame at index ${i}`,
+          {
+            frameId: "",
+            cardId: "",
+            abilityId: "",
+            stepIndex: i,
+          },
+        );
+      }
+      if (seenFrameIds[f.frameId]) {
+        throw createContinuationError(
+          "INVALID_CONTINUATION_STATE",
+          `Duplicate continuation frameId '${f.frameId}'`,
+          {
+            frameId: f.frameId,
+            cardId: f.cardId ?? "",
+            abilityId: f.abilityId ?? "",
+            stepIndex: i,
+          },
+        );
+      }
+      seenFrameIds[f.frameId] = true;
+      frames.push(f);
+    }
+  }
+  return { frames };
+}
+
+/**
+ * Returns the top continuation frame on `stack` without removing it, or `null` if empty.
+ */
+export function peekContinuationFrame(
+  stack: ContinuationStack,
+): ContinuationFrame | null {
+  if (!Array.isArray(stack?.frames) || stack.frames.length === 0) {
+    return null;
+  }
+  return stack.frames[stack.frames.length - 1]!;
 }
 
 /**

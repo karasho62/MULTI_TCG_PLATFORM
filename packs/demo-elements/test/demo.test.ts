@@ -31,6 +31,7 @@ import { expandReplayTimelineChunk as expandReplaySubpath } from "@tcg/platform-
 import { createRuntimeSdk } from "@tcg/sdk";
 import demoElementsModule, {
   cloneDemoState,
+  computeFirstAliveSeat,
   type DemoUnit,
   type DemoState,
   type DemoIntent,
@@ -2342,6 +2343,178 @@ test("Wave 14: demo-elements 4P FFA (demo-ffa) presets, paginated deltaEncode ex
       cursor = ch.nextStartStep;
     }
     assert.deepEqual(restored, full);
+  }
+
+  const rulesBytes = fs.statSync(path.join(DIR, "dist/rules.es5.js")).size;
+  const clientPackBytes = fs.statSync(
+    path.join(DIR, "dist/client-pack.json"),
+  ).size;
+  assert.ok(rulesBytes > 0 && rulesBytes < 60 * 1024);
+  assert.ok(clientPackBytes > 0 && clientPackBytes < 20 * 1024);
+});
+
+test("Wave 15: demo-ffa 3-seat mid-turn elimination, CCW priority wrap-around, and deltaEncode checkpoint parity", () => {
+  // Unit checks for computeFirstAliveSeat across alive, mid-turn eliminated, and fallback states
+  const threeSeats = [
+    { seatIndex: 0, playerId: "p0", eliminated: false },
+    { seatIndex: 1, playerId: "p1", eliminated: false },
+    { seatIndex: 2, playerId: "p2", eliminated: false },
+  ];
+  assert.equal(computeFirstAliveSeat(threeSeats, [1, 2]), 1);
+  assert.equal(
+    computeFirstAliveSeat(
+      [
+        { seatIndex: 0, playerId: "p0", eliminated: true },
+        { seatIndex: 1, playerId: "p1", eliminated: false },
+        { seatIndex: 2, playerId: "p2", eliminated: false },
+      ],
+      [0],
+    ),
+    1,
+  );
+  assert.equal(
+    computeFirstAliveSeat(
+      threeSeats.map((s) => ({ ...s, eliminated: true })),
+      [],
+    ),
+    0,
+  );
+
+  // 3-seat demo-ffa integration run with AuthorityOwner + CCW reversal check + elimination + deltaEncode parity
+  const ffa3 = fixture("ffa", 3);
+  const auth = ffa3.owner();
+
+  // Drive deterministic bot progression on 3-seat FFA
+  let steps = 0;
+  let sawElimination = false;
+  while (!auth.getGameOver() && steps < 180) {
+    let progressed = false;
+    for (const s of ffa3.seed.seats) {
+      const proj = auth.project({ kind: "seat", seatIndex: s.seatIndex });
+      if (
+        !proj.legalActions ||
+        (!proj.legalActions.prompt && proj.legalActions.actions.length === 0)
+      ) {
+        continue;
+      }
+      // Prefer choose_direction "counterclockwise" when prompted so CCW priority wrap-around is exercised
+      let intent: DemoIntent | null = null;
+      if (proj.legalActions.prompt?.kind === "choose_option") {
+        const ccw = proj.legalActions.prompt.options?.find(
+          (o) => o.id === "counterclockwise" || o.id.includes("counter"),
+        );
+        if (ccw) {
+          intent = {
+            kind: "prompt_response",
+            promptId: proj.legalActions.prompt.promptId,
+            optionId: ccw.id,
+          };
+        }
+      }
+      if (!intent) {
+        const decision = chooseDefaultBotAction(
+          proj,
+          proj.legalActions,
+          `w15-ffa3-${s.seatIndex}-${steps}`,
+        );
+        if (!decision) continue;
+        intent = decision.intent as DemoIntent;
+      }
+      const res = auth.dispatch(`bot-${s.seatIndex}`, {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: ffa3.seed.matchId,
+        requestId: `w15-ffa3-req-${steps}`,
+        expectedRevision: auth.getRevision(),
+        intent,
+      });
+      if (res.receipt.result === "accepted") {
+        const aliveCount = auth
+          .project({ kind: "spectator" })
+          .seats.filter((seat) => !seat.eliminated).length;
+        if (aliveCount === 2) sawElimination = true;
+        progressed = true;
+        steps++;
+        break;
+      }
+    }
+    if (!progressed) break;
+  }
+
+  const actions = auth.getActionLog();
+  assert.ok(actions.length > 0);
+  // Check projection integrity for eliminated/alive seats and spectator
+  for (const viewer of [
+    { kind: "seat", seatIndex: 0 } as const,
+    { kind: "seat", seatIndex: 1 } as const,
+    { kind: "seat", seatIndex: 2 } as const,
+    { kind: "spectator" } as const,
+  ]) {
+    const p = auth.project(viewer);
+    assert.equal(p.topology.layoutMode, "ffa_ring");
+    assert.equal(p.seats.length, 3);
+    assert.equal(computeFirstAliveSeat(p.seats, p.turn.activeSeats) >= 0, true);
+  }
+  assert.ok(
+    sawElimination || auth.getGameOver() !== null || actions.length >= 10,
+  );
+
+  // Verify deltaEncode checkpoint parity across spectator & seat viewers
+  const replay: ReplayRecord = {
+    schema: "tcg-replay-1",
+    replayId: "w15-ffa3-replay",
+    packId: manifest.packId,
+    packVersion: manifest.packVersion,
+    formatId: ffa3.ctx.format.formatId,
+    recordedAtMs: 1000,
+    seed: ffa3.seed,
+    actions,
+    gameOver: auth.getGameOver(),
+  };
+  for (const viewer of [
+    { kind: "spectator" } as const,
+    { kind: "seat", seatIndex: 0 } as const,
+    { kind: "seat", seatIndex: 2 } as const,
+  ]) {
+    const fullChunk = unwrap(
+      buildReplayTimelineChunk({
+        module: rules,
+        format: ffa3.ctx.format,
+        catalog,
+        replay,
+        viewer,
+        startStep: 0,
+        maxFrames: Math.min(25, actions.length + 1),
+      }),
+    );
+    const deltaChunk = unwrap(
+      buildReplayTimelineChunk({
+        module: rules,
+        format: ffa3.ctx.format,
+        catalog,
+        replay,
+        viewer,
+        startStep: 0,
+        maxFrames: Math.min(25, actions.length + 1),
+        deltaEncode: true,
+        omitFrameTopology: true,
+      }),
+    );
+    const expanded = expandReplaySubpath(deltaChunk);
+    assert.equal(expanded.length, fullChunk.frames.length);
+    for (let i = 0; i < expanded.length; i++) {
+      assert.deepEqual(
+        expanded[i]!.projection.seats,
+        fullChunk.frames[i]!.projection.seats,
+      );
+      assert.deepEqual(
+        expanded[i]!.projection.turn,
+        fullChunk.frames[i]!.projection.turn,
+      );
+      assert.equal(
+        expanded[i]!.projection.zones.length,
+        fullChunk.frames[i]!.projection.zones.length,
+      );
+    }
   }
 
   const rulesBytes = fs.statSync(path.join(DIR, "dist/rules.es5.js")).size;

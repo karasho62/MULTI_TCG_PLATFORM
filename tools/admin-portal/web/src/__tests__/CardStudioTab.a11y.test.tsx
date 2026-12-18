@@ -19,7 +19,10 @@ import type {
 } from "../../../server/studio-types.js";
 import { App } from "../App.js";
 import { StudioApiError, studioApi } from "../api.js";
-import { CardStudioTab } from "../components/CardStudioTab.js";
+import {
+  CardStudioTab,
+  MAX_INBOX_UPLOAD_BYTES,
+} from "../components/CardStudioTab.js";
 import { I18nProvider, UI_STRINGS } from "../i18n.js";
 
 function makePackSummary(overrides: Partial<PackSummary> = {}): PackSummary {
@@ -905,5 +908,179 @@ describe("CardStudioTab Accessibility & Wave 9 UX", () => {
     );
     fireEvent.keyDown(pageInput, { key: "Enter", keyCode: 229 });
     expect(draftsSpy).toHaveBeenCalledTimes(callsBeforeJump);
+  });
+
+  it("isolates catalog filters across packs, resets focus to search box, rejects empty import & oversized inbox files, and locks modal aria-busy", async () => {
+    const user = userEvent.setup();
+    window.sessionStorage.clear();
+    const summaryA = makePackSummary({ packId: "pack-a", writable: true });
+    const summaryB = makePackSummary({ packId: "pack-b", writable: true });
+    const cardsA = [makeCardView("CARD-A1"), makeCardView("CARD-A2")];
+    const cardsB = [makeCardView("CARD-B1")];
+    stubStudioApis(summaryA, cardsA);
+    vi.spyOn(studioApi, "getPackDetail").mockImplementation(async (id) =>
+      makePackDetail(id === "pack-b" ? summaryB : summaryA),
+    );
+    vi.spyOn(studioApi, "getDrafts").mockImplementation(async (id) => ({
+      store: {
+        schema: "tcg-authoring-drafts-1",
+        packId: id,
+        packVersion: "0.1.0",
+        updatedAt: "2026-01-01T00:00:00Z",
+        revision: 1,
+      },
+      cards: id === "pack-b" ? cardsB : cardsA,
+      total: id === "pack-b" ? 1 : 2,
+      filteredTotal: id === "pack-b" ? 1 : 2,
+    }));
+    const uploadSpy = vi.spyOn(studioApi, "uploadInboxFile");
+
+    let resolveImport!: () => void;
+    const importSpy = vi
+      .spyOn(studioApi, "importAgentBatch")
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveImport = () =>
+              resolve({
+                packId: "pack-b",
+                applied: ["CARD-B1"],
+                proposed: [],
+                skipped: [],
+              });
+          }),
+      );
+
+    const { rerender } = render(
+      <I18nProvider initialLocale="en">
+        <CardStudioTab
+          packId="pack-a"
+          settings={SAMPLE_SETTINGS}
+          onOpenSettings={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    const searchInput = (await screen.findByLabelText(
+      UI_STRINGS["studio.catalog.search_aria"].en,
+    )) as HTMLInputElement;
+
+    // Dirty card localization edit triggers alertdialog on card switch (Stay keeps edit, Discard switches)
+    const nameEnInput = screen.getByLabelText(
+      UI_STRINGS["studio.reviewer.name_en"].en,
+    ) as HTMLInputElement;
+    await user.clear(nameEnInput);
+    await user.type(nameEnInput, "Unsaved Draft");
+    expect(
+      await screen.findByText(UI_STRINGS["studio.reviewer.unsaved_badge"].en),
+    ).toBeInTheDocument();
+    await user.click(screen.getAllByText("CARD-A2")[0]!);
+    const dirtyAlert = await screen.findByRole("alertdialog");
+    await user.click(
+      within(dirtyAlert).getByRole("button", {
+        name: UI_STRINGS["studio.dirty.stay_btn"].en,
+      }),
+    );
+    expect(nameEnInput.value).toContain("Unsaved Draft");
+
+    await user.click(screen.getAllByText("CARD-A2")[0]!);
+    await user.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", {
+        name: UI_STRINGS["studio.dirty.discard_btn"].en,
+      }),
+    );
+
+    fireEvent.change(searchInput, { target: { value: "pack-a-only" } });
+    expect(
+      window.sessionStorage.getItem("studio.catalog.filters.pack-a"),
+    ).toContain("pack-a-only");
+
+    // Re-render directly with pack-b (no unmount key): pack-a query must NOT leak into pack-b storage
+    rerender(
+      <I18nProvider initialLocale="en">
+        <CardStudioTab
+          packId="pack-b"
+          settings={SAMPLE_SETTINGS}
+          onOpenSettings={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+    expect((await screen.findAllByText("CARD-B1")).length).toBeGreaterThan(0);
+    expect(
+      window.sessionStorage.getItem("studio.catalog.filters.pack-b") ?? "",
+    ).not.toContain("pack-a-only");
+
+    // Reset Filters restores focus cleanly to catalog search input
+    fireEvent.change(searchInput, { target: { value: "temp-filter" } });
+    const resetBtn = screen.getByRole("button", {
+      name: UI_STRINGS["studio.catalog.reset"].en,
+    });
+    await user.click(resetBtn);
+    expect(searchInput.value).toBe("");
+    expect(searchInput).toHaveFocus();
+
+    // Oversized inbox file pre-flight blocks read & POST upload cleanly
+    const dropInput = screen.getByLabelText(
+      UI_STRINGS["studio.inbox.upload_aria"].en,
+    ) as HTMLInputElement;
+    const hugeFile = new File(["x"], "huge-dump.json", {
+      type: "application/json",
+    });
+    Object.defineProperty(hugeFile, "size", {
+      value: MAX_INBOX_UPLOAD_BYTES + 1,
+    });
+    fireEvent.change(dropInput, { target: { files: [hugeFile] } });
+    const sizeAlert = await screen.findByRole("alert");
+    expect(sizeAlert).toHaveTextContent("[PAYLOAD_TOO_LARGE]");
+    expect(uploadSpy).not.toHaveBeenCalled();
+
+    // AgentBatchImportModal blocks empty items, shows aria-busy while importing, and restores focus on Escape
+    const importBtn = screen.getByRole("button", {
+      name: UI_STRINGS["studio.catalog.import_batch"].en,
+    });
+    await user.click(importBtn);
+    const importDialog = await screen.findByRole("dialog", {
+      name: UI_STRINGS["studio.import_modal.title"].en,
+    });
+    const jsonArea = within(importDialog).getByLabelText(
+      UI_STRINGS["studio.import_modal.json_label"].en,
+    );
+    fireEvent.change(jsonArea, { target: { value: "{bad" } });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+    });
+    expect(jsonArea).toHaveAttribute("aria-invalid", "true");
+
+    fireEvent.change(jsonArea, { target: { value: '{"items": []}' } });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+    });
+    await user.click(
+      within(importDialog).getByRole("button", {
+        name: UI_STRINGS["studio.import_modal.submit_btn"].en,
+      }),
+    );
+    expect(importSpy).not.toHaveBeenCalled();
+
+    fireEvent.change(jsonArea, {
+      target: {
+        value: '[{"cardId":"CARD-B1","engineMode":"declarative"}]',
+      },
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+    });
+    await user.click(
+      within(importDialog).getByRole("button", {
+        name: UI_STRINGS["studio.import_modal.submit_btn"].en,
+      }),
+    );
+    expect(importSpy).toHaveBeenCalledTimes(1);
+    expect(importDialog).toHaveAttribute("aria-busy", "true");
+
+    await act(async () => {
+      resolveImport();
+      await Promise.resolve();
+    });
   });
 });

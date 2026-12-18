@@ -40,10 +40,11 @@ export function openPriorityWindow(params: {
 }
 
 function isClosed(window: PriorityWindowState): boolean {
+  const passes = Math.max(0, truncInt(window.consecutivePasses));
   return (
     window.closed === true ||
     window.order.length === 0 ||
-    window.consecutivePasses >= window.order.length
+    passes >= window.order.length
   );
 }
 
@@ -116,33 +117,44 @@ export function removePrioritySeat(
     window.closed = true;
     return { closed: true, nextSeat: null };
   }
-  const idx = window.order.indexOf(seatIndex);
+  if (
+    typeof seatIndex !== "number" ||
+    !isFinite(seatIndex) ||
+    Math.floor(seatIndex) !== seatIndex ||
+    seatIndex < 0
+  ) {
+    return { closed: false, nextSeat: currentPrioritySeat(window) };
+  }
+  let idx = window.order.indexOf(seatIndex);
   if (idx < 0) {
     return { closed: false, nextSeat: currentPrioritySeat(window) };
   }
-  const oldLen = window.order.length;
-  const curIdx = ((truncInt(window.currentIndex) % oldLen) + oldLen) % oldLen;
-  const backDist = (curIdx - idx + oldLen) % oldLen;
-  let passes = Math.max(
-    0,
-    Math.min(oldLen, truncInt(window.consecutivePasses)),
-  );
-  if (backDist >= 1 && backDist <= passes) {
-    passes = Math.max(0, passes - 1);
-  }
-  window.order.splice(idx, 1);
-  window.consecutivePasses = Math.min(window.order.length, passes);
-  if (window.order.length === 0) {
-    window.currentIndex = 0;
-    window.closed = true;
-    return { closed: true, nextSeat: null };
-  }
-  if (idx < curIdx) {
-    window.currentIndex = curIdx - 1;
-  } else if (idx === curIdx) {
-    window.currentIndex = curIdx % window.order.length;
-  } else {
-    window.currentIndex = curIdx;
+  while (idx >= 0) {
+    const oldLen = window.order.length;
+    const curIdx = ((truncInt(window.currentIndex) % oldLen) + oldLen) % oldLen;
+    const backDist = (curIdx - idx + oldLen) % oldLen;
+    let passes = Math.max(
+      0,
+      Math.min(oldLen, truncInt(window.consecutivePasses)),
+    );
+    if (backDist >= 1 && backDist <= passes) {
+      passes = Math.max(0, passes - 1);
+    }
+    window.order.splice(idx, 1);
+    window.consecutivePasses = Math.min(window.order.length, passes);
+    if (window.order.length === 0) {
+      window.currentIndex = 0;
+      window.closed = true;
+      return { closed: true, nextSeat: null };
+    }
+    if (idx < curIdx) {
+      window.currentIndex = curIdx - 1;
+    } else if (idx === curIdx) {
+      window.currentIndex = curIdx % window.order.length;
+    } else {
+      window.currentIndex = curIdx;
+    }
+    idx = window.order.indexOf(seatIndex);
   }
   if (isClosed(window)) {
     window.closed = true;

@@ -146,7 +146,7 @@ If you prefer `cron` over systemd timers (`crontab -e`):
 
 `docker-compose.nas.yml` binds Nakama's built-in Prometheus endpoint strictly to loopback (`127.0.0.1:${NAKAMA_METRICS_PORT:-9100}:9100`), never off-loopback:
 
-- **Nakama runtime metrics (`:9100/metrics`)**: Go runtime, database, socket, and match-system metrics.
+- **Nakama runtime metrics (`:9100/metrics`)**: Go runtime, database, socket, and match-system metrics (also probeable directly via `node scripts/verify-deploy.mjs --nakama-prom-url http://127.0.0.1:9100/metrics`, with `NAS_BACKUP_DIR` from `.env.nas` used automatically as backup-dir fallback when `--max-backup-age-hours` is set without `--backup-dir`).
 - **Custom TCG counters**: Exposed in JSON via `tcg_health.metrics` (`NakamaStatusReport.metrics` in Pack Studio), as raw Prometheus `0.0.4` text via Nakama RPC `/v2/rpc/tcg_metrics?unwrap`, and proxied secret-free at `GET /api/nakama/metrics` when Pack Studio (`--profile studio`) runs on `127.0.0.1:4173`.
 - **Pack Studio container telemetry**: Surfaced by `DoctorReport.runtime` (`uptimeSec`, `rssBytes`, `activeJobs`, `activeSseStreams`, `cacheCounts`, `llmStats`) via `GET /api/doctor`.
 
@@ -222,3 +222,4 @@ See also:
 - [ADR-0006: Non-Root NAS Ops, TLS Studio Subpath, Backup-Age Monitoring, and Same-Version Pack Hot-Reload](../adr/0006-ops-health-and-replay-lifecycle.md)
 - [ADR-0007: Telemetry, Ops Envelope Consistency, and Container Hardening](../adr/0007-telemetry-openapi-and-ops-hardening.md)
 - [ADR-0008: TLS Edge Rate-Limiting, Delta Replay Expansion, and Series Resilience](../adr/0008-tls-rate-limiting-delta-replay-and-series-resilience.md)
+- [ADR-0009: Pack Staging Envelopes, Studio Byte-LRU & HEAD Metrics, Stride Replays, and Buildx CI](../adr/0009-staging-envelopes-studio-budgets-and-stride-replay.md)

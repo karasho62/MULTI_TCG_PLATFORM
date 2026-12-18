@@ -705,8 +705,8 @@ describe("pack boundaries", () => {
     const readsAfter1 = hMulti.fileReadCalls.length;
     const rep2 = listInstalledPacksReport(hMulti.nk, loggerMulti);
     assert.equal(rep2.skippedCount, 1);
-    // Reads index.json + both manifest raw texts; good-m hits manifestSummaryCache without re-parsing
-    assert.equal(hMulti.fileReadCalls.length - readsAfter1, 3);
+    // Reads index.json + broken bad-fmt manifest only; healthy good-m stays cached in summaryCache
+    assert.equal(hMulti.fileReadCalls.length - readsAfter1, 2);
 
     // Upgrade good-m from 1.2.3 -> 1.2.4 on disk; listInstalledPacksReport invalidates stale packCache
     const loadedV1 = loadPack(hMulti.nk, "good-m", "1.2.3");
@@ -915,5 +915,57 @@ describe("pack boundaries", () => {
     assert.match(raw, /^  prometheus_port:\s*9100\b/m);
     assert.match(raw, /js_min_count/);
     assert.match(raw, /js_max_count/);
+  });
+
+  it("caches broken-pack summary reports cleanly, prunes uninstalled index state, and reports clientPackBytes", () => {
+    clearPackCacheForTests();
+    const h = createMockNakama({ includeDemoElements: false });
+    const logger = createMockLogger();
+    const goodFx = makeVirtualPackFixture({ packId: "vp-good" });
+    const removableFx = makeVirtualPackFixture({ packId: "vp-removable" });
+    const goodEntry = h.registerVirtualPack(goodFx);
+    const removableEntry = h.registerVirtualPack(removableFx);
+    const brokenEntry = {
+      packId: "vp-broken",
+      packVersion: "1.0.0",
+      manifestPath: "packs/vp-broken/manifest.json",
+      rulesPath: "packs/vp-broken/rules.es5.js",
+    };
+    h.setFile(brokenEntry.manifestPath, "{not-valid-json");
+    h.setFile(
+      "packs/index.json",
+      JSON.stringify({ packs: [goodEntry, removableEntry, brokenEntry] }),
+    );
+
+    const r1 = listInstalledPacksReport(h.nk, logger);
+    assert.equal(r1.packs.length, 2);
+    assert.equal(r1.skippedCount, 1);
+
+    // Cache hit with skippedCount > 0 must NOT re-read healthy manifests
+    h.fileReadCalls.length = 0;
+    const r2 = listInstalledPacksReport(h.nk, logger);
+    assert.equal(r2.packs.length, 2);
+    assert.equal(r2.skippedCount, 1);
+    assert.equal(h.fileReadCalls.includes(goodEntry.manifestPath), false);
+    assert.equal(h.fileReadCalls.includes(removableEntry.manifestPath), false);
+
+    // Load both healthy packs, then remove vp-removable from packs/index.json
+    loadPack(h.nk, "vp-good");
+    loadPack(h.nk, "vp-removable");
+    h.setFile(
+      "packs/index.json",
+      JSON.stringify({ packs: [goodEntry, brokenEntry] }),
+    );
+    const r3 = listInstalledPacksReport(h.nk, logger);
+    assert.deepEqual(
+      r3.packs.map((p) => p.packId),
+      ["vp-good"],
+    );
+
+    const stats = getPackCacheStats();
+    assert.ok(stats.clientPackBytes > 0);
+    assert.equal(stats.packs["vp-removable"]?.loaded, true);
+    assert.equal(stats.packs["vp-removable"]?.installed, false);
+    assert.equal("installed" in stats.packs["vp-good"]!, false);
   });
 });
