@@ -635,4 +635,17 @@ describe("deck versions and paging", () => {
     assert.equal(missing.decks.length, 0);
     assert.equal(missing.cursor, undefined);
   });
+
+  it("rejects non-object inline decks in resolveDeckSelection", () => {
+    const h = createMockNakama();
+    for (const bad of [null, "not-a-deck", 123, []]) {
+      assert.throws(
+        () =>
+          resolveDeckSelection(h.nk, "u1", "demo-elements", "demo-1v1", {
+            deck: bad as unknown as DeckSubmission,
+          }),
+        /INVALID_DECK/,
+      );
+    }
+  });
 });

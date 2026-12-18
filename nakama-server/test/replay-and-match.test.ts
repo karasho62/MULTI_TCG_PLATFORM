@@ -2438,6 +2438,52 @@ describe("bot-first cooldown, reject backoff, and human disconnect pause", () =>
         ),
       /INVALID_SEAT_USERS/,
     );
+    assert.throws(
+      () =>
+        matchmakerMatched(
+          createMockContext({ executionMode: "matchmaker" }),
+          logger,
+          h.nk,
+          [
+            {
+              presence: createMockPresence("p1"),
+              properties: {
+                packId: "demo-elements",
+                formatId: "demo-1v1",
+                presetId: "   ",
+              },
+            },
+            {
+              presence: createMockPresence("p2"),
+              properties: { packId: "demo-elements", formatId: "demo-1v1" },
+            },
+          ],
+        ),
+      /INVALID_PRESET_ID/,
+    );
+    assert.throws(
+      () =>
+        matchmakerMatched(
+          createMockContext({ executionMode: "matchmaker" }),
+          logger,
+          h.nk,
+          [
+            {
+              presence: createMockPresence("p1"),
+              properties: { packId: "demo-elements", formatId: "demo-1v1" },
+            },
+            {
+              presence: createMockPresence("p2"),
+              properties: {
+                packId: "demo-elements",
+                formatId: "demo-1v1",
+                deckId: 42 as unknown as string,
+              },
+            },
+          ],
+        ),
+      /INVALID_DECK_ID/,
+    );
 
     // Voluntary concede + disconnect in 3P FFA must NOT trigger disconnect timeout for eliminated seat
     let ffaNow = 3_000_000;

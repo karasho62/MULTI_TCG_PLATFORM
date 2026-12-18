@@ -1,10 +1,15 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import type {
-  BoardTopologySpec,
-  CardCatalog,
-  PackManifest,
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  PLATFORM_PROTOCOL_VERSION,
+  type BoardTopologySpec,
+  type CardCatalog,
+  type PackManifest,
 } from "@tcg/platform-kernel";
+import { SDK_API_VERSION } from "@tcg/sdk";
 import {
   clearPackCacheForTests,
   getFormatOrThrow,
@@ -475,5 +480,29 @@ describe("pack boundaries", () => {
         (e) => e.level === "warn" && e.format.includes("duplicate pack"),
       ),
     );
+  });
+
+  it("keeps scripts/stage-packs.mjs protocol and SDK versions synced with kernel and sdk", () => {
+    const rootDir = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../..",
+    );
+    const stageScript = fs.readFileSync(
+      path.join(rootDir, "scripts", "stage-packs.mjs"),
+      "utf8",
+    );
+    const protoMatch = /const\s+PLATFORM_PROTOCOL_VERSION\s*=\s*"([^"]+)"/.exec(
+      stageScript,
+    );
+    const sdkMatch = /const\s+SDK_API_VERSION\s*=\s*"([^"]+)"/.exec(
+      stageScript,
+    );
+    assert.ok(
+      protoMatch,
+      "stage-packs.mjs must define PLATFORM_PROTOCOL_VERSION",
+    );
+    assert.ok(sdkMatch, "stage-packs.mjs must define SDK_API_VERSION");
+    assert.equal(protoMatch[1], PLATFORM_PROTOCOL_VERSION);
+    assert.equal(sdkMatch[1], SDK_API_VERSION);
   });
 });

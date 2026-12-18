@@ -3,6 +3,9 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "workspaces": [
     "packages/*",
     "packs/*",
@@ -21,8 +24,8 @@
     "test:nakama-smoke": "node scripts/nakama-smoke.mjs",
     "test:godot": "node scripts/godot-test.mjs",
     "test:godot-live": "node scripts/godot-live-e2e.mjs",
-    "format": "prettier --write \"packages/*/src/**/*.ts\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\" \"tools/*/server/**/*.ts\" \"tools/*/test/**/*.ts\"",
-    "format:check": "prettier --check \"packages/*/src/**/*.ts\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\" \"tools/*/server/**/*.ts\" \"tools/*/test/**/*.ts\"",
+    "format": "prettier --write \"packages/*/src/**/*.ts\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"packs/*/scripts/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\" \"nakama-server/scripts/*.mjs\" \"tools/*/server/**/*.ts\" \"tools/*/test/**/*.ts\" \"tools/*/web/src/**/*.{ts,tsx}\" \"tools/*/vite.config.ts\" \"scripts/*.mjs\"",
+    "format:check": "prettier --check \"packages/*/src/**/*.ts\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"packs/*/scripts/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\" \"nakama-server/scripts/*.mjs\" \"tools/*/server/**/*.ts\" \"tools/*/test/**/*.ts\" \"tools/*/web/src/**/*.{ts,tsx}\" \"tools/*/vite.config.ts\" \"scripts/*.mjs\"",
     "ci:fast": "npm run typecheck && npm run build:packs && npm test && npm run build:server && npm run stage:packs && npm run build:studio"
   },
   "devDependencies": {
