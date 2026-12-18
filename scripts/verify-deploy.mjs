@@ -358,7 +358,19 @@ export async function runVerifyDeploy(options = {}) {
   const root = path.resolve(options.root || DEFAULT_ROOT);
   const baseEnv = options.env || process.env;
   const fileEnv = options.envFile ? loadEnvFileSafe(options.envFile, root) : {};
-  const mergedEnv = { ...fileEnv, ...baseEnv };
+  const mergedEnv = { ...fileEnv };
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (v === undefined || v === null) continue;
+    // Do not let empty Compose `${VAR:-}` placeholders erase values loaded from `--env-file`.
+    if (
+      String(v).length === 0 &&
+      typeof mergedEnv[k] === "string" &&
+      mergedEnv[k].length > 0
+    ) {
+      continue;
+    }
+    mergedEnv[k] = v;
+  }
   if (
     typeof mergedEnv.NAKAMA_HTTP_URL !== "string" ||
     !mergedEnv.NAKAMA_HTTP_URL.trim()

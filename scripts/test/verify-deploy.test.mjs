@@ -377,3 +377,66 @@ test("runVerifyDeploy supports --max-backup-age-hours and --backup-dir for cron-
     /stale/,
   );
 });
+
+test("runVerifyDeploy preserves --env-file NAKAMA_SERVER_KEY when process env provides empty Compose placeholders", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "verify-empty-env-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const envFile = path.join(tmp, ".env.nas");
+  fs.writeFileSync(
+    envFile,
+    [
+      "POSTGRES_PASSWORD=StrongDbValue987",
+      "NAKAMA_BIND_HOST=127.0.0.1",
+      "NAKAMA_SERVER_KEY=file-env-secret-key",
+      "NAKAMA_SESSION_ENCRYPTION_KEY=enc-key-value-32chars-12345678",
+      "NAKAMA_SESSION_REFRESH_KEY=ref-key-value-32chars-12345678",
+      "NAKAMA_CONSOLE_USER=ops-admin",
+      "NAKAMA_CONSOLE_PASSWORD=StrongConsolePassword987",
+      "NAKAMA_CONSOLE_SIGNING_KEY=sig-key-value-32chars-12345678",
+      "NAKAMA_HTTP_KEY=file-http-key-987",
+    ].join("\n") + "\n",
+  );
+
+  let seenAuthHeader = "";
+  const srv = await startHttpServer((req, res) => {
+    if (req.url?.startsWith("/v2/account/authenticate/device")) {
+      seenAuthHeader = String(req.headers.authorization || "");
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ token: "empty-env-jwt" }));
+      return;
+    }
+    if (req.url === "/v2/rpc/tcg_health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          payload: JSON.stringify({
+            ok: true,
+            value: { packCount: 1, skippedPackCount: 0, packs: ["demo"] },
+          }),
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  t.after(() => srv.close());
+
+  const report = await runVerifyDeploy({
+    root: tmp,
+    envFile,
+    healthOnly: true,
+    expectPacks: 1,
+    env: {
+      NAKAMA_HTTP_URL: srv.url,
+      NAKAMA_SERVER_KEY: "",
+      STUDIO_URL: "",
+    },
+  });
+  assert.equal(report.ok, true);
+  assert.equal(report.studio, null);
+  assert.equal(
+    seenAuthHeader,
+    "Basic " + Buffer.from("file-env-secret-key:").toString("base64"),
+  );
+});

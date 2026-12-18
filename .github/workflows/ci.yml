@@ -223,7 +223,7 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio up -d --no-deps --wait --wait-timeout 60 studio
           STUDIO_URL="http://127.0.0.1:${STUDIO_PORT}" node scripts/verify-deploy.mjs --skip-nakama-smoke --json
           node scripts/verify-deploy.mjs --health-only --expect-packs 1 --expect-zero-skipped --json
-          docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile ops run --rm -e STUDIO_URL=http://studio:4173 verify-runner --health-only --expect-packs 1 --expect-zero-skipped --json
+          docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile ops run --rm -e NAKAMA_SERVER_KEY="${NAKAMA_SERVER_KEY}" -e STUDIO_URL=http://studio:4173 verify-runner --health-only --expect-packs 1 --expect-zero-skipped --json
       - name: Exercise TLS proxy and NAS backup/restore smoke
         env:
           COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}

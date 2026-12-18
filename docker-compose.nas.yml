@@ -156,6 +156,7 @@ services:
     read_only: true
     environment:
       NAKAMA_HTTP_URL: "http://nakama:${NAKAMA_INTERNAL_HTTP_PORT:-7350}"
+      NAKAMA_SERVER_KEY: ${NAKAMA_SERVER_KEY:-}
       STUDIO_URL: ${STUDIO_URL:-}
     volumes:
       - .:/work:ro
