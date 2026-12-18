@@ -72,29 +72,64 @@ export function validateResourcePayment(
   )
     return false;
   if (cost === 0) return true;
-  const seen: Record<string, boolean> | null =
-    cost > 8 ? Object.create(null) : null;
+  const useMap = typeof Map === "function";
+  const seenMap = useMap && cost > 8 ? new Map<string, boolean>() : null;
+  const seenObj: Record<string, boolean> | null =
+    !seenMap && cost > 8 ? Object.create(null) : null;
+  let activeMap: Map<string, boolean> | null = null;
+  let activeObj: Record<string, boolean> | null = null;
+  if (resources.length > 8) {
+    if (useMap) {
+      activeMap = new Map<string, boolean>();
+      for (let k = 0; k < resources.length; k++) {
+        const r = resources[k]!;
+        if (r.active && isEntityRef(r.ref)) {
+          activeMap.set(`${r.ref.entityId}@${r.ref.generation}`, true);
+        }
+      }
+    } else {
+      activeObj = Object.create(null);
+      for (let k = 0; k < resources.length; k++) {
+        const r = resources[k]!;
+        if (r.active && isEntityRef(r.ref)) {
+          activeObj![`${r.ref.entityId}@${r.ref.generation}`] = true;
+        }
+      }
+    }
+  }
   for (let i = 0; i < cost; i++) {
     const ref = chosenRefs[i]!;
     if (!isEntityRef(ref)) return false;
-    if (seen) {
-      const key = `${ref.entityId}@${ref.generation}`;
-      if (seen[key]) return false;
-      seen[key] = true;
+    const key =
+      seenMap || seenObj || activeMap || activeObj
+        ? `${ref.entityId}@${ref.generation}`
+        : "";
+    if (seenMap) {
+      if (seenMap.has(key)) return false;
+      seenMap.set(key, true);
+    } else if (seenObj) {
+      if (seenObj[key]) return false;
+      seenObj[key] = true;
     } else {
       for (let j = 0; j < i; j++) {
         if (sameEntityRef(chosenRefs[j]!, ref)) return false;
       }
     }
-    let found = false;
-    for (let k = 0; k < resources.length; k++) {
-      const r = resources[k]!;
-      if (r.active && sameEntityRef(r.ref, ref)) {
-        found = true;
-        break;
+    if (activeMap) {
+      if (!activeMap.has(key)) return false;
+    } else if (activeObj) {
+      if (!activeObj[key]) return false;
+    } else {
+      let found = false;
+      for (let k = 0; k < resources.length; k++) {
+        const r = resources[k]!;
+        if (r.active && sameEntityRef(r.ref, ref)) {
+          found = true;
+          break;
+        }
       }
+      if (!found) return false;
     }
-    if (!found) return false;
   }
   return true;
 }

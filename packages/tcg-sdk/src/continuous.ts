@@ -78,6 +78,203 @@ export function upsertModifier<T extends { id: string }>(
 }
 
 /**
+ * Idempotently inserts or replaces a batch of modifiers/grants by `id` in a single O(N + K) pass.
+ * When `updates` contains multiple entries with the same `id`, the last update wins.
+ */
+export function upsertModifiersBatch<T extends { id: string }>(
+  items: readonly T[],
+  updates: readonly T[],
+): T[] {
+  if (updates.length === 0) return items.slice();
+  const updateIndexById: Record<string, number> = Object.create(null);
+  const dedupedUpdates: T[] = [];
+  for (let i = 0; i < updates.length; i++) {
+    const mod = updates[i]!;
+    const prevIdx = updateIndexById[mod.id];
+    if (prevIdx !== undefined) {
+      dedupedUpdates[prevIdx] = mod;
+    } else {
+      updateIndexById[mod.id] = dedupedUpdates.length;
+      dedupedUpdates.push(mod);
+    }
+  }
+  const out: T[] = [];
+  const replaced: Record<string, boolean> = Object.create(null);
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    const uIdx = updateIndexById[item.id];
+    if (uIdx !== undefined) {
+      out.push(dedupedUpdates[uIdx]!);
+      replaced[item.id] = true;
+    } else {
+      out.push(item);
+    }
+  }
+  for (let i = 0; i < dedupedUpdates.length; i++) {
+    const mod = dedupedUpdates[i]!;
+    if (!replaced[mod.id]) {
+      out.push(mod);
+    }
+  }
+  return out;
+}
+
+/**
+ * Single-pass O(N + R) combined prune for turn expiry, combat expiry, and removed entities.
+ */
+export function pruneModifiersBatch<
+  T extends { targetRef: EntityRef; expiry: ModifierExpiry },
+>(
+  items: readonly T[],
+  opts: {
+    endingTurnNumber?: number;
+    endingCombatId?: string;
+    removedRefs?: readonly EntityRef[];
+  },
+): T[] {
+  const hasTurn =
+    typeof opts.endingTurnNumber === "number" &&
+    isFinite(opts.endingTurnNumber);
+  const endingTurn = hasTurn ? opts.endingTurnNumber! : 0;
+  const hasCombat = typeof opts.endingCombatId === "string";
+  const endingCombat = opts.endingCombatId ?? "";
+  let removedSet: Record<string, boolean> | null = null;
+  if (opts.removedRefs && opts.removedRefs.length > 0) {
+    removedSet = Object.create(null);
+    for (let i = 0; i < opts.removedRefs.length; i++) {
+      const r = opts.removedRefs[i]!;
+      removedSet![`${r.entityId}\0${r.generation}`] = true;
+    }
+  }
+  if (!hasTurn && !hasCombat && !removedSet) {
+    return items.slice();
+  }
+  const out: T[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    if (
+      hasTurn &&
+      item.expiry.kind === "turn" &&
+      typeof item.expiry.turnNumber === "number" &&
+      isFinite(item.expiry.turnNumber) &&
+      item.expiry.turnNumber <= endingTurn
+    ) {
+      continue;
+    }
+    if (
+      hasCombat &&
+      item.expiry.kind === "combat" &&
+      item.expiry.combatId === endingCombat
+    ) {
+      continue;
+    }
+    if (removedSet) {
+      const targetKey = `${item.targetRef.entityId}\0${item.targetRef.generation}`;
+      if (removedSet[targetKey]) continue;
+      if (item.expiry.kind === "while_source_exists") {
+        const srcKey = `${item.expiry.sourceRef.entityId}\0${item.expiry.sourceRef.generation}`;
+        if (removedSet[srcKey]) continue;
+      }
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+export type ContinuousModifierIndex = {
+  statSumsByEntity: Record<string, Record<string, number>>;
+  keywordsByEntity: Record<string, { keyword: string; value?: number }[]>;
+};
+
+/**
+ * Pre-indexes modifiers and keyword grants by `entityId@generation` in O(N)
+ * for O(1) per-entity queries across large boards.
+ */
+export function buildContinuousIndex(
+  modifiers: readonly StatModifier[],
+  grants: readonly KeywordGrant[] = [],
+): ContinuousModifierIndex {
+  const statSumsByEntity: Record<
+    string,
+    Record<string, number>
+  > = Object.create(null);
+  const keywordsByEntity: Record<
+    string,
+    { keyword: string; value?: number }[]
+  > = Object.create(null);
+
+  for (let i = 0; i < modifiers.length; i++) {
+    const m = modifiers[i]!;
+    if (typeof m.delta !== "number" || !isFinite(m.delta)) continue;
+    const entityKey = `${m.targetRef.entityId}\0${m.targetRef.generation}`;
+    let stats = statSumsByEntity[entityKey];
+    if (!stats) {
+      stats = Object.create(null) as Record<string, number>;
+      statSumsByEntity[entityKey] = stats;
+    }
+    stats[m.stat] = (stats[m.stat] ?? 0) + m.delta;
+  }
+
+  const seenGrantIdsByEntity: Record<
+    string,
+    Record<string, boolean>
+  > = Object.create(null);
+  for (let i = 0; i < grants.length; i++) {
+    const g = grants[i]!;
+    const entityKey = `${g.targetRef.entityId}\0${g.targetRef.generation}`;
+    if (g.id) {
+      let seen = seenGrantIdsByEntity[entityKey];
+      if (!seen) {
+        seen = Object.create(null) as Record<string, boolean>;
+        seenGrantIdsByEntity[entityKey] = seen;
+      }
+      if (seen[g.id]) continue;
+      seen[g.id] = true;
+    }
+    let list = keywordsByEntity[entityKey];
+    if (!list) {
+      list = [];
+      keywordsByEntity[entityKey] = list;
+    }
+    list.push(
+      g.value !== undefined
+        ? { keyword: g.keyword, value: g.value }
+        : { keyword: g.keyword },
+    );
+  }
+
+  return { statSumsByEntity, keywordsByEntity };
+}
+
+export function getIndexedStatModifier(
+  index: ContinuousModifierIndex,
+  targetRef: EntityRef,
+  stat: string,
+): number {
+  const stats =
+    index.statSumsByEntity[`${targetRef.entityId}\0${targetRef.generation}`];
+  return stats ? (stats[stat] ?? 0) : 0;
+}
+
+export function getIndexedGrantedKeywords(
+  index: ContinuousModifierIndex,
+  targetRef: EntityRef,
+): { keyword: string; value?: number }[] {
+  const list =
+    index.keywordsByEntity[`${targetRef.entityId}\0${targetRef.generation}`];
+  if (!list || list.length === 0) return [];
+  const out: { keyword: string; value?: number }[] = new Array(list.length);
+  for (let i = 0; i < list.length; i++) {
+    const g = list[i]!;
+    out[i] =
+      g.value !== undefined
+        ? { keyword: g.keyword, value: g.value }
+        : { keyword: g.keyword };
+  }
+  return out;
+}
+
+/**
  * Idempotently removes a modifier/grant by `id`.
  */
 export function removeModifierById<T extends { id: string }>(

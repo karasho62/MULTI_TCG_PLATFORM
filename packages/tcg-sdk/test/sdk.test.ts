@@ -3,14 +3,18 @@ import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { buildGamePack } from "../src/pack-builder.js";
+import { generateSyntheticStressPack } from "./stress-pack.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { EntityRef, PromptCandidateMeta } from "@tcg/platform-kernel";
 import {
   advanceContinuation,
+  buildContinuousIndex,
   cancelTrigger,
   collectGrantedKeywords,
   currentPrioritySeat,
+  getIndexedGrantedKeywords,
+  getIndexedStatModifier,
   validateResourcePayment,
   nextBoundedUint,
   isValidSemver,
@@ -30,6 +34,7 @@ import {
   enqueueTriggerBatch,
   fx,
   openPriorityWindow,
+  pruneModifiersBatch,
   pruneModifiersByTurn,
   recordPriorityAction,
   recordPriorityPass,
@@ -47,6 +52,7 @@ import {
   suggestResourcePayment,
   sumStatModifiers,
   upsertModifier,
+  upsertModifiersBatch,
   type ContinuousLayerEntry,
   type KeywordGrant,
   type StatModifier,
@@ -811,7 +817,7 @@ test("Pack builder confines inputs, validates exports and emits portable ES5", a
         protocolVersion: createRuntimeSdk().protocolVersion,
         minSdkVersion: "1.0.0",
       },
-      formats: [{ id: "test" }],
+      formats: [{ formatId: "test" }],
       boardFile: "board.json",
       cardFiles: ["cards.json"],
       rulesEntry: "rules.ts",
@@ -1955,4 +1961,271 @@ test("Pack builder validates i18n, board topology, formats, overrides, and prese
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Wave 7: ContinuousLayer batch upsert/prune and indexed queries match linear scans", () => {
+  const u1: EntityRef = { entityId: "u-1", generation: 1 };
+  const u2: EntityRef = { entityId: "u-2", generation: 1 };
+  const src1: EntityRef = { entityId: "s-1", generation: 0 };
+  const src2: EntityRef = { entityId: "s-2", generation: 0 };
+
+  const base: StatModifier[] = [
+    {
+      id: "m1",
+      targetRef: u1,
+      stat: "ap",
+      delta: 2,
+      sourceRef: src1,
+      abilityId: "a",
+      expiry: { kind: "turn", turnNumber: 1 },
+    },
+    {
+      id: "m2",
+      targetRef: u2,
+      stat: "hp",
+      delta: 3,
+      sourceRef: src2,
+      abilityId: "b",
+      expiry: { kind: "combat", combatId: "c-1" },
+    },
+  ];
+  const updated = upsertModifiersBatch<StatModifier>(base, [
+    { ...base[0]!, delta: 5 },
+    { ...base[0]!, delta: 7 }, // duplicate id in updates -> last wins
+    {
+      id: "m3",
+      targetRef: u1,
+      stat: "ap",
+      delta: 4,
+      sourceRef: src2,
+      abilityId: "c",
+      expiry: { kind: "while_source_exists", sourceRef: src2 },
+    },
+  ]);
+  assert.equal(updated.length, 3);
+  assert.equal(updated[0]!.delta, 7);
+
+  const grants: KeywordGrant[] = [
+    {
+      id: "g1",
+      targetRef: u1,
+      keyword: "Guard",
+      sourceRef: src1,
+      abilityId: "a",
+      expiry: { kind: "permanent" },
+    },
+    {
+      id: "g1",
+      targetRef: u1,
+      keyword: "Guard",
+      sourceRef: src1,
+      abilityId: "a",
+      expiry: { kind: "permanent" },
+    },
+    {
+      id: "g2",
+      targetRef: u1,
+      keyword: "Repair",
+      value: 1,
+      sourceRef: src2,
+      abilityId: "b",
+      expiry: { kind: "permanent" },
+    },
+  ];
+
+  const idx = buildContinuousIndex(updated, grants);
+  assert.equal(
+    getIndexedStatModifier(idx, u1, "ap"),
+    sumStatModifiers(updated, u1, "ap"),
+  );
+  assert.equal(
+    getIndexedStatModifier(idx, u2, "hp"),
+    sumStatModifiers(updated, u2, "hp"),
+  );
+  assert.equal(getIndexedStatModifier(idx, u2, "ap"), 0);
+  assert.deepEqual(
+    getIndexedGrantedKeywords(idx, u1),
+    collectGrantedKeywords(grants, u1),
+  );
+  assert.deepEqual(getIndexedGrantedKeywords(idx, u2), []);
+
+  // Combined batch prune clears turn<=1, combat="c-1", and while_source_exists(src2)
+  const pruned = pruneModifiersBatch(updated, {
+    endingTurnNumber: 1,
+    endingCombatId: "c-1",
+    removedRefs: [src2],
+  });
+  assert.equal(pruned.length, 0);
+});
+
+test("Wave 7: checkEngineCompat enforces maxSdkVersion bounds", () => {
+  const proto = createRuntimeSdk().protocolVersion;
+  assert.equal(
+    checkEngineCompat(
+      {
+        protocolVersion: proto,
+        minSdkVersion: "1.0.0",
+        maxSdkVersion: "1.5.0",
+      },
+      proto,
+      "1.2.0",
+    ).ok,
+    true,
+  );
+  const tooNew = checkEngineCompat(
+    { protocolVersion: proto, minSdkVersion: "1.0.0", maxSdkVersion: "1.2.0" },
+    proto,
+    "1.3.0",
+  );
+  assert.equal(tooNew.ok, false);
+  assert.match(tooNew.errors[0]!, /SDK version too new/);
+
+  const inverted = checkEngineCompat(
+    { protocolVersion: proto, minSdkVersion: "1.2.0", maxSdkVersion: "1.0.0" },
+    proto,
+    "1.2.0",
+  );
+  assert.equal(inverted.ok, false);
+  assert.match(inverted.errors[0]!, /Invalid SDK bounds/);
+
+  const badMax = checkEngineCompat(
+    { protocolVersion: proto, minSdkVersion: "1.0.0", maxSdkVersion: "v2" },
+    proto,
+    "1.0.0",
+  );
+  assert.equal(badMax.ok, false);
+  assert.match(badMax.errors[0]!, /Invalid maxSdkVersion/);
+});
+
+test("Wave 7: Pack builder guards symlinked ancestor outDir, requires formatId/preset.id, emits compact client-pack, and builds synthetic stress pack", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-wave7-"));
+  try {
+    const packDir = path.join(root, "pack");
+    const outDir = path.join(root, "dist");
+    generateSyntheticStressPack({
+      packDir,
+      packId: "stress-mini",
+      cardCount: 120,
+      shardCount: 4,
+      overrideCount: 10,
+      banlistCount: 5,
+    });
+    const built = await buildGamePack({ packDir, outDir });
+    assert.equal(built.cardCount, 120);
+    const clientPackRaw = fs.readFileSync(
+      path.join(outDir, "client-pack.json"),
+      "utf8",
+    );
+    // Compact single-line JSON (only trailing newline)
+    assert.equal(clientPackRaw.trimEnd().indexOf("\n"), -1);
+    const parsedClient = JSON.parse(clientPackRaw) as {
+      manifest: { packId: string };
+      catalog: { cards: Record<string, unknown> };
+    };
+    assert.equal(parsedClient.manifest.packId, "stress-mini");
+    assert.equal(Object.keys(parsedClient.catalog.cards).length, 120);
+
+    // Symlinked outDir equal to packDir or containing packDir must be rejected
+    const linkToPack = path.join(root, "link-to-pack");
+    const linkToRoot = path.join(root, "link-to-root");
+    fs.symlinkSync(packDir, linkToPack);
+    fs.symlinkSync(root, linkToRoot);
+    await assert.rejects(
+      buildGamePack({ packDir, outDir: linkToPack }),
+      /Unsafe outDir/,
+    );
+    await assert.rejects(
+      buildGamePack({ packDir, outDir: linkToRoot }),
+      /Unsafe outDir/,
+    );
+    assert.equal(fs.existsSync(path.join(packDir, "manifest.json")), true);
+
+    // Dangling symlink outDir must be rejected
+    const dangling = path.join(root, "dangling-out");
+    fs.symlinkSync(path.join(root, "does-not-exist"), dangling);
+    await assert.rejects(
+      buildGamePack({ packDir, outDir: dangling }),
+      /Unsafe outDir/,
+    );
+
+    // Missing/empty formatId and preset.id are rejected
+    const manifestPath = path.join(packDir, "manifest.json");
+    const baseManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as {
+      formats: Record<string, unknown>[];
+      presets: Record<string, unknown>[];
+    };
+    const badFmt = structuredClone(baseManifest);
+    badFmt.formats[0]!.formatId = "  ";
+    fs.writeFileSync(manifestPath, JSON.stringify(badFmt));
+    await assert.rejects(
+      buildGamePack({ packDir, outDir }),
+      /Invalid or missing formatId/,
+    );
+
+    const badPreset = structuredClone(baseManifest);
+    badPreset.presets[0]!.id = "";
+    fs.writeFileSync(manifestPath, JSON.stringify(badPreset));
+    await assert.rejects(
+      buildGamePack({ packDir, outDir }),
+      /Invalid or missing preset id/,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Wave 7: ContinuationStack and ResourceShieldKit large-pool Map paths validate strictly", () => {
+  const pool50 = Array.from({ length: 50 }, (_, i) => ({
+    entityId: `e-${i}`,
+    generation: 1,
+  }));
+  const resources50 = pool50.map((ref, i) => ({
+    ref,
+    active: i !== 49,
+    consumable: i % 5 === 0,
+  }));
+  const pick20 = suggestResourcePayment(resources50, 20)!;
+  assert.equal(pick20.length, 20);
+  assert.equal(validateResourcePayment(resources50, pick20, 20), true);
+  // Rejects inactive ref or duplicate ref in >8 pool
+  assert.equal(
+    validateResourcePayment(
+      resources50,
+      [...pick20.slice(0, 19), pool50[49]!],
+      20,
+    ),
+    false,
+  );
+  assert.equal(
+    validateResourcePayment(
+      resources50,
+      [...pick20.slice(0, 19), pick20[0]!],
+      20,
+    ),
+    false,
+  );
+
+  const frame = createContinuationFrame({
+    frameId: "f-large",
+    sourceRef: pool50[0]!,
+    controllerSeat: 0,
+    cardId: "C",
+    abilityId: "ab",
+    steps: [fx.chooseEntities("picks", 0, { en: "Pick 20" }, pool50, 20, 20)],
+  });
+  const adv = advanceContinuation(frame, {
+    state: {},
+    executeOp: () => null,
+    allocatePromptId: () => "p-large",
+  });
+  assert.equal(adv.prompt?.promptId, "p-large");
+  assert.equal(
+    resumeContinuation(frame, "p-large", [
+      ...pick20.slice(0, 19),
+      { entityId: "outside", generation: 1 },
+    ]),
+    false,
+  );
+  assert.equal(resumeContinuation(frame, "p-large", pick20), true);
+  assert.deepEqual(frame.bindings.picks, pick20);
 });

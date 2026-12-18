@@ -1384,3 +1384,262 @@ test("multi-seat bounds, BOARD_FULL preservation, queryLegalActions isolation, a
   assert.deepEqual(endSpec.turn.prioritySeats, []);
   assert.equal(endSpec.legalActions, null);
 });
+
+test("Wave 7: n_pattern_team schedule cycles A0 -> B0 -> A1 -> B1 cleanly under demoElementsModule", () => {
+  const twoVTwo = manifest.formats.find((f) => f.formatId === "demo-2v2")!;
+  const nPatternFormat = {
+    ...twoVTwo,
+    formatId: "demo-2v2-n",
+    turnSchedule: "n_pattern_team" as const,
+    teams: [
+      { teamId: "alpha", seats: [0, 1], leaderSeat: 1 },
+      { teamId: "beta", seats: [2, 3], leaderSeat: 3 },
+    ],
+  };
+  const seats = [0, 1, 2, 3].map((seatIndex) => ({
+    seatIndex,
+    playerId: `p-${seatIndex}`,
+    teamId: seatIndex < 2 ? "alpha" : "beta",
+    deck: manifest.presets[seatIndex % 2]!.deck,
+  }));
+  const seed = {
+    matchId: "demo-n-pattern",
+    packId: manifest.packId,
+    packVersion: manifest.packVersion,
+    formatId: nPatternFormat.formatId,
+    randomSeed: "n-pattern-seed",
+    seats,
+  };
+  const created = unwrap(
+    rules.createInitialState(
+      seed,
+      { ...nPatternFormat, turnSchedule: "alternating_seat" },
+      catalog,
+    ),
+  );
+  // Start Turn 1 at Seat 0 and verify next turns under n_pattern_team: 0 -> 2 -> 1 -> 3 -> 0
+  created.activeSeats = [0];
+  created.activeTeamId = "alpha";
+  let st = created;
+  const observed: number[] = [st.activeSeats[0]!];
+  for (let i = 0; i < 4; i++) {
+    const activeSeat = st.activeSeats[0]!;
+    st = unwrap(
+      rules.dispatch(
+        st,
+        activeSeat,
+        { kind: "end_turn" },
+        { format: nPatternFormat, catalog },
+      ),
+    ).state;
+    observed.push(st.activeSeats[0]!);
+  }
+  assert.deepEqual(observed, [0, 2, 1, 3, 0]);
+});
+
+test("Wave 7: chunked replay boundary sweep (maxFrames=1,2,200, maxBuildMs, past-end) and rejection code matrix", () => {
+  const { owner, seed, ctx } = fixture("1v1", 2);
+  const auth = owner();
+  let steps = 0;
+  while (!auth.getGameOver() && steps < 40) {
+    let acted = false;
+    for (const s of [0, 1]) {
+      const proj = auth.project({ kind: "seat", seatIndex: s });
+      const dec = chooseDefaultBotAction(
+        proj,
+        proj.legalActions!,
+        `chunk-sweep:${s}:${steps}`,
+      );
+      if (!dec) continue;
+      const res = auth.dispatch(`bot-${s}`, {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: seed.matchId,
+        requestId: `cs-${steps}`,
+        expectedRevision: auth.getRevision(),
+        intent: dec.intent,
+      });
+      assert.equal(res.receipt.result, "accepted");
+      acted = true;
+      break;
+    }
+    if (!acted) break;
+    steps++;
+  }
+  const replay: ReplayRecord = {
+    schema: "tcg-replay-1",
+    replayId: "chunk-boundaries",
+    packId: seed.packId,
+    packVersion: seed.packVersion,
+    formatId: seed.formatId,
+    recordedAtMs: 5000,
+    seed,
+    actions: auth.getActionLog(),
+    gameOver: auth.getGameOver(),
+  };
+  assert.ok(replay.actions.length >= 10);
+
+  const full = unwrap(
+    buildReplayTimeline({
+      module: rules,
+      ...ctx,
+      replay,
+      viewer: { kind: "spectator" },
+    }),
+  );
+
+  // maxFrames: 1 stitches frame-by-frame with omitFrameTopology + includeLegalActions=false
+  const stitched1: ReplayFrame[] = [];
+  let cursor = 0;
+  while (cursor < full.length) {
+    const chunk = unwrap(
+      buildReplayTimelineChunk({
+        module: rules,
+        ...ctx,
+        replay,
+        viewer: { kind: "spectator" },
+        startStep: cursor,
+        maxFrames: 1,
+        includeLegalActions: false,
+        omitFrameTopology: true,
+      }),
+    );
+    assert.equal(chunk.frames.length, 1);
+    assert.equal(chunk.truncated, cursor + 1 < full.length);
+    assert.equal(chunk.nextStartStep, cursor + 1);
+    assert.equal("topology" in chunk.frames[0]!.projection, false);
+    assert.equal(chunk.frames[0]!.projection.legalActions, null);
+    stitched1.push(chunk.frames[0]!);
+    cursor = chunk.nextStartStep;
+  }
+  assert.equal(stitched1.length, full.length);
+
+  // Past-end startStep returns empty non-truncated chunk echoing startStep
+  const atEnd = unwrap(
+    buildReplayTimelineChunk({
+      module: rules,
+      ...ctx,
+      replay,
+      viewer: { kind: "spectator" },
+      startStep: full.length,
+      maxFrames: 200,
+    }),
+  );
+  assert.equal(atEnd.frames.length, 0);
+  assert.equal(atEnd.truncated, false);
+  assert.equal(atEnd.nextStartStep, full.length);
+
+  const pastEnd = unwrap(
+    buildReplayTimelineChunk({
+      module: rules,
+      ...ctx,
+      replay,
+      viewer: { kind: "spectator" },
+      startStep: full.length + 10,
+      maxFrames: 200,
+    }),
+  );
+  assert.equal(pastEnd.frames.length, 0);
+  assert.equal(pastEnd.truncated, false);
+  assert.equal(pastEnd.nextStartStep, full.length + 10);
+
+  // Error-code coverage across demo-elements + AuthorityOwner
+  const fresh = fixture("1v1", 2);
+  rejected(
+    rules.dispatch(fresh.state, 1, { kind: "end_turn" }, fresh.ctx),
+    "NOT_ACTIVE_SEAT",
+  );
+  fresh.state.hands[0]!.push({
+    ref: { entityId: "ghost-card", generation: 0 },
+    cardId: "MISSING-ID",
+    ownerSeat: 0,
+  });
+  rejected(
+    rules.dispatch(
+      fresh.state,
+      0,
+      { kind: "deploy", sourceRef: { entityId: "ghost-card", generation: 0 } },
+      fresh.ctx,
+    ),
+    "UNKNOWN_CARD",
+  );
+  const spellRef = give(fresh.state, "EL-010");
+  rejected(
+    rules.dispatch(
+      fresh.state,
+      0,
+      { kind: "deploy", sourceRef: spellRef },
+      fresh.ctx,
+    ),
+    "INVALID_TYPE",
+  );
+  rejected(
+    rules.dispatch(
+      fresh.state,
+      0,
+      { kind: "cast_spell", sourceRef: { entityId: "missing", generation: 0 } },
+      fresh.ctx,
+    ),
+    "NOT_IN_HAND",
+  );
+  const freshUnit = unit(fresh.state, 0, "EL-001");
+  freshUnit.deployedTurn = fresh.state.turnNumber;
+  rejected(
+    rules.dispatch(
+      fresh.state,
+      0,
+      { kind: "attack", sourceRef: freshUnit.ref, targetTeamId: "seat-1" },
+      fresh.ctx,
+    ),
+    "SUMMONING_SICKNESS",
+  );
+  freshUnit.deployedTurn = 0;
+  rejected(
+    rules.dispatch(
+      fresh.state,
+      0,
+      { kind: "attack", sourceRef: freshUnit.ref },
+      fresh.ctx,
+    ),
+    "MISSING_TARGET",
+  );
+  const authCheck = fresh.owner();
+  const assertRejectedCode = (
+    receipt: ReturnType<typeof authCheck.dispatch>["receipt"],
+    expected: string,
+  ): void => {
+    assert.equal(receipt.result, "rejected");
+    if (receipt.result === "rejected") {
+      assert.equal(receipt.code, expected);
+    }
+  };
+  assertRejectedCode(
+    authCheck.dispatch("outsider", {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: fresh.seed.matchId,
+      requestId: "r-out",
+      expectedRevision: 0,
+      intent: { kind: "end_turn" },
+    }).receipt,
+    "NOT_MEMBER",
+  );
+  assertRejectedCode(
+    authCheck.dispatch("bot-0", {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: "wrong-match",
+      requestId: "r-wm",
+      expectedRevision: 0,
+      intent: { kind: "end_turn" },
+    }).receipt,
+    "WRONG_MATCH",
+  );
+  assertRejectedCode(
+    authCheck.dispatch("bot-0", {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: fresh.seed.matchId,
+      requestId: "r-stale",
+      expectedRevision: 99,
+      intent: { kind: "end_turn" },
+    }).receipt,
+    "STALE_REVISION",
+  );
+});
