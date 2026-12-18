@@ -326,6 +326,8 @@ export function CardStudioTab({
           card.name.ja ?? "",
           card.name.zh ?? "",
           card.text?.en ?? "",
+          card.text?.ja ?? "",
+          card.text?.zh ?? "",
           ...card.traits,
           ...card.keywords,
         ]
@@ -518,10 +520,18 @@ export function CardStudioTab({
       const ids = cardIds ?? targetBatchIds();
       const res = await studioApi.compileCards(packId, { cardIds: ids });
       await refreshDraftsAndAudit();
-      setBanner({
-        kind: res.exitCode === 0 ? "ok" : "error",
-        text: `Compile (${res.mode}): ${res.updatedCount} updated, ${res.proposedCount} queued as pendingProposals (locked).`,
-      });
+      if (res.exitCode !== 0) {
+        const detail = (res.stderr || res.stdout).trim().slice(0, 400);
+        setBanner({
+          kind: "error",
+          text: `Compile (${res.mode}) failed (exit ${res.exitCode})${detail ? `: ${detail}` : ""}`,
+        });
+      } else {
+        setBanner({
+          kind: "ok",
+          text: `Compile (${res.mode}): ${res.updatedCount} updated, ${res.proposedCount} queued as pendingProposals (locked).`,
+        });
+      }
     } catch (err) {
       setBanner({
         kind: "error",
@@ -1296,11 +1306,13 @@ export function CardStudioTab({
             <div className="row">
               <button
                 className="sm primary"
-                disabled={busy}
+                disabled={busy || (Boolean(compileHook) && !trusted)}
                 title={
-                  compileHook
-                    ? `Uses hooks.compile (${compileHook.command})`
-                    : "Uses built-in deterministic compiler scaffold"
+                  compileHook && !trusted
+                    ? "Trust pack scripts to run hooks.compile"
+                    : compileHook
+                      ? `Uses hooks.compile (${compileHook.command})`
+                      : "Uses built-in deterministic compiler scaffold"
                 }
                 onClick={() => void handleCompile()}
               >
@@ -1663,7 +1675,12 @@ export function CardStudioTab({
                 </div>
                 <button
                   className="sm"
-                  disabled={busy}
+                  disabled={busy || !trusted}
+                  title={
+                    !trusted
+                      ? "Trust pack scripts to run card tests"
+                      : "Run targeted tests for this card"
+                  }
                   onClick={() => void handleRunCardTest()}
                 >
                   Run Card Test
@@ -1923,7 +1940,14 @@ export function CardStudioTab({
                   <div className="row">
                     <button
                       className="sm"
-                      disabled={busy}
+                      disabled={busy || (Boolean(compileHook) && !trusted)}
+                      title={
+                        compileHook && !trusted
+                          ? "Trust pack scripts to run hooks.compile"
+                          : compileHook
+                            ? `Uses hooks.compile (${compileHook.command})`
+                            : "Compile this card with deterministic fallback"
+                      }
                       onClick={() =>
                         void handleCompile([activeCardView.card.cardId])
                       }
