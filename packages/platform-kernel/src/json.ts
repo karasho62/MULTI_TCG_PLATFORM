@@ -46,6 +46,44 @@ export function isPlainObject(
   return proto === Object.prototype || proto === null;
 }
 
+export function validateParsedJsonBounds(
+  value: unknown,
+  maxDepth = MAX_INPUT_DEPTH,
+  maxValues = MAX_INPUT_VALUES,
+): "INPUT_LIMIT" | "INVALID_JSON" | null {
+  let count = 0;
+  function visit(
+    item: unknown,
+    depth: number,
+  ): "INPUT_LIMIT" | "INVALID_JSON" | null {
+    if (++count > maxValues || depth > maxDepth) return "INPUT_LIMIT";
+    if (
+      item === null ||
+      typeof item === "string" ||
+      typeof item === "boolean" ||
+      (typeof item === "number" && isFinite(item))
+    ) {
+      return null;
+    }
+    if (Array.isArray(item)) {
+      for (let i = 0; i < item.length; i++) {
+        const err = visit(item[i], depth + 1);
+        if (err) return err;
+      }
+      return null;
+    }
+    if (typeof item !== "object") return "INVALID_JSON";
+    const rec = item as Record<string, unknown>;
+    for (const key in rec) {
+      if (!hasOwn(rec, key)) continue;
+      const err = visit(rec[key], depth + 1);
+      if (err) return err;
+    }
+    return null;
+  }
+  return visit(value, 0);
+}
+
 export function decodeBoundedJson(
   encoded: unknown,
   maxBytes = MAX_INPUT_BYTES,
@@ -62,7 +100,8 @@ export function decodeBoundedJson(
   } catch {
     return { ok: false, code: "INVALID_JSON" };
   }
-  return validateBoundedJsonValue(parsed);
+  const code = validateParsedJsonBounds(parsed);
+  return code ? { ok: false, code } : { ok: true, value: parsed };
 }
 
 export function hasOwn(obj: object, key: string): boolean {
@@ -77,6 +116,8 @@ export function validateBoundedJsonValue(
   | { ok: true; value: unknown }
   | { ok: false; code: "INPUT_LIMIT" | "INVALID_JSON" } {
   const ancestors: object[] = [];
+  let ancestorSet: Set<object> | null = null;
+  const canUseSet = typeof Set === "function";
   let count = 0;
   function visit(
     item: unknown,
@@ -91,8 +132,16 @@ export function validateBoundedJsonValue(
     )
       return null;
     if (!Array.isArray(item) && !isPlainObject(item)) return "INVALID_JSON";
-    if (ancestors.indexOf(item) >= 0) return "INVALID_JSON";
-    ancestors.push(item);
+    if (ancestorSet !== null) {
+      if (ancestorSet.has(item)) return "INVALID_JSON";
+      ancestorSet.add(item);
+    } else {
+      if (ancestors.indexOf(item) >= 0) return "INVALID_JSON";
+      ancestors.push(item);
+      if (canUseSet && ancestors.length > 8) {
+        ancestorSet = new Set(ancestors);
+      }
+    }
     const keys = Object.keys(item);
     // Hidden fields must not bypass the byte limit or supply unchecked envelope fields.
     if (
@@ -111,7 +160,11 @@ export function validateBoundedJsonValue(
       const error = visit(descriptor.value, depth + 1);
       if (error) return error;
     }
-    ancestors.pop();
+    if (ancestorSet !== null) {
+      ancestorSet.delete(item);
+    } else {
+      ancestors.pop();
+    }
     return null;
   }
   const code = visit(value, 0);

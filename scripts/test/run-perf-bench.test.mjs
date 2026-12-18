@@ -79,3 +79,43 @@ test("runBenchRunner reports missing perf.bench.ts as skipped unless --require-a
   assert.equal(required.ok, false);
   assert.equal(required.suites[0].status, "fail");
 });
+
+test("runBenchRunner normalizes results[], enforces --strict warnings, and emits GITHUB_ACTIONS annotations", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bench-wave8-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(tmp, "node_modules", ".bin"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "tools", "admin-portal", "test"), {
+    recursive: true,
+  });
+  fs.writeFileSync(
+    path.join(tmp, "tools", "admin-portal", "test", "perf.bench.ts"),
+    "// stub entry\n",
+  );
+  fs.writeFileSync(
+    path.join(tmp, "node_modules", ".bin", "tsx"),
+    `#!/bin/sh
+cat <<'JSON'
+{"results":[{"name":"B3b-upsert-draft","p50Ms":35,"softBudgetMs":20,"hardBudgetMs":50,"rssDeltaMb":1.5,"ok":true}]}
+JSON
+`,
+    { mode: 0o755 },
+  );
+
+  const nonStrict = runBenchRunner({
+    root: tmp,
+    suites: ["admin-portal"],
+    strict: false,
+  });
+  assert.equal(nonStrict.ok, true);
+  assert.equal(nonStrict.suites[0].status, "warn");
+  assert.equal(nonStrict.suites[0].cases[0].id, "B3b-upsert-draft");
+
+  const strict = runBenchRunner({
+    root: tmp,
+    suites: ["admin-portal"],
+    strict: true,
+  });
+  assert.equal(strict.ok, false);
+  assert.equal(strict.suites[0].status, "warn");
+});

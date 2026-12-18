@@ -149,7 +149,33 @@ export function runBenchRunner(options = {}) {
     });
 
     const parsed = parseJsonReport(proc.stdout);
-    const cases = Array.isArray(parsed?.cases) ? parsed.cases : [];
+    const rawCases = Array.isArray(parsed?.cases)
+      ? parsed.cases
+      : Array.isArray(parsed?.results)
+        ? parsed.results
+        : [];
+    const cases = rawCases.map((c) => {
+      if (c && typeof c.status === "string") return c;
+      const medianMs = c?.medianMs ?? c?.p50Ms ?? 0;
+      const softWarnMs = c?.softWarnMs ?? c?.softBudgetMs ?? 0;
+      const hardFailMs = c?.hardFailMs ?? c?.hardBudgetMs ?? 0;
+      const failed =
+        c?.ok === false || (hardFailMs > 0 && medianMs > hardFailMs);
+      const warned = !failed && softWarnMs > 0 && medianMs > softWarnMs;
+      return {
+        ...c,
+        id: c?.id || c?.name,
+        medianMs,
+        softWarnMs,
+        hardFailMs,
+        peakHeapDeltaKB:
+          c?.peakHeapDeltaKB ??
+          (typeof c?.rssDeltaMb === "number"
+            ? Math.round(c.rssDeltaMb * 1024)
+            : 0),
+        status: failed ? "fail" : warned ? "warn" : "pass",
+      };
+    });
     const suiteWarn = cases.some((c) => c.status === "warn");
     const suiteFail =
       proc.error ||

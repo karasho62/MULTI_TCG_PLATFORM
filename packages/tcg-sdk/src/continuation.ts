@@ -103,6 +103,14 @@ export function createContinuationFrame(params: {
   };
 }
 
+export const MAX_CONTINUATION_STEPS = 1000;
+
+function isFiniteInt(value: unknown): value is number {
+  return (
+    typeof value === "number" && isFinite(value) && Math.floor(value) === value
+  );
+}
+
 /**
  * Advances the top continuation frame until it either completes (`done: true`)
  * or pauses on a player prompt (`done: false`, `prompt !== null`).
@@ -115,12 +123,21 @@ export function advanceContinuation<TState>(
     return { done: false, prompt: frame.waitingPrompt };
   }
 
+  let stepsExecuted = 0;
   while (frame.remaining.length > 0) {
+    if (++stepsExecuted > MAX_CONTINUATION_STEPS) {
+      throw new RangeError(
+        `Continuation exceeded MAX_CONTINUATION_STEPS (${MAX_CONTINUATION_STEPS})`,
+      );
+    }
     const next = frame.remaining.shift()!;
     if (next.step === "choose_entities") {
       if (
+        !isFiniteInt(next.max) ||
+        !isFiniteInt(next.min) ||
         next.candidateRefs.length === 0 ||
         !(next.max > 0) ||
+        next.min < 0 ||
         (next.strictMin === true &&
           (next.candidateRefs.length < next.min || next.min > next.max))
       ) {
@@ -229,6 +246,16 @@ export function resumeContinuation(
     if (!canceled) {
       const pool =
         prompt.kind === "pay_cost" ? prompt.poolRefs : prompt.candidateRefs;
+      if (
+        prompt.kind === "pay_cost"
+          ? !isFiniteInt(prompt.amount) || prompt.amount < 0
+          : !isFiniteInt(prompt.min) ||
+            !isFiniteInt(prompt.max) ||
+            prompt.min < 0 ||
+            prompt.max < prompt.min
+      ) {
+        return false;
+      }
       if (answer.length === 0) {
         if (
           prompt.cancelable !== true &&

@@ -3,6 +3,7 @@ import type {
   AgentBatchSummary,
   DraftCardView,
 } from "../../../../server/studio-types.js";
+import { useI18n } from "../../i18n.js";
 import { useDebouncedValue } from "../../useDebouncedValue.js";
 import { useDialogFocus } from "../../useDialogFocus.js";
 
@@ -43,6 +44,7 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
   onClose,
   onImport,
 }: Props) {
+  const { t } = useI18n();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const selectRef = useRef<HTMLSelectElement | null>(null);
   const [forceLargePreview, setForceLargePreview] = useState(false);
@@ -132,16 +134,18 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="row-between">
-          <h3 id="import-modal-title" className="panel-title">
-            Import Agent Collaboration Batch
-          </h3>
+          <h2 id="import-modal-title" className="panel-title">
+            {t("studio.import_modal.title")}
+          </h2>
           <button
             type="button"
             className="sm ghost"
-            disabled={busy}
-            onClick={onClose}
+            aria-disabled={busy}
+            onClick={() => {
+              if (!busy) onClose();
+            }}
           >
-            Close
+            {t("common.close")}
           </button>
         </div>
         <div className="muted">
@@ -219,20 +223,35 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
           </div>
         )}
         <div className="row-between">
-          <button type="button" disabled={busy} onClick={onClose}>
-            Cancel
+          <button
+            type="button"
+            aria-disabled={busy}
+            onClick={() => {
+              if (!busy) onClose();
+            }}
+          >
+            {t("common.cancel")}
           </button>
           <button
             type="button"
             className="primary"
-            disabled={
+            aria-disabled={
               busy ||
               (!importBatchId && !importJsonText.trim()) ||
               Boolean(
                 importJsonText.trim() && importPreview && !importPreview.valid,
               )
             }
-            onClick={onImport}
+            onClick={() => {
+              if (
+                busy ||
+                (!importBatchId && !importJsonText.trim()) ||
+                (importJsonText.trim() && importPreview && !importPreview.valid)
+              ) {
+                return;
+              }
+              onImport();
+            }}
           >
             Import into drafts.json
           </button>

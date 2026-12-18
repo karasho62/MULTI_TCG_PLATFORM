@@ -17,9 +17,13 @@ var _shared_box: VBoxContainer
 var _player_box: VBoxContainer
 var _teammate_hand_panel: PanelContainer
 var _teammate_hand_row: HBoxContainer
-var _action_bar: HBoxContainer
+var _action_bar: HFlowContainer
+var _root_scroll: ScrollContainer
 var _hand_panel: PanelContainer
+var _hand_scroll: ScrollContainer
 var _hand_row: HBoxContainer
+var _restoring_focus: bool = false
+var _last_input_was_pointer: bool = false
 var _direction_badge: Label
 
 var _current_projection: Dictionary = {}
@@ -97,17 +101,17 @@ func _build_layout() -> void:
 	_bg.set_anchors_preset(Control.PRESET_FULL_RECT)
 	add_child(_bg)
 
-	var scroll := ScrollContainer.new()
-	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	_bg.add_child(scroll)
+	_root_scroll = ScrollContainer.new()
+	_root_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_root_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_root_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_bg.add_child(_root_scroll)
 
 	_root = VBoxContainer.new()
 	_root.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_root.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_root.add_theme_constant_override("separation", 8)
-	scroll.add_child(_root)
+	_root_scroll.add_child(_root)
 
 	# Top opponents row (1 opponent in 1v1, opposing team in 2v2, 2-3 opponents in FFA Ring)
 	_opponents_box = HBoxContainer.new()
@@ -156,11 +160,13 @@ func _build_layout() -> void:
 	_root.add_child(_teammate_hand_panel)
 
 	# Inline Action Choice / Target Selection Bar
-	_action_bar = HBoxContainer.new()
+	_action_bar = HFlowContainer.new()
 	_action_bar.visible = false
-	_action_bar.alignment = BoxContainer.ALIGNMENT_CENTER
-	_action_bar.add_theme_constant_override("separation", 8)
-	_root.add_child(_scroll_row(_action_bar))
+	_action_bar.alignment = FlowContainer.ALIGNMENT_CENTER
+	_action_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_action_bar.add_theme_constant_override("h_separation", 8)
+	_action_bar.add_theme_constant_override("v_separation", 6)
+	_root.add_child(_action_bar)
 
 	# Own hand fan strip
 	_hand_panel = PanelContainer.new()
@@ -168,15 +174,47 @@ func _build_layout() -> void:
 		"panel",
 		TcgThemeFactory.make_panel_style(Color("#0c1422"), TcgThemeFactory.BORDER_SUBTLE, 8, 1, 6),
 	)
-	var hand_scroll := ScrollContainer.new()
-	hand_scroll.custom_minimum_size = Vector2(0, 184)
-	hand_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	hand_scroll.follow_focus = true
+	_hand_scroll = ScrollContainer.new()
+	_hand_scroll.custom_minimum_size = Vector2(0, 184)
+	_hand_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_hand_scroll.follow_focus = true
 	_hand_row = HBoxContainer.new()
 	_hand_row.add_theme_constant_override("separation", 6)
-	hand_scroll.add_child(_hand_row)
-	_hand_panel.add_child(hand_scroll)
+	_hand_scroll.add_child(_hand_row)
+	_hand_panel.add_child(_hand_scroll)
 	_root.add_child(_hand_panel)
+
+func get_card_view(ref_key: String) -> CardView:
+	return _card_views_by_key.get(ref_key) as CardView
+
+func restore_card_focus(ref_key: String) -> void:
+	_restoring_focus = true
+	var cv := get_card_view(ref_key)
+	if cv != null and cv.is_visible_in_tree():
+		cv.grab_focus()
+	else:
+		_focus_fallback_control()
+	_restoring_focus = false
+
+func _input(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		_last_input_was_pointer = true
+	elif event is InputEventKey or event is InputEventJoypadButton or event is InputEventJoypadMotion:
+		_last_input_was_pointer = false
+
+func _on_surface_ctrl_focused(ctrl: Control) -> void:
+	if not _restoring_focus and not _last_input_was_pointer and _root_scroll != null and is_instance_valid(ctrl):
+		_root_scroll.ensure_control_visible(ctrl)
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not is_visible_in_tree() or _prompt_active or _interaction_locked:
+		return
+	if event.is_action_pressed("ui_cancel") and not event.is_echo():
+		if not _pending_targeted_action.is_empty() or not _pending_attack_source.is_empty() or _pending_drop_actions:
+			_cancel_selection()
+			var vp := get_viewport()
+			if vp != null:
+				vp.set_input_as_handled()
 
 func render_projection(
 	projection: Dictionary,
@@ -231,8 +269,16 @@ func render_projection(
 func _rebuild_board_ui() -> void:
 	if _current_projection.is_empty() or _cosmetics == null or _i18n == null or _assets == null:
 		return
+	var vp := get_viewport()
+	var cur_focus := vp.gui_get_focus_owner() if vp != null else null
+	var focus_was_inside := cur_focus != null and is_instance_valid(cur_focus) and is_ancestor_of(cur_focus)
+	var focus_ref_key := ""
+	if focus_was_inside and cur_focus is CardView:
+		focus_ref_key = TcgUtils.ref_key((cur_focus as CardView).entity.get("ref"))
 	render_count += 1
 	_card_views_by_key.clear()
+	if _hand_scroll != null:
+		_hand_scroll.custom_minimum_size.y = 112 if _cosmetics.square_cards_mode else 184
 	var projection := _current_projection
 	var mat := _cosmetics.get_playmat()
 	_bg.add_theme_stylebox_override("panel", TcgThemeFactory.make_panel_style(mat["bg"], mat["border"], 8, 1, 8))
@@ -247,7 +293,7 @@ func _rebuild_board_ui() -> void:
 	var dir: String = TcgUtils.as_string(turn.get("turnDirection", "clockwise"))
 
 	var viewer_team_id := TcgUtils.team_id_of_seat(teams, viewer_seat)
-	var dir_icon := "↻ CW" if dir == "clockwise" else "↺ CCW"
+	var dir_icon := (_i18n.tr_key("table.dir_cw") if dir == "clockwise" else _i18n.tr_key("table.dir_ccw")) if _i18n != null else ("↻ CW" if dir == "clockwise" else "↺ CCW")
 	var combat: Variant = projection.get("combat")
 	var combat_text := ""
 	if combat is Dictionary:
@@ -354,7 +400,8 @@ func _rebuild_board_ui() -> void:
 							_teammate_hand_row.add_child(cv)
 	var title_lbl := _teammate_hand_panel.find_child("MateTitle", true, false) as Label
 	if title_lbl and not mate_summaries.is_empty():
-		title_lbl.text = "%s (%s)" % [_i18n.tr_key("table.teammate_hand"), ", ".join(mate_summaries)]
+		var mate_hdr := _i18n.tr_key("table.teammate_hand") if _i18n != null else "Teammate Hand"
+		title_lbl.text = "%s (%s)" % [mate_hdr, ", ".join(mate_summaries)]
 	_teammate_hand_panel.visible = show_mate
 	_hand_panel.visible = show_hands
 
@@ -386,12 +433,47 @@ func _rebuild_board_ui() -> void:
 						false,
 						false,
 					)
-					cv.card_hovered.connect(func(e: Dictionary, m: Dictionary) -> void: entity_hovered.emit(e, m))
+					cv.card_hovered.connect(func(e: Dictionary, m: Dictionary) -> void:
+						if not _restoring_focus:
+							entity_hovered.emit(e, m)
+					)
 					cv.card_clicked.connect(_on_hand_card_clicked)
 					cv.card_dropped_on_entity.connect(_on_card_dropped_on_entity)
+					cv.focus_entered.connect(func() -> void:
+						_on_surface_ctrl_focused(cv)
+						if _targeting_active and cv.is_actionable:
+							targeting_moved.emit(cv.get_global_rect().get_center())
+					)
 					if ref_id != "":
 						_card_views_by_key[ref_id] = cv
 					_hand_row.add_child(cv)
+	if focus_ref_key != "" and _card_views_by_key.has(focus_ref_key):
+		var next_cv := _card_views_by_key[focus_ref_key] as Control
+		if next_cv != null and next_cv.is_visible_in_tree():
+			_restoring_focus = true
+			next_cv.grab_focus()
+			_restoring_focus = false
+	elif focus_was_inside and not _prompt_active:
+		_restoring_focus = true
+		_focus_fallback_control()
+		_restoring_focus = false
+
+func _focus_fallback_control() -> void:
+	for cv_v in _card_views_by_key.values():
+		var cv := cv_v as CardView
+		if cv != null and cv.is_visible_in_tree() and cv.is_actionable:
+			cv.grab_focus()
+			return
+	for cv_v in _card_views_by_key.values():
+		var cv := cv_v as CardView
+		if cv != null and cv.is_visible_in_tree():
+			cv.grab_focus()
+			return
+	if _action_bar != null and _action_bar.visible:
+		for child in _action_bar.get_children():
+			if child is Button and child.visible and not (child as Button).disabled:
+				(child as Control).grab_focus()
+				return
 
 func _is_highlighted(ref: Variant, ids: Dictionary) -> bool:
 	var rk := TcgUtils.ref_key(ref)
@@ -477,10 +559,19 @@ func _build_team_header(
 	header.add_child(sp)
 	if is_opponent and not all_eliminated:
 		var target_btn := Button.new()
-		target_btn.text = _i18n.tr_key("table.attack_shield_base") if show_shields and show_base else _i18n.tr_key("table.target_team")
+		if _i18n != null:
+			target_btn.text = _i18n.tr_key("table.attack_shield_base") if show_shields and show_base else _i18n.tr_key("table.target_team")
+		else:
+			target_btn.text = "⚔ Attack Shield/Base" if show_shields and show_base else "Target team"
+		target_btn.clip_text = true
+		target_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 		TcgThemeFactory.style_button(target_btn, true)
 		target_btn.visible = can_target
 		target_btn.pressed.connect(func() -> void: team_target_clicked.emit(t_id))
+		target_btn.focus_entered.connect(func() -> void:
+			if _targeting_active:
+				targeting_moved.emit(target_btn.get_global_rect().get_center())
+		)
 		header.add_child(target_btn)
 	return {"header": header, "show_shields": show_shields, "show_base": show_base}
 
@@ -530,8 +621,9 @@ func _build_seat_trays(projection: Dictionary, team_seats: Array, field_specs: D
 				ex_res += 1
 
 		var tray_lbl := Label.new()
+		var ex_txt := (_i18n.tr_key("table.ex_count") if _i18n != null else "EX:%d") % ex_res
 		var parts := PackedStringArray([
-			"P%d: 💎 %d/%d (EX:%d)" % [seat_i + 1, active_res, TcgUtils.as_int(res_z.get("count", 0)), ex_res],
+			"P%d: 💎 %d/%d (%s)" % [seat_i + 1, active_res, TcgUtils.as_int(res_z.get("count", 0)), ex_txt],
 		])
 		if not field_specs.has("hand"):
 			parts.append((_i18n.tr_key("table.hand_count") if _i18n != null else "🃏 Hand:%d") % TcgUtils.as_int(hand_z.get("count", 0)))
@@ -616,6 +708,15 @@ func _build_field_row_group(
 	for entity in row.entities:
 		if entity is Dictionary:
 			strip.add_child(_field_card(entity, selected_ids, highlight_candidate_ids, show_seat_chips))
+	if strip.get_child_count() == 0:
+		var empty_txt := _i18n.tr_key("table.zone_empty") if _i18n != null else "(Empty)"
+		var empty_btn := Button.new()
+		empty_btn.text = empty_txt
+		empty_btn.custom_minimum_size = Vector2(96, 48)
+		empty_btn.tooltip_text = ("%s: %s" % [row.label, empty_txt]) if row.label != "" else empty_txt
+		TcgThemeFactory.style_button(empty_btn, false)
+		empty_btn.focus_entered.connect(func() -> void: _on_surface_ctrl_focused(empty_btn))
+		strip.add_child(empty_btn)
 	group.add_child(_scroll_row(strip))
 	return group
 
@@ -705,9 +806,17 @@ func _field_card(entity: Dictionary, selected: Dictionary, highlighted: Dictiona
 		not actions.is_empty() or _is_highlighted(entity.get("ref"), highlighted),
 		selected.has(ref_id), actions, false, false, show_seat,
 	)
-	card.card_hovered.connect(func(e: Dictionary, m: Dictionary) -> void: entity_hovered.emit(e, m))
+	card.card_hovered.connect(func(e: Dictionary, m: Dictionary) -> void:
+		if not _restoring_focus:
+			entity_hovered.emit(e, m)
+	)
 	card.card_clicked.connect(_on_board_card_clicked)
 	card.card_dropped_on_entity.connect(_on_card_dropped_on_entity)
+	card.focus_entered.connect(func() -> void:
+		_on_surface_ctrl_focused(card)
+		if _targeting_active and card.is_actionable:
+			targeting_moved.emit(card.get_global_rect().get_center())
+	)
 	if ref_id != "":
 		_card_views_by_key[ref_id] = card
 	return card
@@ -769,13 +878,40 @@ func _clear_pending_selections() -> void:
 func _add_action_button(label: String, callback: Callable, primary: bool = true) -> void:
 	var button := Button.new()
 	button.text = label
+	button.clip_text = true
+	button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	button.tooltip_text = label
+	button.custom_minimum_size = Vector2(clampf(float(label.length()) * 9.0 + 28.0, 92.0, 260.0), 0.0)
 	TcgThemeFactory.style_button(button, primary)
 	button.pressed.connect(callback)
+	button.focus_entered.connect(func() -> void:
+		if _targeting_active:
+			targeting_moved.emit(button.get_global_rect().get_center())
+	)
 	_action_bar.add_child(button)
 
+func _focus_first_action_button() -> void:
+	if _action_bar == null or not _action_bar.visible or not _action_bar.is_visible_in_tree():
+		return
+	for child in _action_bar.get_children():
+		if child is Button and child.visible and not (child as Button).disabled:
+			(child as Control).grab_focus()
+			return
+
 func _cancel_selection() -> void:
+	var ret_key := TcgUtils.ref_key(_pending_targeted_action.get("sourceRef")) if not _pending_targeted_action.is_empty() else TcgUtils.ref_key(_pending_attack_source)
 	_clear_pending_selections()
 	_rebuild_board_ui()
+	if ret_key != "" and _card_views_by_key.has(ret_key):
+		var src := _card_views_by_key[ret_key] as Control
+		if src != null and src.is_visible_in_tree():
+			_restoring_focus = true
+			src.grab_focus()
+			_restoring_focus = false
+			return
+	_restoring_focus = true
+	_focus_fallback_control()
+	_restoring_focus = false
 
 func _add_cancel() -> void:
 	_add_action_button(_i18n.tr_key("table.cancel") if _i18n else "Cancel", _cancel_selection, false)
@@ -823,6 +959,8 @@ func begin_action_target_selection(act: Dictionary) -> void:
 		if rebuilt_card != null and is_instance_valid(rebuilt_card):
 			var col2 := TcgThemeFactory.GLOW_ATTACK if act.get("intentKind") == "attack" else TcgThemeFactory.BORDER_ACCENT
 			targeting_started.emit(rebuilt_card.get_global_rect().get_center(), col2)
+	if is_inside_tree():
+		_focus_first_action_button.call_deferred()
 
 func _show_action_bar_choices(acts: Array) -> void:
 	_clear_pending_selections()
@@ -832,6 +970,8 @@ func _show_action_bar_choices(acts: Array) -> void:
 		var label := _i18n.resolve_text(act.get("label", kind)) if _i18n else kind
 		_add_action_button(label, _execute_or_select_action.bind(act))
 	_add_cancel()
+	if is_inside_tree():
+		_focus_first_action_button.call_deferred()
 
 func _execute_or_select_action(act: Dictionary) -> void:
 	if _prompt_active or _interaction_locked:
@@ -906,6 +1046,8 @@ func _on_card_dropped_on_entity(drag_payload: Dictionary, target_entity: Diction
 		hint.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 		_action_bar.add_child(hint)
 		_add_cancel()
+		if is_inside_tree():
+			_focus_first_action_button.call_deferred()
 
 func trigger_attack_against_team(team_id: String) -> void:
 	var choices := _team_actions(team_id)
@@ -918,6 +1060,8 @@ func trigger_attack_against_team(team_id: String) -> void:
 			var source := TcgUtils.ref_id(act.get("sourceRef"))
 			_add_action_button((_i18n.tr_key("table.attack_with") if _i18n != null else "Attack %s with %s") % [team_id, source], _submit_target.bind(act, "targetTeamId", team_id))
 		_add_cancel()
+		if is_inside_tree():
+			_focus_first_action_button.call_deferred()
 
 func _build_intent(act: Dictionary) -> Dictionary:
 	return TcgUtils.build_action_intent(act, _cosmetics.smart_auto_pay if _cosmetics != null else true)

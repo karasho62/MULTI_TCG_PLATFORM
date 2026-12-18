@@ -222,3 +222,90 @@ test("stagePacks rejects invalid semver, ES6 syntax, dotfiles, symlinks, duplica
     /overlaps staging directory/,
   );
 });
+
+test("stagePacks enforces maxSdkVersion bounds, schema, and unique cardZones", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "stage-packs-wave8-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const outDir = path.join(tmp, "out");
+
+  const makeWithManifestPatch = (name, manifestPatch, boardPatch) => {
+    const dir = makeValidPack(path.join(tmp, name), { packId: name });
+    if (manifestPatch) {
+      const mPath = path.join(dir, "manifest.json");
+      const m = {
+        ...JSON.parse(fs.readFileSync(mPath, "utf8")),
+        ...manifestPatch,
+      };
+      fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+    }
+    if (boardPatch) {
+      const bPath = path.join(dir, "board.json");
+      const b = {
+        ...JSON.parse(fs.readFileSync(bPath, "utf8")),
+        ...boardPatch,
+      };
+      fs.writeFileSync(bPath, JSON.stringify(b, null, 2));
+    }
+    return dir;
+  };
+
+  const tooNew = makeWithManifestPatch("max-too-new", {
+    engineCompat: {
+      protocolVersion: "tcg-platform-v1",
+      minSdkVersion: "0.5.0",
+      maxSdkVersion: "0.9.0",
+    },
+  });
+  assert.throws(
+    () => stagePacks({ root: tmp, outDir, skipDemo: true, tcgPacks: tooNew }),
+    /SDK version too new/,
+  );
+
+  const badBounds = makeWithManifestPatch("max-lt-min", {
+    engineCompat: {
+      protocolVersion: "tcg-platform-v1",
+      minSdkVersion: "1.0.0",
+      maxSdkVersion: "0.9.0",
+    },
+  });
+  assert.throws(
+    () =>
+      stagePacks({ root: tmp, outDir, skipDemo: true, tcgPacks: badBounds }),
+    /Invalid SDK bounds/,
+  );
+
+  const badSchema = makeWithManifestPatch("bad-schema", {
+    schema: "tcg-pack-manifest-99",
+  });
+  assert.throws(
+    () =>
+      stagePacks({ root: tmp, outDir, skipDemo: true, tcgPacks: badSchema }),
+    /schema must be "tcg-pack-manifest-1"/,
+  );
+
+  const dupZones = makeWithManifestPatch("dup-zones", null, {
+    cardZones: [
+      { zoneId: "hand", owner: "seat", visibility: "owner_only" },
+      { zoneId: "hand", owner: "shared", visibility: "public" },
+    ],
+  });
+  assert.throws(
+    () => stagePacks({ root: tmp, outDir, skipDemo: true, tcgPacks: dupZones }),
+    /duplicate cardZones zoneId/,
+  );
+
+  const okMax = makeWithManifestPatch("max-ok", {
+    engineCompat: {
+      protocolVersion: "tcg-platform-v1",
+      minSdkVersion: "1.0.0",
+      maxSdkVersion: "1.99.0",
+    },
+  });
+  const staged = stagePacks({
+    root: tmp,
+    outDir,
+    skipDemo: true,
+    tcgPacks: okMax,
+  });
+  assert.equal(staged.packs.length, 1);
+});

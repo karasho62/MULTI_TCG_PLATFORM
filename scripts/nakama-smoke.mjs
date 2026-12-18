@@ -6,35 +6,146 @@
  * projection masking, replay persistence, and 2on2/3on3 Team Series rooms.
  */
 import assert from "node:assert/strict";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { resolveNakamaHttpUrl } from "./godot-runner.mjs";
 
-const BASE = process.env.NAKAMA_HTTP_URL || "http://127.0.0.1:7350";
-const WS_BASE = BASE.replace(/^http/, "ws");
-const SERVER_KEY = process.env.NAKAMA_SERVER_KEY || "defaultkey";
-
-const HTTP_TIMEOUT_MS = 10_000;
+const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
+const DEFAULT_WS_TIMEOUT_MS = 10_000;
 const activeSockets = new Set();
 
-async function authDevice(deviceId) {
+export function normalizeNakamaHttpUrl(rawUrl) {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) {
+    throw new Error("Invalid NAKAMA_HTTP_URL: URL must not be empty");
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch (err) {
+    throw new Error(`Invalid NAKAMA_HTTP_URL "${trimmed}": ${err.message}`, {
+      cause: err,
+    });
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `Invalid NAKAMA_HTTP_URL protocol "${parsed.protocol}": expected http: or https:`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(
+      "Invalid NAKAMA_HTTP_URL: embedded credentials are not allowed",
+    );
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(
+      `Invalid NAKAMA_HTTP_URL "${trimmed}": query strings and hash fragments are not supported`,
+    );
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${cleanPath}`;
+}
+
+export function deriveNakamaWsUrl(httpBaseUrl) {
+  const normalized = normalizeNakamaHttpUrl(httpBaseUrl);
+  const parsed = new URL(normalized);
+  const wsProtocol = parsed.protocol === "https:" ? "wss:" : "ws:";
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  return `${wsProtocol}//${parsed.host}${cleanPath}`;
+}
+
+export function resolvePositiveTimeoutMs(rawValue, fallbackMs, envName) {
+  if (rawValue === undefined || rawValue === null) return fallbackMs;
+  const raw = String(rawValue).trim();
+  if (!raw) return fallbackMs;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(
+      `Invalid ${envName} "${raw}": expected positive integer milliseconds`,
+    );
+  }
+  const ms = Number(raw);
+  if (!Number.isSafeInteger(ms) || ms <= 0) {
+    throw new Error(`Invalid ${envName} "${raw}": must be > 0ms`);
+  }
+  return ms;
+}
+
+export function resolveSmokeConfig(env = process.env) {
+  const rawHttp = resolveNakamaHttpUrl(env) || "http://127.0.0.1:7350";
+  const httpBase = normalizeNakamaHttpUrl(rawHttp);
+  const wsBase = deriveNakamaWsUrl(httpBase);
+  let serverKey = "defaultkey";
+  if (env.NAKAMA_SERVER_KEY !== undefined && env.NAKAMA_SERVER_KEY !== null) {
+    const rawKey = String(env.NAKAMA_SERVER_KEY);
+    const trimmedKey = rawKey.trim();
+    if (rawKey.length > 0 && !trimmedKey) {
+      throw new Error("Invalid NAKAMA_SERVER_KEY: must not be whitespace-only");
+    }
+    if (trimmedKey) serverKey = trimmedKey;
+  }
+  const httpTimeoutMs = resolvePositiveTimeoutMs(
+    env.NAKAMA_HTTP_TIMEOUT_MS,
+    DEFAULT_HTTP_TIMEOUT_MS,
+    "NAKAMA_HTTP_TIMEOUT_MS",
+  );
+  const wsTimeoutMs = resolvePositiveTimeoutMs(
+    env.NAKAMA_WS_TIMEOUT_MS,
+    DEFAULT_WS_TIMEOUT_MS,
+    "NAKAMA_WS_TIMEOUT_MS",
+  );
+  return { httpBase, wsBase, serverKey, httpTimeoutMs, wsTimeoutMs };
+}
+
+export function closeActiveSockets() {
+  for (const ws of Array.from(activeSockets)) {
+    try {
+      if (ws.readyState < WebSocket.CLOSING) ws.close();
+    } catch {
+      /* ignore cleanup errors */
+    }
+  }
+  activeSockets.clear();
+}
+
+export async function authDevice(deviceId, config) {
   let res;
   try {
-    res = await fetch(`${BASE}/v2/account/authenticate/device?create=true`, {
-      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
-      method: "POST",
-      headers: {
-        Authorization:
-          "Basic " + Buffer.from(`${SERVER_KEY}:`).toString("base64"),
-        "Content-Type": "application/json",
+    res = await fetch(
+      `${config.httpBase}/v2/account/authenticate/device?create=true`,
+      {
+        signal: AbortSignal.timeout(config.httpTimeoutMs),
+        method: "POST",
+        headers: {
+          Authorization:
+            "Basic " + Buffer.from(`${config.serverKey}:`).toString("base64"),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ id: deviceId }),
       },
-      body: JSON.stringify({ id: deviceId }),
-    });
+    );
   } catch (err) {
+    if (err?.name === "TimeoutError") {
+      throw new Error(
+        `Nakama HTTP auth request timed out after ${config.httpTimeoutMs}ms at ${config.httpBase}`,
+        { cause: err },
+      );
+    }
     throw new Error(
-      `Nakama HTTP auth request failed at ${BASE} (${err?.message || err}). Is the Nakama Docker stack running?`,
+      `Nakama HTTP auth request failed at ${config.httpBase} (${err?.message || err}). Is the Nakama server reachable?`,
       { cause: err },
     );
   }
   const rawText = await res.text();
-  assert.equal(res.status, 200, `Auth failed (${res.status}): ${rawText}`);
+  if (res.status === 401 || res.status === 403) {
+    throw new Error(
+      `Auth failed (${res.status}) at ${config.httpBase} (verify NAKAMA_SERVER_KEY): ${rawText}`,
+    );
+  }
+  assert.equal(
+    res.status,
+    200,
+    `Auth failed (${res.status}) at ${config.httpBase}: ${rawText}`,
+  );
   let data;
   try {
     data = JSON.parse(rawText);
@@ -48,11 +159,11 @@ async function authDevice(deviceId) {
   return data.token;
 }
 
-async function rpc(token, id, body = {}) {
+export async function rpc(token, id, body = {}, config) {
   let res;
   try {
-    res = await fetch(`${BASE}/v2/rpc/${id}`, {
-      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    res = await fetch(`${config.httpBase}/v2/rpc/${id}`, {
+      signal: AbortSignal.timeout(config.httpTimeoutMs),
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
@@ -61,13 +172,23 @@ async function rpc(token, id, body = {}) {
       body: JSON.stringify(JSON.stringify(body)),
     });
   } catch (err) {
+    if (err?.name === "TimeoutError") {
+      throw new Error(
+        `RPC ${id} timed out after ${config.httpTimeoutMs}ms at ${config.httpBase}`,
+        { cause: err },
+      );
+    }
     throw new Error(
-      `RPC ${id} request failed at ${BASE} (${err?.message || err})`,
+      `RPC ${id} request failed at ${config.httpBase} (${err?.message || err})`,
       { cause: err },
     );
   }
   const rawText = await res.text();
-  assert.equal(res.status, 200, `RPC ${id} HTTP ${res.status}: ${rawText}`);
+  assert.equal(
+    res.status,
+    200,
+    `RPC ${id} HTTP ${res.status} at ${config.httpBase}: ${rawText}`,
+  );
   try {
     const outer = JSON.parse(rawText);
     if (typeof outer?.payload !== "string") {
@@ -81,32 +202,66 @@ async function rpc(token, id, body = {}) {
   }
 }
 
-function connectSocket(token, connectTimeoutMs = 10_000) {
+export function connectSocket(
+  token,
+  config,
+  connectTimeoutMs = config.wsTimeoutMs,
+) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(
-      `${WS_BASE}/ws?lang=en&status=false&token=${encodeURIComponent(token)}`,
-    );
+    let ws;
+    try {
+      ws = new WebSocket(
+        `${config.wsBase}/ws?lang=en&status=false&token=${encodeURIComponent(token)}`,
+      );
+    } catch (err) {
+      reject(
+        new Error(
+          `WebSocket init failed at ${config.wsBase} (${err?.message || err})`,
+          { cause: err },
+        ),
+      );
+      return;
+    }
     activeSockets.add(ws);
     const inbox = [];
     const waiters = [];
+    let opened = false;
     const deadline = setTimeout(
-      () => fail(new Error("WebSocket connect timeout")),
+      () =>
+        fail(
+          new Error(
+            `WebSocket connect timeout after ${connectTimeoutMs}ms at ${config.wsBase}`,
+          ),
+        ),
       connectTimeoutMs,
     );
     function fail(error) {
       clearTimeout(deadline);
-      reject(error);
+      if (!opened) reject(error);
       for (const waiter of waiters.splice(0)) {
         clearTimeout(waiter.timer);
         waiter.reject(error);
       }
       if (ws.readyState < WebSocket.CLOSING) ws.close();
     }
-    ws.onerror = () => fail(new Error("WebSocket error"));
+    ws.onerror = (ev) => {
+      const detail = ev?.error?.message || ev?.message;
+      const suffix = detail ? ` (${detail})` : "";
+      fail(
+        new Error(
+          `WebSocket error at ${config.wsBase}${suffix}`,
+          ev?.error ? { cause: ev.error } : undefined,
+        ),
+      );
+    };
     ws.onclose = (event) => {
       activeSockets.delete(ws);
       const reason = event.reason ? `: ${event.reason}` : "";
-      fail(new Error(`WebSocket closed (${event.code}${reason})`));
+      fail(
+        new Error(
+          `WebSocket closed at ${config.wsBase} (${event.code}${reason})`,
+        ),
+      );
     };
     ws.onmessage = (ev) => {
       try {
@@ -123,6 +278,7 @@ function connectSocket(token, connectTimeoutMs = 10_000) {
       }
     };
     ws.onopen = () => {
+      opened = true;
       clearTimeout(deadline);
       resolve({
         ws,
@@ -132,7 +288,11 @@ function connectSocket(token, connectTimeoutMs = 10_000) {
           }
           ws.send(JSON.stringify(obj));
         },
-        waitFor(pred, timeoutMs = 8000, label = "message") {
+        waitFor(
+          pred,
+          timeoutMs = Math.max(8000, config.wsTimeoutMs),
+          label = "message",
+        ) {
           if (ws.readyState !== WebSocket.OPEN)
             return Promise.reject(
               new Error(`WebSocket closed while waiting for ${label}`),
@@ -205,7 +365,7 @@ function assertHiddenHandsForSpectator(proj, contextLabel) {
   }
 }
 
-async function withStartupRetry(fn, label) {
+export async function withStartupRetry(fn, label, delayMs = 1000) {
   let lastErr;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
@@ -214,66 +374,87 @@ async function withStartupRetry(fn, label) {
       lastErr = err;
       const msg = String(err?.message || err);
       const retryable =
-        /request failed|HTTP 502|HTTP 503|\(502\)|\(503\)|fetch failed/i.test(
+        /request failed|timed out|HTTP 502|HTTP 503|HTTP 504|\(502\)|\(503\)|\(504\)|fetch failed/i.test(
           msg,
         );
       if (!retryable || attempt === 3) throw err;
       console.warn(
         `Retrying ${label} (attempt ${attempt}/3) after transient startup error: ${msg}`,
       );
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
     }
   }
   throw lastErr;
 }
 
-async function main() {
+export async function main(env = process.env) {
+  const config = resolveSmokeConfig(env);
+  console.log(
+    `Running Nakama smoke suite against ${config.httpBase} (${config.wsBase})`,
+  );
   const tokA = await withStartupRetry(
-    () => authDevice(`smoke-user-a-${Date.now()}`),
+    () => authDevice(`smoke-user-a-${Date.now()}`, config),
     "authDevice(userA)",
   );
   const tokB = await withStartupRetry(
-    () => authDevice(`smoke-user-b-${Date.now()}`),
+    () => authDevice(`smoke-user-b-${Date.now()}`, config),
     "authDevice(userB)",
   );
 
   // 1. Health & dynamic pack list
   const health = await withStartupRetry(
-    () => rpc(tokA, "tcg_health"),
+    () => rpc(tokA, "tcg_health", {}, config),
     "tcg_health",
   );
   assert.equal(health.ok, true, JSON.stringify(health));
   assert.ok(health.value.packCount >= 1);
   console.log("✔ tcg_health:", health.value.packs.join(", "));
 
-  const list = await rpc(tokA, "tcg_list_packs");
+  const list = await rpc(tokA, "tcg_list_packs", {}, config);
   assert.equal(list.ok, true);
   const demoPack = list.value.packs.find((p) => p.packId === "demo-elements");
   assert.ok(demoPack, "demo-elements pack must be mounted");
 
-  const clientPack = await rpc(tokA, "tcg_get_pack", {
-    packId: "demo-elements",
-  });
+  const clientPack = await rpc(
+    tokA,
+    "tcg_get_pack",
+    {
+      packId: "demo-elements",
+    },
+    config,
+  );
   assert.equal(clientPack.ok, true);
   assert.equal(Object.keys(clientPack.value.catalog.cards).length, 16);
   console.log("✔ tcg_get_pack loaded 16 cards + client presentation schema");
 
   // 2. Deck Lab storage (draft + legal validation)
-  const draft = await rpc(tokA, "tcg_deck_save", {
-    packId: "demo-elements",
-    formatId: "demo-1v1",
-    name: "Incomplete Draft",
-    deck: { sections: { main: ["EL-001", "EL-002"] } },
-  });
+  const draft = await rpc(
+    tokA,
+    "tcg_deck_save",
+    {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "Incomplete Draft",
+      deck: { sections: { main: ["EL-001", "EL-002"] } },
+    },
+    config,
+  );
   assert.equal(draft.ok, true);
   assert.equal(draft.value.legal, false);
 
-  const legalDeck = await rpc(tokA, "tcg_deck_save", {
-    packId: "demo-elements",
-    formatId: "demo-1v1",
-    name: "My Ember Deck",
-    deck: clientPack.value.manifest.presets[0].deck,
-  });
+  const legalDeck = await rpc(
+    tokA,
+    "tcg_deck_save",
+    {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "My Ember Deck",
+      deck: clientPack.value.manifest.presets[0].deck,
+    },
+    config,
+  );
   assert.equal(legalDeck.ok, true);
   assert.equal(legalDeck.value.legal, true);
   console.log("✔ Deck Lab draft + authoritative server validation passed");
@@ -285,15 +466,20 @@ async function main() {
     roomMode: "bot",
     deckId: legalDeck.value.deckId,
   };
-  const privateBot = await rpc(tokA, "tcg_room_create", botOptions);
+  const privateBot = await rpc(tokA, "tcg_room_create", botOptions, config);
   assert.equal(privateBot.ok, true);
   assert.ok(privateBot.value.matchId);
-  const outsider = await rpc(tokB, "tcg_room_status", {
-    roomCode: privateBot.value.roomCode,
-  });
+  const outsider = await rpc(
+    tokB,
+    "tcg_room_status",
+    {
+      roomCode: privateBot.value.roomCode,
+    },
+    config,
+  );
   assert.equal(outsider.ok, false);
   assert.equal(outsider.error, "NOT_ROOM_MEMBER");
-  const sockSpec = await connectSocket(tokB);
+  const sockSpec = await connectSocket(tokB, config);
   sockSpec.send({
     cid: "private",
     match_join: {
@@ -308,15 +494,20 @@ async function main() {
     JSON.stringify(denied),
   );
 
-  const botRoom = await rpc(tokA, "tcg_room_create", {
-    ...botOptions,
-    allowSpectators: true,
-  });
+  const botRoom = await rpc(
+    tokA,
+    "tcg_room_create",
+    {
+      ...botOptions,
+      allowSpectators: true,
+    },
+    config,
+  );
   assert.equal(botRoom.ok, true);
   const matchId = botRoom.value.matchId;
   assert.ok(matchId);
 
-  const sockA = await connectSocket(tokA);
+  const sockA = await connectSocket(tokA, config);
 
   sockA.send({ cid: "1", match_join: { match_id: matchId } });
   const projMsg = await sockA.waitFor(
@@ -365,7 +556,7 @@ async function main() {
   const specReject = decodeMatchData(
     await sockSpec.waitFor(
       (m) => m.match_data && Number(m.match_data.op_code) === 2,
-      8000,
+      Math.max(8000, config.wsTimeoutMs),
       "spectator rejection receipt",
     ),
   );
@@ -404,7 +595,7 @@ async function main() {
         const proj = tryDecodeMatchData(m, 3);
         return Boolean(proj && proj.turnNumber >= 3);
       },
-      15_000,
+      Math.max(15_000, config.wsTimeoutMs),
       "bot turn completion",
     ),
   );
@@ -435,20 +626,30 @@ async function main() {
   );
   assert.ok(repNotif.replayId);
 
-  const fetchedReplay = await rpc(tokA, "tcg_replay_get", {
-    replayId: repNotif.replayId,
-  });
+  const fetchedReplay = await rpc(
+    tokA,
+    "tcg_replay_get",
+    {
+      replayId: repNotif.replayId,
+    },
+    config,
+  );
   assert.equal(fetchedReplay.ok, true);
   assert.equal(fetchedReplay.value.seed.randomSeed, "[REDACTED]");
   assert.ok(fetchedReplay.value.actions.length >= 2);
 
-  const replayFramesSpec = await rpc(tokA, "tcg_replay_frames", {
-    replayId: repNotif.replayId,
-    viewerSeat: -1,
-    startStep: 0,
-    maxFrames: 2,
-    compactTopology: true,
-  });
+  const replayFramesSpec = await rpc(
+    tokA,
+    "tcg_replay_frames",
+    {
+      replayId: repNotif.replayId,
+      viewerSeat: -1,
+      startStep: 0,
+      maxFrames: 2,
+      compactTopology: true,
+    },
+    config,
+  );
   assert.equal(replayFramesSpec.ok, true, JSON.stringify(replayFramesSpec));
   assert.ok(replayFramesSpec.value.topology);
   assert.equal(replayFramesSpec.value.startStep, 0);
@@ -472,13 +673,18 @@ async function main() {
     assertHiddenHandsForSpectator(frame.projection, "Replay spectator frame");
   }
 
-  const replayFramesTail = await rpc(tokA, "tcg_replay_frames", {
-    replayId: repNotif.replayId,
-    viewerSeat: -1,
-    startStep: replayFramesSpec.value.nextStartStep,
-    maxFrames: 20,
-    compactTopology: true,
-  });
+  const replayFramesTail = await rpc(
+    tokA,
+    "tcg_replay_frames",
+    {
+      replayId: repNotif.replayId,
+      viewerSeat: -1,
+      startStep: replayFramesSpec.value.nextStartStep,
+      maxFrames: 20,
+      compactTopology: true,
+    },
+    config,
+  );
   assert.equal(replayFramesTail.ok, true, JSON.stringify(replayFramesTail));
   assert.equal(replayFramesTail.value.startStep, 2);
   assert.equal(
@@ -494,12 +700,17 @@ async function main() {
     assert.equal(replayFramesTail.value.frames[i].stepIndex, 2 + i);
   }
 
-  const replayFramesPastEnd = await rpc(tokA, "tcg_replay_frames", {
-    replayId: repNotif.replayId,
-    viewerSeat: -1,
-    startStep: replayFramesSpec.value.totalFrames,
-    maxFrames: 5,
-  });
+  const replayFramesPastEnd = await rpc(
+    tokA,
+    "tcg_replay_frames",
+    {
+      replayId: repNotif.replayId,
+      viewerSeat: -1,
+      startStep: replayFramesSpec.value.totalFrames,
+      maxFrames: 5,
+    },
+    config,
+  );
   assert.equal(replayFramesPastEnd.ok, true);
   assert.equal(replayFramesPastEnd.value.frames.length, 0);
   assert.equal(replayFramesPastEnd.value.truncated, false);
@@ -509,37 +720,57 @@ async function main() {
   );
 
   for (const badMax of [0, 201]) {
-    const badChunk = await rpc(tokA, "tcg_replay_frames", {
-      replayId: repNotif.replayId,
-      viewerSeat: -1,
-      maxFrames: badMax,
-    });
+    const badChunk = await rpc(
+      tokA,
+      "tcg_replay_frames",
+      {
+        replayId: repNotif.replayId,
+        viewerSeat: -1,
+        maxFrames: badMax,
+      },
+      config,
+    );
     assert.equal(badChunk.ok, false);
     assert.equal(badChunk.error, "INVALID_MAX_FRAMES");
   }
 
-  const replayListA = await rpc(tokA, "tcg_replay_list", { limit: 10 });
+  const replayListA = await rpc(tokA, "tcg_replay_list", { limit: 10 }, config);
   assert.equal(replayListA.ok, true);
   assert.ok(
     replayListA.value.replays.some((r) => r.replayId === repNotif.replayId),
     "Participant replay list must include saved replay",
   );
-  const outsiderReplay = await rpc(tokB, "tcg_replay_get", {
-    replayId: repNotif.replayId,
-  });
+  const outsiderReplay = await rpc(
+    tokB,
+    "tcg_replay_get",
+    {
+      replayId: repNotif.replayId,
+    },
+    config,
+  );
   assert.equal(outsiderReplay.ok, false);
   assert.equal(outsiderReplay.error, "REPLAY_NOT_FOUND");
-  const outsiderFrames = await rpc(tokB, "tcg_replay_frames", {
-    replayId: repNotif.replayId,
-    viewerSeat: -1,
-  });
+  const outsiderFrames = await rpc(
+    tokB,
+    "tcg_replay_frames",
+    {
+      replayId: repNotif.replayId,
+      viewerSeat: -1,
+    },
+    config,
+  );
   assert.equal(outsiderFrames.ok, false);
   assert.equal(outsiderFrames.error, "REPLAY_NOT_FOUND");
 
-  const replayFramesSeat0 = await rpc(tokA, "tcg_replay_frames", {
-    replayId: repNotif.replayId,
-    viewerSeat: 0,
-  });
+  const replayFramesSeat0 = await rpc(
+    tokA,
+    "tcg_replay_frames",
+    {
+      replayId: repNotif.replayId,
+      viewerSeat: 0,
+    },
+    config,
+  );
   assert.equal(replayFramesSeat0.ok, true);
   assert.equal(
     replayFramesSeat0.value.frames[0].projection.viewer.kind,
@@ -550,33 +781,48 @@ async function main() {
   );
 
   // Verify Deck Lab delete RPC cleanly removes draft deck
-  const delRes = await rpc(tokA, "tcg_deck_delete", {
-    packId: "demo-elements",
-    deckId: draft.value.deckId,
-  });
+  const delRes = await rpc(
+    tokA,
+    "tcg_deck_delete",
+    {
+      packId: "demo-elements",
+      deckId: draft.value.deckId,
+    },
+    config,
+  );
   assert.equal(delRes.ok, true);
   sockA.close();
   sockSpec.close();
 
   // Both seated players should see readiness without receiving the opponent's deck.
-  const multiplayer = await rpc(tokA, "tcg_room_create", {
-    ...botOptions,
-    roomMode: "multiplayer",
-  });
+  const multiplayer = await rpc(
+    tokA,
+    "tcg_room_create",
+    {
+      ...botOptions,
+      roomMode: "multiplayer",
+    },
+    config,
+  );
   assert.equal(multiplayer.ok, true);
   const roomCode = multiplayer.value.roomCode;
-  const joined = await rpc(tokB, "tcg_room_join", {
-    roomCode,
-    seatIndex: 1,
-    presetId: "demo-ember-aegis",
-  });
+  const joined = await rpc(
+    tokB,
+    "tcg_room_join",
+    {
+      roomCode,
+      seatIndex: 1,
+      presetId: "demo-ember-aegis",
+    },
+    config,
+  );
   assert.equal(joined.ok, true);
   assert.ok(joined.value.matchId);
   for (const [token, opponent] of [
     [tokA, 1],
     [tokB, 0],
   ]) {
-    const status = await rpc(token, "tcg_room_status", { roomCode });
+    const status = await rpc(token, "tcg_room_status", { roomCode }, config);
     assert.equal(status.ok, true);
     assert.equal(status.value.seats.length, 2);
     const seat = status.value.seats[opponent];
@@ -585,23 +831,33 @@ async function main() {
   }
 
   // 4. Verify 2on2 Parallel Team Series room creation
-  const series = await rpc(tokA, "tcg_series_create", {
-    packId: "demo-elements",
-    formatId: "demo-3on3",
-    boardCount: 2,
-    presetId: "demo-ember-aegis",
-  });
+  const series = await rpc(
+    tokA,
+    "tcg_series_create",
+    {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      boardCount: 2,
+      presetId: "demo-ember-aegis",
+    },
+    config,
+  );
   assert.equal(series.ok, true);
   assert.equal(series.value.boards.length, 2);
   const seriesCode = series.value.seriesCode;
-  const teamB = await rpc(tokB, "tcg_series_join", {
-    seriesCode,
-    team: "B",
-    boardIndex: 0,
-    presetId: "demo-ember-aegis",
-  });
+  const teamB = await rpc(
+    tokB,
+    "tcg_series_join",
+    {
+      seriesCode,
+      team: "B",
+      boardIndex: 0,
+      presetId: "demo-ember-aegis",
+    },
+    config,
+  );
   assert.equal(teamB.ok, true, JSON.stringify(teamB));
-  const teamA = await rpc(tokA, "tcg_series_status", { seriesCode });
+  const teamA = await rpc(tokA, "tcg_series_status", { seriesCode }, config);
   for (const [view, opponent] of [
     [teamA, "teamBDeck"],
     [teamB, "teamADeck"],
@@ -618,7 +874,12 @@ async function main() {
     (p) => p.packId !== "demo-elements",
   );
   for (const ext of externalPacks) {
-    const extClient = await rpc(tokA, "tcg_get_pack", { packId: ext.packId });
+    const extClient = await rpc(
+      tokA,
+      "tcg_get_pack",
+      { packId: ext.packId },
+      config,
+    );
     assert.equal(extClient.ok, true);
     const cardCount = Object.keys(extClient.value.catalog.cards).length;
     assert.ok(
@@ -630,13 +891,18 @@ async function main() {
       (f) => f.turnSchedule === "simultaneous_team",
     );
     if (teamFmt) {
-      const extRoom = await rpc(tokA, "tcg_room_create", {
-        packId: ext.packId,
-        formatId: teamFmt.formatId,
-        roomMode: "hotseat",
-      });
+      const extRoom = await rpc(
+        tokA,
+        "tcg_room_create",
+        {
+          packId: ext.packId,
+          formatId: teamFmt.formatId,
+          roomMode: "hotseat",
+        },
+        config,
+      );
       assert.equal(extRoom.ok, true, JSON.stringify(extRoom));
-      const extSock = await connectSocket(tokA);
+      const extSock = await connectSocket(tokA, config);
       extSock.send({
         cid: "ext-1",
         match_join: { match_id: extRoom.value.matchId },
@@ -659,13 +925,18 @@ async function main() {
       (f) => f.seatCount === 2 && f.roomKind === "single_table",
     );
     if (soloFmt) {
-      const extBot = await rpc(tokA, "tcg_room_create", {
-        packId: ext.packId,
-        formatId: soloFmt.formatId,
-        roomMode: "bot",
-      });
+      const extBot = await rpc(
+        tokA,
+        "tcg_room_create",
+        {
+          packId: ext.packId,
+          formatId: soloFmt.formatId,
+          roomMode: "bot",
+        },
+        config,
+      );
       assert.equal(extBot.ok, true, JSON.stringify(extBot));
-      const botSock = await connectSocket(tokA);
+      const botSock = await connectSocket(tokA, config);
       botSock.send({
         cid: "ext-bot-1",
         match_join: { match_id: extBot.value.matchId },
@@ -673,7 +944,7 @@ async function main() {
       const initialProj = decodeMatchData(
         await botSock.waitFor(
           (m) => m.match_data && Number(m.match_data.op_code) === 3,
-          10_000,
+          Math.max(10_000, config.wsTimeoutMs),
           `${ext.packId} initial projection`,
         ),
       );
@@ -685,7 +956,7 @@ async function main() {
                 const proj = tryDecodeMatchData(m, 3);
                 return hasActionableOrTerminalState(proj);
               },
-              15_000,
+              Math.max(15_000, config.wsTimeoutMs),
               `${ext.packId} bot-first opening actionable state`,
             ),
           )
@@ -713,18 +984,17 @@ async function main() {
   console.log("ALL_NAKAMA_SMOKE_TESTS_PASSED");
 }
 
-try {
-  await main();
-} catch (err) {
-  console.error("SMOKE_TEST_FAILED:", err);
-  process.exitCode = 1;
-} finally {
-  for (const ws of Array.from(activeSockets)) {
-    try {
-      if (ws.readyState < WebSocket.CLOSING) ws.close();
-    } catch {
-      /* ignore cleanup errors */
-    }
+const isMain =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain) {
+  try {
+    await main();
+  } catch (err) {
+    console.error("SMOKE_TEST_FAILED:", err);
+    process.exitCode = 1;
+  } finally {
+    closeActiveSockets();
   }
-  activeSockets.clear();
 }

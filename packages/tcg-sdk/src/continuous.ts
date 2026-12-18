@@ -236,10 +236,9 @@ export function buildContinuousIndex(
       list = [];
       keywordsByEntity[entityKey] = list;
     }
+    const hasVal = typeof g.value === "number" && isFinite(g.value);
     list.push(
-      g.value !== undefined
-        ? { keyword: g.keyword, value: g.value }
-        : { keyword: g.keyword },
+      hasVal ? { keyword: g.keyword, value: g.value! } : { keyword: g.keyword },
     );
   }
 
@@ -415,9 +414,10 @@ export function collectGrantedKeywords(
         if (seenIds[g.id]) continue;
         seenIds[g.id] = true;
       }
+      const hasVal = typeof g.value === "number" && isFinite(g.value);
       out.push(
-        g.value !== undefined
-          ? { keyword: g.keyword, value: g.value }
+        hasVal
+          ? { keyword: g.keyword, value: g.value! }
           : { keyword: g.keyword },
       );
     }

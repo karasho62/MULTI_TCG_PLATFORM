@@ -23,6 +23,7 @@ export const PACK_MANIFEST_SCHEMA = "tcg-pack-manifest-1";
 export type EngineCompatSpec = {
   protocolVersion?: string;
   minSdkVersion?: string;
+  maxSdkVersion?: string;
 };
 
 export type PackManifest = {

@@ -2,18 +2,19 @@ import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { JobRecord } from "./studio-types.js";
+import { StringDecoder } from "node:string_decoder";
+import type { JobRecord, StudioErrorCode } from "./studio-types.js";
 
 const FORBIDDEN_SHELL_PATTERNS = [/[;&|`$<>]/, /\r|\n|\0/];
 
 export class StudioError extends Error {
   readonly statusCode: number;
-  readonly code: string;
+  readonly code: StudioErrorCode;
   readonly details?: Array<{ field?: string; message: string; code?: string }>;
 
   constructor(
     statusCode: number,
-    code: string,
+    code: StudioErrorCode,
     message: string,
     details?: Array<{ field?: string; message: string; code?: string }>,
   ) {
@@ -44,6 +45,7 @@ function resolveRealTargetPath(
   base: string,
   segments: string[],
   write: boolean,
+  returnReal = false,
 ) {
   const root = path.resolve(base);
   const target = path.resolve(root, ...segments);
@@ -80,11 +82,15 @@ function resolveRealTargetPath(
       pending = link.slice(prefix.length).split(path.sep).concat(pending);
     } else pending = link.split(path.sep).concat(pending);
   }
-  return target;
+  return returnReal ? current : target;
 }
 
 export function resolveInsideDir(base: string, ...segments: string[]) {
   return resolveRealTargetPath(base, segments, false);
+}
+
+export function resolveInsideDirReal(base: string, ...segments: string[]) {
+  return resolveRealTargetPath(base, segments, false, true);
 }
 
 export function resolveInsideDirForWrite(base: string, ...segments: string[]) {
@@ -234,7 +240,7 @@ export async function readBoundedResponseText(res: Response, maxBytes: number) {
     }
     if (err instanceof Error && err.name === "AbortError") {
       throw new StudioError(
-        499,
+        408,
         "REQUEST_ABORTED",
         "Upstream request was aborted",
       );
@@ -249,7 +255,10 @@ export async function readBoundedResponseText(res: Response, maxBytes: number) {
   }
 }
 
-export function parseUpstreamJson(text: string, code: string): unknown {
+export function parseUpstreamJson(
+  text: string,
+  code: StudioErrorCode,
+): unknown {
   try {
     const value: unknown = JSON.parse(text);
     if (value && typeof value === "object" && !Array.isArray(value))
@@ -512,7 +521,10 @@ export type JobEvent =
 type JobListener = (event: JobEvent) => void;
 
 const MAX_JOB_HISTORY = 40;
-const MAX_OUTPUT_CHARS = 250_000;
+const MAX_CONCURRENT_JOBS = 4;
+const HEAD_KEEP_CHARS = 32_768;
+const TAIL_KEEP_CHARS = 218_000;
+const TRUNC_MARKER = "\n[output truncated]\n";
 
 export class JobManager {
   private readonly jobs = new Map<string, JobRecord>();
@@ -578,8 +590,23 @@ export class JobManager {
     cwd: string;
     env?: NodeJS.ProcessEnv;
   }): JobRecord {
+    if (this.closed)
+      throw new StudioError(503, "SHUTDOWN", "Job manager closed");
+    if (this.children.size >= MAX_CONCURRENT_JOBS) {
+      throw new StudioError(
+        429,
+        "JOB_CONCURRENCY_LIMIT",
+        `Concurrent job limit (${MAX_CONCURRENT_JOBS}) exceeded`,
+      );
+    }
+
     const jobId = `job_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
     const command = [params.executable, ...params.args].join(" ");
+    const initialOutput = `$ ${command}\n`;
+    let head = initialOutput.slice(0, HEAD_KEEP_CHARS);
+    let tail = "";
+    let tailOverflow = false;
+    let totalOffset = head.length;
     const record: JobRecord = {
       jobId,
       task: params.task,
@@ -589,11 +616,11 @@ export class JobManager {
       status: "running",
       exitCode: null,
       startedAt: new Date().toISOString(),
-      output: `$ ${command}\n`.slice(0, MAX_OUTPUT_CHARS),
+      output: head,
+      outputOffset: totalOffset,
+      tailStartOffset: 0,
     };
 
-    if (this.closed)
-      throw new StudioError(503, "SHUTDOWN", "Job manager closed");
     const emit = (event: JobEvent): void => {
       const subs = this.listeners.get(jobId);
       if (!subs) return;
@@ -602,34 +629,53 @@ export class JobManager {
       }
     };
 
-    let truncated = false,
-      settled = false;
-    const append = (chunk: string) => {
-      if (settled || truncated) return;
-      const allowed = chunk.slice(
-        0,
-        Math.max(0, MAX_OUTPUT_CHARS - record.output.length),
-      );
-      record.output += allowed;
-      if (allowed)
-        emit({ type: "chunk", chunk: allowed, offset: record.output.length });
-      if (allowed.length < chunk.length) {
-        truncated = true;
-        const marker = "\n[output truncated]\n";
-        record.output += marker;
-        emit({ type: "chunk", chunk: marker, offset: record.output.length });
+    let settled = false;
+    const append = (chunk: string, force = false) => {
+      if ((settled && !force) || !chunk) return;
+      let rest = chunk;
+      if (head.length < HEAD_KEEP_CHARS) {
+        const headRoom = HEAD_KEEP_CHARS - head.length;
+        const headPart = rest.slice(0, headRoom);
+        head += headPart;
+        rest = rest.slice(headPart.length);
       }
+      let emittedTrunc = false;
+      if (rest.length > 0) {
+        tail += rest;
+        if (tail.length > TAIL_KEEP_CHARS) {
+          tail = tail.slice(tail.length - TAIL_KEEP_CHARS);
+          if (!tailOverflow) {
+            tailOverflow = true;
+            emittedTrunc = true;
+          }
+        }
+      }
+      totalOffset += chunk.length;
+      record.outputOffset = totalOffset;
+      record.tailStartOffset = tailOverflow ? totalOffset - tail.length : 0;
+      record.output = tailOverflow
+        ? `${head}${TRUNC_MARKER}${tail}`
+        : `${head}${tail}`;
+      if (emittedTrunc) {
+        emit({ type: "chunk", chunk: TRUNC_MARKER, offset: totalOffset });
+      }
+      emit({ type: "chunk", chunk, offset: totalOffset });
     };
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let timer: NodeJS.Timeout | undefined;
     const settle = (
       status: JobRecord["status"],
       exitCode: number,
-      tail?: string,
+      tailMsg?: string,
     ): void => {
       if (settled) return;
-      if (tail) {
-        record.output += tail;
-        emit({ type: "chunk", chunk: tail, offset: record.output.length });
+      const stdoutRemainder = stdoutDecoder.end();
+      const stderrRemainder = stderrDecoder.end();
+      if (stdoutRemainder) append(stdoutRemainder, true);
+      if (stderrRemainder) append(stderrRemainder, true);
+      if (tailMsg) {
+        append(tailMsg, true);
       }
       settled = true;
       clearTimeout(timer);
@@ -665,8 +711,8 @@ export class JobManager {
     const timeout = params.timeoutMs ?? 600000;
     if (Number.isFinite(timeout) && timeout > 0)
       timer = setTimeout(() => stop("timeout"), timeout);
-    child.stdout.on("data", (buf: Buffer) => append(buf.toString("utf8")));
-    child.stderr.on("data", (buf: Buffer) => append(buf.toString("utf8")));
+    child.stdout.on("data", (buf: Buffer) => append(stdoutDecoder.write(buf)));
+    child.stderr.on("data", (buf: Buffer) => append(stderrDecoder.write(buf)));
 
     child.on("error", (err) => {
       settle("failed", 127, `\n[spawn error] ${err.message}\n`);

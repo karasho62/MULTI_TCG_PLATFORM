@@ -95,6 +95,18 @@ func set_reduced_motion(enabled: bool) -> void:
 	reduced_motion = enabled
 	save_settings()
 
+func set_sfx_muted(enabled: bool) -> void:
+	if sfx_muted == enabled:
+		return
+	sfx_muted = enabled
+	save_settings()
+
+func set_smart_auto_pay(enabled: bool) -> void:
+	if smart_auto_pay == enabled:
+		return
+	smart_auto_pay = enabled
+	save_settings()
+
 func set_playmat(id: String) -> void:
 	if TcgThemeFactory.PLAYMAT_THEMES.has(id) and playmat_id != id:
 		playmat_id = id

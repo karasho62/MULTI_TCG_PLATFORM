@@ -48,6 +48,7 @@ export const HookJobConsole = memo(function HookJobConsole({
     <div className="stack" style={{ gap: 4 }}>
       <div className="row-between" style={{ fontSize: 11.5 }}>
         <div className="row" style={{ gap: 6 }}>
+          <h4 style={{ margin: 0, fontSize: 12 }}>{job.label}</h4>
           <span className="mono">{displayStatus}</span>
           {reconnectingAttempt > 0 && (
             <span className="pill warn">
@@ -60,7 +61,14 @@ export const HookJobConsole = memo(function HookJobConsole({
             </button>
           )}
           {!isAtBottom && output && (
-            <button type="button" className="sm ghost" onClick={jumpToLatest}>
+            <button
+              type="button"
+              className="sm ghost"
+              onClick={() => {
+                jumpToLatest();
+                scrollRef.current?.focus();
+              }}
+            >
               Latest
             </button>
           )}
@@ -69,8 +77,12 @@ export const HookJobConsole = memo(function HookJobConsole({
           <button
             type="button"
             className="sm danger"
-            disabled={cancelingHook}
-            onClick={onCancelHook}
+            aria-disabled={cancelingHook}
+            onClick={() => {
+              if (cancelingHook) return;
+              onCancelHook();
+              scrollRef.current?.focus();
+            }}
           >
             {cancelingHook ? "Cancelling..." : "Cancel Hook"}
           </button>
@@ -90,7 +102,7 @@ export const HookJobConsole = memo(function HookJobConsole({
         onScroll={handleScroll}
         style={{ maxHeight: 80 }}
         role="log"
-        tabIndex={0}
+        tabIndex={output ? 0 : -1}
         aria-label="Hook Job Output"
         aria-live="off"
         aria-busy={displayStatus === "running"}

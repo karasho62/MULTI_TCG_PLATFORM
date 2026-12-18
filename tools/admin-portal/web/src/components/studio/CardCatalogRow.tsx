@@ -1,4 +1,5 @@
 import { memo, type KeyboardEvent } from "react";
+import { resolveLocalizedText, type LocaleCode } from "@tcg/platform-kernel";
 import type {
   DraftCardView,
   ReviewStatus,
@@ -16,6 +17,10 @@ type Props = {
   rowIdx: number;
   isActive: boolean;
   isSelected: boolean;
+  isTabbable: boolean;
+  previewLocale: LocaleCode;
+  rowRef?: (el: HTMLTableRowElement | null) => void;
+  onFocusRow: (cardId: string) => void;
   onSelect: (cardId: string) => void;
   onToggleSelect: (cardId: string) => void;
   onRowKeyDown: (
@@ -26,7 +31,7 @@ type Props = {
 };
 
 /**
- * Memoized card catalog row taking scalar selection/active booleans so
+ * Memoized card catalog row taking scalar selection/active/roving booleans so
  * editor typing and unrelated checkbox toggles do not re-render every row.
  */
 export const CardCatalogRow = memo(function CardCatalogRow({
@@ -34,6 +39,10 @@ export const CardCatalogRow = memo(function CardCatalogRow({
   rowIdx,
   isActive,
   isSelected,
+  isTabbable,
+  previewLocale,
+  rowRef,
+  onFocusRow,
   onSelect,
   onToggleSelect,
   onRowKeyDown,
@@ -42,13 +51,22 @@ export const CardCatalogRow = memo(function CardCatalogRow({
   const status: ReviewStatus = draft?.status ?? "unparsed";
   const locks = draft?.manualOverrides.lockedFields.length ?? 0;
   const propCount = draft?.pendingProposals?.length ?? 0;
+  const localizedName =
+    resolveLocalizedText(card.name, previewLocale) || card.name.en;
+  const showEnSubtitle =
+    previewLocale !== "en" && localizedName !== card.name.en;
 
   return (
     <tr
-      tabIndex={0}
+      ref={rowRef}
+      tabIndex={isTabbable ? 0 : -1}
       aria-selected={isActive}
       className={`selectable ${isActive ? "selected" : ""}`}
-      onClick={() => onSelect(card.cardId)}
+      onFocus={() => onFocusRow(card.cardId)}
+      onClick={() => {
+        onFocusRow(card.cardId);
+        onSelect(card.cardId);
+      }}
       onKeyDown={(e) => onRowKeyDown(e, rowIdx, card.cardId)}
     >
       <td onClick={(e) => e.stopPropagation()}>
@@ -61,8 +79,13 @@ export const CardCatalogRow = memo(function CardCatalogRow({
       </td>
       <td>
         <div style={{ fontWeight: 600 }}>
-          <span className="mono">{card.cardId}</span> {card.name.en}
+          <span className="mono">{card.cardId}</span> {localizedName}
         </div>
+        {showEnSubtitle && (
+          <div className="muted" style={{ fontSize: 11 }}>
+            {card.name.en}
+          </div>
+        )}
         <div className="muted" style={{ fontSize: 11.5 }}>
           {card.setId}
           {card.cost !== undefined ? ` · Cost ${card.cost}` : ""}

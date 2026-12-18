@@ -10,8 +10,25 @@ import type {
   PackSummary,
 } from "../../../server/studio-types.js";
 import { isAbortError, studioApi } from "../api.js";
+import { useI18n } from "../i18n.js";
 import { useJobStream } from "../useJobStream.js";
 import { ErrorBanner, type BannerState } from "./ErrorBanner.js";
+
+function focusTextareaSafely(id: string) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.focus();
+  if (typeof el.scrollIntoView === "function") {
+    const reduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({
+      block: "nearest",
+      behavior: reduced ? "auto" : "smooth",
+    });
+  }
+}
 
 function parseJsonObject(raw: string, label: string): Record<string, unknown> {
   const parsed: unknown = JSON.parse(raw);
@@ -68,36 +85,55 @@ const PackJobConsole = memo(function PackJobConsole({
     onError: onStreamError,
   });
 
+  const { t } = useI18n();
   const displayStatus = status ?? job.status;
 
   return (
     <div style={{ marginTop: 12 }}>
       <div className="row-between" style={{ marginBottom: 6 }}>
-        <span className="mono">{job.label}</span>
+        <div className="row" style={{ gap: 8 }}>
+          <h3 className="panel-title" style={{ margin: 0, fontSize: 13 }}>
+            {t("packs.job_console")}
+          </h3>
+          <span className="mono">{job.label}</span>
+        </div>
         <div className="row">
           {displayStatus === "running" && (
             <button
               type="button"
               className="sm danger"
-              disabled={cancelingJob}
-              onClick={onCancelJob}
+              aria-disabled={cancelingJob}
+              onClick={() => {
+                if (cancelingJob) return;
+                onCancelJob();
+                scrollRef.current?.focus();
+              }}
             >
               {cancelingJob ? "Cancelling..." : "Cancel Job"}
             </button>
           )}
           {reconnectingAttempt > 0 && (
             <span className="pill warn">
-              Reconnecting ({reconnectingAttempt}/3)...
+              {t("common.stream.reconnecting", {
+                attempt: reconnectingAttempt,
+              })}
             </span>
           )}
           {streamError && (
             <button type="button" className="sm" onClick={reconnect}>
-              Reconnect Stream
+              {t("common.stream.reconnect")}
             </button>
           )}
           {!isAtBottom && output && (
-            <button type="button" className="sm ghost" onClick={jumpToLatest}>
-              Jump to Latest
+            <button
+              type="button"
+              className="sm ghost"
+              onClick={() => {
+                jumpToLatest();
+                scrollRef.current?.focus();
+              }}
+            >
+              {t("common.stream.jump_latest")}
             </button>
           )}
           <span
@@ -126,7 +162,7 @@ const PackJobConsole = memo(function PackJobConsole({
         ref={scrollRef}
         onScroll={handleScroll}
         role="log"
-        tabIndex={0}
+        tabIndex={output ? 0 : -1}
         aria-label="Pack Job Output"
         aria-live="off"
         aria-busy={displayStatus === "running"}
@@ -144,6 +180,7 @@ export function PacksTab({
   onRefreshPacks,
   onOpenSettings,
 }: Props) {
+  const { t } = useI18n();
   const [saving, setSaving] = useState(false);
   const [validating, setValidating] = useState(false);
   const [startingJob, setStartingJob] = useState(false);
@@ -376,11 +413,12 @@ export function PacksTab({
         text: msg,
         error: err,
       });
+      focusTextareaSafely("pack-format-json");
     }
   };
 
   const handleSaveFormat = async () => {
-    if (!detail) return;
+    if (!detail || saving) return;
     const targetPackId = detail.summary.packId;
     setSaving(true);
     setMessage(null);
@@ -417,6 +455,7 @@ export function PacksTab({
         const msg = err instanceof Error ? err.message : String(err);
         if (err instanceof SyntaxError || msg.includes("Format JSON")) {
           setFieldErrors((prev) => ({ ...prev, formatJson: msg }));
+          focusTextareaSafely("pack-format-json");
         }
         setMessage({
           kind: "error",
@@ -442,7 +481,7 @@ export function PacksTab({
   };
 
   const handleSavePreset = async () => {
-    if (!detail) return;
+    if (!detail || saving) return;
     const targetPackId = detail.summary.packId;
     setSaving(true);
     setMessage(null);
@@ -482,6 +521,7 @@ export function PacksTab({
         const msg = err instanceof Error ? err.message : String(err);
         if (err instanceof SyntaxError || msg.includes("Preset JSON")) {
           setFieldErrors((prev) => ({ ...prev, presetJson: msg }));
+          focusTextareaSafely("pack-preset-json");
         }
         setMessage({
           kind: "error",
@@ -525,6 +565,7 @@ export function PacksTab({
         const msg = err instanceof Error ? err.message : String(err);
         if (err instanceof SyntaxError || msg.includes("Preset JSON")) {
           setFieldErrors((prev) => ({ ...prev, presetJson: msg }));
+          focusTextareaSafely("pack-preset-json");
         }
         setMessage({
           kind: "error",
@@ -566,6 +607,7 @@ export function PacksTab({
         const msg = err instanceof Error ? err.message : String(err);
         if (err instanceof SyntaxError || msg.includes("Board JSON")) {
           setFieldErrors((prev) => ({ ...prev, boardJson: msg }));
+          focusTextareaSafely("pack-board-json");
         }
         setMessage({
           kind: "error",
@@ -631,7 +673,9 @@ export function PacksTab({
       <div className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">Mounted Packs ({packs.length})</h2>
+            <h2 className="panel-title">
+              {t("packs.mounted_title", { count: packs.length })}
+            </h2>
             <div className="muted">
               Auto-discovered built-in packs, sibling external packs, and
               user-mounted external repositories.
@@ -640,10 +684,10 @@ export function PacksTab({
           <button
             type="button"
             className="ok"
-            disabled={jobBusy}
+            disabled={jobBusy || packs.length === 0}
             onClick={() => void runPackJob("stage:packs")}
           >
-            Stage All Built Packs to Nakama
+            {t("packs.stage_all")}
           </button>
         </div>
 
@@ -864,7 +908,7 @@ export function PacksTab({
 
       {detail && (
         <fieldset
-          disabled={saving}
+          aria-busy={saving}
           className="panel"
           style={{ minWidth: 0, margin: 0 }}
         >
@@ -953,16 +997,23 @@ export function PacksTab({
               role="tabpanel"
               id="pack-subpanel-formats"
               aria-labelledby="pack-subtab-formats"
-              tabIndex={0}
+              tabIndex={-1}
             >
+              <h4 style={{ margin: 0, fontSize: 13 }}>
+                {t("packs.subtab.formats")}
+              </h4>
               <div className="row-between">
                 <div className="row">
                   <select
                     aria-label="Select Format"
                     style={{ width: "min(260px, 100%)" }}
+                    disabled={detail.manifest.formats.length === 0}
                     value={selectedFormatId}
                     onChange={(e) => handleSelectFormat(e.target.value)}
                   >
+                    {detail.manifest.formats.length === 0 && (
+                      <option value="">{t("packs.empty_formats")}</option>
+                    )}
                     {detail.manifest.formats.map((f) => (
                       <option key={f.formatId} value={f.formatId}>
                         {f.formatId} &mdash; {f.name.en}
@@ -972,7 +1023,7 @@ export function PacksTab({
                   <input
                     type="text"
                     aria-label="Ban or Limit Card ID"
-                    style={{ width: "min(150px, 100%)" }}
+                    style={{ width: "min(180px, 100%)" }}
                     placeholder="Ban/Limit Card ID"
                     value={banCardId}
                     onChange={(e) => setBanCardId(e.target.value)}
@@ -994,8 +1045,10 @@ export function PacksTab({
                   <button
                     type="button"
                     className="sm"
-                    disabled={saving || !banCardId.trim()}
-                    onClick={handleApplyBanEntry}
+                    aria-disabled={saving || !banCardId.trim()}
+                    onClick={() => {
+                      if (!saving && banCardId.trim()) handleApplyBanEntry();
+                    }}
                   >
                     Apply Banlist Entry
                   </button>
@@ -1003,7 +1056,7 @@ export function PacksTab({
                 <button
                   type="button"
                   className="primary"
-                  disabled={saving}
+                  aria-disabled={saving}
                   onClick={() => void handleSaveFormat()}
                 >
                   {saving ? "Saving..." : "Save Format to manifest.json"}
@@ -1043,8 +1096,11 @@ export function PacksTab({
               role="tabpanel"
               id="pack-subpanel-presets"
               aria-labelledby="pack-subtab-presets"
-              tabIndex={0}
+              tabIndex={-1}
             >
+              <h4 style={{ margin: 0, fontSize: 13 }}>
+                {t("packs.subtab.presets")}
+              </h4>
               <div className="table-wrap">
                 <table aria-label="Preset Deck Validations">
                   <thead>
@@ -1056,80 +1112,91 @@ export function PacksTab({
                     </tr>
                   </thead>
                   <tbody>
-                    {detail.presetValidations.map((pv, idx) => {
-                      const rowKey = `${pv.presetId}:${pv.formatId}`;
-                      return (
-                        <tr
-                          key={rowKey}
-                          ref={(el) => {
-                            presetRowRefs.current[idx] = el;
-                          }}
-                          tabIndex={
-                            rowKey === effectiveFocusedPresetKey ? 0 : -1
-                          }
-                          aria-selected={pv.presetId === selectedPresetId}
-                          className={`selectable ${pv.presetId === selectedPresetId ? "selected" : ""}`}
-                          onFocus={() => setFocusedPresetKey(rowKey)}
-                          onClick={() => {
-                            setFocusedPresetKey(rowKey);
-                            handleSelectPreset(pv.presetId);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.target !== e.currentTarget) return;
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
+                    {detail.presetValidations.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="muted">
+                          {t("packs.empty_presets")}
+                        </td>
+                      </tr>
+                    ) : (
+                      detail.presetValidations.map((pv, idx) => {
+                        const rowKey = `${pv.presetId}:${pv.formatId}`;
+                        return (
+                          <tr
+                            key={rowKey}
+                            ref={(el) => {
+                              presetRowRefs.current[idx] = el;
+                            }}
+                            tabIndex={
+                              rowKey === effectiveFocusedPresetKey ? 0 : -1
+                            }
+                            aria-selected={pv.presetId === selectedPresetId}
+                            className={`selectable ${pv.presetId === selectedPresetId ? "selected" : ""}`}
+                            onFocus={() => setFocusedPresetKey(rowKey)}
+                            onClick={() => {
+                              setFocusedPresetKey(rowKey);
                               handleSelectPreset(pv.presetId);
-                              return;
-                            }
-                            const rows = detail.presetValidations;
-                            let nextIdx = -1;
-                            if (e.key === "ArrowDown") {
-                              nextIdx = Math.min(rows.length - 1, idx + 1);
-                            } else if (e.key === "ArrowUp") {
-                              nextIdx = Math.max(0, idx - 1);
-                            } else if (e.key === "Home") {
-                              nextIdx = 0;
-                            } else if (e.key === "End") {
-                              nextIdx = rows.length - 1;
-                            }
-                            if (nextIdx >= 0 && rows[nextIdx]) {
-                              e.preventDefault();
-                              const nextItem = rows[nextIdx]!;
-                              setFocusedPresetKey(
-                                `${nextItem.presetId}:${nextItem.formatId}`,
-                              );
-                              presetRowRefs.current[nextIdx]?.focus();
-                            }
-                          }}
-                        >
-                          <td className="mono">{pv.presetId}</td>
-                          <td className="mono">{pv.formatId}</td>
-                          <td>
-                            <span
-                              className={`pill ${pv.legal ? "ok" : "error"}`}
-                            >
-                              {pv.legal ? "LEGAL" : "ILLEGAL"}
-                            </span>
-                          </td>
-                          <td>
-                            {pv.errors.length === 0 ? (
-                              <span className="muted">
-                                Deck meets all format rules
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.target !== e.currentTarget) return;
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                handleSelectPreset(pv.presetId);
+                                return;
+                              }
+                              const rows = detail.presetValidations;
+                              let nextIdx = -1;
+                              if (e.key === "ArrowDown") {
+                                nextIdx = Math.min(rows.length - 1, idx + 1);
+                              } else if (e.key === "ArrowUp") {
+                                nextIdx = Math.max(0, idx - 1);
+                              } else if (e.key === "Home") {
+                                nextIdx = 0;
+                              } else if (e.key === "End") {
+                                nextIdx = rows.length - 1;
+                              }
+                              if (nextIdx >= 0 && rows[nextIdx]) {
+                                e.preventDefault();
+                                const nextItem = rows[nextIdx]!;
+                                setFocusedPresetKey(
+                                  `${nextItem.presetId}:${nextItem.formatId}`,
+                                );
+                                presetRowRefs.current[nextIdx]?.focus();
+                              }
+                            }}
+                          >
+                            <td className="mono">{pv.presetId}</td>
+                            <td className="mono">{pv.formatId}</td>
+                            <td>
+                              <span
+                                className={`pill ${pv.legal ? "ok" : "error"}`}
+                              >
+                                {pv.legal ? "LEGAL" : "ILLEGAL"}
                               </span>
-                            ) : (
-                              pv.errors.map((e, idx) => (
-                                <div
-                                  key={idx}
-                                  style={{ color: "var(--err)", fontSize: 12 }}
-                                >
-                                  [{e.code}] {e.message}
-                                </div>
-                              ))
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
+                            </td>
+                            <td>
+                              {pv.errors.length === 0 ? (
+                                <span className="muted">
+                                  Deck meets all format rules
+                                </span>
+                              ) : (
+                                pv.errors.map((e, errIdx) => (
+                                  <div
+                                    key={errIdx}
+                                    style={{
+                                      color: "var(--err)",
+                                      fontSize: 12,
+                                    }}
+                                  >
+                                    [{e.code}] {e.message}
+                                  </div>
+                                ))
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -1138,9 +1205,13 @@ export function PacksTab({
                 <select
                   aria-label="Select Preset"
                   style={{ width: "min(280px, 100%)" }}
+                  disabled={detail.manifest.presets.length === 0}
                   value={selectedPresetId}
                   onChange={(e) => handleSelectPreset(e.target.value)}
                 >
+                  {detail.manifest.presets.length === 0 && (
+                    <option value="">{t("packs.empty_presets")}</option>
+                  )}
                   {detail.manifest.presets.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.id} &mdash; {p.name.en}
@@ -1216,8 +1287,11 @@ export function PacksTab({
               role="tabpanel"
               id="pack-subpanel-board"
               aria-labelledby="pack-subtab-board"
-              tabIndex={0}
+              tabIndex={-1}
             >
+              <h4 style={{ margin: 0, fontSize: 13 }}>
+                {t("packs.subtab.board")}
+              </h4>
               <div className="row-between">
                 <div className="row">
                   <span className="pill info">

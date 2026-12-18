@@ -56,9 +56,12 @@ var _pass_btn: Button
 var _concede_btn: Button
 var _rematch_btn: Button
 var _square_toggle: CheckButton
+var _mute_toggle: CheckButton
+var _restore_enlarge_focus := false
 
 func _init() -> void:
 	custom_minimum_size = Vector2(330, 0)
+	clip_contents = true
 	add_theme_stylebox_override(
 		"panel",
 		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL, TcgThemeFactory.BORDER_SUBTLE, 8, 1, 10),
@@ -110,10 +113,16 @@ func _build_ui() -> void:
 	_insp_title = Label.new()
 	_insp_title.text = "CARD INSPECTOR"
 	_insp_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_insp_title.clip_text = true
+	_insp_title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_insp_title.add_theme_font_size_override("font_size", 11)
 	_insp_title.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
 	heading.add_child(_insp_title)
 	_art_status = Label.new()
+	_art_status.clip_text = true
+	_art_status.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_art_status.custom_minimum_size = Vector2(90, 0)
+	_art_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	_art_status.add_theme_font_size_override("font_size", 11)
 	_art_status.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 	heading.add_child(_art_status)
@@ -145,6 +154,10 @@ func _build_ui() -> void:
 		if not _art_dialog.visible:
 			_large_art.texture = null
 			_art_dialog.title = ""
+			if _restore_enlarge_focus:
+				_restore_enlarge_focus = false
+				if is_instance_valid(_enlarge) and _enlarge.is_visible_in_tree():
+					_enlarge.grab_focus()
 	)
 
 	_card_name = Label.new()
@@ -164,6 +177,7 @@ func _build_ui() -> void:
 	_card_text.custom_minimum_size = Vector2(0, 60)
 	_card_text.fit_content = false
 	_card_text.bbcode_enabled = true
+	_card_text.focus_mode = Control.FOCUS_ALL
 	_card_text.add_theme_font_size_override("normal_font_size", 12)
 	vbox.add_child(_card_text)
 
@@ -171,17 +185,31 @@ func _build_ui() -> void:
 	var act_scroll := ScrollContainer.new()
 	act_scroll.custom_minimum_size = Vector2(0, 80)
 	act_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	act_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	act_scroll.follow_focus = true
 	_quick_actions_box = VBoxContainer.new()
 	_quick_actions_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_quick_actions_box.add_theme_constant_override("separation", 4)
 	act_scroll.add_child(_quick_actions_box)
 	vbox.add_child(act_scroll)
 
-	# Display Toggle (Square Cards Mode)
+	# Display & Audio Toggles
 	_square_toggle = CheckButton.new()
 	_square_toggle.text = "Square Cards View"
+	_square_toggle.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	TcgThemeFactory.style_check(_square_toggle)
 	_square_toggle.toggled.connect(func(on: bool) -> void: square_mode_toggled.emit(on))
 	vbox.add_child(_square_toggle)
+
+	_mute_toggle = CheckButton.new()
+	_mute_toggle.text = "Mute SFX"
+	_mute_toggle.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	TcgThemeFactory.style_check(_mute_toggle)
+	_mute_toggle.toggled.connect(func(on: bool) -> void:
+		if _cosmetics != null:
+			_cosmetics.set_sfx_muted(on)
+	)
+	vbox.add_child(_mute_toggle)
 
 	# Primary Controls
 	var ctrl_row := HBoxContainer.new()
@@ -237,6 +265,7 @@ func _build_ui() -> void:
 	_log_box = RichTextLabel.new()
 	_log_box.custom_minimum_size = Vector2(0, 68)
 	_log_box.scroll_following = true
+	_log_box.focus_mode = Control.FOCUS_ALL
 	_log_box.add_theme_font_size_override("normal_font_size", 11)
 	vbox.add_child(_log_box)
 
@@ -254,6 +283,8 @@ func configure(i18n: TcgI18n, assets: PackAssetLoader, cosmetics: CosmeticsManag
 func _on_cosmetics_changed() -> void:
 	if _cosmetics != null:
 		_square_toggle.set_pressed_no_signal(_cosmetics.square_cards_mode)
+		if _mute_toggle != null:
+			_mute_toggle.set_pressed_no_signal(_cosmetics.sfx_muted)
 
 func _tr(key: String, fallback: String) -> String:
 	return _i18n.tr_key(key) if _i18n != null else fallback
@@ -269,6 +300,8 @@ func refresh_locale() -> void:
 	_pass_btn.text = _i18n.tr_key("table.pass")
 	_concede_btn.text = _i18n.tr_key("table.concede")
 	_square_toggle.text = _i18n.tr_key("table.square_cards")
+	if _mute_toggle != null:
+		_mute_toggle.text = _i18n.tr_key("table.mute_sfx")
 	_log_title.text = _i18n.tr_key("table.action_log")
 	if _last_projection.is_empty():
 		_phase_label.text = _i18n.tr_key("table.waiting_match")
@@ -290,8 +323,11 @@ func set_read_only(enabled: bool) -> void:
 	_log_title.visible = not enabled
 	_log_box.visible = not enabled
 	_square_toggle.visible = not enabled
+	if _mute_toggle != null:
+		_mute_toggle.visible = not enabled
 	_art_preview.get_parent().size_flags_vertical = Control.SIZE_EXPAND_FILL if enabled else Control.SIZE_FILL
-	_card_text.custom_minimum_size.y = 145 if enabled else 88
+	_card_text.size_flags_vertical = Control.SIZE_FILL
+	_card_text.custom_minimum_size.y = 145 if enabled else 60
 	_update_controls()
 
 func _notification(what: int) -> void:
@@ -299,6 +335,7 @@ func _notification(what: int) -> void:
 		close_art_dialog()
 
 func close_art_dialog() -> void:
+	_restore_enlarge_focus = false
 	_art_dialog.hide()
 	_large_art.texture = null
 	_art_dialog.title = ""
@@ -330,6 +367,7 @@ func _update_controls() -> void:
 func _enlarge_art() -> void:
 	if _interaction_locked or _art_preview.texture == null:
 		return
+	_restore_enlarge_focus = true
 	_large_art.texture = _art_preview.texture
 	_art_dialog.title = "%s · %s" % [_card_name.text, _art_status.text]
 	var bounds := Vector2i(get_viewport_rect().size * 0.9)

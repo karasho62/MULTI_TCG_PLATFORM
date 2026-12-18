@@ -1,8 +1,91 @@
 import {
   isPlainObject,
   PLATFORM_PROTOCOL_VERSION,
+  type AuthorityErrorCode,
   type DeckSubmission,
+  type ReplayErrorCode,
 } from "@tcg/platform-kernel";
+
+export type NakamaRpcErrorCode =
+  | "UNAUTHENTICATED"
+  | "INTERNAL_ERROR"
+  | "VERSION_CONFLICT"
+  | "INVALID_JSON"
+  | "INVALID_PAYLOAD"
+  | "INVALID_PACK_ID"
+  | "INVALID_FORMAT_ID"
+  | "INVALID_PRESET_ID"
+  | "INVALID_DECK_ID"
+  | "INVALID_DECK"
+  | "INVALID_DECK_NAME"
+  | "INVALID_SLEEVE_ID"
+  | "INVALID_PLAYMAT_ID"
+  | "INVALID_RESOURCE_SKIN_ID"
+  | "INVALID_ALLOW_SPECTATORS"
+  | "INVALID_LIMIT"
+  | "INVALID_CURSOR"
+  | "INVALID_ROOM_MODE"
+  | "INVALID_SEAT_COUNT"
+  | "INVALID_BOT_PRESET_ID"
+  | "INVALID_SEAT_INDEX"
+  | "INVALID_ROOM_CODE"
+  | "INVALID_BOARD_COUNT"
+  | "INVALID_TEAM"
+  | "INVALID_BOARD_INDEX"
+  | "INVALID_SERIES_CODE"
+  | "INVALID_NAME"
+  | "INVALID_EXPECTED_VERSION"
+  | "INVALID_VERSION"
+  | "INVALID_REPLAY_ID"
+  | "INVALID_REPLAY"
+  | "INVALID_VIEWER_KIND"
+  | "INVALID_VIEWER_SEAT"
+  | "INVALID_START_STEP"
+  | "INVALID_MAX_FRAMES"
+  | "INVALID_MAX_BUILD_MS"
+  | "INVALID_INCLUDE_LEGAL_ACTIONS"
+  | "INVALID_COMPACT_TOPOLOGY"
+  | "INVALID_SEAT_USERS"
+  | "INVALID_FORMAT_KIND"
+  | "INVALID_PACK_PATH"
+  | "INVALID_PACK_MANIFEST"
+  | "INVALID_PACK_BOARD"
+  | "INVALID_PACK_CATALOG"
+  | "INVALID_PACK_CLIENT"
+  | "INVALID_PACK_MODULE"
+  | "PACK_NOT_FOUND"
+  | "PACK_VERSION_MISMATCH"
+  | "INCOMPATIBLE_PACK"
+  | "FORMAT_NOT_FOUND"
+  | "DECK_NOT_FOUND"
+  | "PRESET_NOT_FOUND"
+  | "ROOM_NOT_FOUND"
+  | "ROOM_ALREADY_STARTED"
+  | "ROOM_NOT_READY"
+  | "ROOM_LAUNCH_CHANGED"
+  | "NOT_ROOM_MEMBER"
+  | "REMATCH_IN_PROGRESS"
+  | "MATCH_STILL_ACTIVE"
+  | "SERIES_NOT_FOUND"
+  | "SERIES_ALREADY_STARTED"
+  | "BOARD_ALREADY_LAUNCHED"
+  | "NOT_SERIES_MEMBER"
+  | "SEAT_UNAVAILABLE"
+  | "ALREADY_SEATED"
+  | "REPLAY_NOT_FOUND"
+  | "REPLAY_TOO_LARGE"
+  | "REPLAY_BUILD_FAILED"
+  | "MATCH_INIT_FAILED"
+  | ReplayErrorCode;
+
+export type NakamaMatchErrorCode =
+  | "MISSING_MATCH_ID"
+  | "MATCH_GONE"
+  | "MATCH_CLOSING"
+  | "SPECTATORS_NOT_ALLOWED"
+  | AuthorityErrorCode;
+
+export type NakamaErrorCode = NakamaRpcErrorCode | NakamaMatchErrorCode;
 import {
   deleteUserDeck,
   listUserDecks,
@@ -155,10 +238,13 @@ function rpcOk(value: unknown): string {
   return JSON.stringify({ ok: true, value });
 }
 
+const VERSION_CONFLICT_CODE: NakamaRpcErrorCode = "VERSION_CONFLICT";
+const INTERNAL_ERROR_CODE: NakamaRpcErrorCode = "INTERNAL_ERROR";
+
 function rpcErr(error: unknown, logger?: nkruntime.Logger): string {
   const message = error instanceof Error ? error.message : String(error);
   if (/version check failed/i.test(message))
-    return JSON.stringify({ ok: false, error: "VERSION_CONFLICT" });
+    return JSON.stringify({ ok: false, error: VERSION_CONFLICT_CODE });
   const code = message.split(":")[0]!;
   if (
     /^(?:(?:INVALID|ROOM|SERIES|REPLAY)_[A-Z0-9_]+|UNAUTHENTICATED|PACK_NOT_FOUND|PACK_VERSION_MISMATCH|INCOMPATIBLE_PACK|FORMAT_NOT_FOUND|DECK_NOT_FOUND|PRESET_NOT_FOUND|SEAT_UNAVAILABLE|ALREADY_SEATED|BOARD_ALREADY_LAUNCHED|NOT_ROOM_MEMBER|NOT_SERIES_MEMBER|MATCH_STILL_ACTIVE|REMATCH_IN_PROGRESS|MATCH_INIT_FAILED|VERSION_CONFLICT)$/.test(
@@ -167,7 +253,7 @@ function rpcErr(error: unknown, logger?: nkruntime.Logger): string {
   )
     return JSON.stringify({ ok: false, error: message });
   logger?.error("RPC error: %s", message);
-  return JSON.stringify({ ok: false, error: "INTERNAL_ERROR" });
+  return JSON.stringify({ ok: false, error: INTERNAL_ERROR_CODE });
 }
 
 export const rpcHealth: nkruntime.RpcFunction = (_ctx, _logger, nk) => {
@@ -348,18 +434,28 @@ export const rpcReplayGet = authenticated((nk, userId, body) => {
 
 export const rpcReplayFrames = authenticated((nk, userId, body) => {
   const replayId = requireString(body, "replayId"),
+    viewerKind = optionalString(body, "viewerKind"),
     seat = optionalInteger(body, "viewerSeat", -1) ?? -1,
     startStep = optionalInteger(body, "startStep", 0),
     maxFrames = optionalInteger(body, "maxFrames", 1),
     includeLegalActions = optionalBoolean(body, "includeLegalActions"),
     compactTopology = optionalBoolean(body, "compactTopology");
+  if (
+    viewerKind !== undefined &&
+    viewerKind !== "spectator" &&
+    viewerKind !== "seat"
+  )
+    invalid("viewerKind");
+  if (viewerKind === "seat" && seat < 0) invalid("viewerSeat");
   if (maxFrames !== undefined && maxFrames > MAX_REPLAY_FRAMES_PER_CHUNK)
     invalid("maxFrames");
   return buildMatchReplayFrames(
     nk,
     userId,
     replayId,
-    seat < 0 ? { kind: "spectator" } : { kind: "seat", seatIndex: seat },
+    viewerKind === "spectator" || (viewerKind === undefined && seat < 0)
+      ? { kind: "spectator" }
+      : { kind: "seat", seatIndex: seat },
     {
       ...(startStep !== undefined ? { startStep } : {}),
       ...(maxFrames !== undefined ? { maxFrames } : {}),

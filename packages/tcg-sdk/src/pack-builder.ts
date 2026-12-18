@@ -218,6 +218,882 @@ function checkExports(code: string, packId: string) {
   }
 }
 
+const ES6_FORBIDDEN_GLOBALS = new Set([
+  "Set",
+  "Map",
+  "WeakMap",
+  "WeakSet",
+  "WeakRef",
+  "FinalizationRegistry",
+  "Promise",
+  "Symbol",
+  "Proxy",
+  "Reflect",
+  "BigInt",
+  "Atomics",
+  "SharedArrayBuffer",
+  "ArrayBuffer",
+  "DataView",
+  "Int8Array",
+  "Uint8Array",
+  "Uint8ClampedArray",
+  "Int16Array",
+  "Uint16Array",
+  "Int32Array",
+  "Uint32Array",
+  "Float32Array",
+  "Float64Array",
+  "BigInt64Array",
+  "BigUint64Array",
+  "globalThis",
+  "Intl",
+  "AggregateError",
+  "Iterator",
+  "structuredClone",
+  "queueMicrotask",
+  "fetch",
+  "URL",
+  "URLSearchParams",
+  "TextEncoder",
+  "TextDecoder",
+  "AbortController",
+]);
+
+const ES6_FORBIDDEN_STATIC_MEMBERS: Record<string, ReadonlySet<string>> = {
+  Object: new Set([
+    "assign",
+    "entries",
+    "values",
+    "fromEntries",
+    "is",
+    "getOwnPropertyDescriptors",
+    "getOwnPropertySymbols",
+    "setPrototypeOf",
+    "hasOwn",
+    "groupBy",
+  ]),
+  Array: new Set(["from", "of", "fromAsync"]),
+  Number: new Set([
+    "isFinite",
+    "isInteger",
+    "isNaN",
+    "isSafeInteger",
+    "parseFloat",
+    "parseInt",
+    "EPSILON",
+    "MAX_SAFE_INTEGER",
+    "MIN_SAFE_INTEGER",
+  ]),
+  Math: new Set([
+    "trunc",
+    "sign",
+    "clz32",
+    "imul",
+    "fround",
+    "hypot",
+    "cbrt",
+    "expm1",
+    "log1p",
+    "log2",
+    "log10",
+    "sinh",
+    "cosh",
+    "tanh",
+    "asinh",
+    "acosh",
+    "atanh",
+  ]),
+  String: new Set(["fromCodePoint", "raw"]),
+};
+
+const ES6_FORBIDDEN_INSTANCE_METHODS = new Set([
+  "includes",
+  "flat",
+  "flatMap",
+  "findLast",
+  "findLastIndex",
+  "toReversed",
+  "toSorted",
+  "toSpliced",
+  "copyWithin",
+  "repeat",
+  "padStart",
+  "padEnd",
+  "trimStart",
+  "trimEnd",
+  "trimLeft",
+  "trimRight",
+  "replaceAll",
+  "matchAll",
+  "codePointAt",
+  "normalize",
+]);
+
+const ES6_FORBIDDEN_PROTOTYPE_METHODS = new Set([
+  ...ES6_FORBIDDEN_INSTANCE_METHODS,
+  "at",
+  "fill",
+]);
+
+const BUILTIN_PROTOTYPE_OWNERS = new Set([
+  "Object",
+  "Array",
+  "String",
+  "Number",
+  "Boolean",
+  "Date",
+  "RegExp",
+  "Function",
+]);
+
+type GuardSetPair = {
+  truthy: Set<string>;
+  falsy: Set<string>;
+};
+
+type AstScope = {
+  locals: Set<string>;
+  constGuards: Map<string, GuardSetPair>;
+  parent: AstScope | null;
+};
+
+function emptyGuardPair(): GuardSetPair {
+  return { truthy: new Set(), falsy: new Set() };
+}
+
+function getMemberName(node: acorn.MemberExpression): string | null {
+  if (!node.computed && node.property.type === "Identifier") {
+    return (node.property as acorn.Identifier).name;
+  }
+  if (
+    node.computed &&
+    node.property.type === "Literal" &&
+    typeof (node.property as acorn.Literal).value === "string"
+  ) {
+    return (node.property as acorn.Literal).value as string;
+  }
+  return null;
+}
+
+function isShadowed(scope: AstScope, name: string): boolean {
+  let cur: AstScope | null = scope;
+  while (cur) {
+    if (cur.locals.has(name)) return true;
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function lookupConstGuard(
+  scope: AstScope,
+  name: string,
+): GuardSetPair | undefined {
+  let cur: AstScope | null = scope;
+  while (cur) {
+    const found = cur.constGuards.get(name);
+    if (found) return found;
+    if (cur.locals.has(name)) return undefined;
+    cur = cur.parent;
+  }
+  return undefined;
+}
+
+function collectScopeDeclarations(
+  statements: readonly acorn.Node[],
+  locals: Set<string>,
+  reassigned: Set<string>,
+): void {
+  function scan(node: acorn.Node | null | undefined, insideNestedFn: boolean) {
+    if (!node || typeof node !== "object") return;
+    switch (node.type) {
+      case "FunctionDeclaration": {
+        const fn = node as acorn.FunctionDeclaration;
+        if (!insideNestedFn && fn.id) locals.add(fn.id.name);
+        return;
+      }
+      case "FunctionExpression":
+        return;
+      case "VariableDeclaration": {
+        const vd = node as acorn.VariableDeclaration;
+        for (const decl of vd.declarations) {
+          if (!insideNestedFn && decl.id.type === "Identifier") {
+            locals.add((decl.id as acorn.Identifier).name);
+          }
+          if (decl.init) scan(decl.init, insideNestedFn);
+        }
+        return;
+      }
+      case "AssignmentExpression": {
+        const ae = node as acorn.AssignmentExpression;
+        if (ae.left.type === "Identifier") {
+          reassigned.add((ae.left as acorn.Identifier).name);
+        } else {
+          scan(ae.left, insideNestedFn);
+        }
+        scan(ae.right, insideNestedFn);
+        return;
+      }
+      case "UpdateExpression": {
+        const ue = node as acorn.UpdateExpression;
+        if (ue.argument.type === "Identifier") {
+          reassigned.add((ue.argument as acorn.Identifier).name);
+        } else {
+          scan(ue.argument, insideNestedFn);
+        }
+        return;
+      }
+      default:
+        break;
+    }
+    for (const key of Object.keys(node)) {
+      if (key === "type" || key === "start" || key === "end" || key === "loc")
+        continue;
+      const val = (node as unknown as Record<string, unknown>)[key];
+      if (Array.isArray(val)) {
+        for (const item of val) {
+          if (item && typeof item === "object" && "type" in item) {
+            scan(item as acorn.Node, insideNestedFn);
+          }
+        }
+      } else if (val && typeof val === "object" && "type" in val) {
+        scan(val as acorn.Node, insideNestedFn);
+      }
+    }
+  }
+  for (const stmt of statements) scan(stmt, false);
+}
+
+function getGuardKeysForTarget(
+  target: acorn.Node,
+  scope: AstScope,
+  allowBareGlobal: boolean,
+): string[] {
+  if (target.type === "Identifier") {
+    const name = (target as acorn.Identifier).name;
+    if (!allowBareGlobal || isShadowed(scope, name)) return [];
+    return [`global:${name}`];
+  }
+  if (target.type === "MemberExpression") {
+    const mem = target as acorn.MemberExpression;
+    const prop = getMemberName(mem);
+    if (!prop) return [];
+    if (mem.object.type === "Identifier") {
+      const objName = (mem.object as acorn.Identifier).name;
+      if (
+        !isShadowed(scope, objName) &&
+        ES6_FORBIDDEN_STATIC_MEMBERS[objName]
+      ) {
+        return [`member:${objName}.${prop}`];
+      }
+    }
+    if (mem.object.type === "MemberExpression") {
+      const inner = mem.object as acorn.MemberExpression;
+      if (
+        inner.object.type === "Identifier" &&
+        getMemberName(inner) === "prototype"
+      ) {
+        const owner = (inner.object as acorn.Identifier).name;
+        if (!isShadowed(scope, owner) && BUILTIN_PROTOTYPE_OWNERS.has(owner)) {
+          return [`proto:${owner}.${prop}`, `method:${prop}`];
+        }
+      }
+    }
+    return [`method:${prop}`];
+  }
+  return [];
+}
+
+function extractGuards(node: acorn.Node, scope: AstScope): GuardSetPair {
+  if (node.type === "Identifier") {
+    const bound = lookupConstGuard(scope, (node as acorn.Identifier).name);
+    return bound
+      ? { truthy: new Set(bound.truthy), falsy: new Set(bound.falsy) }
+      : emptyGuardPair();
+  }
+  if (node.type === "MemberExpression") {
+    const keys = getGuardKeysForTarget(node, scope, false);
+    return { truthy: new Set(keys), falsy: new Set() };
+  }
+  if (node.type === "UnaryExpression") {
+    const ue = node as acorn.UnaryExpression;
+    if (ue.operator === "!") {
+      const inner = extractGuards(ue.argument, scope);
+      return { truthy: inner.falsy, falsy: inner.truthy };
+    }
+    return emptyGuardPair();
+  }
+  if (node.type === "BinaryExpression") {
+    const be = node as acorn.BinaryExpression;
+    if (
+      be.operator !== "==" &&
+      be.operator !== "===" &&
+      be.operator !== "!=" &&
+      be.operator !== "!=="
+    ) {
+      return emptyGuardPair();
+    }
+    let typeofArg: acorn.Node | null = null;
+    let literalVal: unknown = undefined;
+    if (
+      be.left.type === "UnaryExpression" &&
+      (be.left as acorn.UnaryExpression).operator === "typeof" &&
+      be.right.type === "Literal"
+    ) {
+      typeofArg = (be.left as acorn.UnaryExpression).argument;
+      literalVal = (be.right as acorn.Literal).value;
+    } else if (
+      be.right.type === "UnaryExpression" &&
+      (be.right as acorn.UnaryExpression).operator === "typeof" &&
+      be.left.type === "Literal"
+    ) {
+      typeofArg = (be.right as acorn.UnaryExpression).argument;
+      literalVal = (be.left as acorn.Literal).value;
+    }
+    if (!typeofArg || typeof literalVal !== "string") return emptyGuardPair();
+    const isEq = be.operator === "==" || be.operator === "===";
+    const keys = getGuardKeysForTarget(typeofArg, scope, true);
+    if (keys.length === 0) return emptyGuardPair();
+    if (
+      (isEq && literalVal === "function") ||
+      (!isEq && literalVal === "undefined")
+    ) {
+      return { truthy: new Set(keys), falsy: new Set() };
+    }
+    if (
+      (isEq && literalVal === "undefined") ||
+      (!isEq && literalVal === "function")
+    ) {
+      return { truthy: new Set(), falsy: new Set(keys) };
+    }
+    return emptyGuardPair();
+  }
+  if (node.type === "LogicalExpression") {
+    const le = node as acorn.LogicalExpression;
+    const left = extractGuards(le.left, scope);
+    const right = extractGuards(le.right, scope);
+    if (le.operator === "&&") {
+      return {
+        truthy: new Set([...left.truthy, ...right.truthy]),
+        falsy: new Set(),
+      };
+    }
+    if (le.operator === "||") {
+      return {
+        truthy: new Set(),
+        falsy: new Set([...left.falsy, ...right.falsy]),
+      };
+    }
+  }
+  return emptyGuardPair();
+}
+
+function statementAlwaysTerminates(
+  stmt: acorn.Node | null | undefined,
+): boolean {
+  if (!stmt) return false;
+  if (stmt.type === "ReturnStatement" || stmt.type === "ThrowStatement") {
+    return true;
+  }
+  if (stmt.type === "BlockStatement") {
+    const body = (stmt as acorn.BlockStatement).body;
+    return body.some((s) => statementAlwaysTerminates(s));
+  }
+  if (stmt.type === "IfStatement") {
+    const ifs = stmt as acorn.IfStatement;
+    return (
+      Boolean(ifs.alternate) &&
+      statementAlwaysTerminates(ifs.consequent) &&
+      statementAlwaysTerminates(ifs.alternate)
+    );
+  }
+  return false;
+}
+
+function formatAstError(message: string, node: acorn.Node): Error {
+  const loc = node.loc?.start
+    ? ` (line ${node.loc.start.line}:${node.loc.start.column + 1})`
+    : "";
+  return new Error(
+    `Pack rules.es5.js ${message}${loc}; incompatible with Nakama Goja ES5`,
+  );
+}
+
+/**
+ * Walks the compiled ES5 AST and rejects unguarded ES6+ runtime globals,
+ * static methods, and prototype methods that fail under Nakama Goja ES5.
+ */
+export function validateEs5RuntimeStdlib(ast: acorn.Program): void {
+  function createFunctionScope(
+    statements: readonly acorn.Node[],
+    extraParams: readonly string[],
+    parent: AstScope | null,
+  ): AstScope {
+    const locals = new Set<string>(extraParams);
+    const reassigned = new Set<string>();
+    collectScopeDeclarations(statements, locals, reassigned);
+    const constGuards = new Map<string, GuardSetPair>();
+    const scope: AstScope = { locals, constGuards, parent };
+
+    function collectConstGuards(list: readonly acorn.Node[]) {
+      for (const s of list) {
+        if (s.type !== "VariableDeclaration") continue;
+        for (const decl of (s as acorn.VariableDeclaration).declarations) {
+          if (
+            decl.id.type === "Identifier" &&
+            decl.init &&
+            !reassigned.has((decl.id as acorn.Identifier).name)
+          ) {
+            const g = extractGuards(decl.init, scope);
+            if (g.truthy.size > 0 || g.falsy.size > 0) {
+              constGuards.set((decl.id as acorn.Identifier).name, g);
+            }
+          }
+        }
+      }
+    }
+    collectConstGuards(statements);
+    return scope;
+  }
+
+  function unionGuards(
+    base: ReadonlySet<string>,
+    extra: ReadonlySet<string>,
+  ): Set<string> {
+    if (extra.size === 0) return new Set(base);
+    return new Set([...base, ...extra]);
+  }
+
+  function checkMemberNode(
+    mem: acorn.MemberExpression,
+    scope: AstScope,
+    guards: ReadonlySet<string>,
+    isPredicate: boolean,
+  ): void {
+    const prop = getMemberName(mem);
+    if (!prop) return;
+    if (mem.object.type === "Identifier") {
+      const objName = (mem.object as acorn.Identifier).name;
+      if (!isShadowed(scope, objName)) {
+        const forbidden = ES6_FORBIDDEN_STATIC_MEMBERS[objName];
+        if (
+          forbidden?.has(prop) &&
+          !isPredicate &&
+          !guards.has(`member:${objName}.${prop}`)
+        ) {
+          throw formatAstError(
+            `uses unguarded ES6+ API '${objName}.${prop}'`,
+            mem,
+          );
+        }
+      }
+    } else if (mem.object.type === "MemberExpression") {
+      const inner = mem.object as acorn.MemberExpression;
+      if (
+        inner.object.type === "Identifier" &&
+        getMemberName(inner) === "prototype"
+      ) {
+        const owner = (inner.object as acorn.Identifier).name;
+        if (
+          !isShadowed(scope, owner) &&
+          BUILTIN_PROTOTYPE_OWNERS.has(owner) &&
+          ES6_FORBIDDEN_PROTOTYPE_METHODS.has(prop) &&
+          !isPredicate &&
+          !guards.has(`proto:${owner}.${prop}`) &&
+          !guards.has(`method:${prop}`)
+        ) {
+          throw formatAstError(
+            `uses unguarded ES6+ API '${owner}.prototype.${prop}'`,
+            mem,
+          );
+        }
+      }
+    }
+  }
+
+  function visitExpr(
+    node: acorn.Node,
+    scope: AstScope,
+    guards: ReadonlySet<string>,
+    isPredicate: boolean,
+  ): void {
+    switch (node.type) {
+      case "Identifier": {
+        const name = (node as acorn.Identifier).name;
+        if (
+          !isShadowed(scope, name) &&
+          ES6_FORBIDDEN_GLOBALS.has(name) &&
+          !guards.has(`global:${name}`)
+        ) {
+          throw formatAstError(`uses unguarded ES6+ global '${name}'`, node);
+        }
+        return;
+      }
+      case "Literal":
+      case "ThisExpression":
+        return;
+      case "ArrayExpression": {
+        for (const el of (node as acorn.ArrayExpression).elements) {
+          if (el) visitExpr(el, scope, guards, false);
+        }
+        return;
+      }
+      case "ObjectExpression": {
+        for (const prop of (node as acorn.ObjectExpression).properties) {
+          if (prop.type === "Property") {
+            if (prop.computed) visitExpr(prop.key, scope, guards, false);
+            visitExpr(prop.value, scope, guards, false);
+          }
+        }
+        return;
+      }
+      case "FunctionExpression": {
+        visitFunction(node as acorn.FunctionExpression, scope, guards);
+        return;
+      }
+      case "SequenceExpression": {
+        const exprs = (node as acorn.SequenceExpression).expressions;
+        for (let i = 0; i < exprs.length; i++) {
+          visitExpr(
+            exprs[i]!,
+            scope,
+            guards,
+            isPredicate && i === exprs.length - 1,
+          );
+        }
+        return;
+      }
+      case "UnaryExpression": {
+        const ue = node as acorn.UnaryExpression;
+        if (ue.operator === "typeof") {
+          if (ue.argument.type === "Identifier") return;
+          if (ue.argument.type === "MemberExpression") {
+            const mem = ue.argument as acorn.MemberExpression;
+            visitExpr(mem.object, scope, guards, false);
+            if (mem.computed) visitExpr(mem.property, scope, guards, false);
+            return;
+          }
+          visitExpr(ue.argument, scope, guards, false);
+          return;
+        }
+        if (ue.operator === "!") {
+          visitExpr(ue.argument, scope, guards, true);
+          return;
+        }
+        visitExpr(ue.argument, scope, guards, false);
+        return;
+      }
+      case "BinaryExpression": {
+        const be = node as acorn.BinaryExpression;
+        visitExpr(be.left, scope, guards, false);
+        visitExpr(be.right, scope, guards, false);
+        return;
+      }
+      case "LogicalExpression": {
+        const le = node as acorn.LogicalExpression;
+        if (le.operator === "&&") {
+          const leftPredicate =
+            isPredicate || le.left.type === "MemberExpression";
+          visitExpr(le.left, scope, guards, leftPredicate);
+          const extracted = extractGuards(le.left, scope);
+          visitExpr(
+            le.right,
+            scope,
+            unionGuards(guards, extracted.truthy),
+            isPredicate,
+          );
+          return;
+        }
+        if (le.operator === "||") {
+          const leftPredicate =
+            isPredicate || le.left.type === "MemberExpression";
+          visitExpr(le.left, scope, guards, leftPredicate);
+          const extracted = extractGuards(le.left, scope);
+          visitExpr(
+            le.right,
+            scope,
+            unionGuards(guards, extracted.falsy),
+            isPredicate,
+          );
+          return;
+        }
+        visitExpr(le.left, scope, guards, false);
+        visitExpr(le.right, scope, guards, false);
+        return;
+      }
+      case "ConditionalExpression": {
+        const ce = node as acorn.ConditionalExpression;
+        visitExpr(ce.test, scope, guards, true);
+        const extracted = extractGuards(ce.test, scope);
+        visitExpr(
+          ce.consequent,
+          scope,
+          unionGuards(guards, extracted.truthy),
+          isPredicate,
+        );
+        visitExpr(
+          ce.alternate,
+          scope,
+          unionGuards(guards, extracted.falsy),
+          isPredicate,
+        );
+        return;
+      }
+      case "AssignmentExpression": {
+        const ae = node as acorn.AssignmentExpression;
+        if (ae.left.type === "Identifier") {
+          visitExpr(ae.left, scope, guards, false);
+        } else if (ae.left.type === "MemberExpression") {
+          const mem = ae.left as acorn.MemberExpression;
+          visitExpr(mem.object, scope, guards, false);
+          if (mem.computed) visitExpr(mem.property, scope, guards, false);
+          checkMemberNode(mem, scope, guards, false);
+        }
+        visitExpr(ae.right, scope, guards, false);
+        return;
+      }
+      case "UpdateExpression": {
+        const ue = node as acorn.UpdateExpression;
+        if (ue.argument.type === "MemberExpression") {
+          const mem = ue.argument as acorn.MemberExpression;
+          visitExpr(mem.object, scope, guards, false);
+          if (mem.computed) visitExpr(mem.property, scope, guards, false);
+          checkMemberNode(mem, scope, guards, false);
+        } else {
+          visitExpr(ue.argument, scope, guards, false);
+        }
+        return;
+      }
+      case "MemberExpression": {
+        const mem = node as acorn.MemberExpression;
+        visitExpr(mem.object, scope, guards, false);
+        if (mem.computed) visitExpr(mem.property, scope, guards, false);
+        checkMemberNode(mem, scope, guards, isPredicate);
+        return;
+      }
+      case "CallExpression":
+      case "NewExpression": {
+        const call = node as acorn.CallExpression | acorn.NewExpression;
+        if (call.callee.type === "MemberExpression") {
+          const mem = call.callee as acorn.MemberExpression;
+          visitExpr(mem.object, scope, guards, false);
+          if (mem.computed) visitExpr(mem.property, scope, guards, false);
+          checkMemberNode(mem, scope, guards, false);
+          const prop = getMemberName(mem);
+          if (
+            prop &&
+            ES6_FORBIDDEN_INSTANCE_METHODS.has(prop) &&
+            !guards.has(`method:${prop}`)
+          ) {
+            throw formatAstError(
+              `uses unguarded ES6+ method '.${prop}()'`,
+              call,
+            );
+          }
+        } else {
+          visitExpr(call.callee, scope, guards, false);
+        }
+        for (const arg of call.arguments) {
+          visitExpr(arg, scope, guards, false);
+        }
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  function visitFunction(
+    fn: acorn.FunctionDeclaration | acorn.FunctionExpression,
+    parentScope: AstScope,
+    guards: ReadonlySet<string>,
+  ): void {
+    const params: string[] = [];
+    for (const p of fn.params) {
+      if (p.type === "Identifier") params.push((p as acorn.Identifier).name);
+    }
+    if (fn.type === "FunctionExpression" && fn.id) {
+      params.push(fn.id.name);
+    }
+    const body = fn.body as acorn.BlockStatement;
+    const fnScope = createFunctionScope(body.body, params, parentScope);
+    visitStatements(body.body, fnScope, guards);
+  }
+
+  function visitStatements(
+    statements: readonly acorn.Statement[],
+    scope: AstScope,
+    initialGuards: ReadonlySet<string>,
+  ): void {
+    let activeGuards = new Set(initialGuards);
+    for (const stmt of statements) {
+      visitStatement(stmt, scope, activeGuards);
+      if (stmt.type === "IfStatement") {
+        const ifs = stmt as acorn.IfStatement;
+        const extracted = extractGuards(ifs.test, scope);
+        if (!ifs.alternate && statementAlwaysTerminates(ifs.consequent)) {
+          activeGuards = unionGuards(activeGuards, extracted.falsy);
+        } else if (ifs.alternate && statementAlwaysTerminates(ifs.alternate)) {
+          activeGuards = unionGuards(activeGuards, extracted.truthy);
+        }
+      }
+    }
+  }
+
+  function visitStatement(
+    stmt: acorn.Node,
+    scope: AstScope,
+    guards: ReadonlySet<string>,
+  ): void {
+    switch (stmt.type) {
+      case "BlockStatement":
+        visitStatements((stmt as acorn.BlockStatement).body, scope, guards);
+        return;
+      case "ExpressionStatement":
+        visitExpr(
+          (stmt as acorn.ExpressionStatement).expression,
+          scope,
+          guards,
+          false,
+        );
+        return;
+      case "VariableDeclaration": {
+        for (const decl of (stmt as acorn.VariableDeclaration).declarations) {
+          if (decl.init) visitExpr(decl.init, scope, guards, false);
+        }
+        return;
+      }
+      case "FunctionDeclaration":
+        visitFunction(stmt as acorn.FunctionDeclaration, scope, guards);
+        return;
+      case "ReturnStatement": {
+        const ret = stmt as acorn.ReturnStatement;
+        if (ret.argument) visitExpr(ret.argument, scope, guards, false);
+        return;
+      }
+      case "ThrowStatement":
+        visitExpr(
+          (stmt as acorn.ThrowStatement).argument,
+          scope,
+          guards,
+          false,
+        );
+        return;
+      case "IfStatement": {
+        const ifs = stmt as acorn.IfStatement;
+        visitExpr(ifs.test, scope, guards, true);
+        const extracted = extractGuards(ifs.test, scope);
+        visitStatement(
+          ifs.consequent,
+          scope,
+          unionGuards(guards, extracted.truthy),
+        );
+        if (ifs.alternate) {
+          visitStatement(
+            ifs.alternate,
+            scope,
+            unionGuards(guards, extracted.falsy),
+          );
+        }
+        return;
+      }
+      case "WhileStatement": {
+        const ws = stmt as acorn.WhileStatement;
+        visitExpr(ws.test, scope, guards, true);
+        const extracted = extractGuards(ws.test, scope);
+        visitStatement(ws.body, scope, unionGuards(guards, extracted.truthy));
+        return;
+      }
+      case "DoWhileStatement": {
+        const dw = stmt as acorn.DoWhileStatement;
+        visitStatement(dw.body, scope, guards);
+        visitExpr(dw.test, scope, guards, true);
+        return;
+      }
+      case "ForStatement": {
+        const fsNode = stmt as acorn.ForStatement;
+        if (fsNode.init) {
+          if (fsNode.init.type === "VariableDeclaration") {
+            visitStatement(fsNode.init, scope, guards);
+          } else {
+            visitExpr(fsNode.init, scope, guards, false);
+          }
+        }
+        let bodyGuards = guards;
+        if (fsNode.test) {
+          visitExpr(fsNode.test, scope, guards, true);
+          bodyGuards = unionGuards(
+            guards,
+            extractGuards(fsNode.test, scope).truthy,
+          );
+        }
+        if (fsNode.update) visitExpr(fsNode.update, scope, bodyGuards, false);
+        visitStatement(fsNode.body, scope, bodyGuards);
+        return;
+      }
+      case "ForInStatement": {
+        const fi = stmt as acorn.ForInStatement;
+        if (fi.left.type === "MemberExpression") {
+          const mem = fi.left as acorn.MemberExpression;
+          visitExpr(mem.object, scope, guards, false);
+          if (mem.computed) visitExpr(mem.property, scope, guards, false);
+        }
+        visitExpr(fi.right, scope, guards, false);
+        visitStatement(fi.body, scope, guards);
+        return;
+      }
+      case "SwitchStatement": {
+        const sw = stmt as acorn.SwitchStatement;
+        visitExpr(sw.discriminant, scope, guards, false);
+        for (const c of sw.cases) {
+          if (c.test) visitExpr(c.test, scope, guards, false);
+          visitStatements(c.consequent, scope, guards);
+        }
+        return;
+      }
+      case "TryStatement": {
+        const tsNode = stmt as acorn.TryStatement;
+        visitStatement(tsNode.block, scope, guards);
+        if (tsNode.handler) {
+          const catchLocals = new Set<string>();
+          if (tsNode.handler.param?.type === "Identifier") {
+            catchLocals.add((tsNode.handler.param as acorn.Identifier).name);
+          }
+          const catchScope: AstScope = {
+            locals: catchLocals,
+            constGuards: new Map(),
+            parent: scope,
+          };
+          visitStatement(tsNode.handler.body, catchScope, guards);
+        }
+        if (tsNode.finalizer) {
+          visitStatement(tsNode.finalizer, scope, guards);
+        }
+        return;
+      }
+      case "WithStatement": {
+        const ws = stmt as acorn.WithStatement;
+        visitExpr(ws.object, scope, guards, false);
+        visitStatement(ws.body, scope, guards);
+        return;
+      }
+      case "LabeledStatement":
+        visitStatement((stmt as acorn.LabeledStatement).body, scope, guards);
+        return;
+      case "BreakStatement":
+      case "ContinueStatement":
+      case "EmptyStatement":
+      case "DebuggerStatement":
+        return;
+      default:
+        return;
+    }
+  }
+
+  const programStatements = ast.body as acorn.Statement[];
+  const rootScope = createFunctionScope(programStatements, [], null);
+  visitStatements(programStatements, rootScope, new Set());
+}
+
 export async function buildGamePack(
   opts: BuildPackOptions,
 ): Promise<BuiltPackSummary> {
@@ -894,8 +1770,13 @@ export async function buildGamePack(
   });
   const finalRules = minified.code;
 
-  // Verify strict ES5 syntax parseability for Nakama Goja
-  acorn.parse(finalRules, { ecmaVersion: 5, sourceType: "script" });
+  // Verify strict ES5 syntax parseability and stdlib safety for Nakama Goja
+  const ast = acorn.parse(finalRules, {
+    ecmaVersion: 5,
+    sourceType: "script",
+    locations: true,
+  });
+  validateEs5RuntimeStdlib(ast);
 
   checkExports(finalRules, manifest.packId);
   // Resolve existing symlink aliases & ancestor symlinks before recursively replacing output.

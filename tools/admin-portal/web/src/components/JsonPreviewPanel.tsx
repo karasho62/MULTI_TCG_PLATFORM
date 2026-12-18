@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { useI18n } from "../i18n.js";
 
 const PREVIEW_CHUNK_CHARS = 16_000;
 const LARGE_JSON_WARN_BYTES = 512 * 1024;
@@ -43,6 +44,7 @@ export const JsonPreviewPanel = memo(function JsonPreviewPanel({
   emptyText,
   defaultCollapsed = false,
 }: Props) {
+  const { t } = useI18n();
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [charLimit, setCharLimit] = useState(PREVIEW_CHUNK_CHARS);
   const [copied, setCopied] = useState(false);
@@ -70,7 +72,7 @@ export const JsonPreviewPanel = memo(function JsonPreviewPanel({
 
   if (data === null || data === undefined) {
     return emptyText ? (
-      <div className="console" role="region" tabIndex={0} aria-label={label}>
+      <div className="console" role="region" aria-label={label}>
         {emptyText}
       </div>
     ) : null;
@@ -105,7 +107,8 @@ export const JsonPreviewPanel = memo(function JsonPreviewPanel({
             aria-expanded={!collapsed}
             onClick={() => setCollapsed((c) => !c)}
           >
-            {collapsed ? `Expand ${label}` : `Collapse ${label}`}
+            {collapsed ? t("common.json.expand") : t("common.json.collapse")}{" "}
+            {label}
           </button>
           <span className="pill">{kbLabel}</span>
           {summary.map((item) => (
@@ -126,14 +129,15 @@ export const JsonPreviewPanel = memo(function JsonPreviewPanel({
                   )
                 }
               >
-                +16 KB
+                {t("common.json.show_more")}
               </button>
               <button
                 type="button"
                 className="sm"
                 onClick={() => setCharLimit(totalChars)}
               >
-                Show Full JSON{isLarge ? ` (${kbLabel})` : ""}
+                {t("common.json.show_full")}
+                {isLarge ? ` (${kbLabel})` : ""}
               </button>
             </>
           )}
@@ -142,7 +146,7 @@ export const JsonPreviewPanel = memo(function JsonPreviewPanel({
             className="sm"
             onClick={() => void handleCopy()}
           >
-            {copied ? "Copied" : "Copy JSON"}
+            {copied ? t("common.copied") : `${t("common.copy")} JSON`}
           </button>
         </div>
       </div>

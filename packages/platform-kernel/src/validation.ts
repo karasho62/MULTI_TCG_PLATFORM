@@ -13,6 +13,7 @@ import {
   ok,
   type CardCatalog,
   type DeckSubmission,
+  type DeckValidationErrorCode,
   type FormatPolicy,
   type Outcome,
 } from "./types.js";
@@ -132,7 +133,7 @@ export function validateDeckAgainstFormat(
   deck: DeckSubmission,
   format: FormatPolicy,
   catalog: CardCatalog,
-): Outcome<true> {
+): Outcome<true, DeckValidationErrorCode> {
   if (!isPlainObject(deck) || !isPlainObject(deck.sections)) {
     return fail("INVALID_DECK", "Deck must contain a sections map");
   }

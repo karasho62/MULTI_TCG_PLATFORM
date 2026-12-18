@@ -122,13 +122,17 @@ function checkEngineCompat(
         `Protocol mismatch: pack requires ${compat.protocolVersion}, host provides ${currentProtocol}.`,
       );
     }
+    const minValid =
+      typeof compat.minSdkVersion === "string" &&
+      compat.minSdkVersion.trim().length > 0 &&
+      isValidSemver(compat.minSdkVersion);
     if (
       typeof compat.minSdkVersion !== "string" ||
       !compat.minSdkVersion.trim()
     )
       errors.push("Missing engineCompat.minSdkVersion");
     else {
-      if (!isValidSemver(compat.minSdkVersion)) {
+      if (!minValid) {
         errors.push(
           `Invalid minSdkVersion "${compat.minSdkVersion}": expected strict semver (e.g. "1.0.0").`,
         );
@@ -137,6 +141,33 @@ function checkEngineCompat(
       } else if (compareSemver(currentSdk, compat.minSdkVersion) < 0) {
         errors.push(
           `SDK version too old: pack requires >= ${compat.minSdkVersion}, host provides ${currentSdk}.`,
+        );
+      }
+    }
+    if (compat.maxSdkVersion !== undefined) {
+      if (
+        typeof compat.maxSdkVersion !== "string" ||
+        !compat.maxSdkVersion.trim()
+      ) {
+        errors.push("Invalid engineCompat.maxSdkVersion");
+      } else if (!isValidSemver(compat.maxSdkVersion)) {
+        errors.push(
+          `Invalid maxSdkVersion "${compat.maxSdkVersion}": expected strict semver (e.g. "1.0.0").`,
+        );
+      } else if (
+        minValid &&
+        compareSemver(compat.maxSdkVersion, compat.minSdkVersion) < 0
+      ) {
+        errors.push(
+          `Invalid SDK bounds: maxSdkVersion "${compat.maxSdkVersion}" is lower than minSdkVersion "${compat.minSdkVersion}".`,
+        );
+      } else if (!isValidSemver(currentSdk)) {
+        if (errors.indexOf("Invalid host SDK version") < 0) {
+          errors.push("Invalid host SDK version");
+        }
+      } else if (compareSemver(currentSdk, compat.maxSdkVersion) > 0) {
+        errors.push(
+          `SDK version too new: pack supports <= ${compat.maxSdkVersion}, host provides ${currentSdk}.`,
         );
       }
     }
@@ -199,6 +230,11 @@ export function preflightDir(src) {
       throw new Error(`Invalid ${file}: ${err.message}`, { cause: err });
     }
   }
+  if (manifest?.schema !== "tcg-pack-manifest-1") {
+    throw new Error(
+      `Invalid manifest.json in ${src}: schema must be "tcg-pack-manifest-1"`,
+    );
+  }
   if (
     !Array.isArray(manifest?.formats) ||
     manifest.formats.length === 0 ||
@@ -210,6 +246,21 @@ export function preflightDir(src) {
   }
   if (!Array.isArray(board?.cardZones)) {
     throw new Error(`Invalid board.json in ${src}: cardZones must be an array`);
+  }
+  const seenZones = new Set();
+  for (const zone of board.cardZones) {
+    const zid = zone?.zoneId;
+    if (typeof zid !== "string" || !zid.trim()) {
+      throw new Error(
+        `Invalid board.json in ${src}: every cardZone must define a non-empty zoneId`,
+      );
+    }
+    if (seenZones.has(zid)) {
+      throw new Error(
+        `Invalid board.json in ${src}: duplicate cardZones zoneId "${zid}"`,
+      );
+    }
+    seenZones.add(zid);
   }
   if (
     !clientPack?.manifest ||

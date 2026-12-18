@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
 import {
+  adjacentActiveSeats,
   AuthorityOwner,
   buildReplayTimelineChunk,
   canonicalJson,
+  LifecycleClockManager,
+  nextTurnSeats,
   ok,
+  orderedPriorityRing,
   PLATFORM_PROTOCOL_VERSION,
   type CardCatalog,
   type FormatPolicy,
   type GameModule,
   type ReplayCheckpoint,
   type ReplayRecord,
+  type SeatStatus,
+  type TeamConfig,
 } from "../src/index.js";
 import { runPerfSuite } from "./perf-harness.js";
 
@@ -349,6 +355,181 @@ await runPerfSuite("platform-kernel", [
         totalLen += canonicalJson(envelopes[i]).length;
       }
       assert.ok(totalLen > 0);
+    },
+  },
+  {
+    id: "B1d",
+    name: "32-seat LifecycleClockManager steady ticks x1000",
+    softWarnMs: 20,
+    hardFailMs: 60,
+    fn() {
+      const clocks = new LifecycleClockManager(
+        Array.from({ length: 32 }, (_, i) => i * 2),
+        0,
+      );
+      clocks.setPhase("playing", 0);
+      for (let s = 0; s < 32; s++) clocks.markConnected(s * 2, 10);
+      assert.equal(clocks.areAllSeatsConnected(), true);
+      const facts = {
+        terminal: false,
+        turnNumber: 1,
+        turnOwnerSeats: [0, 2, 4, 6],
+        decisionSeats: [] as number[],
+        turnClockRunning: true,
+        decisionClockRunning: false,
+      };
+      for (let i = 1; i <= 1000; i++) {
+        clocks.tick(facts, 10 + i);
+      }
+    },
+  },
+  {
+    id: "B1e",
+    name: "32-seat orderedPriorityRing + adjacentActiveSeats + nextTurnSeats x500",
+    softWarnMs: 20,
+    hardFailMs: 60,
+    fn() {
+      const seats: SeatStatus[] = Array.from({ length: 32 }, (_, i) => ({
+        seatIndex: i * 2,
+        playerId: `p${i}`,
+        teamId: i % 2 === 0 ? "A" : "B",
+        eliminated: i % 7 === 0,
+      }));
+      const teams: TeamConfig[] = [
+        {
+          teamId: "A",
+          seats: seats.filter((_, i) => i % 2 === 0).map((s) => s.seatIndex),
+          leaderSeat: 0,
+        },
+        {
+          teamId: "B",
+          seats: seats.filter((_, i) => i % 2 === 1).map((s) => s.seatIndex),
+          leaderSeat: 2,
+        },
+      ];
+      let total = 0;
+      for (let i = 0; i < 500; i++) {
+        const ring = orderedPriorityRing(seats, 2, "clockwise", true);
+        const adj = adjacentActiveSeats(seats, 2);
+        const nxt = nextTurnSeats({
+          seats,
+          teams,
+          schedule: "n_pattern_team",
+          currentActiveSeats: [2],
+          direction: "clockwise",
+        });
+        total += ring.length + adj.length + nxt.activeSeats.length;
+      }
+      assert.ok(total > 0);
+    },
+  },
+  {
+    id: "B1f",
+    name: "12-seat 120-zone omitTopology project x400",
+    softWarnMs: 25,
+    hardFailMs: 75,
+    fn(): void {
+      const topology = {
+        layoutMode: "custom" as const,
+        cardZones: Array.from({ length: 120 }, (_, i) => ({
+          zoneId: `z-${i}`,
+          label: { en: `Zone ${i}` },
+          owner: "seat" as const,
+          visibility: "public" as const,
+          kind: "row" as const,
+          anchor: "front_row" as const,
+        })),
+      };
+      const module12: GameModule<{ step: number }, { kind: "nop" }> = {
+        packId: "b1f-pack",
+        packVersion: "1.0.0",
+        boardTopology: topology,
+        validateDeck: () => ok(true),
+        createInitialState: () => ok({ step: 0 }),
+        dispatch: (s) =>
+          ok({ state: { step: s.step + 1 }, events: [], gameOver: null }),
+        projectForSeat: (s, viewer) => ({
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "m12",
+          packId: "b1f-pack",
+          packVersion: "1.0.0",
+          formatId: "f12",
+          revision: s.step,
+          turnNumber: 1,
+          phase: "main",
+          viewer,
+          seats: Array.from({ length: 12 }, (_, seatIndex) => ({
+            seatIndex,
+            playerId: `p${seatIndex}`,
+            eliminated: false,
+          })),
+          turn: {
+            activeSeats: [0],
+            turnDirection: "clockwise",
+            prioritySeats: [0],
+          },
+          topology,
+          zones: [],
+          combat: null,
+          recentEvents: [],
+          legalActions: null,
+          gameOver: null,
+        }),
+        queryLegalActions: (_s, seatIndex) => ({
+          seatIndex,
+          revision: 0,
+          actions: [],
+          prompt: null,
+          canConcede: true,
+        }),
+        extractClockFacts: () => ({
+          terminal: false,
+          turnNumber: 1,
+          turnOwnerSeats: [0],
+          decisionSeats: [],
+          turnClockRunning: true,
+          decisionClockRunning: false,
+        }),
+      };
+      const auth12 = AuthorityOwner.create<{ step: number }, { kind: "nop" }>({
+        module: module12,
+        seed: {
+          matchId: "m12",
+          packId: "b1f-pack",
+          packVersion: "1.0.0",
+          formatId: "f12",
+          randomSeed: "s12",
+          seats: Array.from({ length: 12 }, (_, seatIndex) => ({
+            seatIndex,
+            playerId: `p${seatIndex}`,
+            deck: { sections: {} },
+          })),
+        },
+        format: {
+          formatId: "f12",
+          name: { en: "F12" },
+          seatCount: 12,
+          turnSchedule: "alternating_seat",
+          roomKind: "single_table",
+          deckRules: { sections: [] },
+          banlist: {},
+        },
+        catalog: { packId: "b1f-pack", packVersion: "1.0.0", cards: {} },
+        membership: Array.from({ length: 12 }, (_, seatIndex) => ({
+          userId: `p${seatIndex}`,
+          seatIndex,
+        })),
+        trustedPureModule: true,
+      });
+      if (!auth12.ok) throw new Error("auth12 create failed");
+      const authOwner = auth12.value;
+      for (let i = 0; i < 400; i++) {
+        const proj = authOwner.project(
+          { kind: "seat", seatIndex: i % 12 },
+          { skipClone: true, omitTopology: true, skipLegalActions: true },
+        );
+        assert.equal("topology" in proj, false);
+      }
     },
   },
 ]);

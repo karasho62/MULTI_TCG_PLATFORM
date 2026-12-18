@@ -77,6 +77,7 @@ export type BoardLayoutMode =
   "1v1" | "team_2v2" | "ffa_ring" | "hex_wargame" | "custom";
 
 export type BoardTopologySpec = {
+  schema?: string;
   layoutMode: BoardLayoutMode;
   cardZones: ZoneSpec[];
   hexMap?: HexMapSurfaceSpec;

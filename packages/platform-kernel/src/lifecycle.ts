@@ -18,6 +18,27 @@ function decisionKeyFor(facts: ClockFacts): string {
   return `${facts.turnNumber}:${facts.decisionClockRunning ? "1" : "0"}:${facts.decisionSeats.join(",")}:${facts.decisionId ?? ""}`;
 }
 
+function intArraysEqual(a: readonly number[], b: readonly number[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function factsEqual(a: ClockFacts, b: ClockFacts): boolean {
+  return (
+    a.terminal === b.terminal &&
+    a.turnNumber === b.turnNumber &&
+    a.turnClockRunning === b.turnClockRunning &&
+    a.decisionClockRunning === b.decisionClockRunning &&
+    a.decisionId === b.decisionId &&
+    intArraysEqual(a.turnOwnerSeats, b.turnOwnerSeats) &&
+    intArraysEqual(a.decisionSeats, b.decisionSeats)
+  );
+}
+
 export type RoomPhase =
   "waiting_for_players" | "opening" | "playing" | "closing" | "closed";
 
@@ -64,6 +85,8 @@ export class LifecycleClockManager {
   private lastTurnNumber = -1;
   private lastDecisionKey = "";
   private readonly seats: SeatClockState[];
+  private readonly seatByIndex: Record<number, SeatClockState> =
+    Object.create(null);
 
   constructor(
     seatCountOrIndices: number | readonly number[],
@@ -91,38 +114,46 @@ export class LifecycleClockManager {
         ? Math.max(0, Math.floor(seatCountOrIndices))
         : 0;
       for (let i = 0; i < count; i++) {
-        this.seats.push({
+        const seatState: SeatClockState = {
           seatIndex: i,
           connected: false,
           turnRemainingMs: this.budgets.turnBudgetMs,
           decisionRemainingMs: this.budgets.decisionBudgetMs,
           reconnectDeadlineMs: null,
-        });
+        };
+        this.seats.push(seatState);
+        this.seatByIndex[i] = seatState;
       }
     } else {
-      const seen: Record<number, boolean> = Object.create(null);
       for (let i = 0; i < seatCountOrIndices.length; i++) {
         const seatIndex = seatCountOrIndices[i]!;
-        if (!isSafeNonNegativeInt(seatIndex) || seen[seatIndex]) continue;
-        seen[seatIndex] = true;
-        this.seats.push({
+        if (!isSafeNonNegativeInt(seatIndex) || this.seatByIndex[seatIndex]) {
+          continue;
+        }
+        const seatState: SeatClockState = {
           seatIndex,
           connected: false,
           turnRemainingMs: this.budgets.turnBudgetMs,
           decisionRemainingMs: this.budgets.decisionBudgetMs,
           reconnectDeadlineMs: null,
-        });
+        };
+        this.seats.push(seatState);
+        this.seatByIndex[seatIndex] = seatState;
       }
     }
   }
 
   private findSeat(seatIndex: number): SeatClockState | undefined {
-    const direct = this.seats[seatIndex];
-    if (direct && direct.seatIndex === seatIndex) return direct;
+    return isSafeNonNegativeInt(seatIndex)
+      ? this.seatByIndex[seatIndex]
+      : undefined;
+  }
+
+  areAllSeatsConnected(): boolean {
     for (let i = 0; i < this.seats.length; i++) {
-      if (this.seats[i]!.seatIndex === seatIndex) return this.seats[i];
+      if (!this.seats[i]!.connected) return false;
     }
-    return undefined;
+    return true;
   }
 
   setPhase(phase: RoomPhase, nowMs: number): void {
@@ -182,6 +213,9 @@ export class LifecycleClockManager {
     this.saveFacts(facts);
   }
   private saveFacts(facts: ClockFacts) {
+    if (this.lastFacts !== null && factsEqual(this.lastFacts, facts)) {
+      return;
+    }
     this.lastFacts = {
       ...facts,
       decisionSeats: facts.decisionSeats.slice(),
@@ -201,14 +235,19 @@ export class LifecycleClockManager {
         : facts.turnClockRunning
           ? facts.turnOwnerSeats
           : [];
+      if (indices.length === 0) return safeNow;
       const field = decision ? "decisionRemainingMs" : "turnRemainingMs";
       const expired = decision
         ? this.decisionExpiredAtMs
         : this.turnExpiredAtMs;
-      const seen: Record<number, boolean> = Object.create(null);
-      for (const idx of indices) {
-        if (seen[idx]) continue;
-        seen[idx] = true;
+      const seen: Record<number, boolean> | null =
+        indices.length > 1 ? Object.create(null) : null;
+      for (let i = 0; i < indices.length; i++) {
+        const idx = indices[i]!;
+        if (seen) {
+          if (seen[idx]) continue;
+          seen[idx] = true;
+        }
         const seat = this.findSeat(idx);
         if (!seat) continue;
         if (seat[field] <= 0) {

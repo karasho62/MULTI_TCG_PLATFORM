@@ -1,0 +1,307 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type {
+  DoctorReport,
+  NakamaStatusReport,
+  PackDetail,
+  PackSummary,
+  PublicStudioSettings,
+} from "../../../server/studio-types.js";
+import { App } from "../App.js";
+import { StudioApiError, studioApi } from "../api.js";
+import { I18nProvider, UI_STRINGS } from "../i18n.js";
+
+const SAMPLE_PACK: PackSummary = {
+  packId: "demo-elements",
+  packVersion: "0.1.0",
+  name: { en: "Demo Elements", ja: "デモ元素", zh: "演示元素" },
+  source: "builtin",
+  packDir: "/workspace/packs/demo-elements",
+  cardCount: 12,
+  formatCount: 1,
+  presetCount: 1,
+  locales: ["en", "ja", "zh"],
+  assetNamespace: "demo_elements",
+  compat: {
+    ok: true,
+    protocolVersion: "1.0.0",
+    sdkApiVersion: "0.1.0",
+    errors: [],
+    warnings: [],
+  },
+  distFreshness: "fresh",
+  hasDist: true,
+  trust: {
+    trusted: true,
+    configDigest: "abc123",
+  },
+  studioConfig: null,
+};
+
+const SAMPLE_SETTINGS: PublicStudioSettings = {
+  mountedPackPaths: [],
+  godotAssetDir: "/tmp/godot-assets",
+  nakama: {
+    httpUrl: "http://127.0.0.1:7350",
+    consoleUrl: "http://127.0.0.1:7351",
+    hasServerKey: false,
+  },
+  llm: {
+    provider: "openai-compatible",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4o-mini",
+    apiKeyEnv: "OPENAI_API_KEY",
+    hasLocalApiKey: false,
+    hasEffectiveApiKey: false,
+  },
+};
+
+const SAMPLE_NAKAMA: NakamaStatusReport = {
+  online: true,
+  httpUrl: "http://127.0.0.1:7350",
+  consoleUrl: "http://127.0.0.1:7351",
+  checkedAt: "2026-01-01T00:00:00Z",
+  packCount: 1,
+  packRefs: ["demo-elements@0.1.0"],
+  packs: [],
+};
+
+const SAMPLE_DOCTOR: DoctorReport = {
+  generatedAt: "2026-01-01T00:00:00Z",
+  platformRoot: "/workspace",
+  protocolVersion: "1.0.0",
+  sdkApiVersion: "0.1.0",
+  checks: [
+    {
+      id: "node",
+      label: "Node.js",
+      status: "ok",
+      value: "v22",
+    },
+  ],
+  stagedPacks: [],
+  packs: [],
+};
+
+const SAMPLE_PACK_DETAIL: PackDetail = {
+  summary: SAMPLE_PACK,
+  manifest: {
+    schema: "tcg-pack-manifest-1",
+    packId: "demo-elements",
+    packVersion: "0.1.0",
+    name: { en: "Demo Elements", ja: "デモ元素", zh: "演示元素" },
+    description: { en: "Demo pack" },
+    defaultLocale: "en",
+    locales: ["en", "ja", "zh"],
+    engineCompat: { minSdkVersion: "0.1.0", protocolVersion: "1.0.0" },
+    boardFile: "board.json",
+    cardFiles: ["cards/core.json"],
+    formats: [],
+    presets: [],
+    rulesEntry: "dist/index.js",
+    assetNamespace: "demo_elements",
+  },
+  board: {
+    schema: "tcg-board-1",
+    layoutMode: "1v1",
+    cardZones: [],
+    tracks: [],
+  },
+  presetValidations: [],
+  sets: ["CORE"],
+  cardTypes: ["unit"],
+  colors: ["red"],
+};
+
+function renderApp(initialLocale: "en" | "ja" | "zh" = "en") {
+  return render(
+    <I18nProvider initialLocale={initialLocale}>
+      <App />
+    </I18nProvider>,
+  );
+}
+
+describe("App accessibility, landmarks, modals, and locale switching", () => {
+  beforeEach(() => {
+    vi.spyOn(studioApi, "listPacks").mockResolvedValue({
+      packs: [SAMPLE_PACK],
+    });
+    vi.spyOn(studioApi, "getSettings").mockResolvedValue(SAMPLE_SETTINGS);
+    vi.spyOn(studioApi, "getNakamaStatus").mockResolvedValue(SAMPLE_NAKAMA);
+    vi.spyOn(studioApi, "getDoctor").mockResolvedValue(SAMPLE_DOCTOR);
+    vi.spyOn(studioApi, "listJobs").mockResolvedValue({ jobs: [] });
+    vi.spyOn(studioApi, "getPackDetail").mockResolvedValue(SAMPLE_PACK_DETAIL);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("renders skip link, separated <nav> and tablist, sr-only h1, and focusable tabpanel", async () => {
+    renderApp("en");
+
+    await waitFor(() => {
+      expect(studioApi.listPacks).toHaveBeenCalled();
+    });
+
+    const skipLink = screen.getByRole("link", {
+      name: UI_STRINGS["app.skip_to_main"].en,
+    });
+    expect(skipLink).toHaveAttribute("href", "#main-content");
+
+    const banner = screen.getByRole("banner");
+    const nav = within(banner).getByRole("navigation", {
+      name: UI_STRINGS["app.nav_landmark"].en,
+    });
+    const tablist = within(nav).getByRole("tablist", {
+      name: UI_STRINGS["app.nav_tablist"].en,
+    });
+    expect(tablist).not.toBe(nav);
+
+    const main = screen.getByRole("main");
+    expect(main).toHaveAttribute("id", "main-content");
+    expect(main).toHaveAttribute("tabindex", "-1");
+
+    const h1 = within(main).getByRole("heading", { level: 1 });
+    expect(h1).toHaveClass("sr-only");
+    expect(h1).toHaveTextContent(UI_STRINGS["app.brand"].en);
+
+    const tabpanel = within(main).getByRole("tabpanel");
+    expect(tabpanel).toHaveAttribute("tabindex", "-1");
+    expect(tabpanel).toHaveAttribute("aria-labelledby", "studio-tab-doctor");
+  });
+
+  it("supports roving keyboard navigation across studio tabs", async () => {
+    const user = userEvent.setup();
+    renderApp("en");
+
+    const doctorTab = await screen.findByRole("tab", {
+      name: UI_STRINGS["app.tab.doctor"].en,
+    });
+    const packsTab = screen.getByRole("tab", {
+      name: UI_STRINGS["app.tab.packs"].en,
+    });
+    const nakamaTab = screen.getByRole("tab", {
+      name: UI_STRINGS["app.tab.nakama"].en,
+    });
+
+    doctorTab.focus();
+    expect(doctorTab).toHaveFocus();
+    expect(doctorTab).toHaveAttribute("aria-selected", "true");
+
+    await user.keyboard("{ArrowRight}");
+    expect(packsTab).toHaveFocus();
+    expect(packsTab).toHaveAttribute("aria-selected", "true");
+    expect(
+      screen.getByRole("tabpanel", { name: UI_STRINGS["app.tab.packs"].en }),
+    ).toHaveAttribute("aria-labelledby", "studio-tab-packs");
+
+    await user.keyboard("{End}");
+    expect(nakamaTab).toHaveFocus();
+    expect(nakamaTab).toHaveAttribute("aria-selected", "true");
+
+    await user.keyboard("{Home}");
+    expect(doctorTab).toHaveFocus();
+    expect(doctorTab).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("sets inert and aria-hidden on header/main while modal is open and restores focus on close", async () => {
+    const user = userEvent.setup();
+    renderApp("en");
+
+    const mountBtn = await screen.findByRole("button", {
+      name: UI_STRINGS["app.mount_button"].en,
+    });
+    mountBtn.focus();
+    await user.click(mountBtn);
+
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    const heading = within(dialog).getByRole("heading", { level: 2 });
+    expect(heading).toHaveTextContent(UI_STRINGS["app.mount_modal.title"].en);
+    expect(dialog).toHaveAttribute("aria-labelledby", heading.id);
+
+    const headerEl = document.querySelector("header.topbar");
+    const mainEl = document.querySelector("main#main-content");
+    expect(headerEl).toHaveAttribute("inert");
+    expect(headerEl).toHaveAttribute("aria-hidden", "true");
+    expect(mainEl).toHaveAttribute("inert");
+    expect(mainEl).toHaveAttribute("aria-hidden", "true");
+
+    // Wait for requestAnimationFrame initial focus into mount path input
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(
+      within(dialog).getByLabelText(
+        UI_STRINGS["app.mount_modal.path_label"].en,
+      ),
+    ).toHaveFocus();
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(headerEl).not.toHaveAttribute("inert");
+    expect(headerEl).not.toHaveAttribute("aria-hidden");
+    expect(mainEl).not.toHaveAttribute("inert");
+    expect(mainEl).not.toHaveAttribute("aria-hidden");
+    expect(mountBtn).toHaveFocus();
+  });
+
+  it("switches UI language from topbar and settings modal across en/ja/zh", async () => {
+    const user = userEvent.setup();
+    renderApp("en");
+
+    const topbarLocaleSelect = await screen.findByLabelText(
+      UI_STRINGS["app.locale_label"].en,
+    );
+    await user.selectOptions(topbarLocaleSelect, "ja");
+
+    expect(document.documentElement.lang).toBe("ja");
+    expect(document.title).toBe(UI_STRINGS["app.title"].ja);
+    expect(
+      screen.getByRole("tab", { name: UI_STRINGS["app.tab.packs"].ja }),
+    ).toBeInTheDocument();
+
+    const settingsBtn = screen.getByRole("button", {
+      name: UI_STRINGS["app.settings_button"].ja,
+    });
+    await user.click(settingsBtn);
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("heading", { level: 2 })).toHaveTextContent(
+      UI_STRINGS["app.settings_modal.title"].ja,
+    );
+
+    const modalLocaleSelect = within(dialog).getByLabelText(
+      UI_STRINGS["app.locale_label"].ja,
+    );
+    await user.selectOptions(modalLocaleSelect, "zh");
+
+    expect(document.documentElement.lang).toBe("zh");
+    expect(document.title).toBe(UI_STRINGS["app.title"].zh);
+    expect(within(dialog).getByRole("heading", { level: 2 })).toHaveTextContent(
+      UI_STRINGS["app.settings_modal.title"].zh,
+    );
+  });
+
+  it("surfaces workspace fetch failures via unified ErrorBanner", async () => {
+    vi.spyOn(studioApi, "listPacks").mockRejectedValueOnce(
+      new StudioApiError({
+        status: 503,
+        code: "INTERNAL_ERROR",
+        message: "Server unavailable",
+      }),
+    );
+
+    renderApp("en");
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("[INTERNAL_ERROR]");
+    expect(
+      within(alert).getByRole("button", { name: "Retry" }),
+    ).toBeInTheDocument();
+  });
+});

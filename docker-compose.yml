@@ -1,7 +1,6 @@
 # Defaults (localdb, defaultkey, admin/password and default signing/encryption
 # keys) are for local development and CI only. Override all credentials and
 # keys via environment variables before exposing any port or deploying to production.
-name: multi-tcg-platform
 services:
   postgres:
     image: postgres:15-alpine

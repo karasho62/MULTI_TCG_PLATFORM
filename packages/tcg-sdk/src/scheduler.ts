@@ -341,12 +341,16 @@ export function settleTriggerQueue(
     let bestTier = "";
     let bestRingPos = ringLen + 1;
     let waitingCount = 0;
+    let staleCount = 0;
     let candidates: TriggerItem[] = [];
     let hasEliminatedAtBestRank = false;
 
     for (let i = 0; i < top.waitingIds.length; i++) {
       const t = getById(byId, top.waitingIds[i]!);
-      if (!t || t.status !== "waiting") continue;
+      if (!t || t.status !== "waiting") {
+        staleCount++;
+        continue;
+      }
       waitingCount++;
       let r: number;
       if (tierRankMap) {
@@ -387,6 +391,16 @@ export function settleTriggerQueue(
       queue.frames.pop();
       pruneTerminalItems(queue);
       continue;
+    }
+
+    if (staleCount > 0 && staleCount * 2 >= top.waitingIds.length) {
+      const compacted: string[] = [];
+      for (let i = 0; i < top.waitingIds.length; i++) {
+        const id = top.waitingIds[i]!;
+        const t = getById(byId, id);
+        if (t && t.status === "waiting") compacted.push(id);
+      }
+      top.waitingIds = compacted;
     }
 
     if (candidates.length === 0 && hasEliminatedAtBestRank) {

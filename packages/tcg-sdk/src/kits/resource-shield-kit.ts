@@ -66,6 +66,10 @@ export function validateResourcePayment(
   cost: number,
 ): boolean {
   if (
+    typeof cost !== "number" ||
+    !isFinite(cost) ||
+    Math.floor(cost) !== cost ||
+    cost < 0 ||
     !Array.isArray(chosenRefs) ||
     chosenRefs.length !== cost ||
     resources.length < cost
