@@ -24,6 +24,13 @@ var _next_btn := Button.new()
 var _page_label := Label.new()
 var _delete_btn := Button.new()
 var _localized_buttons := {}
+var _dtitle_lbl: Label
+var _saved_lbl: Label
+var _clear_btn: Button
+var _hs_btn: Button
+var _json_mode := ""
+var _status_state := "select_pack"
+var _status_args: Array = []
 var _pack_load_token := 0
 var _revision := 0
 var _list_token := 0
@@ -138,6 +145,7 @@ func _build_ui() -> void:
 	dtitle.text = "DECK BUILDER"
 	dtitle.add_theme_font_size_override("font_size", 12)
 	dtitle.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
+	_dtitle_lbl = dtitle
 	dv.add_child(dtitle)
 
 	_format_opt = OptionButton.new()
@@ -187,6 +195,7 @@ func _build_ui() -> void:
 	clear_btn.text = "Clear"
 	TcgThemeFactory.style_button(clear_btn, false)
 	clear_btn.pressed.connect(_clear_deck)
+	_clear_btn = clear_btn
 	save_row.add_child(clear_btn)
 	_delete_btn.text = "Delete Deck"
 	_delete_btn.disabled = true
@@ -225,6 +234,7 @@ func _build_ui() -> void:
 	hs_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	TcgThemeFactory.style_button(hs_btn, false)
 	hs_btn.pressed.connect(func() -> void: _launch_test("hotseat"))
+	_hs_btn = hs_btn
 	play_row.add_child(hs_btn)
 	dv.add_child(play_row)
 
@@ -232,6 +242,7 @@ func _build_ui() -> void:
 	saved_lbl.text = "SAVED DECKS"
 	saved_lbl.add_theme_font_size_override("font_size", 11)
 	saved_lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
+	_saved_lbl = saved_lbl
 	dv.add_child(saved_lbl)
 
 	_saved_list = ItemList.new()
@@ -244,7 +255,8 @@ func _build_ui() -> void:
 	_inspector.set_read_only(true)
 	root.add_child(_inspector)
 	_localized_buttons = {"save": save_btn, "delete": _delete_btn, "export": exp_btn,
-		"import": imp_btn, "test_bot": bot_btn}
+		"import": imp_btn, "test_bot": bot_btn, "test_hotseat": _hs_btn,
+		"clear": _clear_btn, "prev": _prev_btn, "next": _next_btn}
 
 	# JSON Import/Export dialog
 	_json_dialog = AcceptDialog.new()
@@ -291,7 +303,7 @@ func load_pack(pack_id: String) -> void:
 	_format_opt.clear()
 	_update_delete_btn()
 	_inspector.clear_inspection()
-	_deck_name_edit.text = "New Custom Deck"
+	_deck_name_edit.text = _tr("deck.default_name", "New Custom Deck")
 	_search_timer.stop()
 	_search_edit.clear()
 	var pack := assets.get_pack(pack_id) if assets else {}
@@ -319,14 +331,14 @@ func load_pack(pack_id: String) -> void:
 		for col in entry["colors"]:
 			colors_set[str(col)] = true
 	_color_opt.clear()
-	_color_opt.add_item("All Colors")
+	_color_opt.add_item(_tr("deck.all_colors", "All Colors"))
 	var sorted_colors := colors_set.keys()
 	sorted_colors.sort()
 	for c in sorted_colors:
 		_color_opt.add_item(str(c))
 
 	_type_opt.clear()
-	_type_opt.add_item("All Types")
+	_type_opt.add_item(_tr("deck.all_types", "All Types"))
 	var sorted_types := types_set.keys()
 	sorted_types.sort()
 	for t in sorted_types:
@@ -335,11 +347,65 @@ func load_pack(pack_id: String) -> void:
 	_reset_catalog()
 	refresh_saved_decks()
 
+func _tr(key: String, fallback: String) -> String:
+	return i18n.tr_key(key) if i18n != null else fallback
+
+func _refresh_status_label() -> void:
+	match _status_state:
+		"select_pack":
+			_status_label.text = _tr("deck.select_pack_hint", "Select a pack in Lobby to begin")
+		"dirty":
+			var errors := validate_local_deck()
+			_status_label.text = _tr("deck.unsaved_draft", "Unsaved draft") + (": " + errors[0] if not errors.is_empty() else "")
+			_status_label.tooltip_text = "\n".join(errors)
+		"unknown_section":
+			_status_label.text = _tr("deck.err_unknown_section", "Unknown section: %s") % _status_args
+		"section_full":
+			_status_label.text = _tr("deck.err_section_full", "Section full: %s") % _status_args
+		"invalid_json":
+			_status_label.text = _tr("deck.err_invalid_json", "Invalid deck JSON format.")
+		"pack_mismatch":
+			_status_label.text = _tr("deck.err_pack_mismatch", "Import rejected: packId mismatch (%s != %s)") % _status_args
+		"saved_legal":
+			_status_label.text = _tr("deck.saved_status", "Saved [%s] — %s") % [_status_args[0], _tr("deck.legal", "LEGAL")]
+		"saved_draft":
+			_status_label.text = "%s: %s" % [_tr("deck.draft", "DRAFT / INCOMPLETE"), _status_args[0]]
+		"loaded_draft":
+			_status_label.text = _tr("deck.saved_draft_status", "Saved — %s") % _tr("deck.draft", "DRAFT / INCOMPLETE")
+		"deleted":
+			_status_label.text = _tr("deck.deleted_status", "Deck deleted · Unsaved draft")
+
 func refresh_locale() -> void:
 	if not i18n:
 		return
 	for key in _localized_buttons:
 		_localized_buttons[key].text = i18n.tr_key("deck." + key)
+	_dtitle_lbl.text = i18n.tr_key("deck.title")
+	_saved_lbl.text = i18n.tr_key("deck.saved_decks")
+	_search_edit.placeholder_text = i18n.tr_key("deck.search_placeholder")
+	_deck_name_edit.placeholder_text = i18n.tr_key("deck.name_placeholder")
+	if _deck_name_edit.text in ["New Custom Deck", "新規カスタムデッキ", "新自定义卡组"]:
+		_deck_name_edit.text = i18n.tr_key("deck.default_name")
+	if _color_opt.item_count > 0:
+		_color_opt.set_item_text(0, i18n.tr_key("deck.all_colors"))
+	if _type_opt.item_count > 0:
+		_type_opt.set_item_text(0, i18n.tr_key("deck.all_types"))
+	for i in range(_format_opt.item_count):
+		var meta: Variant = _format_opt.get_item_metadata(i)
+		if meta is Dictionary:
+			_format_opt.set_item_text(i, i18n.resolve_text(meta.get("name", meta.get("formatId", ""))))
+	var rules := _rules()
+	for i in range(min(_section_opt.item_count, rules.size())):
+		var rule: Dictionary = rules[i]
+		var sid := TcgUtils.as_string(rule.get("sectionId"), "main")
+		_section_opt.set_item_text(i, i18n.tr_key("deck.section_option") % [sid, TcgUtils.as_int(rule.get("minCards")), TcgUtils.as_int(rule.get("maxCards"), 99)])
+	_refresh_status_label()
+	if _json_mode == "export":
+		_json_dialog.title = i18n.tr_key("deck.export_title")
+	elif _json_mode == "import":
+		_json_dialog.title = i18n.tr_key("deck.import_title")
+	else:
+		_json_dialog.title = i18n.tr_key("deck.json_title")
 	_inspector.refresh_locale()
 	if _pack_id != "":
 		_render_catalog()
@@ -355,7 +421,7 @@ func _on_format_changed(idx: int) -> void:
 	_active_section_id = "main"
 	for rule in _rules():
 		var sid := TcgUtils.as_string(rule.get("sectionId"), "main")
-		_section_opt.add_item("Section: %s (%d-%d)" % [sid, TcgUtils.as_int(rule.get("minCards")), TcgUtils.as_int(rule.get("maxCards"), 99)])
+		_section_opt.add_item(_tr("deck.section_option", "Section: %s (%d-%d)") % [sid, TcgUtils.as_int(rule.get("minCards")), TcgUtils.as_int(rule.get("maxCards"), 99)])
 		_section_opt.set_item_metadata(_section_opt.item_count - 1, sid)
 		if _section_opt.item_count == 1:
 			_active_section_id = sid
@@ -501,12 +567,12 @@ func _card_error(rule: Dictionary, id: String, copies: int) -> String:
 	var allowed := TcgUtils.as_array(rule.get("allowedCardTypes"))
 	var meta := assets.get_card_meta(_pack_id, id) if assets else {}
 	if not allowed.is_empty() and not allowed.has(meta.get("cardType")):
-		return "%s: card type not allowed" % id
+		return _tr("deck.err_type_not_allowed", "%s: card type not allowed") % id
 	var limit := TcgUtils.as_int(rule.get("maxCopiesPerCard"), 2147483647)
 	var bans := TcgUtils.as_dict(_format_meta.get("banlist"))
 	limit = mini(limit, TcgUtils.as_int(bans.get(id), limit))
 	if copies > limit:
-		return "%s: copy limit %d" % [id, limit]
+		return _tr("deck.err_copy_limit", "%s: copy limit %d") % [id, limit]
 	return ""
 
 func validate_local_deck() -> Array[String]:
@@ -517,7 +583,7 @@ func validate_local_deck() -> Array[String]:
 		var low := TcgUtils.as_int(rule.get("minCards"))
 		var high := TcgUtils.as_int(rule.get("maxCards"), 2147483647)
 		if cards.size() < low or cards.size() > high:
-			errors.append("%s requires %d–%d cards" % [sid, low, high])
+			errors.append(_tr("deck.err_section_count", "%s requires %d–%d cards") % [sid, low, high])
 		var counts := {}
 		for id in cards:
 			counts[id] = counts.get(id, 0) + 1
@@ -529,9 +595,9 @@ func validate_local_deck() -> Array[String]:
 
 func _mark_dirty() -> void:
 	_revision += 1
-	var errors := validate_local_deck()
-	_status_label.text = "Unsaved draft" + (": " + errors[0] if not errors.is_empty() else "")
-	_status_label.tooltip_text = "\n".join(errors)
+	_status_state = "dirty"
+	_status_args = []
+	_refresh_status_label()
 	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LINK)
 
 func add_card_to_deck(card_id: String, section_id: String = "") -> void:
@@ -539,16 +605,21 @@ func add_card_to_deck(card_id: String, section_id: String = "") -> void:
 	var arr := TcgUtils.as_array(_sections.get(sec))
 	var rules := _rules()
 	if not rules.is_empty() and not rules.any(func(r): return TcgUtils.as_string(r.get("sectionId"), "main") == sec):
-		_status_label.text = "Unknown section: " + sec
+		_status_state = "unknown_section"
+		_status_args = [sec]
+		_refresh_status_label()
 		return
 	for rule in rules:
 		if TcgUtils.as_string(rule.get("sectionId"), "main") != sec:
 			continue
 		if arr.size() >= TcgUtils.as_int(rule.get("maxCards"), 2147483647):
-			_status_label.text = "Section full: " + sec
+			_status_state = "section_full"
+			_status_args = [sec]
+			_refresh_status_label()
 			return
 		var reason := _card_error(rule, card_id, arr.count(card_id) + 1)
 		if reason != "":
+			_status_state = "custom"
 			_status_label.text = reason
 			return
 	arr.append(card_id)
@@ -576,12 +647,16 @@ func export_deck_json() -> String:
 
 func import_deck_json(raw: String) -> bool:
 	var parsed: Variant = JSON.parse_string(raw)
-	_status_label.text = "Invalid deck JSON format."
+	_status_state = "invalid_json"
+	_status_args = []
+	_refresh_status_label()
 	if not (parsed is Dictionary and parsed.get("sections") is Dictionary):
 		return false
 	var imported_pack := TcgUtils.as_nonempty_string(parsed.get("packId"))
 	if _pack_id != "" and imported_pack != "" and imported_pack != _pack_id:
-		_status_label.text = "Import rejected: packId mismatch (%s != %s)" % [imported_pack, _pack_id]
+		_status_state = "pack_mismatch"
+		_status_args = [imported_pack, _pack_id]
+		_refresh_status_label()
 		return false
 	for cards in parsed["sections"].values():
 		if not cards is Array:
@@ -644,7 +719,7 @@ func _render_deck_list() -> void:
 		var arr: Array = _sections[sec_id]
 		total += arr.size()
 		var hdr := Label.new()
-		hdr.text = "[%s] (%d cards)" % [str(sec_id).to_upper(), arr.size()]
+		hdr.text = _tr("deck.section_header", "[%s] (%d cards)") % [str(sec_id).to_upper(), arr.size()]
 		hdr.add_theme_font_size_override("font_size", 11)
 		hdr.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LINK)
 		_deck_list_box.add_child(hdr)
@@ -687,7 +762,7 @@ func _render_deck_list() -> void:
 			row.add_child(plus_btn)
 			_deck_list_box.add_child(row)
 
-	_curve_label.text = "Cost Curve (Total %d): C0:%d | C1:%d | C2:%d | C3:%d | C4:%d | C5+:%d" % [
+	_curve_label.text = _tr("deck.cost_curve", "Cost Curve (Total %d): C0:%d | C1:%d | C2:%d | C3:%d | C4:%d | C5+:%d") % [
 		total, cost_bins[0], cost_bins[1], cost_bins[2], cost_bins[3], cost_bins[4], cost_bins[5]
 	]
 
@@ -715,14 +790,16 @@ func save_current_deck() -> void:
 			_update_delete_btn()
 			var is_legal := TcgUtils.as_bool(val.get("legal", false))
 			if is_legal:
-				var legal_tag := i18n.tr_key("deck.legal") if i18n != null else "LEGAL"
-				_status_label.text = "Saved [%s] — %s" % [_deck_id, legal_tag]
+				_status_state = "saved_legal"
+				_status_args = [_deck_id]
+				_refresh_status_label()
 				_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
 			else:
 				var errs := TcgUtils.as_array(val.get("validationErrors"))
-				var first_msg := TcgUtils.as_string(TcgUtils.as_dict(errs[0]).get("message"), "Incomplete") if errs.size() > 0 else "Incomplete"
-				var draft_tag := i18n.tr_key("deck.draft") if i18n != null else "DRAFT"
-				_status_label.text = "%s: %s" % [draft_tag, first_msg]
+				var first_msg := TcgUtils.as_string(TcgUtils.as_dict(errs[0]).get("message"), _tr("deck.incomplete", "Incomplete")) if errs.size() > 0 else _tr("deck.incomplete", "Incomplete")
+				_status_state = "saved_draft"
+				_status_args = [first_msg]
+				_refresh_status_label()
 				_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LINK)
 			refresh_saved_decks()
 	)
@@ -754,9 +831,9 @@ func _on_saved_deck_selected(idx: int) -> void:
 	_deck_name_edit.text = TcgUtils.as_string(d.get("name"))
 	_apply_sections(TcgUtils.as_dict(TcgUtils.as_dict(d.get("deck")).get("sections")))
 	var legal := TcgUtils.as_bool(d.get("legal"))
-	var legal_tag := i18n.tr_key("deck.legal") if i18n != null else "LEGAL"
-	var draft_tag := i18n.tr_key("deck.draft") if i18n != null else "DRAFT"
-	_status_label.text = ("Saved [%s] — %s" % [_deck_id, legal_tag]) if legal else ("Saved — %s" % draft_tag)
+	_status_state = "saved_legal" if legal else "loaded_draft"
+	_status_args = [_deck_id]
+	_refresh_status_label()
 	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL if legal else TcgThemeFactory.GLOW_LINK)
 	_render_deck_list()
 	_update_delete_btn()
@@ -775,23 +852,27 @@ func delete_current_deck() -> void:
 		if id == _deck_id:
 			_deck_id = ""
 			_mark_dirty()
-			_status_label.text = "Deck deleted · Unsaved draft"
+			_status_state = "deleted"
+			_status_args = []
+			_refresh_status_label()
 			_update_delete_btn()
 		refresh_saved_decks()
 	)
 
 func _open_export_dialog() -> void:
-	_json_dialog.title = "Export Deck JSON (Copy)"
+	_json_mode = "export"
+	_json_dialog.title = _tr("deck.export_title", "Export Deck JSON (Copy)")
 	_json_edit.text = export_deck_json()
 	_json_dialog.popup_centered()
 
 func _open_import_dialog() -> void:
-	_json_dialog.title = "Import Deck JSON (Paste & Confirm)"
+	_json_mode = "import"
+	_json_dialog.title = _tr("deck.import_title", "Import Deck JSON (Paste & Confirm)")
 	_json_edit.text = ""
 	_json_dialog.popup_centered()
 
 func _on_json_dialog_confirmed() -> void:
-	if _json_dialog.title.begins_with("Import"):
+	if _json_mode == "import" or _json_dialog.title.begins_with("Import"):
 		import_deck_json(_json_edit.text)
 
 func _launch_test(mode: String) -> void:

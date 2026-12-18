@@ -153,6 +153,8 @@ function preflightDir(src) {
   walkDir(src);
   let manifest;
   let catalog;
+  let board;
+  let clientPack;
   for (const name of REQUIRED_FILES) {
     const file = path.join(src, name);
     if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile())
@@ -167,14 +169,44 @@ function preflightDir(src) {
           throw new Error("Expected JSON object");
         if (name === "manifest.json") manifest = parsed;
         if (name === "catalog.json") catalog = parsed;
+        if (name === "board.json") board = parsed;
+        if (name === "client-pack.json") clientPack = parsed;
       }
     } catch (err) {
       throw new Error(`Invalid ${file}: ${err.message}`, { cause: err });
     }
   }
-  if (!Array.isArray(manifest?.formats) || !Array.isArray(manifest?.presets)) {
+  if (
+    !Array.isArray(manifest?.formats) ||
+    manifest.formats.length === 0 ||
+    !Array.isArray(manifest?.presets)
+  ) {
     throw new Error(
-      `Invalid manifest.json in ${src}: formats and presets must be arrays`,
+      `Invalid manifest.json in ${src}: formats (non-empty) and presets must be arrays`,
+    );
+  }
+  if (!Array.isArray(board?.cardZones)) {
+    throw new Error(`Invalid board.json in ${src}: cardZones must be an array`);
+  }
+  if (
+    !clientPack?.manifest ||
+    typeof clientPack.manifest !== "object" ||
+    !clientPack?.board ||
+    typeof clientPack.board !== "object" ||
+    !clientPack?.catalog ||
+    typeof clientPack.catalog !== "object"
+  ) {
+    throw new Error(
+      `Invalid client-pack.json in ${src}: missing manifest, board, or catalog`,
+    );
+  }
+  if (
+    clientPack.manifest.packId !== undefined &&
+    manifest.packId !== undefined &&
+    clientPack.manifest.packId !== manifest.packId
+  ) {
+    throw new Error(
+      `client-pack.json packId "${clientPack.manifest.packId}" does not match manifest.json packId "${manifest.packId}" in ${src}`,
     );
   }
   if (
@@ -198,72 +230,85 @@ function preflightDir(src) {
   return manifest;
 }
 
-const sources = [];
-const builtinDemo = path.join(ROOT, "packs", "demo-elements", "dist");
-if (fs.lstatSync(builtinDemo, { throwIfNoEntry: false }))
-  sources.push(builtinDemo);
-for (const raw of (process.env.TCG_PACKS || "").split(",")) {
-  if (raw.trim()) sources.push(path.resolve(ROOT, raw.trim()));
-}
-if (!sources.length)
-  throw new Error(
-    "No built packs found to stage. Run 'npm run build:packs' first.",
-  );
+function main() {
+  const sources = [];
+  const builtinDemo = path.join(ROOT, "packs", "demo-elements", "dist");
+  if (fs.lstatSync(builtinDemo, { throwIfNoEntry: false }))
+    sources.push(builtinDemo);
+  for (const raw of (process.env.TCG_PACKS || "").split(",")) {
+    if (raw.trim()) sources.push(path.resolve(ROOT, raw.trim()));
+  }
+  if (!sources.length)
+    throw new Error(
+      "No built packs found to stage. Run 'npm run build:packs' first.",
+    );
 
-if (fs.lstatSync(OUT, { throwIfNoEntry: false })?.isSymbolicLink())
-  throw new Error(`Symlink not allowed: ${OUT}`);
-const seen = new Set();
-const packs = sources.map((src) => {
-  if (!fs.lstatSync(src, { throwIfNoEntry: false }))
-    throw new Error(`Pack source directory does not exist: ${src}`);
-  const real = fs.realpathSync(src);
-  if (
-    real === OUT ||
-    real.startsWith(OUT + path.sep) ||
-    OUT.startsWith(real + path.sep)
-  )
-    throw new Error(`Pack source overlaps staging directory: ${src}`);
-  const manifest = preflightDir(src);
-  const { packId, packVersion, engineCompat } = manifest ?? {};
-  if (typeof packId !== "string" || !SAFE_PACK_ID.test(packId))
-    throw new Error(`Invalid packId "${String(packId)}" in ${src}`);
-  if (seen.has(packId))
-    throw new Error(`Duplicate packId "${packId}" in ${src}`);
-  seen.add(packId);
-  if (typeof packVersion !== "string" || !packVersion.trim())
-    throw new Error(`Invalid packVersion in ${src}`);
-  const dst = path.resolve(OUT, packId);
-  if (!dst.startsWith(OUT + path.sep))
-    throw new Error(`Unsafe pack destination: ${dst}`);
-  const compat = checkEngineCompat(engineCompat);
-  if (!compat.ok) throw new Error(`${src}: ${compat.errors.join("; ")}`);
-  return { src, dst, packId, packVersion };
-});
-
-// Preserve the bind-mounted directory inode and publish the index last.
-fs.mkdirSync(OUT, { recursive: true });
-if (fs.lstatSync(OUT).isSymbolicLink())
-  throw new Error(`Symlink not allowed: ${OUT}`);
-for (const entry of fs.readdirSync(OUT)) {
-  fs.rmSync(path.join(OUT, entry), { recursive: true, force: true });
-}
-const index = { schema: "tcg-packs-index-1", packs: [] };
-for (const { src, dst, packId, packVersion } of packs) {
-  walkDir(src, dst);
-  index.packs.push({
-    packId,
-    packVersion,
-    manifestPath: `packs/${packId}/manifest.json`,
-    rulesPath: `packs/${packId}/rules.es5.js`,
+  if (fs.lstatSync(OUT, { throwIfNoEntry: false })?.isSymbolicLink())
+    throw new Error(`Symlink not allowed: ${OUT}`);
+  const seen = new Set();
+  const packs = sources.map((src) => {
+    if (!fs.lstatSync(src, { throwIfNoEntry: false }))
+      throw new Error(`Pack source directory does not exist: ${src}`);
+    const real = fs.realpathSync(src);
+    if (
+      real === OUT ||
+      real.startsWith(OUT + path.sep) ||
+      OUT.startsWith(real + path.sep)
+    )
+      throw new Error(`Pack source overlaps staging directory: ${src}`);
+    const manifest = preflightDir(src);
+    const { packId, packVersion, engineCompat } = manifest ?? {};
+    if (typeof packId !== "string" || !SAFE_PACK_ID.test(packId))
+      throw new Error(`Invalid packId "${String(packId)}" in ${src}`);
+    if (seen.has(packId))
+      throw new Error(`Duplicate packId "${packId}" in ${src}`);
+    seen.add(packId);
+    if (!isValidSemver(packVersion))
+      throw new Error(
+        `Invalid packVersion "${String(packVersion)}" in ${src}: expected strict semver`,
+      );
+    const dst = path.resolve(OUT, packId);
+    if (!dst.startsWith(OUT + path.sep))
+      throw new Error(`Unsafe pack destination: ${dst}`);
+    const compat = checkEngineCompat(engineCompat);
+    if (!compat.ok) throw new Error(`${src}: ${compat.errors.join("; ")}`);
+    return { src, dst, packId, packVersion };
   });
+
+  // Preserve the bind-mounted directory inode and publish the index last.
+  fs.mkdirSync(OUT, { recursive: true });
+  if (fs.lstatSync(OUT).isSymbolicLink())
+    throw new Error(`Symlink not allowed: ${OUT}`);
+  for (const entry of fs.readdirSync(OUT)) {
+    fs.rmSync(path.join(OUT, entry), { recursive: true, force: true });
+  }
+  const index = { schema: "tcg-packs-index-1", packs: [] };
+  for (const { src, dst, packId, packVersion } of packs) {
+    walkDir(src, dst);
+    index.packs.push({
+      packId,
+      packVersion,
+      manifestPath: `packs/${packId}/manifest.json`,
+      rulesPath: `packs/${packId}/rules.es5.js`,
+    });
+  }
+  const tmp = path.join(OUT, ".index.json.tmp");
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(index, null, 2) + "\n", {
+      flag: "wx",
+    });
+    fs.renameSync(tmp, path.join(OUT, "index.json"));
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  console.log(
+    `Staged ${packs.length} pack(s) into .local-packs/: ${packs.map((p) => p.packId).join(", ")}`,
+  );
 }
-const tmp = path.join(OUT, ".index.json.tmp");
+
 try {
-  fs.writeFileSync(tmp, JSON.stringify(index, null, 2) + "\n", { flag: "wx" });
-  fs.renameSync(tmp, path.join(OUT, "index.json"));
-} finally {
-  fs.rmSync(tmp, { force: true });
+  main();
+} catch (err) {
+  console.error(`STAGE_PACKS_FAILED: ${err?.message || err}`);
+  process.exitCode = 1;
 }
-console.log(
-  `Staged ${packs.length} pack(s) into .local-packs/: ${packs.map((p) => p.packId).join(", ")}`,
-);

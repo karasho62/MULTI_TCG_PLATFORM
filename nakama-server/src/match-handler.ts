@@ -324,18 +324,19 @@ export const matchInit: nkruntime.MatchInitFunction = (
   ctx,
   _logger,
   nk,
-  params,
+  params = {},
 ) => {
-  const packId = String(params.packId ?? "demo-elements");
-  const formatId = String(params.formatId ?? "demo-1v1");
-  const roomCode = String(params.roomCode ?? "");
-  const roomMode = (params.roomMode as RoomMode) ?? "multiplayer";
-  const hostUserId = String(params.hostUserId ?? "");
-  const seriesCode = String(params.seriesCode ?? "");
+  const safeParams = params ?? {};
+  const packId = String(safeParams.packId ?? "demo-elements");
+  const formatId = String(safeParams.formatId ?? "demo-1v1");
+  const roomCode = String(safeParams.roomCode ?? "");
+  const roomMode = (safeParams.roomMode as RoomMode) ?? "multiplayer";
+  const hostUserId = String(safeParams.hostUserId ?? "");
+  const seriesCode = String(safeParams.seriesCode ?? "");
   const boardIndex =
-    typeof params.boardIndex === "number" ? params.boardIndex : -1;
-  const randomSeed = String(params.randomSeed ?? nk.uuidv4());
-  const seatParams = (params.seats as InitSeatParam[]) ?? [];
+    typeof safeParams.boardIndex === "number" ? safeParams.boardIndex : -1;
+  const randomSeed = String(safeParams.randomSeed ?? nk.uuidv4());
+  const seatParams = (safeParams.seats as InitSeatParam[]) ?? [];
 
   const pack = loadPack(nk, packId);
   const { format, effectiveCatalog } = getFormatOrThrow(pack, formatId);
@@ -386,7 +387,7 @@ export const matchInit: nkruntime.MatchInitFunction = (
 
   const authorizedSpectatorUserIds: Record<string, boolean> =
     Object.create(null);
-  const ids = params.authorizedSpectatorUserIds;
+  const ids = safeParams.authorizedSpectatorUserIds;
   if (Array.isArray(ids))
     for (const id of ids)
       if (typeof id === "string") authorizedSpectatorUserIds[id] = true;
@@ -395,21 +396,21 @@ export const matchInit: nkruntime.MatchInitFunction = (
     if (!seat.isBot && seat.userId.indexOf("hotseat-seat-") !== 0)
       authorizedSpectatorUserIds[seat.userId] = true;
   closures[matchId] = {
-    allowSpectators: params.allowSpectators === true,
+    allowSpectators: safeParams.allowSpectators === true,
     authorizedSpectatorUserIds,
     pendingJoinRoles: Object.create(null),
     createdAtMs: nowMs,
     emptySinceMs: nowMs,
     waitingTimeoutMs: positive(
-      params.waitingTimeoutMs,
+      safeParams.waitingTimeoutMs,
       DEFAULT_WAITING_TIMEOUT_MS,
     ),
     emptyAbandonTimeoutMs: positive(
-      params.emptyAbandonTimeoutMs,
+      safeParams.emptyAbandonTimeoutMs,
       DEFAULT_EMPTY_ABANDON_TIMEOUT_MS,
     ),
     closingMaxTicks: positive(
-      params.closingMaxTicks,
+      safeParams.closingMaxTicks,
       DEFAULT_CLOSING_MAX_TICKS,
     ),
     replaySaveFailed: false,
@@ -521,8 +522,8 @@ export const matchJoin: nkruntime.MatchJoinFunction = (
     delete closure.spectatorSessionIds[p.sessionId];
     seatJoined = true;
     if (isHotseatOwner) {
-      for (let i = 0; i < closure.authority.seed.seats.length; i++) {
-        closure.clocks.markConnected(i, nowMs);
+      for (const s of closure.authority.seed.seats) {
+        closure.clocks.markConnected(s.seatIndex, nowMs);
       }
     } else if (seat !== null) {
       closure.clocks.markConnected(seat, nowMs);
@@ -724,6 +725,7 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
   for (const msg of messages) {
     if (msg.opCode !== OP_SYNC && msg.opCode !== OP_INTENT) continue;
     const sender = msg.sender;
+    if (!sender) continue;
     const isSpectator = closure.spectatorSessionIds[sender.sessionId] === true;
     const reject = (code: string, message: string) =>
       dispatcher.broadcastMessage(
@@ -873,30 +875,32 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
               break;
             }
             botRejected = true;
-            closure.botConsecutiveRejects++;
-            closure.botCooldownTicks = Math.min(
-              50,
-              5 * closure.botConsecutiveRejects,
-            );
             logger.warn(
               "Bot dispatch rejected in match %s seat %d (consecutive=%d, reason=%s, code=%s)",
               closure.matchId,
               botSeat,
-              closure.botConsecutiveRejects,
+              closure.botConsecutiveRejects + 1,
               decision.reason,
               out.receipt.result === "rejected"
                 ? out.receipt.code
                 : "UNCHANGED",
             );
-            break;
           }
-          if (!stateChanged && !botRejected) {
+          if (!stateChanged && botRejected) {
+            closure.botConsecutiveRejects++;
+            closure.botCooldownTicks = Math.min(
+              50,
+              5 * closure.botConsecutiveRejects,
+            );
+          } else if (!stateChanged && !botRejected) {
             closure.lastBotIdleRevision = currentRev;
           }
         }
       }
     }
   } catch (error) {
+    closure.botConsecutiveRejects++;
+    closure.botCooldownTicks = Math.min(50, 5 * closure.botConsecutiveRejects);
     logger.error("Bot failed: %s", String(error));
   }
   if (closure.roomMode === "multiplayer" && !closure.authority.getGameOver()) {
@@ -906,7 +910,12 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
       logger.error("Clock tick failed: %s", String(error));
     }
   }
-  finalizeMatchIfTerminal(closure, nk, dispatcher, nowMs, logger);
+  if (
+    closure.authority.getGameOver() &&
+    closure.clocks.getPhase() !== "closing"
+  ) {
+    closure.clocks.setPhase("closing", nowMs);
+  }
   if (stateChanged) {
     broadcastProjections(closure, dispatcher, nowMs, logger);
     closure.lastClockBroadcastMs = nowMs;
@@ -914,6 +923,7 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
     sendClocks(closure, dispatcher, nowMs, logger, null);
     closure.lastClockBroadcastMs = nowMs;
   }
+  finalizeMatchIfTerminal(closure, nk, dispatcher, nowMs, logger);
   if (closure.clocks.getPhase() === "closing") {
     closure.closingTicks++;
     if (

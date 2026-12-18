@@ -48,9 +48,18 @@ var pending_hotseat_seat: int = -1
 var http_timeout_sec: float = 15.0
 var auto_reconnect: bool = true
 var max_reconnect_attempts: int = 5
+var auto_proactive_refresh: bool = true
+var proactive_refresh_skew_sec: int = 30
+var last_projection: Dictionary = {}
+var last_clocks: Dictionary = {}
+var last_projection_revision: int = -1
+var has_received_human_prompt: bool = false
+var awaiting_opening_opponent: bool = false
 
 var _auth_attempt_id: int = 0
 var _refresh_in_flight: bool = false
+var _proactive_refresh_cooldown_until: int = 0
+var _force_refresh_before_ws: bool = false
 var _pending_rpcs: Array = []
 var _pending_ws_connect: bool = false
 var _request_executor: Callable = Callable()
@@ -126,6 +135,8 @@ func authenticate_device(endpoint: String, key: String, custom_device: String = 
 	_auth_attempt_id += 1
 	var attempt_id := _auth_attempt_id
 	_refresh_in_flight = false
+	_proactive_refresh_cooldown_until = 0
+	_force_refresh_before_ws = false
 	_pending_ws_connect = false
 	var stale_rpcs := _pending_rpcs.duplicate()
 	_pending_rpcs.clear()
@@ -264,6 +275,8 @@ func _complete_refresh(attempt_id: int, token: String, next_refresh: String) -> 
 		refresh_token = next_refresh
 	_decode_jwt_identity(auth_token)
 	_refresh_in_flight = false
+	_proactive_refresh_cooldown_until = 0
+	_force_refresh_before_ws = false
 	var queued := _pending_rpcs.duplicate()
 	_pending_rpcs.clear()
 	var want_ws := _pending_ws_connect
@@ -289,7 +302,7 @@ func _fail_refresh(reason: String, transient: bool = false) -> void:
 	for req in queued:
 		_emit_rpc_error(TcgUtils.as_string(req.get("rpc_id")), reason, TcgUtils.as_int(req.get("req_id")))
 	if want_ws:
-		if transient:
+		if transient and _can_reconnect():
 			_schedule_reconnect()
 		else:
 			ws_error.emit(ERR_UNAUTHORIZED, reason)
@@ -305,8 +318,14 @@ func _decode_jwt_identity(token: String) -> void:
 	var decoded := Marshalls.base64_to_utf8(b64)
 	var claims: Variant = JSON.parse_string(decoded)
 	if claims is Dictionary:
-		user_id = TcgUtils.as_string(claims.get("uid"))
-		username = TcgUtils.as_string(claims.get("usn"), "Player")
+		var next_uid := TcgUtils.as_nonempty_string(claims.get("uid"))
+		if next_uid != "":
+			user_id = next_uid
+		var next_usn := TcgUtils.as_nonempty_string(claims.get("usn"))
+		if next_usn != "":
+			username = next_usn
+		elif username == "":
+			username = "Player"
 		auth_expires_at_unix = TcgUtils.as_int(claims.get("exp"))
 
 func _emit_rpc_error(rpc_id: String, msg: String, req_id: int = 0) -> void:
@@ -325,9 +344,10 @@ func call_rpc_seq(rpc_id: String, payload: Dictionary, callback: Callable) -> in
 func call_rpc(rpc_id: String, payload: Dictionary, callback: Callable) -> void:
 	var req_id := _pending_rpc_req_id
 	_pending_rpc_req_id = 0
-	if (auth_token == "" or is_token_expiring_soon()) and _has_renewal_credentials():
+	if _refresh_in_flight or ((auth_token == "" or is_token_expiring_soon()) and _has_renewal_credentials()):
 		_pending_rpcs.append({"rpc_id": rpc_id, "payload": payload, "callback": callback, "retried": false, "req_id": req_id})
-		refresh_session()
+		if not _refresh_in_flight:
+			refresh_session()
 		return
 	if auth_token == "":
 		_emit_rpc_error(rpc_id, "Not authenticated", req_id)
@@ -451,10 +471,12 @@ func _schedule_reconnect() -> void:
 		_reconnect_countdown = clampf(base * randf_range(0.85, 1.15), 0.2, 30.0)
 
 func connect_socket() -> void:
-	if auth_token == "" or is_token_expiring_soon():
+	if _refresh_in_flight or _force_refresh_before_ws or auth_token == "" or is_token_expiring_soon():
 		if _has_renewal_credentials():
 			_pending_ws_connect = true
-			refresh_session()
+			_force_refresh_before_ws = false
+			if not _refresh_in_flight:
+				refresh_session()
 		return
 	_pending_ws_connect = false
 	_close_socket(false)
@@ -483,6 +505,12 @@ func join_match(match_id: String, spectate: bool = false, hotseat: bool = false)
 		return
 	if active_match_id != "" and active_match_id != match_id:
 		leave_match()
+	elif active_match_id == match_id:
+		last_projection = {}
+		last_clocks = {}
+		last_projection_revision = -1
+		has_received_human_prompt = false
+		awaiting_opening_opponent = false
 	active_match_id = match_id
 	is_spectating = spectate
 	is_hotseat_mode = hotseat
@@ -514,6 +542,11 @@ func _reset_match() -> void:
 	is_hotseat_mode = false
 	hotseat_view_seat = 0
 	pending_hotseat_seat = -1
+	last_projection = {}
+	last_clocks = {}
+	last_projection_revision = -1
+	has_received_human_prompt = false
+	awaiting_opening_opponent = false
 	if had_match:
 		match_changed.emit("", false, false)
 
@@ -528,6 +561,16 @@ func _send_ws(msg: Dictionary) -> bool:
 	return true
 
 func _process(delta: float) -> void:
+	if (auto_proactive_refresh
+			and auth_token != ""
+			and auth_expires_at_unix > 0
+			and not _refresh_in_flight
+			and _has_renewal_credentials()
+			and is_token_expiring_soon(proactive_refresh_skew_sec)):
+		var now := int(Time.get_unix_time_from_system())
+		if now >= _proactive_refresh_cooldown_until:
+			_proactive_refresh_cooldown_until = now + 5
+			refresh_session()
 	if _reconnect_scheduled:
 		_reconnect_countdown -= delta
 		if not _can_reconnect():
@@ -544,6 +587,8 @@ func _process(delta: float) -> void:
 			var was_connected := _ws_connected
 			_ws_connected = false
 			_ws_connecting = false
+			if not was_connected and _has_renewal_credentials():
+				_force_refresh_before_ws = true
 			_schedule_reconnect()
 			if was_connected:
 				socket_disconnected.emit()
@@ -596,10 +641,36 @@ func _handle_ws_frame(raw: String) -> void:
 		OP_RECEIPT:
 			receipt_received.emit(body)
 		OP_PROJECTION:
+			var body_dict: Dictionary = body
+			var rev_val: Variant = body_dict.get("revision")
+			var has_rev: bool = rev_val is int or rev_val is float
+			var rev := TcgUtils.as_int(rev_val, -1)
+			if has_rev and rev >= 0 and last_projection_revision >= 0 and rev < last_projection_revision:
+				return
+			if has_rev and rev >= 0:
+				last_projection_revision = rev
+			last_projection = body_dict
+			var viewer := TcgUtils.as_dict(body_dict.get("viewer"))
 			if is_hotseat_mode:
-				_update_hotseat(TcgUtils.as_dict(body.get("viewer")))
-			projection_received.emit(body)
+				_update_hotseat(viewer)
+			if TcgUtils.as_string(viewer.get("kind")) == "seat":
+				var legal := TcgUtils.as_dict(body_dict.get("legalActions"))
+				var has_prompt := not TcgUtils.as_dict(legal.get("prompt")).is_empty()
+				var has_actions := not TcgUtils.as_array(legal.get("actions")).is_empty()
+				if has_prompt:
+					has_received_human_prompt = true
+					awaiting_opening_opponent = false
+				elif has_actions or body_dict.get("gameOver") is Dictionary:
+					awaiting_opening_opponent = false
+				elif not has_received_human_prompt:
+					awaiting_opening_opponent = true
+				else:
+					awaiting_opening_opponent = false
+			else:
+				awaiting_opening_opponent = false
+			projection_received.emit(body_dict)
 		OP_CLOCKS:
+			last_clocks = body
 			clocks_received.emit(body)
 		OP_REPLAY_READY:
 			replay_saved.emit(body)

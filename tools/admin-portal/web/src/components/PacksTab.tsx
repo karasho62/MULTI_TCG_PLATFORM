@@ -41,6 +41,10 @@ export function PacksTab({
   onRefreshPacks,
 }: Props) {
   const [saving, setSaving] = useState(false);
+  const [validating, setValidating] = useState(false);
+  const [startingJob, setStartingJob] = useState(false);
+  const [cancelingJob, setCancelingJob] = useState(false);
+  const [unmountingDir, setUnmountingDir] = useState<string | null>(null);
   const [trustingPackId, setTrustingPackId] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detail, setDetail] = useState<PackDetail | null>(null);
@@ -98,7 +102,13 @@ export function PacksTab({
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      if (!stale()) setLoadingDetail(false);
+      if (
+        mountedRef.current &&
+        gen === loadGenRef.current &&
+        activePackRef.current === packId
+      ) {
+        setLoadingDetail(false);
+      }
     }
   };
 
@@ -160,11 +170,15 @@ export function PacksTab({
     }
   }, [detail, activePackId]);
 
+  const jobBusy = startingJob || activeJob?.status === "running";
+
   const runPackJob = async (task: string, packId?: string) => {
+    if (jobBusy) return;
     const gen = ++jobGenRef.current;
     const stale = () =>
       gen !== jobGenRef.current || activePackRef.current !== activePackId;
     setMessage(null);
+    setStartingJob(true);
     try {
       jobUnsubRef.current?.();
       jobUnsubRef.current = null;
@@ -173,8 +187,12 @@ export function PacksTab({
       setActiveJob(job);
       setJobLog(appendBoundedLog("", job.output));
       jobUnsubRef.current = subscribeToJobStream(job.jobId, {
-        onSnapshot: (snap) => setJobLog(appendBoundedLog("", snap.output)),
-        onChunk: (chunk) => setJobLog((prev) => appendBoundedLog(prev, chunk)),
+        onSnapshot: (snap) => {
+          if (!stale()) setJobLog(appendBoundedLog("", snap.output));
+        },
+        onChunk: (chunk) => {
+          if (!stale()) setJobLog((prev) => appendBoundedLog(prev, chunk));
+        },
         onError: (err) => {
           if (!stale()) setMessage({ kind: "error", text: err.message });
         },
@@ -190,7 +208,14 @@ export function PacksTab({
         },
       });
     } catch (err) {
-      if (!stale()) setMessage({ kind: "error", text: String(err) });
+      if (!stale())
+        setMessage({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+    } finally {
+      if (mountedRef.current && gen === jobGenRef.current)
+        setStartingJob(false);
     }
   };
   const handleSelectFormat = (formatId: string) => {
@@ -240,7 +265,9 @@ export function PacksTab({
         formats: nextFormats,
       });
       if (!mountedRef.current || activePackRef.current !== targetPackId) return;
+      loadGenRef.current++;
       loadAbortRef.current?.abort();
+      setLoadingDetail(false);
       setDetail(updated);
       formatDirty.current = false;
       setSelectedFormatId(edited.formatId);
@@ -290,7 +317,9 @@ export function PacksTab({
         presets: nextPresets,
       });
       if (!mountedRef.current || activePackRef.current !== targetPackId) return;
+      loadGenRef.current++;
       loadAbortRef.current?.abort();
+      setLoadingDetail(false);
       setDetail(updated);
       presetDirty.current = false;
       setSelectedPresetId(edited.id);
@@ -313,9 +342,11 @@ export function PacksTab({
   };
 
   const handleValidateEditedPreset = async () => {
-    if (!detail) return;
+    if (!detail || validating) return;
     const targetPackId = detail.summary.packId;
     setMessage(null);
+    setValidateResult(null);
+    setValidating(true);
     try {
       const edited = parseJsonObject(
         presetJson,
@@ -339,6 +370,8 @@ export function PacksTab({
           text: err instanceof Error ? err.message : String(err),
         });
       }
+    } finally {
+      if (mountedRef.current) setValidating(false);
     }
   };
 
@@ -351,7 +384,9 @@ export function PacksTab({
       const parsed = parseJsonObject(boardJson, "Board JSON");
       const updated = await studioApi.updateBoard(targetPackId, parsed);
       if (!mountedRef.current || activePackRef.current !== targetPackId) return;
+      loadGenRef.current++;
       loadAbortRef.current?.abort();
+      setLoadingDetail(false);
       setDetail(updated);
       boardDirty.current = false;
       setBoardJson(JSON.stringify(updated.board, null, 2));
@@ -373,7 +408,9 @@ export function PacksTab({
   };
 
   const handleUnmount = async (packDir: string) => {
+    if (unmountingDir !== null) return;
     setMessage(null);
+    setUnmountingDir(packDir);
     try {
       await studioApi.unmountPack(packDir);
       if (mountedRef.current) onRefreshPacks();
@@ -384,6 +421,8 @@ export function PacksTab({
           text: err instanceof Error ? err.message : String(err),
         });
       }
+    } finally {
+      if (mountedRef.current) setUnmountingDir(null);
     }
   };
 
@@ -393,18 +432,24 @@ export function PacksTab({
         <div
           className={`banner ${message.kind} row-between`}
           role={message.kind === "error" ? "alert" : "status"}
+          aria-live={message.kind === "error" ? "assertive" : "polite"}
         >
           <span>{message.text}</span>
           <div className="row">
             {message.kind === "error" && activePackId && !detail && (
               <button
+                type="button"
                 className="sm"
                 onClick={() => void loadDetail(activePackId)}
               >
                 Retry
               </button>
             )}
-            <button className="sm" onClick={() => setMessage(null)}>
+            <button
+              type="button"
+              className="sm"
+              onClick={() => setMessage(null)}
+            >
               Dismiss
             </button>
           </div>
@@ -420,21 +465,26 @@ export function PacksTab({
               user-mounted external repositories.
             </div>
           </div>
-          <button className="ok" onClick={() => void runPackJob("stage:packs")}>
+          <button
+            type="button"
+            className="ok"
+            disabled={jobBusy}
+            onClick={() => void runPackJob("stage:packs")}
+          >
             Stage All Built Packs to Nakama
           </button>
         </div>
 
         <div className="table-wrap">
-          <table>
+          <table aria-label="Mounted Packs">
             <thead>
               <tr>
-                <th>Pack</th>
-                <th>Source</th>
-                <th>Cards / Formats / Presets</th>
-                <th>Compat</th>
-                <th>dist/</th>
-                <th>Actions</th>
+                <th scope="col">Pack</th>
+                <th scope="col">Source</th>
+                <th scope="col">Cards / Formats / Presets</th>
+                <th scope="col">Compat</th>
+                <th scope="col">dist/</th>
+                <th scope="col">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -446,6 +496,7 @@ export function PacksTab({
                   className={`selectable ${p.packId === activePackId ? "selected" : ""}`}
                   onClick={() => onSelectPack(p.packId)}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
                       onSelectPack(p.packId);
@@ -458,40 +509,56 @@ export function PacksTab({
                       <span className="muted mono">({p.packId})</span>
                     </div>
                     <div className="muted mono">v{p.packVersion}</div>
-                    <span className={p.trust.trusted ? "pill ok" : "pill warn"}>
-                      {p.trust.trusted ? "Trusted" : "Untrusted"}
-                    </span>
-                    <button
-                      className="sm"
-                      disabled={trustingPackId === p.packId}
-                      onClick={async (e) => {
-                        e.stopPropagation();
-                        setTrustingPackId(p.packId);
-                        try {
-                          await studioApi.setPackTrust(
-                            p.packId,
-                            !p.trust.trusted,
-                          );
-                          if (mountedRef.current) onRefreshPacks();
-                        } catch (err) {
-                          if (mountedRef.current)
-                            setMessage({ kind: "error", text: String(err) });
-                        } finally {
-                          if (mountedRef.current) setTrustingPackId(null);
-                        }
-                      }}
-                    >
-                      {trustingPackId === p.packId
-                        ? "Updating..."
-                        : p.trust.trusted
-                          ? "Revoke Trust"
-                          : "Trust Pack Scripts"}
-                    </button>
+                    <div className="row" style={{ gap: 6, marginTop: 4 }}>
+                      <span
+                        className={p.trust.trusted ? "pill ok" : "pill warn"}
+                      >
+                        {p.trust.trusted ? "Trusted" : "Untrusted"}
+                      </span>
+                      <button
+                        type="button"
+                        className="sm"
+                        aria-label={`${p.trust.trusted ? "Revoke trust for" : "Trust scripts for"} ${p.packId}`}
+                        disabled={trustingPackId !== null}
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          setTrustingPackId(p.packId);
+                          try {
+                            await studioApi.setPackTrust(
+                              p.packId,
+                              !p.trust.trusted,
+                            );
+                            if (mountedRef.current) onRefreshPacks();
+                          } catch (err) {
+                            if (mountedRef.current)
+                              setMessage({
+                                kind: "error",
+                                text:
+                                  err instanceof Error
+                                    ? err.message
+                                    : String(err),
+                              });
+                          } finally {
+                            if (mountedRef.current) setTrustingPackId(null);
+                          }
+                        }}
+                      >
+                        {trustingPackId === p.packId
+                          ? "Updating..."
+                          : p.trust.trusted
+                            ? "Revoke Trust"
+                            : "Trust Pack Scripts"}
+                      </button>
+                    </div>
                     {p.studioConfigError && (
-                      <div className="banner warn">{p.studioConfigError}</div>
+                      <div className="banner warn" style={{ marginTop: 6 }}>
+                        {p.studioConfigError}
+                      </div>
                     )}
                     {p.loadError && (
-                      <div className="banner error">{p.loadError}</div>
+                      <div className="banner error" style={{ marginTop: 6 }}>
+                        {p.loadError}
+                      </div>
                     )}
                   </td>
                   <td>
@@ -522,24 +589,32 @@ export function PacksTab({
                   <td onClick={(e) => e.stopPropagation()}>
                     <div className="row">
                       <button
+                        type="button"
                         className="sm primary"
-                        disabled={!p.trust.trusted}
+                        aria-label={`Build ${p.packId}`}
+                        disabled={!p.trust.trusted || jobBusy}
                         title={
-                          p.trust.trusted
-                            ? "Build pack"
-                            : "Trust pack scripts before running commands"
+                          !p.trust.trusted
+                            ? "Trust pack scripts before running commands"
+                            : jobBusy
+                              ? "Wait for the active job to finish"
+                              : "Build pack"
                         }
                         onClick={() => void runPackJob("pack:build", p.packId)}
                       >
                         Build
                       </button>
                       <button
+                        type="button"
                         className="sm"
-                        disabled={!p.trust.trusted}
+                        aria-label={`Test ${p.packId}`}
+                        disabled={!p.trust.trusted || jobBusy}
                         title={
-                          p.trust.trusted
-                            ? "Run pack tests"
-                            : "Trust pack scripts before running commands"
+                          !p.trust.trusted
+                            ? "Trust pack scripts before running commands"
+                            : jobBusy
+                              ? "Wait for the active job to finish"
+                              : "Run pack tests"
                         }
                         onClick={() => void runPackJob("pack:test", p.packId)}
                       >
@@ -547,10 +622,15 @@ export function PacksTab({
                       </button>
                       {p.source === "mounted" && (
                         <button
+                          type="button"
                           className="sm danger"
+                          aria-label={`Unmount ${p.packId}`}
+                          disabled={unmountingDir !== null}
                           onClick={() => void handleUnmount(p.packDir)}
                         >
-                          Unmount
+                          {unmountingDir === p.packDir
+                            ? "Unmounting..."
+                            : "Unmount"}
                         </button>
                       )}
                     </div>
@@ -573,43 +653,69 @@ export function PacksTab({
           <div style={{ marginTop: 12 }}>
             <div className="row-between" style={{ marginBottom: 6 }}>
               <span className="mono">{activeJob.label}</span>
-              {activeJob.status === "running" && (
-                <button
-                  onClick={async () => {
-                    try {
-                      const job = await studioApi.cancelJob(activeJob.jobId);
-                      setActiveJob((prev) =>
-                        prev?.jobId === job.jobId && prev.status === "running"
-                          ? job
-                          : prev,
-                      );
-                    } catch (err) {
-                      setMessage({ kind: "error", text: String(err) });
-                    }
-                  }}
+              <div className="row">
+                {activeJob.status === "running" && (
+                  <button
+                    type="button"
+                    className="sm danger"
+                    disabled={cancelingJob}
+                    onClick={async () => {
+                      setCancelingJob(true);
+                      try {
+                        const job = await studioApi.cancelJob(activeJob.jobId);
+                        if (mountedRef.current) {
+                          setActiveJob((prev) =>
+                            prev?.jobId === job.jobId &&
+                            prev.status === "running"
+                              ? job
+                              : prev,
+                          );
+                        }
+                      } catch (err) {
+                        if (mountedRef.current)
+                          setMessage({
+                            kind: "error",
+                            text:
+                              err instanceof Error ? err.message : String(err),
+                          });
+                      } finally {
+                        if (mountedRef.current) setCancelingJob(false);
+                      }
+                    }}
+                  >
+                    {cancelingJob ? "Cancelling..." : "Cancel Job"}
+                  </button>
+                )}
+                <span
+                  role="status"
+                  aria-live="polite"
+                  className={`pill ${
+                    activeJob.status === "succeeded"
+                      ? "ok"
+                      : activeJob.status === "failed"
+                        ? "error"
+                        : "info"
+                  }`}
                 >
-                  Cancel Job
-                </button>
-              )}
-              <span
-                className={`pill ${
-                  activeJob.status === "succeeded"
-                    ? "ok"
-                    : activeJob.status === "failed"
-                      ? "error"
-                      : "info"
-                }`}
-              >
-                {activeJob.status}
-              </span>
+                  {activeJob.status}
+                </span>
+              </div>
             </div>
-            <div className="console">{jobLog}</div>
+            <div
+              className="console"
+              role="log"
+              tabIndex={0}
+              aria-label="Pack Job Output"
+              aria-live="polite"
+            >
+              {jobLog}
+            </div>
           </div>
         )}
       </div>
 
       {loadingDetail && !detail && activePackId && (
-        <div className="panel muted">
+        <div className="panel muted" role="status" aria-live="polite">
           Loading pack details for <span className="mono">{activePackId}</span>
           ...
         </div>
@@ -662,6 +768,7 @@ export function PacksTab({
             }}
           >
             <button
+              type="button"
               id="pack-subtab-formats"
               role="tab"
               aria-selected={subView === "formats"}
@@ -674,6 +781,7 @@ export function PacksTab({
               {detail.manifest.formats.length})
             </button>
             <button
+              type="button"
               id="pack-subtab-presets"
               role="tab"
               aria-selected={subView === "presets"}
@@ -685,6 +793,7 @@ export function PacksTab({
               Presets &amp; Deck Validator ({detail.manifest.presets.length})
             </button>
             <button
+              type="button"
               id="pack-subtab-board"
               role="tab"
               aria-selected={subView === "board"}
@@ -703,12 +812,13 @@ export function PacksTab({
               role="tabpanel"
               id="pack-subpanel-formats"
               aria-labelledby="pack-subtab-formats"
+              tabIndex={0}
             >
               <div className="row-between">
                 <div className="row">
                   <select
                     aria-label="Select Format"
-                    style={{ width: 260 }}
+                    style={{ width: "min(260px, 100%)" }}
                     value={selectedFormatId}
                     onChange={(e) => handleSelectFormat(e.target.value)}
                   >
@@ -721,7 +831,7 @@ export function PacksTab({
                   <input
                     type="text"
                     aria-label="Ban or Limit Card ID"
-                    style={{ width: 150 }}
+                    style={{ width: "min(150px, 100%)" }}
                     placeholder="Ban/Limit Card ID"
                     value={banCardId}
                     onChange={(e) => setBanCardId(e.target.value)}
@@ -741,14 +851,16 @@ export function PacksTab({
                     onChange={(e) => setBanLimit(e.target.value)}
                   />
                   <button
+                    type="button"
                     className="sm"
-                    disabled={saving}
+                    disabled={saving || !banCardId.trim()}
                     onClick={handleApplyBanEntry}
                   >
                     Apply Banlist Entry
                   </button>
                 </div>
                 <button
+                  type="button"
                   className="primary"
                   disabled={saving}
                   onClick={() => void handleSaveFormat()}
@@ -776,15 +888,16 @@ export function PacksTab({
               role="tabpanel"
               id="pack-subpanel-presets"
               aria-labelledby="pack-subtab-presets"
+              tabIndex={0}
             >
               <div className="table-wrap">
-                <table>
+                <table aria-label="Preset Deck Validations">
                   <thead>
                     <tr>
-                      <th>Preset ID</th>
-                      <th>Format</th>
-                      <th>Legality</th>
-                      <th>Diagnostics</th>
+                      <th scope="col">Preset ID</th>
+                      <th scope="col">Format</th>
+                      <th scope="col">Legality</th>
+                      <th scope="col">Diagnostics</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -796,6 +909,7 @@ export function PacksTab({
                         className={`selectable ${pv.presetId === selectedPresetId ? "selected" : ""}`}
                         onClick={() => handleSelectPreset(pv.presetId)}
                         onKeyDown={(e) => {
+                          if (e.target !== e.currentTarget) return;
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();
                             handleSelectPreset(pv.presetId);
@@ -834,7 +948,7 @@ export function PacksTab({
               <div className="row-between">
                 <select
                   aria-label="Select Preset"
-                  style={{ width: 280 }}
+                  style={{ width: "min(280px, 100%)" }}
                   value={selectedPresetId}
                   onChange={(e) => handleSelectPreset(e.target.value)}
                 >
@@ -846,12 +960,16 @@ export function PacksTab({
                 </select>
                 <div className="row">
                   <button
-                    disabled={saving}
+                    type="button"
+                    disabled={saving || validating}
                     onClick={() => void handleValidateEditedPreset()}
                   >
-                    Validate JSON Against Format
+                    {validating
+                      ? "Validating..."
+                      : "Validate JSON Against Format"}
                   </button>
                   <button
+                    type="button"
                     className="primary"
                     disabled={saving}
                     onClick={() => void handleSavePreset()}
@@ -863,6 +981,8 @@ export function PacksTab({
 
               {validateResult && (
                 <div
+                  role="status"
+                  aria-live="polite"
                   className={`banner ${validateResult.legal ? "ok" : "error"}`}
                 >
                   {validateResult.legal
@@ -893,6 +1013,7 @@ export function PacksTab({
               role="tabpanel"
               id="pack-subpanel-board"
               aria-labelledby="pack-subtab-board"
+              tabIndex={0}
             >
               <div className="row-between">
                 <div className="row">
@@ -911,6 +1032,7 @@ export function PacksTab({
                   )}
                 </div>
                 <button
+                  type="button"
                   className="primary"
                   disabled={saving}
                   onClick={() => void handleSaveBoard()}
@@ -921,16 +1043,16 @@ export function PacksTab({
                 </button>
               </div>
               <div className="table-wrap">
-                <table>
+                <table aria-label="Board Zones">
                   <thead>
                     <tr>
-                      <th>Zone ID</th>
-                      <th>Label (EN / JA / ZH)</th>
-                      <th>Owner</th>
-                      <th>Visibility</th>
-                      <th>Kind</th>
-                      <th>Anchor</th>
-                      <th>Slots / Ordered</th>
+                      <th scope="col">Zone ID</th>
+                      <th scope="col">Label (EN / JA / ZH)</th>
+                      <th scope="col">Owner</th>
+                      <th scope="col">Visibility</th>
+                      <th scope="col">Kind</th>
+                      <th scope="col">Anchor</th>
+                      <th scope="col">Slots / Ordered</th>
                     </tr>
                   </thead>
                   <tbody>

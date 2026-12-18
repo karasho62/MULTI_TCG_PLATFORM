@@ -345,7 +345,7 @@ func setup(
 	var attachments := TcgUtils.as_array(entity.get("attachments", []))
 	if attachments.size() > 0:
 		var first_att := TcgUtils.as_dict(attachments[0])
-		var att_text := "Face-Down Card"
+		var att_text := _i18n.tr_key("common.face_down_card") if _i18n != null else "Face-Down Card"
 		if not TcgUtils.is_entity_hidden(first_att):
 			var att_id := TcgUtils.as_string(first_att.get("cardId", ""))
 			var att_meta := _assets.get_card_meta(pack_id, att_id)

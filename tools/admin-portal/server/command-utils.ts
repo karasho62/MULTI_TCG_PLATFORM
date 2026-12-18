@@ -149,7 +149,46 @@ export function packLockKey(packDir: string): string {
   }
 }
 
+export function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
+export function isStringArray(val: unknown): val is string[] {
+  return Array.isArray(val) && val.every((item) => typeof item === "string");
+}
+
+/**
+ * Redacts credentials, auth headers, and control characters from error text
+ * before returning diagnostics to HTTP clients.
+ */
+export function sanitizeErrorText(
+  text: string,
+  secrets: ReadonlyArray<string | undefined> = [],
+): string {
+  let clean = text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+  for (const secret of secrets) {
+    const trimmed = secret?.trim();
+    if (trimmed && trimmed.length >= 3) {
+      clean = clean.split(trimmed).join("[REDACTED]");
+    }
+  }
+  clean = clean
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*/gi, "$1 [REDACTED]")
+    .replace(
+      /\b(api[_-]?key|x-api-key|x-goog-api-key|authorization)\s*[:=]\s*[^\s,;]+/gi,
+      "$1=[REDACTED]",
+    );
+  return clean;
+}
+
 export function validateHttpUrl(raw: string, field: string) {
+  if (typeof raw !== "string" || /[\r\n\0]/.test(raw)) {
+    throw new StudioError(
+      422,
+      "INVALID_URL",
+      field + " requires an HTTP or HTTPS URL",
+    );
+  }
   try {
     const url = new URL(raw);
     if (["http:", "https:"].includes(url.protocol) && url.hostname)
@@ -184,6 +223,20 @@ export async function readBoundedResponseText(res: Response, maxBytes: number) {
     }
   } catch (err) {
     if (err instanceof StudioError) throw err;
+    if (err instanceof Error && err.name === "TimeoutError") {
+      throw new StudioError(
+        504,
+        "UPSTREAM_TIMEOUT",
+        "Upstream response timed out",
+      );
+    }
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new StudioError(
+        499,
+        "REQUEST_ABORTED",
+        "Upstream request was aborted",
+      );
+    }
     throw new StudioError(
       502,
       "UPSTREAM_READ_FAILED",
@@ -368,9 +421,19 @@ export function runSubprocess(
     env?: NodeJS.ProcessEnv;
     timeoutMs?: number;
     maxOutputBytes?: number;
+    signal?: AbortSignal;
   },
 ): Promise<SubprocessResult> {
   const started = Date.now();
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      exitCode: 130,
+      timedOut: false,
+      stdout: "",
+      stderr: "[process aborted]",
+      durationMs: 0,
+    });
+  }
   return new Promise((resolve) => {
     const child = spawn(executable, args, {
       cwd: options.cwd,
@@ -385,22 +448,43 @@ export function runSubprocess(
       stderr = capture(limit);
     let killTimer: NodeJS.Timeout | null = null;
     let timedOut = false,
+      aborted = false,
       settled = false;
+    const onAbort = () => {
+      if (settled || aborted) return;
+      aborted = true;
+      signalChild(child, "SIGTERM");
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          signalChild(child, "SIGKILL");
+          finish(130);
+        }, 2000);
+        killTimer.unref();
+      }
+    };
     const finish = (exitCode: number, tail = "") => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      options.signal?.removeEventListener("abort", onAbort);
+      const suffix = timedOut
+        ? "\n[process timed out]"
+        : aborted
+          ? "\n[process aborted]"
+          : tail;
       resolve({
-        exitCode: timedOut ? 124 : exitCode,
+        exitCode: timedOut ? 124 : aborted ? 130 : exitCode,
         timedOut,
         stdout: stdout.toString(),
-        stderr: stderr.toString() + (timedOut ? "\n[process timed out]" : tail),
+        stderr: stderr.toString() + suffix,
         durationMs: Date.now() - started,
       });
     };
     const timer =
-      options.timeoutMs && options.timeoutMs > 0
+      options.timeoutMs &&
+      Number.isFinite(options.timeoutMs) &&
+      options.timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
             signalChild(child, "SIGTERM");
@@ -411,6 +495,7 @@ export function runSubprocess(
             killTimer.unref();
           }, options.timeoutMs)
         : null;
+    options.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.on("data", stdout.append);
     child.stderr.on("data", stderr.append);
     child.on("error", (err) => finish(127, err.message));
@@ -527,7 +612,9 @@ export class JobManager {
       if (allowed) emit({ type: "chunk", chunk: allowed });
       if (allowed.length < chunk.length) {
         truncated = true;
-        emit({ type: "chunk", chunk: "\n[output truncated]\n" });
+        const marker = "\n[output truncated]\n";
+        record.output += marker;
+        emit({ type: "chunk", chunk: marker });
       }
     };
     let timer: NodeJS.Timeout | undefined;
@@ -537,7 +624,10 @@ export class JobManager {
       tail?: string,
     ): void => {
       if (settled) return;
-      if (tail) append(tail);
+      if (tail) {
+        record.output += tail;
+        emit({ type: "chunk", chunk: tail });
+      }
       settled = true;
       clearTimeout(timer);
       this.children.delete(jobId);
@@ -570,7 +660,8 @@ export class JobManager {
     };
     this.stops.set(jobId, stop);
     const timeout = params.timeoutMs ?? 600000;
-    if (timeout > 0) timer = setTimeout(() => stop("timeout"), timeout);
+    if (Number.isFinite(timeout) && timeout > 0)
+      timer = setTimeout(() => stop("timeout"), timeout);
     child.stdout.on("data", (buf: Buffer) => append(buf.toString("utf8")));
     child.stderr.on("data", (buf: Buffer) => append(buf.toString("utf8")));
 

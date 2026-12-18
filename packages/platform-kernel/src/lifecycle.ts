@@ -1,9 +1,22 @@
 import type { ClockFacts } from "./game-module.js";
+import { isSafeNonNegativeInt } from "./json.js";
 
 export const DEFAULT_TURN_BUDGET_MS = 120_000;
 export const DEFAULT_DECISION_BUDGET_MS = 120_000;
 export const DEFAULT_RECONNECT_BUDGET_MS = 120_000;
 export const DEFAULT_ADMISSION_TIMEOUT_MS = 30_000;
+
+function nonNegativeFinite(
+  value: number | undefined,
+  fallback: number,
+): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.max(0, value);
+}
+
+function decisionKeyFor(facts: ClockFacts): string {
+  return `${facts.turnNumber}:${facts.decisionClockRunning ? "1" : "0"}:${facts.decisionSeats.join(",")}:${facts.decisionId ?? ""}`;
+}
 
 export type RoomPhase =
   "waiting_for_players" | "opening" | "playing" | "closing" | "closed";
@@ -58,15 +71,26 @@ export class LifecycleClockManager {
     budgets: Partial<ClockBudgetConfig> = {},
   ) {
     this.budgets = {
-      turnBudgetMs: budgets.turnBudgetMs ?? DEFAULT_TURN_BUDGET_MS,
-      decisionBudgetMs: budgets.decisionBudgetMs ?? DEFAULT_DECISION_BUDGET_MS,
-      reconnectBudgetMs:
-        budgets.reconnectBudgetMs ?? DEFAULT_RECONNECT_BUDGET_MS,
+      turnBudgetMs: nonNegativeFinite(
+        budgets.turnBudgetMs,
+        DEFAULT_TURN_BUDGET_MS,
+      ),
+      decisionBudgetMs: nonNegativeFinite(
+        budgets.decisionBudgetMs,
+        DEFAULT_DECISION_BUDGET_MS,
+      ),
+      reconnectBudgetMs: nonNegativeFinite(
+        budgets.reconnectBudgetMs,
+        DEFAULT_RECONNECT_BUDGET_MS,
+      ),
     };
-    this.lastTickMs = nowMs;
+    this.lastTickMs = Number.isFinite(nowMs) ? nowMs : 0;
     this.seats = [];
     if (typeof seatCountOrIndices === "number") {
-      for (let i = 0; i < seatCountOrIndices; i++) {
+      const count = Number.isFinite(seatCountOrIndices)
+        ? Math.max(0, Math.floor(seatCountOrIndices))
+        : 0;
+      for (let i = 0; i < count; i++) {
         this.seats.push({
           seatIndex: i,
           connected: false,
@@ -76,9 +100,13 @@ export class LifecycleClockManager {
         });
       }
     } else {
+      const seen: Record<number, boolean> = Object.create(null);
       for (let i = 0; i < seatCountOrIndices.length; i++) {
+        const seatIndex = seatCountOrIndices[i]!;
+        if (!isSafeNonNegativeInt(seatIndex) || seen[seatIndex]) continue;
+        seen[seatIndex] = true;
         this.seats.push({
-          seatIndex: seatCountOrIndices[i]!,
+          seatIndex,
           connected: false,
           turnRemainingMs: this.budgets.turnBudgetMs,
           decisionRemainingMs: this.budgets.decisionBudgetMs,
@@ -130,22 +158,24 @@ export class LifecycleClockManager {
   }
 
   syncFacts(facts: ClockFacts, nowMs: number): void {
-    this.settleElapsed(this.lastFacts, nowMs);
+    const safeNow = this.settleElapsed(this.lastFacts, nowMs);
     if (facts.turnNumber !== this.lastTurnNumber) {
       this.lastTurnNumber = facts.turnNumber;
       for (const s of this.seats) {
         s.turnRemainingMs = this.budgets.turnBudgetMs;
-        this.turnExpiredAtMs[s.seatIndex] = null;
+        this.turnExpiredAtMs[s.seatIndex] =
+          this.budgets.turnBudgetMs === 0 ? safeNow : null;
       }
     }
-    const decisionKey = `${facts.turnNumber}:${facts.decisionClockRunning ? "1" : "0"}:${facts.decisionSeats.join(",")}:${facts.decisionId ?? ""}`;
+    const decisionKey = decisionKeyFor(facts);
     if (decisionKey !== this.lastDecisionKey) {
       this.lastDecisionKey = decisionKey;
       for (const seatIdx of facts.decisionSeats) {
         const s = this.findSeat(seatIdx);
         if (s) {
           s.decisionRemainingMs = this.budgets.decisionBudgetMs;
-          this.decisionExpiredAtMs[seatIdx] = null;
+          this.decisionExpiredAtMs[seatIdx] =
+            this.budgets.decisionBudgetMs === 0 ? safeNow : null;
         }
       }
     }
@@ -160,7 +190,7 @@ export class LifecycleClockManager {
   }
   private settleElapsed(facts: ClockFacts | null, nowMs: number): number {
     const prev = this.lastTickMs;
-    const safeNow = Math.max(prev, nowMs);
+    const safeNow = Number.isFinite(nowMs) ? Math.max(prev, nowMs) : prev;
     const delta = safeNow - prev;
     this.lastTickMs = safeNow;
     if (delta > 0 && this.phase === "playing" && facts && !facts.terminal) {
@@ -175,12 +205,19 @@ export class LifecycleClockManager {
       const expired = decision
         ? this.decisionExpiredAtMs
         : this.turnExpiredAtMs;
+      const seen: Record<number, boolean> = Object.create(null);
       for (const idx of indices) {
+        if (seen[idx]) continue;
+        seen[idx] = true;
         const seat = this.findSeat(idx);
-        if (!seat || seat[field] <= 0) continue;
+        if (!seat) continue;
+        if (seat[field] <= 0) {
+          expired[idx] ??= prev;
+          continue;
+        }
         const remaining = seat[field];
         seat[field] = Math.max(0, remaining - delta);
-        if (!seat[field]) expired[idx] = prev + remaining;
+        if (seat[field] === 0) expired[idx] = prev + remaining;
       }
     }
     return safeNow;
@@ -190,8 +227,34 @@ export class LifecycleClockManager {
    * Advances clocks by elapsed ms and returns any earliest-due expiries (supports simultaneous expiries).
    */
   tick(facts: ClockFacts, nowMs: number): ClockExpiry[] {
-    this.saveFacts(facts);
-    const safeNow = this.settleElapsed(facts, nowMs);
+    const decisionKey = decisionKeyFor(facts);
+    let safeNow: number;
+    if (this.lastFacts === null) {
+      this.lastTurnNumber = facts.turnNumber;
+      this.lastDecisionKey = decisionKey;
+      const startMs = this.lastTickMs;
+      if (this.budgets.turnBudgetMs === 0) {
+        for (const s of this.seats) {
+          this.turnExpiredAtMs[s.seatIndex] ??= startMs;
+        }
+      }
+      if (this.budgets.decisionBudgetMs === 0) {
+        for (const idx of facts.decisionSeats) {
+          this.decisionExpiredAtMs[idx] ??= startMs;
+        }
+      }
+      this.saveFacts(facts);
+      safeNow = this.settleElapsed(facts, nowMs);
+    } else if (
+      facts.turnNumber !== this.lastTurnNumber ||
+      decisionKey !== this.lastDecisionKey
+    ) {
+      this.syncFacts(facts, nowMs);
+      safeNow = this.lastTickMs;
+    } else {
+      this.saveFacts(facts);
+      safeNow = this.settleElapsed(facts, nowMs);
+    }
 
     if (this.phase !== "playing" || facts.terminal) return [];
 
@@ -210,28 +273,36 @@ export class LifecycleClockManager {
     }
 
     if (facts.decisionClockRunning && facts.decisionSeats.length > 0) {
+      const seen: Record<number, boolean> = Object.create(null);
       for (const idx of facts.decisionSeats) {
+        if (seen[idx]) continue;
+        seen[idx] = true;
         const s = this.findSeat(idx);
         if (!s) continue;
 
-        if (s.decisionRemainingMs === 0) {
+        if (s.decisionRemainingMs <= 0) {
+          const expiredAtMs = (this.decisionExpiredAtMs[idx] ??= safeNow);
           expiries.push({
             kind: "decision",
             seatIndex: s.seatIndex,
-            expiredAtMs: this.decisionExpiredAtMs[idx] ?? safeNow,
+            expiredAtMs,
           });
         }
       }
     } else if (facts.turnClockRunning && facts.turnOwnerSeats.length > 0) {
+      const seen: Record<number, boolean> = Object.create(null);
       for (const idx of facts.turnOwnerSeats) {
+        if (seen[idx]) continue;
+        seen[idx] = true;
         const s = this.findSeat(idx);
         if (!s) continue;
 
-        if (s.turnRemainingMs === 0) {
+        if (s.turnRemainingMs <= 0) {
+          const expiredAtMs = (this.turnExpiredAtMs[idx] ??= safeNow);
           expiries.push({
             kind: "turn",
             seatIndex: s.seatIndex,
-            expiredAtMs: this.turnExpiredAtMs[idx] ?? safeNow,
+            expiredAtMs,
           });
         }
       }
@@ -252,9 +323,12 @@ export class LifecycleClockManager {
   }
 
   snapshot(facts: ClockFacts, nowMs: number): ClockSnapshot {
+    const safeNow = Number.isFinite(nowMs)
+      ? Math.max(this.lastTickMs, nowMs)
+      : this.lastTickMs;
     return {
       phase: this.phase,
-      serverNowMs: Math.max(this.lastTickMs, nowMs),
+      serverNowMs: safeNow,
       turnNumber: facts.turnNumber,
       turnOwnerSeats: facts.turnOwnerSeats.slice(),
       decisionSeats: facts.decisionSeats.slice(),

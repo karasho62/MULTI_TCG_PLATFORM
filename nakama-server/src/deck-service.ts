@@ -121,7 +121,11 @@ export function listUserDecksPage(
         items.push({ ...val, version: obj.version });
     }
     nextCursor = result.cursor;
-    if (!nextCursor || nextCursor === prevCursor || items.length > 0) break;
+    if (nextCursor === prevCursor) {
+      nextCursor = undefined;
+      break;
+    }
+    if (!nextCursor || items.length >= safeLimit) break;
   }
   items.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
   return { decks: items, ...(nextCursor ? { cursor: nextCursor } : {}) };
@@ -179,7 +183,8 @@ export function resolveDeckSelection(
       },
     ]);
     const stored = rows[0]?.value as StoredDeck | undefined;
-    if (!stored) throw new Error(`DECK_NOT_FOUND:${selection.deckId}`);
+    if (!isPlainObject(stored) || !isPlainObject(stored.deck))
+      throw new Error(`DECK_NOT_FOUND:${selection.deckId}`);
     chosen = stored.deck;
   } else {
     const preset = selection.presetId

@@ -25,7 +25,10 @@ import {
   runSubprocess,
   readBoundedResponseText,
   parseUpstreamJson,
+  sanitizeErrorText,
 } from "../server/command-utils.js";
+import { generateCardRulesWithLlm } from "../server/llm-client.js";
+import { callNakamaRpc } from "../server/nakama-ops-service.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -2978,5 +2981,480 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     );
     assert.equal(offlineCreate.status, 502);
     assert.equal(offlineCreate.data.error.code, "NAKAMA_UNREACHABLE");
+  });
+
+  test("Wave 6 hardening: command timeout/abort, JobManager truncation footers, and bounded stream errors", async () => {
+    const cwd = process.cwd();
+
+    // 1. Pre-aborted signal short-circuits without spawning
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preRes = await runSubprocess(
+      process.execPath,
+      ["-e", "process.exit(0)"],
+      {
+        cwd,
+        signal: preAborted.signal,
+      },
+    );
+    assert.equal(preRes.exitCode, 130);
+    assert.equal(preRes.timedOut, false);
+    assert.match(preRes.stderr, /\[process aborted\]/);
+
+    // 2. In-flight AbortSignal terminates child cleanly
+    const inFlightAc = new AbortController();
+    setTimeout(() => inFlightAc.abort(), 40);
+    const abortRes = await runSubprocess(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 10000)"],
+      { cwd, signal: inFlightAc.signal, timeoutMs: 5000 },
+    );
+    assert.equal(abortRes.exitCode, 130);
+    assert.equal(abortRes.timedOut, false);
+    assert.match(abortRes.stderr, /\[process aborted\]/);
+
+    // 3. Subprocess timeout maps to exitCode 124 and timedOut=true
+    const timeoutRes = await runSubprocess(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 10000)"],
+      { cwd, timeoutMs: 50 },
+    );
+    assert.equal(timeoutRes.timedOut, true);
+    assert.equal(timeoutRes.exitCode, 124);
+    assert.match(timeoutRes.stderr, /\[process timed out\]/);
+
+    // 4. JobManager records truncation marker and preserves [exit 0] footer after truncation
+    const jobs = new JobManager();
+    const job = jobs.startJob({
+      cwd,
+      task: "big-output",
+      label: "big-output",
+      executable: process.execPath,
+      args: ["-e", "process.stdout.write('A'.repeat(260000))"],
+      timeoutMs: 5000,
+    });
+    const events: string[] = [];
+    await new Promise<void>((resolve) => {
+      jobs.subscribe(job.jobId, (ev) => {
+        if (ev.type === "chunk") events.push(ev.chunk);
+        if (ev.type === "done") resolve();
+      });
+    });
+    const finalJob = jobs.getJob(job.jobId);
+    assert.equal(finalJob?.status, "succeeded");
+    assert.equal(finalJob?.exitCode, 0);
+    assert.match(finalJob?.output ?? "", /\[output truncated\]/);
+    assert.match(finalJob?.output ?? "", /\[exit 0\]/);
+    assert.ok(events.some((c) => c.includes("[output truncated]")));
+    assert.ok(events.some((c) => c.includes("[exit 0]")));
+
+    // 5. readBoundedResponseText distinguishes TimeoutError (504) vs AbortError (499)
+    const timeoutStream = new ReadableStream({
+      pull() {
+        return Promise.reject(new DOMException("timed out", "TimeoutError"));
+      },
+    });
+    await assert.rejects(
+      readBoundedResponseText(new Response(timeoutStream), 1024),
+      { statusCode: 504, code: "UPSTREAM_TIMEOUT" },
+    );
+    const abortStream = new ReadableStream({
+      pull() {
+        return Promise.reject(new DOMException("aborted", "AbortError"));
+      },
+    });
+    await assert.rejects(
+      readBoundedResponseText(new Response(abortStream), 1024),
+      { statusCode: 499, code: "REQUEST_ABORTED" },
+    );
+  });
+
+  test("Wave 6 hardening: strict JSON/body/path/query validation, corrupt file 422s, and card cache invalidation", async () => {
+    // 1. Half-encoded path traversal and NUL bytes rejected with 400 PATH_TRAVERSAL
+    // Pass explicit { hostname, port, path } to http.get so URL normalization does not strip %2e. before sending.
+    const parsedBase = new URL(baseUrl);
+    for (const badPath of [
+      "/api/packs/fixture-core/art/%2e.",
+      "/api/packs/fixture-core/art/.%2e",
+      "/api/packs/fixture-core/art/card%00id",
+    ]) {
+      const res = await new Promise<{ status: number; code: string }>(
+        (resolve, reject) => {
+          http
+            .get(
+              {
+                hostname: parsedBase.hostname,
+                port: Number(parsedBase.port),
+                path: badPath,
+              },
+              (incoming) => {
+                const chunks: Buffer[] = [];
+                incoming.on("data", (c: Buffer) => chunks.push(c));
+                incoming.on("end", () => {
+                  const text = Buffer.concat(chunks).toString("utf8");
+                  const parsed = JSON.parse(text) as {
+                    error?: { code?: string };
+                  };
+                  resolve({
+                    status: incoming.statusCode ?? 0,
+                    code: parsed.error?.code ?? text,
+                  });
+                });
+              },
+            )
+            .on("error", reject);
+        },
+      );
+      assert.equal(res.status, 400);
+      assert.equal(res.code, "PATH_TRAVERSAL");
+    }
+
+    // 2. Strict pagination & drafts query parameter validation
+    for (const badQuery of [
+      "/api/packs/fixture-core/cards?offset=10abc",
+      "/api/packs/fixture-core/cards?offset=-1",
+      "/api/packs/fixture-core/cards?limit=nope",
+      "/api/packs/fixture-core/drafts?includeStoreDrafts=maybe",
+    ]) {
+      const res = await fetchJson<{ error: { code: string } }>(
+        baseUrl,
+        badQuery,
+      );
+      assert.equal(res.status, 422);
+      assert.equal(res.data.error.code, "VALIDATION_ERROR");
+    }
+
+    // 3. Strict PUT /drafts/:cardId validation without mutating drafts.json
+    const draftsPath = path.join(
+      platformRoot,
+      "packs",
+      "fixture-core",
+      "authoring",
+      "drafts.json",
+    );
+    const draftsBefore = fs.readFileSync(draftsPath, "utf8");
+    for (const badDraft of [
+      { status: "bogus" },
+      { engineMode: "bogus" },
+      { declarativeSpec: "not-an-object" },
+      { declarativeSpec: [1, 2] },
+      { scriptSnippet: 42 },
+      { unparsedClauses: "not-an-array" },
+      { expectedRevision: -1 },
+      { acceptProposalIndex: 1.5 },
+      { acceptProposalIndex: 0, dismissProposalIndex: 0 },
+    ]) {
+      const res = await fetchJson<{ error: { code: string } }>(
+        baseUrl,
+        "/api/packs/fixture-core/drafts/FX-001",
+        { method: "PUT", body: JSON.stringify(badDraft) },
+      );
+      assert.equal(res.status, 422);
+      assert.equal(res.data.error.code, "VALIDATION_ERROR");
+    }
+    assert.equal(fs.readFileSync(draftsPath, "utf8"), draftsBefore);
+
+    // 4. Strict authoring endpoint validation (batch export/import, llm-generate, test-card)
+    const badExport = await request(
+      "/api/packs/fixture-core/authoring/agent-batch/export",
+      { statusFilter: "bogus" },
+    );
+    assert.equal(badExport.status, 422);
+    assert.equal(badExport.data.error.code, "VALIDATION_ERROR");
+
+    const badImportShape = await request(
+      "/api/packs/fixture-core/authoring/agent-batch/import",
+      { items: [{ cardId: "FX-001", status: "bogus" }] },
+    );
+    assert.equal(badImportShape.status, 422);
+    assert.equal(badImportShape.data.error.code, "VALIDATION_ERROR");
+
+    const badLlmIds = await request(
+      "/api/packs/fixture-core/authoring/llm-generate",
+      { cardIds: ["FX-001", 42] },
+    );
+    assert.equal(badLlmIds.status, 400);
+    assert.equal(badLlmIds.data.error.code, "INVALID_CARD_ID");
+
+    const badTestCard = await request(
+      "/api/packs/fixture-core/authoring/test-card",
+      { cardId: "--eval" },
+    );
+    assert.equal(badTestCard.status, 400);
+    assert.equal(badTestCard.data.error.code, "INVALID_CARD_ID");
+
+    // 5. Settings validation & mount path deduplication
+    for (const badSettings of [
+      { nakama: "bad" },
+      { llm: { provider: "unknown-llm" } },
+      { llm: { model: "   " } },
+      { godotAssetDir: 123 },
+    ]) {
+      const res = await request("/api/settings", badSettings, "PUT");
+      assert.equal(res.status, 422);
+      assert.equal(res.data.error.code, "VALIDATION_ERROR");
+    }
+
+    const dupMountDir = path.join(tmpRoot, "dup-mount-pack");
+    createFixturePack(dupMountDir, { packId: "fixture-dup-mount" });
+    const absMount = await request<PackDetail>("/api/packs/mount", {
+      path: dupMountDir,
+    });
+    assert.equal(absMount.status, 201);
+    const relMount = await request<PackDetail>("/api/packs/mount", {
+      path: path.relative(platformRoot, dupMountDir),
+    });
+    assert.equal(relMount.status, 201);
+    assert.equal(
+      app.registry
+        .getSettings()
+        .mountedPackPaths.filter((p) => p.includes("dup-mount-pack")).length,
+      1,
+    );
+    await request("/api/packs/unmount", { path: dupMountDir });
+
+    // 6. Manifest validation rejects unsafe assetNamespace & invalid deck section bounds
+    const unsafeNs = await request(
+      "/api/packs/fixture-core/manifest",
+      { assetNamespace: "../escape" },
+      "PUT",
+    );
+    assert.equal(unsafeNs.status, 422);
+    assert.equal(unsafeNs.data.error.code, "VALIDATION_ERROR");
+
+    // 7. Corrupt JSON in board.json / cards/*.json yields 422 (not 500) and card cache invalidates on atomic replace
+    const cachePackDir = path.join(platformRoot, "packs", "fixture-cache-w6");
+    createFixturePack(cachePackDir, { packId: "fixture-cache-w6" });
+    const cardsFile = path.join(cachePackDir, "cards", "set-a.json");
+    const boardFile = path.join(cachePackDir, "board.json");
+
+    // Warm card cache
+    const warmRes = await fetchJson<{
+      cards: Array<{ card: { cardId: string; name: { en: string } } }>;
+    }>(baseUrl, "/api/packs/fixture-cache-w6/cards");
+    assert.equal(warmRes.status, 200);
+    assert.equal(warmRes.data.cards[0]?.card.name.en, "Clockwork Sentinel");
+
+    // Atomic file replacement with identical byte length & updated inode invalidates cache
+    const origContent = fs.readFileSync(cardsFile, "utf8");
+    const replacedContent = origContent.replace(
+      "Clockwork Sentinel",
+      "Clockwork Defender",
+    );
+    assert.equal(
+      Buffer.byteLength(replacedContent),
+      Buffer.byteLength(origContent),
+    );
+    const tmpReplace = `${cardsFile}.swap`;
+    fs.writeFileSync(tmpReplace, replacedContent);
+    fs.renameSync(tmpReplace, cardsFile);
+
+    const refreshedRes = await fetchJson<{
+      cards: Array<{ card: { cardId: string; name: { en: string } } }>;
+    }>(baseUrl, "/api/packs/fixture-cache-w6/cards");
+    assert.equal(refreshedRes.status, 200);
+    assert.equal(
+      refreshedRes.data.cards[0]?.card.name.en,
+      "Clockwork Defender",
+    );
+
+    // Corrupt card file -> 422 INVALID_CARD_FILE
+    fs.writeFileSync(cardsFile, "{corrupt");
+    const corruptCards = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-cache-w6/cards",
+    );
+    assert.equal(corruptCards.status, 422);
+    assert.equal(corruptCards.data.error.code, "INVALID_CARD_FILE");
+
+    // Corrupt board file -> 422 INVALID_BOARD
+    fs.writeFileSync(boardFile, "{corrupt");
+    const corruptBoard = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-cache-w6",
+    );
+    assert.equal(corruptBoard.status, 422);
+    assert.equal(corruptBoard.data.error.code, "INVALID_BOARD");
+  });
+
+  test("Wave 6 hardening: error secret redaction, LLM abort, and Nakama 401 cache invalidation", async () => {
+    // 1. sanitizeErrorText redacts known secrets, Bearer/Basic auth, and control chars
+    const cleaned = sanitizeErrorText(
+      "Upstream failed\x07 Bearer tok_abc123 api_key=my-secret-xyz",
+      ["my-secret-xyz"],
+    );
+    assert.equal(cleaned.includes("tok_abc123"), false);
+    assert.equal(cleaned.includes("my-secret-xyz"), false);
+    assert.equal(cleaned.includes("\x07"), false);
+
+    // 2. LLM client redacts API key from upstream error & honors AbortSignal
+    const llmSecret = "sk-synthetic-redact-999";
+    const mockLlm = http.createServer((req, res) => {
+      req.resume();
+      if (req.url?.includes("slow")) {
+        setTimeout(() => {
+          if (!res.destroyed) {
+            res.writeHead(200);
+            res.end("{}");
+          }
+        }, 5000);
+        return;
+      }
+      res.writeHead(401, { "Content-Type": "text/plain" });
+      res.end(`Rejected key ${llmSecret} and Bearer ${llmSecret}`);
+    });
+    await new Promise<void>((r) => mockLlm.listen(0, "127.0.0.1", r));
+    const llmPort = (mockLlm.address() as AddressInfo).port;
+    try {
+      const pack = app.registry.getDiscoveredPack("fixture-core");
+      const manifest = readPackManifest(pack);
+      await assert.rejects(
+        generateCardRulesWithLlm({
+          config: {
+            provider: "openai-compatible",
+            baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+            model: "mock-model",
+            apiKey: llmSecret,
+          },
+          manifest,
+          board: { layoutMode: "1v1", cardZones: [] },
+          card: {
+            cardId: "FX-001",
+            setId: "SET01",
+            name: { en: "Clockwork Sentinel" },
+            cardType: "unit",
+            colors: ["amber"],
+            stats: {},
+            traits: [],
+            keywords: [],
+          },
+        }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.equal(err.message.includes(llmSecret), false);
+          assert.match(err.message, /\[REDACTED\]/);
+          return true;
+        },
+      );
+
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 30);
+      await assert.rejects(
+        generateCardRulesWithLlm({
+          config: {
+            provider: "openai-compatible",
+            baseUrl: `http://127.0.0.1:${llmPort}/slow`,
+            model: "mock-model",
+            apiKey: llmSecret,
+          },
+          manifest,
+          board: { layoutMode: "1v1", cardZones: [] },
+          card: {
+            cardId: "FX-001",
+            setId: "SET01",
+            name: { en: "Clockwork Sentinel" },
+            cardType: "unit",
+            colors: ["amber"],
+            stats: {},
+            traits: [],
+            keywords: [],
+          },
+          signal: ac.signal,
+        }),
+        { statusCode: 499, code: "LLM_ABORTED" },
+      );
+    } finally {
+      mockLlm.closeAllConnections();
+      await new Promise<void>((r) => mockLlm.close(() => r()));
+    }
+
+    // 3. Nakama RPC clears rejected token immediately during 401 refresh & redacts serverKey/token
+    let authCount = 0;
+    let rejectStaleToken = false;
+    let firstTokenRejected = false;
+    const nkKey = "nk-synthetic-secret-777";
+    const mockNk = http.createServer((req, res) => {
+      req.resume();
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v2/account/authenticate/device") {
+        authCount++;
+        const tok = authCount === 1 ? "tok-stale-1" : "tok-fresh-2";
+        setTimeout(
+          () => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ token: tok }));
+          },
+          authCount === 2 ? 40 : 0,
+        );
+        return;
+      }
+      if (url.pathname === "/v2/rpc/tcg_fail_redact") {
+        res.writeHead(500, { "Content-Type": "text/plain" });
+        res.end(`Boom with key ${nkKey} and Bearer tok-fresh-2`);
+        return;
+      }
+      if (
+        rejectStaleToken &&
+        req.headers.authorization === "Bearer tok-stale-1"
+      ) {
+        firstTokenRejected = true;
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ message: "expired" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          payload: JSON.stringify({ ok: true, value: { ok: true } }),
+        }),
+      );
+    });
+    await new Promise<void>((r) => mockNk.listen(0, "127.0.0.1", r));
+    const nkPort = (mockNk.address() as AddressInfo).port;
+    try {
+      const cfg = {
+        httpUrl: `http://127.0.0.1:${nkPort}/`,
+        consoleUrl: "http://127.0.0.1:7351",
+        serverKey: nkKey,
+      };
+      // Warm cache with tok-stale-1
+      const first = await callNakamaRpc<{ ok: boolean }>(cfg, "tcg_health");
+      assert.equal(first.ok, true);
+      assert.equal(authCount, 1);
+
+      // Now server starts rejecting tok-stale-1 with 401; firing two calls concurrently
+      // must coalesce into a single refresh (authCount === 2) and never reuse tok-stale-1
+      rejectStaleToken = true;
+      const [r1, r2] = await Promise.all([
+        callNakamaRpc<{ ok: boolean }>(cfg, "tcg_health"),
+        new Promise<{ ok: boolean }>((resolve, reject) =>
+          setTimeout(() => {
+            callNakamaRpc<{ ok: boolean }>(cfg, "tcg_health").then(
+              resolve,
+              reject,
+            );
+          }, 15),
+        ),
+      ]);
+      assert.equal(firstTokenRejected, true);
+      assert.equal(r1.ok, true);
+      assert.equal(r2.ok, true);
+      assert.equal(authCount, 2);
+
+      // Error text from Nakama RPC redacts serverKey & token
+      await assert.rejects(
+        callNakamaRpc(cfg, "tcg_fail_redact"),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.equal(err.message.includes(nkKey), false);
+          assert.equal(err.message.includes("tok-fresh-2"), false);
+          assert.match(err.message, /\[REDACTED\]/);
+          return true;
+        },
+      );
+    } finally {
+      mockNk.closeAllConnections();
+      await new Promise<void>((r) => mockNk.close(() => r()));
+    }
   });
 });

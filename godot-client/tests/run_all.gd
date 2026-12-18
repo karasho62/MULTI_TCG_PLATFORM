@@ -74,6 +74,7 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 	await _test_wave3_ux_and_stress(assets)
 	await _test_wave4_a11y_and_sync(assets)
 	_test_wave5_i18n_and_hotseat(assets)
+	await _test_wave6_i18n_and_session(assets)
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -508,7 +509,7 @@ func _test_field_rows(assets: PackAssetLoader) -> void:
 			_point_at(_card_by_id(table, ref.entityId))
 		_assert(_card_by_id(table, "far-0-0").is_selected and _card_by_id(table, "near-1-0").is_selected,
 			"Ordered selection remains on both rows after redraw")
-		var confirm := _find_button(table, "Confirm (2 / 2..2)")
+		var confirm := _find_button(table, locale.tr_key("prompt.confirm_count") % [2, 2, 2])
 		if confirm != null:
 			_point_at(confirm)
 		_assert(service.sent.size() == 3 and service.sent.back().payload.intent.get("selectedRefs") == candidates,
@@ -2760,3 +2761,267 @@ func _test_wave5_i18n_and_hotseat(assets: PackAssetLoader) -> void:
 		"Confirming target seat 3 restores board surface and clears pass-device banner")
 	table.queue_free()
 	hs.queue_free()
+
+func _ws_proj_frame(match_id: String, body: Dictionary) -> String:
+	return JSON.stringify({
+		"match_data": {
+			"match_id": match_id,
+			"op_code": TcgSession.OP_PROJECTION,
+			"data": Marshalls.utf8_to_base64(JSON.stringify(body)),
+		}
+	})
+
+func _test_wave6_i18n_and_session(assets: PackAssetLoader) -> void:
+	var cid := str(assets.list_cards("demo-elements")[0]["cardId"])
+
+	# 1. Full EN -> JA -> ZH live i18n parity across AppShell, Lobby, DeckLab, Replay, Tabletop, Inspector, PromptOverlay
+	var shell := AppShell.new()
+	shell.settings_path_override = SETTINGS
+	shell.profile_path_override = PROFILE
+	var vp := _desktop(shell)
+	shell.assets.register_client_pack(assets.get_pack("demo-elements"))
+	shell.deck_lab_scene.load_pack("demo-elements")
+	shell.deck_lab_scene.add_card_to_deck(cid)
+	var sample_proj := _make_sample_projection("1v1", "demo-elements", cid)
+	sample_proj["legalActions"] = {
+		"prompt": {"promptId": "p-i18n", "kind": "select_entities", "min": 0, "max": 1, "candidateRefs": [{"entityId": "h-a"}]},
+		"actions": [],
+	}
+	shell.tabletop_scene.apply_projection(sample_proj)
+	shell.replay_scene.load_frames([{"stepIndex": 0, "action": null, "projection": _make_sample_projection("1v1", "demo-elements", cid)}])
+
+	for loc in ["ja", "zh", "en"]:
+		shell.set_language(loc)
+		var tr := shell.i18n
+		_assert(tr.tr_key("status.offline") in shell._conn_badge.text,
+			"AppShell connection badge translates offline state in %s" % loc)
+		_assert(shell.lobby_scene._col1_lbl.text == tr.tr_key("lobby.col_server")
+			and shell.lobby_scene._col2_lbl.text == tr.tr_key("lobby.col_play")
+			and shell.lobby_scene._col3_lbl.text == tr.tr_key("lobby.col_series")
+			and shell.lobby_scene._inspect_series_btn.text == tr.tr_key("lobby.inspect_series")
+			and shell.lobby_scene._endpoint_edit.placeholder_text == tr.tr_key("lobby.endpoint_placeholder")
+			and shell.lobby_scene._series_info_label.text == tr.tr_key("lobby.series_hint"),
+			"LobbyScene headers, buttons, placeholders, and hints translate in %s" % loc)
+		_assert(shell.deck_lab_scene._dtitle_lbl.text == tr.tr_key("deck.title")
+			and shell.deck_lab_scene._saved_lbl.text == tr.tr_key("deck.saved_decks")
+			and shell.deck_lab_scene._clear_btn.text == tr.tr_key("deck.clear")
+			and shell.deck_lab_scene._hs_btn.text == tr.tr_key("deck.test_hotseat")
+			and shell.deck_lab_scene._prev_btn.text == tr.tr_key("deck.prev")
+			and shell.deck_lab_scene._next_btn.text == tr.tr_key("deck.next")
+			and shell.deck_lab_scene._search_edit.placeholder_text == tr.tr_key("deck.search_placeholder")
+			and shell.deck_lab_scene._color_opt.get_item_text(0) == tr.tr_key("deck.all_colors")
+			and shell.deck_lab_scene._type_opt.get_item_text(0) == tr.tr_key("deck.all_types"),
+			"DeckLabScene headings, buttons, filters, and placeholders translate in %s" % loc)
+		_assert(shell.replay_scene._title_lbl.text == tr.tr_key("replay.title")
+			and shell.replay_scene._refresh_btn.text == tr.tr_key("replay.refresh")
+			and shell.replay_scene._viewer_lbl.text == tr.tr_key("replay.perspective")
+			and shell.replay_scene._viewer_opt.get_item_text(0) == tr.tr_key("replay.spectator")
+			and shell.replay_scene._action_label.text == tr.tr_key("replay.initial_state"),
+			"ReplayPlayerScene sidebar, perspective, and action labels translate in %s" % loc)
+		_assert(shell.tabletop_scene._inspector._card_name.text == tr.tr_key("table.hover_inspect")
+			and shell.tabletop_scene._prompt_overlay._submit_btn.text == tr.tr_key("prompt.confirm_skip")
+			and shell.tabletop_scene._prompt_overlay._cancel_btn.text == tr.tr_key("table.cancel"),
+			"InspectorPanel and PromptOverlay translate in %s" % loc)
+
+	# Verify DeckLab import dialog works under JA locale (decoupled from English title string)
+	shell.set_language("ja")
+	var exported_ja := shell.deck_lab_scene.export_deck_json()
+	shell.deck_lab_scene._clear_deck()
+	shell.deck_lab_scene._open_import_dialog()
+	shell.deck_lab_scene._json_edit.text = exported_ja
+	shell.deck_lab_scene._on_json_dialog_confirmed()
+	shell.deck_lab_scene._json_dialog.hide()
+	_assert(shell.deck_lab_scene._sections.get("main", []).size() == 1,
+		"DeckLab JSON import dialog works under non-EN locale")
+	shell.set_language("en")
+	vp.queue_free()
+
+	# 2. Long-session JWT renewal hardening (proactive background refresh, cooldown, clock-skew WS handshake, missing uid preservation)
+	var now := int(Time.get_unix_time_from_system())
+	var s := TcgSession.new()
+	s.profile_path = PROFILE
+	s.base_http_url = "http://127.0.0.1:7350"
+	s.server_key = "defaultkey"
+	s.device_id = "dev-long"
+	s.user_id = "u-long"
+	s.username = "LongRunner"
+	s.refresh_token = "rt-long-1"
+	s.active_match_id = "match-long-1"
+	s.active_room_code = "LONG01"
+	s.is_hotseat_mode = true
+	s.hotseat_view_seat = 2
+	root.add_child(s)
+	var http_calls: Array = []
+	s._request_executor = func(url: String, _h: PackedStringArray, _m: int, _b: String, cb: Callable) -> void:
+		http_calls.append({"url": url, "cb": cb})
+	var refreshed_count := {"n": 0}
+	s.session_refreshed.connect(func(_u: String, _n: String) -> void: refreshed_count["n"] += 1)
+
+	# Proactive background refresh triggers from _process when near expiry without calling call_rpc
+	s.auth_token = _make_test_jwt("u-long", "LongRunner", now + 20)
+	s._decode_jwt_identity(s.auth_token)
+	s._process(0.016)
+	_assert(http_calls.size() == 1 and http_calls[0]["url"].ends_with("/v2/account/session/refresh"),
+		"Proactive _process triggers background JWT refresh within 30s skew")
+	# Subsequent frames while in-flight or on cooldown do not spam requests
+	s._process(0.016)
+	_assert(http_calls.size() == 1, "In-flight proactive refresh does not spam duplicate requests")
+	# Simulate transient 503 + network failure on fallback -> cooldown prevents immediate next-frame retry
+	http_calls[0]["cb"].call(HTTPRequest.RESULT_SUCCESS, 503, PackedStringArray(), "Busy".to_utf8_buffer())
+	http_calls[1]["cb"].call(HTTPRequest.RESULT_CANT_CONNECT, 0, PackedStringArray(), PackedByteArray())
+	s._process(0.016)
+	_assert(http_calls.size() == 2 and s.refresh_token == "rt-long-1",
+		"Transient proactive refresh failure enforces cooldown and preserves refresh_token")
+
+	# Manual/RPC queuing while _refresh_in_flight is true even if auth_token is still present
+	s._proactive_refresh_cooldown_until = 0
+	s.refresh_session()
+	var queued_res := []
+	s.call_rpc("tcg_list_packs", {}, func(v: Variant) -> void: queued_res.append(v))
+	_assert(http_calls.size() == 3 and s._pending_rpcs.size() == 1,
+		"RPC called while _refresh_in_flight queues instead of using rotating token")
+	# Refreshed JWT lacking uid claim preserves existing user_id and match state
+	var no_uid_jwt := _make_test_jwt("", "", now + 3600)
+	http_calls[2]["cb"].call(HTTPRequest.RESULT_SUCCESS, 200, PackedStringArray(), JSON.stringify({"token": no_uid_jwt, "refresh_token": "rt-long-2"}).to_utf8_buffer())
+	_assert(s.user_id == "u-long" and s.username == "LongRunner" and refreshed_count["n"] == 1
+		and s.active_match_id == "match-long-1" and s.hotseat_view_seat == 2,
+		"Refresh preserves user_id/username/match state when refreshed JWT omits uid")
+	_assert(http_calls.size() == 4 and http_calls[3]["url"].ends_with("/v2/rpc/tcg_list_packs"),
+		"Queued RPC dispatches after in-flight refresh completes")
+	http_calls[3]["cb"].call(HTTPRequest.RESULT_SUCCESS, 200, PackedStringArray(), _rpc_ok_raw({"packs": []}))
+	_assert(queued_res.size() == 1, "Queued RPC delivers response after refresh")
+
+	# Clock-skewed WS handshake failure marks _force_refresh_before_ws so next connect_socket refreshes
+	s._ws_connecting = true
+	s._ws_connected = false
+	var ws_errs := []
+	s.ws_error.connect(func(c: int, m: String) -> void: ws_errs.append([c, m]))
+	s._process(0.016)
+	_assert(s._force_refresh_before_ws and s._reconnect_scheduled,
+		"Failed WS handshake sets _force_refresh_before_ws and schedules reconnect")
+	s.connect_socket()
+	_assert(s._pending_ws_connect and not s._force_refresh_before_ws and http_calls.size() == 5,
+		"connect_socket refreshes JWT when _force_refresh_before_ws is set even with non-expiring local exp")
+	# Exhausted reconnect attempts emit ws_error instead of dropping silently on transient refresh failure
+	s._reconnect_attempts = s.max_reconnect_attempts
+	http_calls[4]["cb"].call(HTTPRequest.RESULT_SUCCESS, 503, PackedStringArray(), "Unavailable".to_utf8_buffer())
+	http_calls[5]["cb"].call(HTTPRequest.RESULT_CANT_CONNECT, 0, PackedStringArray(), PackedByteArray())
+	_assert(ws_errs.size() == 2 and ws_errs.back()[0] == ERR_UNAUTHORIZED,
+		"_fail_refresh emits ws_error when transient failure exhausts max_reconnect_attempts")
+	s.free()
+
+	# 3. Bot-acts-before-first-human-prompt handling (synthetic multi-step sequence + out-of-order guard)
+	var bs := _session()
+	var table := TabletopScene.new()
+	var b_vp := _desktop(table)
+	var b_i18n := TcgI18n.new()
+	var b_cos := CosmeticsManager.new()
+	b_cos.settings_path = SETTINGS
+	b_cos.sfx_muted = true
+	table.bind_services(bs, b_i18n, assets, b_cos)
+	bs.join_match("m-bot-first", false, false)
+	_assert(not bs.has_received_human_prompt and not bs.awaiting_opening_opponent and bs.last_projection_revision == -1,
+		"Fresh match join resets prompt/bot-opening tracking")
+
+	var make_bot_proj := func(rev: int, turn_num: int, active_seat: int, bot_units: int, prompt_dict: Dictionary) -> Dictionary:
+		var p := _make_sample_projection("1v1", "demo-elements", cid)
+		p["matchId"] = "m-bot-first"
+		p["revision"] = rev
+		p["turnNumber"] = turn_num
+		p["phase"] = "setup" if rev == 0 else "main"
+		p["turn"] = {"turnDirection": "clockwise", "activeSeats": [active_seat]}
+		var units := []
+		for i in range(bot_units):
+			units.append({"ref": {"entityId": "bot-u-%d" % i, "generation": 1}, "cardId": cid, "ownerSeat": 1, "orientation": "active", "stats": {"ap": 3, "hp": 3}})
+		p["zones"][3]["entities"] = units
+		p["zones"][3]["count"] = units.size()
+		var legal := {"actions": [], "canConcede": true}
+		if not prompt_dict.is_empty():
+			legal["prompt"] = prompt_dict
+		p["legalActions"] = legal
+		return p
+
+	# Rev 0: Bot acts first (setup); human has neither prompt nor actions yet
+	var rev0: Dictionary = make_bot_proj.call(0, 1, 1, 0, {})
+	bs._handle_ws_frame(_ws_proj_frame("m-bot-first", rev0))
+	_assert(bs.awaiting_opening_opponent and not bs.has_received_human_prompt and bs.last_projection_revision == 0,
+		"Rev 0 bot-first opening sets awaiting_opening_opponent=true and has_received_human_prompt=false")
+	_assert(table._wait_banner.visible and table._wait_label.text == b_i18n.tr_key("table.waiting_opponent")
+		and not table._prompt_overlay.visible and table._inspector._end_btn.disabled and not table._inspector._concede_btn.disabled,
+		"Tabletop displays waiting banner, disables End Phase, and preserves Concede while bot opens")
+
+	# Rev 1: Bot plays opening unit before human's first prompt
+	var rev1: Dictionary = make_bot_proj.call(1, 1, 1, 1, {})
+	bs._handle_ws_frame(_ws_proj_frame("m-bot-first", rev1))
+	_assert(bs.awaiting_opening_opponent and _card_by_id(table, "bot-u-0") != null and table._wait_banner.visible,
+		"Rev 1 renders bot unit on board while keeping waiting banner active before first human prompt")
+
+	# Out-of-order stale Rev 0 arriving after Rev 1 is dropped cleanly
+	bs._handle_ws_frame(_ws_proj_frame("m-bot-first", rev0))
+	_assert(bs.last_projection_revision == 1 and _card_by_id(table, "bot-u-0") != null,
+		"Stale Rev 0 projection arriving out-of-order is ignored")
+
+	# Rev 2: Bot finishes Turn 1 -> Turn 2 begins and Human receives their FIRST prompt
+	var first_prompt := {
+		"promptId": "p-first-human",
+		"kind": "choose_option",
+		"label": {"en": "Choose opening bonus"},
+		"options": [{"id": "opt-a", "label": {"en": "Draw 1"}}, {"id": "opt-b", "label": {"en": "Gain 1 Resource"}}],
+	}
+	var rev2: Dictionary = make_bot_proj.call(2, 2, 0, 1, first_prompt)
+	bs._handle_ws_frame(_ws_proj_frame("m-bot-first", rev2))
+	_assert(bs.has_received_human_prompt and not bs.awaiting_opening_opponent and bs.last_projection_revision == 2,
+		"Rev 2 first human prompt flips has_received_human_prompt=true and clears awaiting_opening_opponent")
+	_assert(table._prompt_overlay.visible and table._surface._prompt_active and not table._wait_banner.visible
+		and "TURN 2" in table._fx_bus._banner_label.text,
+		"First human prompt opens PromptOverlay, locks board actions, hides wait banner, and shows Turn 2 banner")
+
+	# Out-of-order stale Rev 1 (without prompt) cannot wipe out Human's active first prompt!
+	bs._handle_ws_frame(_ws_proj_frame("m-bot-first", rev1))
+	_assert(bs.last_projection_revision == 2 and table._prompt_overlay.visible and table._prompt_overlay._prompt.get("promptId") == "p-first-human",
+		"Stale pre-prompt Rev 1 arriving out-of-order cannot clobber first human prompt")
+
+	# Same-revision OP_SYNC resync (Rev 2) after reconnect restores cleanly
+	bs._handle_ws_frame(_ws_proj_frame("m-bot-first", rev2))
+	_assert(table._prompt_overlay.visible and table._prompt_overlay._prompt.get("promptId") == "p-first-human",
+		"Same-revision OP_SYNC resync preserves active first human prompt")
+
+	# Late-bound TabletopScene syncs cached session.last_projection / last_clocks automatically
+	bs._handle_ws_frame(JSON.stringify({
+		"match_data": {
+			"match_id": "m-bot-first",
+			"op_code": TcgSession.OP_CLOCKS,
+			"data": Marshalls.utf8_to_base64(JSON.stringify({"seats": [{"seatIndex": 0, "turnRemainingMs": 45000, "decisionRemainingMs": 15000, "connected": true}]})),
+		}
+	}))
+	var late_table := TabletopScene.new()
+	root.add_child(late_table)
+	late_table.bind_services(bs, b_i18n, assets, b_cos)
+	_assert(late_table._prompt_overlay.visible and "45s/15s" in late_table._inspector._clock_label.text,
+		"Late-bound TabletopScene restores cached session projection and clocks")
+	late_table.queue_free()
+
+	# Bot wins before first human prompt ever arrives -> clears awaiting_opening_opponent and waiting banner
+	bs.join_match("m-bot-otk", false, false)
+	bs._handle_ws_frame(_ws_proj_frame("m-bot-otk", make_bot_proj.call(0, 1, 1, 0, {})))
+	var bot_win: Dictionary = make_bot_proj.call(1, 1, 1, 1, {})
+	bot_win["matchId"] = "m-bot-otk"
+	bot_win["gameOver"] = {"reason": "bot_victory", "winningSeats": [1]}
+	bs._handle_ws_frame(_ws_proj_frame("m-bot-otk", bot_win))
+	_assert(not bs.awaiting_opening_opponent and not table._wait_banner.visible and "MATCH OVER" in table._inspector._phase_label.text,
+		"Terminal state before first human prompt clears awaiting_opening_opponent and shows MATCH OVER")
+
+	# 4. CardTableSurface._is_team_eliminated matches seatIndex even when seats array is out of order
+	var disordered_proj := _make_sample_projection("ffa_ring", "demo-elements", cid)
+	disordered_proj["seats"] = [
+		{"seatIndex": 2, "teamId": "seat-2", "eliminated": true},
+		{"seatIndex": 1, "teamId": "seat-1", "eliminated": false},
+		{"seatIndex": 0, "teamId": "seat-0", "eliminated": false},
+	]
+	_assert(not table._surface._is_team_eliminated(disordered_proj, [0])
+		and not table._surface._is_team_eliminated(disordered_proj, [1])
+		and table._surface._is_team_eliminated(disordered_proj, [2]),
+		"_is_team_eliminated resolves seat status by seatIndex even when seats array is out of order")
+
+	b_vp.queue_free()
+	bs.queue_free()

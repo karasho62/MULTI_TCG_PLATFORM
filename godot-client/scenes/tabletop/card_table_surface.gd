@@ -198,8 +198,9 @@ func _rebuild_board_ui() -> void:
 	var combat: Variant = projection.get("combat")
 	var combat_text := ""
 	if combat is Dictionary:
-		combat_text = "  |  ⚔ COMBAT [%s]" % TcgUtils.as_string(combat.get("stage", "")).to_upper()
-	_direction_badge.text = "TURN %d · %s · %s · %s%s" % [
+		var stage := TcgUtils.as_string(combat.get("stage", "")).to_upper()
+		combat_text = "  |  " + (_i18n.tr_key("table.combat_stage") % stage if _i18n != null else ("⚔ COMBAT [%s]" % stage))
+	_direction_badge.text = (_i18n.tr_key("table.board_banner") if _i18n != null else "TURN %d · %s · %s · %s%s") % [
 		TcgUtils.as_int(projection.get("turnNumber", 1)),
 		TcgUtils.as_string(projection.get("phase", "")).to_upper(),
 		layout_mode.to_upper(),
@@ -350,10 +351,13 @@ func _merged_highlight_ids() -> Dictionary:
 	return merged
 
 func _is_team_eliminated(projection: Dictionary, team_seats: Array) -> bool:
-	var seats_arr := TcgUtils.as_array(projection.get("seats", []))
+	var seats_by_idx := {}
+	for seat in TcgUtils.as_array(projection.get("seats", [])):
+		if seat is Dictionary and seat.has("seatIndex"):
+			seats_by_idx[TcgUtils.as_int(seat.get("seatIndex"), -1)] = seat
 	for s_idx in team_seats:
 		var idx := TcgUtils.as_int(s_idx, -1)
-		if idx >= 0 and idx < seats_arr.size() and not TcgUtils.as_bool(TcgUtils.as_dict(seats_arr[idx]).get("eliminated")):
+		if seats_by_idx.has(idx) and not TcgUtils.as_bool(TcgUtils.as_dict(seats_by_idx[idx]).get("eliminated")):
 			return false
 	return true
 
@@ -363,12 +367,14 @@ func _team_base_info(projection: Dictionary, owner_seat: String, team_id: String
 		base_zone = _find_zone(projection, "bastion", owner_seat, team_id)
 	var base_hidden := TcgUtils.is_zone_concealed(projection, base_zone)
 	var base_ents := [] if base_hidden else TcgUtils.as_array(base_zone.get("entities")).filter(func(e: Variant) -> bool: return e is Dictionary)
-	var base_hp_txt := "No Base" if base_ents.is_empty() and not base_hidden else "Base"
+	var no_base_lbl := _i18n.tr_key("table.no_base") if _i18n != null else "No Base"
+	var base_lbl := _i18n.tr_key("table.base_label") if _i18n != null else "Base"
+	var base_hp_txt := no_base_lbl if base_ents.is_empty() and not base_hidden else base_lbl
 	if base_ents.size() > 0 and not TcgUtils.is_entity_hidden(base_ents[0]):
 		var b_ent: Dictionary = base_ents[0]
 		var max_hp := TcgUtils.as_int(TcgUtils.as_dict(b_ent.get("stats", {})).get("hp", 3))
 		var b_dmg := TcgUtils.as_int(TcgUtils.as_dict(b_ent.get("counters", {})).get("damage", 0))
-		base_hp_txt = "Base %d/%d" % [max(0, max_hp - b_dmg), max_hp]
+		base_hp_txt = (_i18n.tr_key("table.base_hp") if _i18n != null else "Base %d/%d") % [max(0, max_hp - b_dmg), max_hp]
 	return {"zone": base_zone, "entities": base_ents, "hp_text": base_hp_txt}
 
 func _build_team_header(
@@ -400,11 +406,11 @@ func _build_team_header(
 	var name_lbl := Label.new()
 	name_lbl.text = "%s (%s)" % [t_id.to_upper(), ", ".join(seat_tags)]
 	if show_shields:
-		name_lbl.text += "  |  🛡 Shields: %d" % sh_count
+		name_lbl.text += "  |  " + ((_i18n.tr_key("table.shields_count") if _i18n != null else "🛡 Shields: %d") % sh_count)
 	if show_base:
 		name_lbl.text += "  |  🏰 " + str(base_info["hp_text"])
 	if all_eliminated:
-		name_lbl.text += "  [ELIMINATED]"
+		name_lbl.text += "  " + (_i18n.tr_key("table.eliminated_tag") if _i18n != null else "[ELIMINATED]")
 	name_lbl.add_theme_font_size_override("font_size", 12)
 	name_lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
 
@@ -476,9 +482,9 @@ func _build_seat_trays(projection: Dictionary, team_seats: Array, field_specs: D
 			"P%d: 💎 %d/%d (EX:%d)" % [seat_i + 1, active_res, TcgUtils.as_int(res_z.get("count", 0)), ex_res],
 		])
 		if not field_specs.has("hand"):
-			parts.append("🃏 Hand:%d" % TcgUtils.as_int(hand_z.get("count", 0)))
-		parts.append("📚 Deck:%d" % TcgUtils.as_int(deck_z.get("count", 0)))
-		parts.append("🗑 Trash:%d" % TcgUtils.as_int(trash_z.get("count", 0)))
+			parts.append((_i18n.tr_key("table.hand_count") if _i18n != null else "🃏 Hand:%d") % TcgUtils.as_int(hand_z.get("count", 0)))
+		parts.append((_i18n.tr_key("table.deck_count") if _i18n != null else "📚 Deck:%d") % TcgUtils.as_int(deck_z.get("count", 0)))
+		parts.append((_i18n.tr_key("table.trash_count") if _i18n != null else "🗑 Trash:%d") % TcgUtils.as_int(trash_z.get("count", 0)))
 		tray_lbl.text = " · ".join(parts)
 		tray_lbl.add_theme_font_size_override("font_size", 11)
 		tray_lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
@@ -735,17 +741,17 @@ func begin_action_target_selection(act: Dictionary) -> void:
 
 	var act_label := _i18n.resolve_text(act.get("label", act.get("intentKind", "Action"))) if _i18n else TcgUtils.as_string(act.get("intentKind", "Action"))
 	var hint := Label.new()
-	hint.text = "Select target for: %s" % act_label
+	hint.text = (_i18n.tr_key("table.select_target_for") if _i18n != null else "Select target for: %s") % act_label
 	hint.add_theme_font_size_override("font_size", 12)
 	hint.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
 	_action_bar.add_child(hint)
 
 	for tid in TcgUtils.as_array(act.get("validTargetTeams")):
 		var team := TcgUtils.as_string(tid)
-		_add_action_button("Target %s" % team.to_upper(), _submit_target.bind(act, "targetTeamId", team))
+		_add_action_button((_i18n.tr_key("table.target_team_named") if _i18n != null else "Target %s") % team.to_upper(), _submit_target.bind(act, "targetTeamId", team))
 	for seat in TcgUtils.as_array(act.get("validTargetSeats")):
 		var idx := TcgUtils.as_int(seat)
-		_add_action_button("Target P%d" % (idx + 1), _submit_target.bind(act, "targetSeat", idx))
+		_add_action_button((_i18n.tr_key("table.target_seat_named") if _i18n != null else "Target P%d") % (idx + 1), _submit_target.bind(act, "targetSeat", idx))
 	_add_cancel()
 	_rebuild_board_ui()
 
@@ -833,7 +839,7 @@ func trigger_attack_against_team(team_id: String) -> void:
 		_action_bar.visible = true
 		for act in choices:
 			var source := TcgUtils.ref_id(act.get("sourceRef"))
-			_add_action_button("Attack %s with %s" % [team_id, source], _submit_target.bind(act, "targetTeamId", team_id))
+			_add_action_button((_i18n.tr_key("table.attack_with") if _i18n != null else "Attack %s with %s") % [team_id, source], _submit_target.bind(act, "targetTeamId", team_id))
 		_add_cancel()
 
 func _build_intent(act: Dictionary) -> Dictionary:

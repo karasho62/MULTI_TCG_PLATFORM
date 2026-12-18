@@ -976,4 +976,198 @@ describe("room and series safeguards", () => {
       lowerSeries.seriesCode,
     );
   });
+
+  it("preserves custom decks across partial launch rollbacks without presets and guards invalid board reports", () => {
+    const h = createMockNakama({ includeDemoElements: false });
+    const { nk } = h;
+    const customDeck = { sections: { main: ["NP-1"] } };
+    h.registerVirtualPack({
+      manifest: {
+        schema: "tcg-pack-manifest-1",
+        packId: "no-preset-series",
+        packVersion: "1.0.0",
+        engineCompat: {
+          protocolVersion: "tcg-platform-v1",
+          minSdkVersion: "1.0.0",
+        },
+        name: { en: "No Preset Pack" },
+        locales: ["en"],
+        defaultLocale: "en",
+        formats: [
+          {
+            formatId: "np-1v1",
+            name: { en: "NP 1v1" },
+            seatCount: 2,
+            turnSchedule: "alternating_seat",
+            roomKind: "single_table",
+            deckRules: {
+              sections: [
+                {
+                  sectionId: "main",
+                  label: { en: "Main" },
+                  minCards: 1,
+                  maxCards: 4,
+                  maxCopiesPerCard: 4,
+                  allowedCardTypes: ["unit"],
+                },
+              ],
+            },
+            banlist: {},
+          },
+          {
+            formatId: "np-series",
+            name: { en: "NP Series" },
+            seatCount: 2,
+            turnSchedule: "alternating_seat",
+            roomKind: "team_series",
+            parallelBoards: 2,
+            deckRules: {
+              sections: [
+                {
+                  sectionId: "main",
+                  label: { en: "Main" },
+                  minCards: 1,
+                  maxCards: 4,
+                  maxCopiesPerCard: 4,
+                  allowedCardTypes: ["unit"],
+                },
+              ],
+            },
+            banlist: {},
+          },
+        ],
+        presets: [],
+        cardFiles: ["cards.json"],
+        boardFile: "board.json",
+        rulesEntry: "rules.ts",
+      },
+      board: { layoutMode: "1v1", cardZones: [] },
+      catalog: {
+        packId: "no-preset-series",
+        packVersion: "1.0.0",
+        cards: {
+          "NP-1": {
+            cardId: "NP-1",
+            setId: "S1",
+            name: { en: "Unit" },
+            cardType: "unit",
+            colors: ["blue"],
+            cost: 1,
+            stats: { ap: 1, hp: 1 },
+            traits: [],
+            keywords: [],
+          },
+        },
+      },
+      rulesSource: `
+        var k = sdk.kernel;
+        exports.default = {
+          packId: "no-preset-series",
+          packVersion: "1.0.0",
+          boardTopology: { layoutMode: "1v1", cardZones: [] },
+          validateDeck: function(deck, format, cat) {
+            return k.validateDeckAgainstFormat(deck, format, cat);
+          },
+          createInitialState: function() { return k.ok({}); },
+          dispatch: function(s) { return k.ok({ state: s, events: [], gameOver: null }); },
+          projectForSeat: function() { return {}; },
+          queryLegalActions: function() { return null; },
+          extractClockFacts: function() { return { terminal: false, turnNumber: 1, turnOwnerSeats: [0], decisionSeats: [], turnClockRunning: true, decisionClockRunning: false }; }
+        };
+      `,
+    });
+
+    // Private room retry preserves custom inline deck when no deck params are re-sent
+    const npRoom = createPrivateRoom(nk, "h0", "Host", {
+      packId: "no-preset-series",
+      formatId: "np-1v1",
+      deck: customDeck,
+    });
+    const origCreate = nk.matchCreate;
+    nk.matchCreate = () => {
+      throw new Error("room-launch-down");
+    };
+    assert.throws(
+      () =>
+        joinPrivateRoom(nk, "g1", "Guest", {
+          roomCode: npRoom.roomCode,
+          deck: customDeck,
+        }),
+      /room-launch-down/,
+    );
+    nk.matchCreate = origCreate;
+    const recoveredRoom = joinPrivateRoom(nk, "g1", "Guest", {
+      roomCode: npRoom.roomCode,
+    });
+    assert.equal(recoveredRoom.launchState, "launched");
+    assert.deepEqual(recoveredRoom.seats[1]?.deck, customDeck);
+
+    // Team series partial launch failure preserves custom decks on both launched & unlaunched boards when retrying without deck params
+    const npSeries = createTeamSeries(nk, "sa0", {
+      packId: "no-preset-series",
+      formatId: "np-series",
+      boardCount: 2,
+      deck: customDeck,
+    });
+    joinTeamSeries(nk, "sb0", {
+      seriesCode: npSeries.seriesCode,
+      team: "B",
+      boardIndex: 0,
+      deck: customDeck,
+    });
+    joinTeamSeries(nk, "sa1", {
+      seriesCode: npSeries.seriesCode,
+      team: "A",
+      boardIndex: 1,
+      deck: customDeck,
+    });
+    let calls = 0;
+    nk.matchCreate = (name, params) => {
+      if (++calls === 2) throw new Error("board1-down");
+      return origCreate(name, params);
+    };
+    assert.throws(
+      () =>
+        joinTeamSeries(nk, "sb1", {
+          seriesCode: npSeries.seriesCode,
+          team: "B",
+          boardIndex: 1,
+          deck: customDeck,
+        }),
+      /board1-down/,
+    );
+
+    // Invalid board reports and unlaunched-board reports during recruiting rollback are ignored
+    reportTeamSeriesBoardResult(nk, npSeries.seriesCode, -1, {
+      reason: "ko",
+      winningSeats: [0],
+      losingSeats: [1],
+    });
+    reportTeamSeriesBoardResult(nk, npSeries.seriesCode, 1.5, {
+      reason: "ko",
+      winningSeats: [0],
+      losingSeats: [1],
+    });
+    reportTeamSeriesBoardResult(nk, npSeries.seriesCode, 1, {
+      reason: "ko",
+      winningSeats: [0],
+      losingSeats: [1],
+    });
+    reportTeamSeriesBoardResult(nk, npSeries.seriesCode, 0, {
+      reason: "ko",
+      winningSeats: null as never,
+      losingSeats: [1],
+    });
+    assert.equal(getTeamSeries(nk, npSeries.seriesCode).scoreA, 0);
+
+    // Retrying via already-launched board 0 without deck args succeeds once matchCreate recovers
+    nk.matchCreate = origCreate;
+    const recoveredSeries = joinTeamSeries(nk, "sa0", {
+      seriesCode: npSeries.seriesCode,
+      team: "A",
+      boardIndex: 0,
+    });
+    assert.equal(recoveredSeries.status, "running");
+    assert.ok(recoveredSeries.boards[1]?.matchId !== null);
+  });
 });

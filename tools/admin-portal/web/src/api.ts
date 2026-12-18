@@ -393,8 +393,14 @@ export const studioApi = {
   getNakamaStatus(signal?: AbortSignal): Promise<NakamaStatusReport> {
     return requestJson("/api/nakama/status", signal ? { signal } : undefined);
   },
-  getNakamaPack(packId: string): Promise<Record<string, unknown>> {
-    return requestJson(`/api/nakama/packs/${encodeURIComponent(packId)}`);
+  getNakamaPack(
+    packId: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return requestJson(
+      `/api/nakama/packs/${encodeURIComponent(packId)}`,
+      signal ? { signal } : undefined,
+    );
   },
   createNakamaRoom(payload: {
     packId: string;
@@ -408,19 +414,37 @@ export const studioApi = {
       body: JSON.stringify(payload),
     });
   },
-  getNakamaRoom(code: string): Promise<Record<string, unknown>> {
-    return requestJson(`/api/nakama/rooms/${encodeURIComponent(code)}`);
+  getNakamaRoom(
+    code: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return requestJson(
+      `/api/nakama/rooms/${encodeURIComponent(code)}`,
+      signal ? { signal } : undefined,
+    );
   },
-  getNakamaSeries(code: string): Promise<Record<string, unknown>> {
-    return requestJson(`/api/nakama/series/${encodeURIComponent(code)}`);
+  getNakamaSeries(
+    code: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return requestJson(
+      `/api/nakama/series/${encodeURIComponent(code)}`,
+      signal ? { signal } : undefined,
+    );
   },
   listNakamaReplays(
     signal?: AbortSignal,
   ): Promise<{ replays: Array<Record<string, unknown>> }> {
     return requestJson("/api/nakama/replays", signal ? { signal } : undefined);
   },
-  getNakamaReplay(replayId: string): Promise<Record<string, unknown>> {
-    return requestJson(`/api/nakama/replays/${encodeURIComponent(replayId)}`);
+  getNakamaReplay(
+    replayId: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return requestJson(
+      `/api/nakama/replays/${encodeURIComponent(replayId)}`,
+      signal ? { signal } : undefined,
+    );
   },
 };
 
@@ -441,6 +465,7 @@ export function subscribeToJobStream(
   let closed = false,
     finished = false,
     recovering = false;
+  const recoveryController = new AbortController();
   const isObj = (v: unknown): v is Record<string, unknown> =>
     v !== null && typeof v === "object" && !Array.isArray(v);
   const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/stream`);
@@ -480,15 +505,11 @@ export function subscribeToJobStream(
     if (closed || finished || recovering) return;
     try {
       const data: unknown = JSON.parse((ev as MessageEvent<string>).data);
-      if (
-        isObj(data) &&
-        typeof data.status === "string" &&
-        typeof data.exitCode === "number"
-      ) {
+      if (isObj(data) && typeof data.status === "string") {
         finished = true;
         callbacks.onDone({
           status: data.status as JobRecord["status"],
-          exitCode: data.exitCode,
+          exitCode: typeof data.exitCode === "number" ? data.exitCode : -1,
         });
         es.close();
       }
@@ -500,7 +521,7 @@ export function subscribeToJobStream(
     es.close();
     if (closed || finished || recovering) return;
     recovering = true;
-    void studioApi.getJob(jobId).then(
+    void studioApi.getJob(jobId, recoveryController.signal).then(
       (job) => {
         if (closed || finished) return;
         finished = true;
@@ -512,7 +533,7 @@ export function subscribeToJobStream(
         callbacks.onDone({ status: job.status, exitCode: job.exitCode ?? -1 });
       },
       (err) => {
-        if (!closed && !finished)
+        if (!closed && !finished && !isAbortError(err))
           callbacks.onError?.(
             err instanceof Error ? err : new Error(String(err)),
           );
@@ -521,6 +542,7 @@ export function subscribeToJobStream(
   };
   return () => {
     closed = true;
+    recoveryController.abort();
     es.close();
   };
 }

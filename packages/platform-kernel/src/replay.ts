@@ -4,6 +4,7 @@ import {
   type ReplayActionRecord,
 } from "./authority.js";
 import { isDeepStrictEqual, clone } from "./facilities.js";
+import { isPlainObject } from "./json.js";
 import type { GameModule } from "./game-module.js";
 import type {
   BoardTopologySpec,
@@ -94,6 +95,14 @@ export function buildReplayTimelineChunk<TState, TIntent>(
   params: BuildReplayTimelineChunkParams<TState, TIntent>,
 ): Outcome<ReplayTimelineChunk> {
   const { replay, module, format, catalog, viewer } = params;
+  if (
+    !isPlainObject(replay) ||
+    !Array.isArray(replay.actions) ||
+    !isPlainObject(replay.seed) ||
+    !Array.isArray(replay.seed.seats)
+  ) {
+    return fail("INVALID_REPLAY_PARAMS", "Malformed replay record");
+  }
   if (
     replay.packId !== module.packId ||
     replay.packVersion !== module.packVersion ||
@@ -229,7 +238,10 @@ export function buildReplayTimelineChunk<TState, TIntent>(
   }
 
   for (let i = 0; i < totalSteps; i++) {
-    const act = replay.actions[i]!;
+    const act = replay.actions[i];
+    if (!isPlainObject(act)) {
+      return fail("REPLAY_DIVERGENCE", `Malformed action record at step ${i}`);
+    }
     let events: ReplayActionRecord["events"];
     if (act.terminate) {
       if (owner.getGameOver() || act.seatIndex !== -1)

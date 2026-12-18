@@ -54,6 +54,7 @@ function getGodotPathCandidates(): string[] {
 
 function resolveGodotBinarySync(): string | null {
   for (const bin of [...getGodotPathCandidates(), "godot4", "godot"]) {
+    if (bin.includes("\0")) continue;
     if ((bin.includes("/") || bin.includes("\\")) && !fs.existsSync(bin)) {
       continue;
     }
@@ -86,6 +87,7 @@ async function probeGodotBinary(cwd: string): Promise<GodotProbeResult> {
   };
 
   for (const candidate of pathCandidates) {
+    if (candidate.includes("\0")) continue;
     if (
       (candidate.includes("/") || candidate.includes("\\")) &&
       fs.existsSync(candidate)
@@ -153,7 +155,11 @@ function readStagedIndexCache(platformRoot: string): StagedIndexCache {
         resolveInsideDir(platformRoot, ".local-packs", "index.json"),
         "utf8",
       ),
-    ) as {
+    ) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Expected a JSON object in .local-packs/index.json");
+    }
+    const obj = parsed as {
       packs?: Array<{
         packId: string;
         packVersion: string;
@@ -161,7 +167,7 @@ function readStagedIndexCache(platformRoot: string): StagedIndexCache {
         rulesPath: string;
       }>;
     };
-    const packs = Array.isArray(parsed.packs) ? parsed.packs : [];
+    const packs = Array.isArray(obj.packs) ? obj.packs : [];
     return {
       exists: true,
       ok: true,
@@ -269,7 +275,10 @@ function inspectPackStaging(
       ...(stagedVersion ? { stagedVersion } : {}),
     };
   } catch (err) {
-    return { stagingStatus: "stale", stagingDetails: String(err) };
+    return {
+      stagingStatus: "stale",
+      stagingDetails: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -678,14 +687,15 @@ export function runDoctorTask(
     task === "pack:build" ||
     task === "pack:audit"
   ) {
-    if (!packId) {
+    const trimmedPackId = typeof packId === "string" ? packId.trim() : "";
+    if (!trimmedPackId) {
       throw new StudioError(
         400,
         "PACK_ID_REQUIRED",
         `Task '${task}' requires a packId`,
       );
     }
-    const pack = registry.getDiscoveredPack(packId);
+    const pack = registry.getDiscoveredPack(trimmedPackId);
     registry.assertPackTrusted(pack, task);
     const cmds = pack.studioConfig?.commands;
     let commandStr: string | undefined;
@@ -701,7 +711,7 @@ export function runDoctorTask(
         throw new StudioError(
           400,
           "AUDIT_COMMAND_UNCONFIGURED",
-          `Pack '${packId}' does not define commands.audit in studio.config.json`,
+          `Pack '${pack.packId}' does not define commands.audit in studio.config.json`,
         );
       }
     }
@@ -709,7 +719,7 @@ export function runDoctorTask(
     const parsed = parseCommandString(commandStr);
     return jobManager.startJob({
       task,
-      label: `${packId} — ${task.replace("pack:", "")}`,
+      label: `${pack.packId} — ${task.replace("pack:", "")}`,
       executable: parsed.executable,
       args: parsed.args,
       cwd: pack.packDir,

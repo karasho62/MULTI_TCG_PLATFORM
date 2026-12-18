@@ -98,6 +98,13 @@ export function parseWireIntentEnvelope(
       message: "concede must be a boolean",
     };
   }
+  if (obj.intent !== undefined && !isPlainObject(obj.intent)) {
+    return {
+      ok: false,
+      code: "INVALID_REQUEST",
+      message: "intent must be an object",
+    };
+  }
   if (!obj.concede && !isPlainObject(obj.intent)) {
     return {
       ok: false,
@@ -189,7 +196,7 @@ export function validateDeckAgainstFormat(
         banLimit !== undefined
           ? Math.min(banLimit, spec.maxCopiesPerCard)
           : spec.maxCopiesPerCard;
-      if (maxAllowed === 0) {
+      if (maxAllowed <= 0) {
         return fail(
           "BANNED_CARD",
           `Card '${cardId}' is banned in format '${format.formatId}'`,

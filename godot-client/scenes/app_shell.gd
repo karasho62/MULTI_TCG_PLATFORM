@@ -24,6 +24,8 @@ var _title_lbl: Label
 var _nav_buttons: Dictionary = {}
 var _lang_buttons: Dictionary = {}
 var _conn_badge: Label
+var _conn_state: String = "offline"
+var _conn_user: String = ""
 var _pages: Dictionary = {}
 
 func _ready() -> void:
@@ -159,25 +161,50 @@ func _badge(message: String, color: Color) -> void:
 	_conn_badge.text = "● " + message
 	_conn_badge.add_theme_color_override("font_color", color)
 
+func _update_conn_badge() -> void:
+	match _conn_state:
+		"authenticated":
+			_badge(_conn_user if _conn_user != "" else i18n.tr_key("lobby.connected"), TcgThemeFactory.GLOW_LEGAL)
+		"refreshed":
+			var who := _conn_user if _conn_user != "" else i18n.tr_key("status.session")
+			_badge("%s (%s)" % [who, i18n.tr_key("status.refreshed")], TcgThemeFactory.GLOW_LEGAL)
+		"connected":
+			_badge(_conn_user if _conn_user != "" else i18n.tr_key("lobby.connected"), TcgThemeFactory.GLOW_LEGAL)
+		"reconnecting":
+			_badge(i18n.tr_key("status.reconnecting"), Color("#fbbf24"))
+		"disconnected":
+			_badge(i18n.tr_key("status.disconnected"), TcgThemeFactory.GLOW_ATTACK)
+		"auth_failed":
+			_badge(i18n.tr_key("status.auth_failed"), TcgThemeFactory.GLOW_ATTACK)
+		_:
+			_badge(i18n.tr_key("status.offline"), TcgThemeFactory.TEXT_MUTED)
+
 func _wire_signals() -> void:
 	session.rpc_error.connect(func(id: String, msg: String): _show_error("[%s] %s" % [id, msg]))
 	session.ws_error.connect(func(code: int, msg: String): _show_error("[%d] %s" % [code, msg]))
 	session.authenticated.connect(func(_uid: String, uname: String):
-		_badge(uname, TcgThemeFactory.GLOW_LEGAL)
+		_conn_state = "authenticated"
+		_conn_user = uname
+		_update_conn_badge()
 	)
 	session.session_refreshed.connect(func(_uid: String, uname: String):
-		_badge("%s (Refreshed)" % (uname if uname != "" else "Session"), TcgThemeFactory.GLOW_LEGAL)
+		_conn_state = "refreshed"
+		_conn_user = uname
+		_update_conn_badge()
 	)
 	session.socket_connected.connect(func():
-		_badge(session.username if session.username != "" else "Connected", TcgThemeFactory.GLOW_LEGAL)
+		_conn_state = "connected"
+		_conn_user = session.username
+		_update_conn_badge()
 	)
 	session.socket_disconnected.connect(func():
-		if session.auto_reconnect:
-			_badge("Reconnecting...", Color("#fbbf24"))
-		else:
-			_badge("Disconnected", TcgThemeFactory.GLOW_ATTACK)
+		_conn_state = "reconnecting" if session.auto_reconnect else "disconnected"
+		_update_conn_badge()
 	)
-	session.auth_failed.connect(func(_reason: String): _badge("Auth Failed", TcgThemeFactory.GLOW_ATTACK))
+	session.auth_failed.connect(func(_reason: String):
+		_conn_state = "auth_failed"
+		_update_conn_badge()
+	)
 	lobby_scene.series_banner_updated.connect(tabletop_scene.set_series_banner)
 	lobby_scene.pack_selected.connect(func(pack_id: String) -> void:
 		deck_lab_scene.load_pack(pack_id)
@@ -239,6 +266,7 @@ func _refresh_locale() -> void:
 	(_nav_buttons["deck_lab"] as Button).text = i18n.tr_key("nav.deck_lab")
 	(_nav_buttons["replays"] as Button).text = i18n.tr_key("nav.replays")
 	(_nav_buttons["cosmetics"] as Button).text = i18n.tr_key("nav.cosmetics")
+	_update_conn_badge()
 	tabletop_scene.refresh_locale()
 	deck_lab_scene.refresh_locale()
 	replay_scene.refresh_locale()

@@ -7,12 +7,15 @@ import {
   packMutex,
   packLockKey,
   atomicWriteFileSync,
+  isPlainObject,
+  isStringArray,
   resolveInsideDirForWrite,
   StudioError,
   appendCommandArgs,
   parseCommandString,
   resolveInsideDir,
   runSubprocess,
+  sanitizeErrorText,
   sanitizeFilename,
 } from "./command-utils.js";
 import { generateCardRulesWithLlm } from "./llm-client.js";
@@ -53,6 +56,165 @@ import type {
 import type { WorkspaceRegistry } from "./workspace-registry.js";
 
 const AUTHORING_STORE_SCHEMA = "tcg-authoring-drafts-1" as const;
+
+export const VALID_REVIEW_STATUSES = new Set<ReviewStatus>([
+  "unparsed",
+  "draft",
+  "needs_review",
+  "verified",
+  "blocked",
+]);
+const VALID_ENGINE_MODES = new Set<"declarative" | "script" | "hybrid">([
+  "declarative",
+  "script",
+  "hybrid",
+]);
+
+function validateUpsertDraftInput(input: UpsertDraftInput): void {
+  if (!isPlainObject(input)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "Draft payload must be a JSON object",
+    );
+  }
+  if (
+    input.expectedRevision !== undefined &&
+    (typeof input.expectedRevision !== "number" ||
+      !Number.isInteger(input.expectedRevision) ||
+      input.expectedRevision < 0)
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "expectedRevision must be a non-negative integer",
+    );
+  }
+  if (
+    input.acknowledgeSourceChange !== undefined &&
+    typeof input.acknowledgeSourceChange !== "boolean"
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "acknowledgeSourceChange must be a boolean",
+    );
+  }
+  if (
+    input.autoLockEdited !== undefined &&
+    typeof input.autoLockEdited !== "boolean"
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "autoLockEdited must be a boolean",
+    );
+  }
+  if (
+    input.status !== undefined &&
+    (typeof input.status !== "string" ||
+      !VALID_REVIEW_STATUSES.has(input.status))
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "status must be one of: unparsed, draft, needs_review, verified, blocked",
+    );
+  }
+  if (
+    input.engineMode !== undefined &&
+    (typeof input.engineMode !== "string" ||
+      !VALID_ENGINE_MODES.has(input.engineMode))
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "engineMode must be one of: declarative, script, hybrid",
+    );
+  }
+  if (
+    input.declarativeSpec !== undefined &&
+    input.declarativeSpec !== null &&
+    !isPlainObject(input.declarativeSpec)
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "declarativeSpec must be a JSON object or null",
+    );
+  }
+  if (
+    input.scriptSnippet !== undefined &&
+    typeof input.scriptSnippet !== "string"
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "scriptSnippet must be a string",
+    );
+  }
+  if (
+    input.unparsedClauses !== undefined &&
+    !isStringArray(input.unparsedClauses)
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "unparsedClauses must be an array of strings",
+    );
+  }
+  if (
+    input.reviewNotes !== undefined &&
+    typeof input.reviewNotes !== "string"
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "reviewNotes must be a string",
+    );
+  }
+  if (input.lockedFields !== undefined && !isStringArray(input.lockedFields)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "lockedFields must be an array of strings",
+    );
+  }
+  if (
+    input.acceptProposalIndex !== undefined &&
+    (typeof input.acceptProposalIndex !== "number" ||
+      !Number.isInteger(input.acceptProposalIndex) ||
+      input.acceptProposalIndex < 0)
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "acceptProposalIndex must be a non-negative integer",
+    );
+  }
+  if (
+    input.dismissProposalIndex !== undefined &&
+    (typeof input.dismissProposalIndex !== "number" ||
+      !Number.isInteger(input.dismissProposalIndex) ||
+      input.dismissProposalIndex < 0)
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "dismissProposalIndex must be a non-negative integer",
+    );
+  }
+  if (
+    input.acceptProposalIndex !== undefined &&
+    input.dismissProposalIndex !== undefined
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "Provide either acceptProposalIndex or dismissProposalIndex, not both",
+    );
+  }
+}
 
 function getInboxDir(pack: DiscoveredPack): string {
   const rel = pack.studioConfig?.inboxDir?.trim() || "inbox";
@@ -192,6 +354,7 @@ export async function upsertCardDraft(
   cardId: string,
   input: UpsertDraftInput,
 ): Promise<AuthoringCardDraft> {
+  validateUpsertDraftInput(input);
   return packMutex.withLock(packLockKey(pack.packDir), () => {
     const manifest = readPackManifest(pack);
     const card = findPackCardMetadata(pack, manifest, cardId);
@@ -218,13 +381,13 @@ export async function upsertCardDraft(
     const existing = store.drafts[cardId];
 
     const locked = new Set<string>(
-      existing?.manualOverrides.lockedFields ?? [],
+      existing?.manualOverrides?.lockedFields ?? [],
     );
     const draft: AuthoringCardDraft = existing
       ? {
           ...existing,
           manualOverrides: {
-            ...existing.manualOverrides,
+            ...(existing.manualOverrides ?? {}),
             lockedFields: Array.from(locked),
           },
           ...(existing.pendingProposals
@@ -381,7 +544,7 @@ export function applyGeneratedProposalToStore(
       existing.sourceDigest !== digest &&
       incoming.sourceDigest === undefined);
   const lockedSet = new Set<string>(
-    existing?.manualOverrides.lockedFields ?? [],
+    existing?.manualOverrides?.lockedFields ?? [],
   );
 
   if (existing) {
@@ -768,7 +931,7 @@ export async function compilePackCards(
       // Snapshot ALL locked drafts across the entire store (not just selected) before running hook
       const lockedSnapshots = new Map<string, AuthoringCardDraft>();
       for (const [id, draft] of Object.entries(beforeStore.drafts)) {
-        if (draft.manualOverrides.lockedFields.length > 0) {
+        if ((draft.manualOverrides?.lockedFields?.length ?? 0) > 0) {
           lockedSnapshots.set(id, structuredClone(draft));
         }
       }
@@ -972,10 +1135,11 @@ export async function compilePackCards(
         };
       } catch (error) {
         restoreBefore();
+        const msg = error instanceof Error ? error.message : String(error);
         throw new StudioError(
           502,
           "INVALID_COMPILER_OUTPUT",
-          `Invalid compiler output: ${String(error)}`,
+          `Invalid compiler output: ${sanitizeErrorText(msg)}`,
         );
       }
     }
@@ -1033,6 +1197,7 @@ export async function generatePackCardsWithLlm(
     cardIds: string[];
     dryRun?: boolean;
     instructions?: string;
+    signal?: AbortSignal;
   },
 ): Promise<LlmGenerateResult> {
   if (!Array.isArray(input.cardIds) || input.cardIds.length === 0) {
@@ -1043,6 +1208,7 @@ export async function generatePackCardsWithLlm(
     );
   }
 
+  const uniqueCardIds = Array.from(new Set(input.cardIds));
   const settings = registry.getSettings();
   const manifest = readPackManifest(pack);
   const board = readPackBoard(pack, manifest);
@@ -1052,7 +1218,7 @@ export async function generatePackCardsWithLlm(
 
   const outcomes: LlmCardGenerationOutcome[] = [];
 
-  for (const cardId of input.cardIds) {
+  for (const cardId of uniqueCardIds) {
     const rec = recordMap.get(cardId);
     if (!rec) {
       outcomes.push({
@@ -1072,6 +1238,7 @@ export async function generatePackCardsWithLlm(
       ...(input.instructions !== undefined
         ? { instructions: input.instructions }
         : {}),
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
     });
 
     const proposal: AuthoringProposal = {
@@ -1342,9 +1509,20 @@ export async function importAgentBatch(
           `Agent batch '${safeId}' not found`,
         );
       }
-      const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
-        items?: AgentBatchImportEntry[];
-      };
+      let raw: { items?: AgentBatchImportEntry[] };
+      try {
+        const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+        if (!isPlainObject(parsed)) {
+          throw new Error("Expected a JSON object");
+        }
+        raw = parsed as { items?: AgentBatchImportEntry[] };
+      } catch {
+        throw new StudioError(
+          422,
+          "INVALID_BATCH_PAYLOAD",
+          `Stored agent batch '${safeId}' is unreadable or malformed`,
+        );
+      }
       for (const item of raw.items ?? [])
         if (item?.sourceDigest) digests.set(item.cardId, item.sourceDigest);
       entries ??= raw.items;
@@ -1367,10 +1545,83 @@ export async function importAgentBatch(
     const proposed: string[] = [];
     const skipped: Array<{ cardId: string; reason: string }> = [];
 
-    for (const item of entries) {
-      if (!item || typeof item.cardId !== "string") {
+    for (let idx = 0; idx < entries.length; idx++) {
+      const item = entries[idx];
+      if (!isPlainObject(item) || typeof item.cardId !== "string") {
         skipped.push({ cardId: "(unknown)", reason: "Missing cardId" });
         continue;
+      }
+      if (
+        item.status !== undefined &&
+        (typeof item.status !== "string" ||
+          !VALID_REVIEW_STATUSES.has(item.status as ReviewStatus))
+      ) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          `items[${idx}].status is invalid`,
+        );
+      }
+      if (
+        item.engineMode !== undefined &&
+        (typeof item.engineMode !== "string" ||
+          !VALID_ENGINE_MODES.has(
+            item.engineMode as "declarative" | "script" | "hybrid",
+          ))
+      ) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          `items[${idx}].engineMode is invalid`,
+        );
+      }
+      if (
+        item.declarativeSpec !== undefined &&
+        item.declarativeSpec !== null &&
+        !isPlainObject(item.declarativeSpec)
+      ) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          `items[${idx}].declarativeSpec must be a JSON object or null`,
+        );
+      }
+      if (
+        item.scriptSnippet !== undefined &&
+        typeof item.scriptSnippet !== "string"
+      ) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          `items[${idx}].scriptSnippet must be a string`,
+        );
+      }
+      if (
+        item.unparsedClauses !== undefined &&
+        !isStringArray(item.unparsedClauses)
+      ) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          `items[${idx}].unparsedClauses must be an array of strings`,
+        );
+      }
+      if (item.notes !== undefined && typeof item.notes !== "string") {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          `items[${idx}].notes must be a string`,
+        );
+      }
+      if (
+        item.sourceDigest !== undefined &&
+        typeof item.sourceDigest !== "string"
+      ) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          `items[${idx}].sourceDigest must be a string`,
+        );
       }
       const rec = cardMap.get(item.cardId);
       if (!rec) {
@@ -1701,7 +1952,7 @@ export async function runTargetedCardTest(
   registry: WorkspaceRegistry,
   cardId: string,
 ): Promise<CardTestResult> {
-  if (!cardId || !/^[A-Za-z0-9._-]+$/.test(cardId)) {
+  if (!validId(cardId) || cardId.includes("..")) {
     throw new StudioError(400, "INVALID_CARD_ID", "Invalid cardId format");
   }
 

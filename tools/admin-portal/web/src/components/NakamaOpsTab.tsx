@@ -48,26 +48,41 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
 
   const copyTimerRef = useRef<number | null>(null);
   const loadRef = useRef<AbortController | null>(null);
+  const replaysAbortRef = useRef<AbortController | null>(null);
+  const actionAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
-  const reloadReplays = async (fromAction = false) => {
-    const signal = loadRef.current?.signal;
+  const onStatusUpdatedRef = useRef(onStatusUpdated);
+  onStatusUpdatedRef.current = onStatusUpdated;
+  const reloadReplays = async (
+    fromAction = false,
+    parentSignal?: AbortSignal,
+  ) => {
+    let localController: AbortController | null = null;
+    if (!parentSignal) {
+      replaysAbortRef.current?.abort();
+      localController = new AbortController();
+      replaysAbortRef.current = localController;
+    }
+    const signal = parentSignal ?? localController!.signal;
     if (fromAction) {
       setError(null);
       setActionBusy(true);
     }
     try {
       const result = await studioApi.listNakamaReplays(signal);
-      if (mountedRef.current && !signal?.aborted) setReplays(result.replays);
+      if (mountedRef.current && !signal.aborted) setReplays(result.replays);
     } catch (err) {
-      if (mountedRef.current && !signal?.aborted && !isAbortError(err)) {
+      if (mountedRef.current && !signal.aborted && !isAbortError(err)) {
         setError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (fromAction && mountedRef.current) setActionBusy(false);
+      if (fromAction && mountedRef.current && !signal.aborted)
+        setActionBusy(false);
     }
   };
   const refreshStatus = async () => {
     loadRef.current?.abort();
+    replaysAbortRef.current?.abort();
     const controller = new AbortController();
     loadRef.current = controller;
     const { signal } = controller;
@@ -77,7 +92,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
       const s = await studioApi.getNakamaStatus(signal);
       if (!mountedRef.current || signal.aborted) return;
       setStatus(s);
-      onStatusUpdated(s);
+      onStatusUpdatedRef.current(s);
       if (s.online && s.packs.length > 0) {
         const chosen = s.packs.find((p) => p.packId === packId) ?? s.packs[0]!;
         setPackId(chosen.packId);
@@ -89,7 +104,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
         setPresetId((prev) =>
           chosen.presets?.some((p) => p.id === prev) ? prev : pre,
         );
-        await reloadReplays();
+        await reloadReplays(false, signal);
       } else {
         setPackId("");
         setFormatId("");
@@ -110,6 +125,8 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
     return () => {
       mountedRef.current = false;
       loadRef.current?.abort();
+      replaysAbortRef.current?.abort();
+      actionAbortRef.current?.abort();
       if (copyTimerRef.current !== null)
         window.clearTimeout(copyTimerRef.current);
     };
@@ -124,29 +141,33 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
     setPresetId(p?.presets?.[0]?.id ?? "");
   };
 
-  const runAction = async (fn: () => Promise<void>) => {
+  const runAction = async (fn: (signal: AbortSignal) => Promise<void>) => {
+    actionAbortRef.current?.abort();
+    const controller = new AbortController();
+    actionAbortRef.current = controller;
+    const { signal } = controller;
     setError(null);
     setActionBusy(true);
     try {
-      await fn();
+      await fn(signal);
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && !signal.aborted && !isAbortError(err)) {
         setError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (mountedRef.current) setActionBusy(false);
+      if (mountedRef.current && !signal.aborted) setActionBusy(false);
     }
   };
 
   const handleCreateRoom = () =>
-    runAction(async () => {
+    runAction(async (signal) => {
       const room = await studioApi.createNakamaRoom({
         packId,
         formatId,
         roomMode,
         ...(presetId ? { presetId } : {}),
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || signal.aborted) return;
       setCreatedRoom(room);
       if (typeof room.roomCode === "string") {
         setLookupRoomCode(room.roomCode);
@@ -155,25 +176,28 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
 
   const handleLookupRoom = () => {
     if (!lookupRoomCode.trim()) return;
-    return runAction(async () => {
-      const res = await studioApi.getNakamaRoom(lookupRoomCode.trim());
-      if (mountedRef.current) setRoomResult(res);
+    return runAction(async (signal) => {
+      const res = await studioApi.getNakamaRoom(lookupRoomCode.trim(), signal);
+      if (mountedRef.current && !signal.aborted) setRoomResult(res);
     });
   };
 
   const handleLookupSeries = () => {
     if (!lookupSeriesCode.trim()) return;
-    return runAction(async () => {
-      const res = await studioApi.getNakamaSeries(lookupSeriesCode.trim());
-      if (mountedRef.current) setSeriesResult(res);
+    return runAction(async (signal) => {
+      const res = await studioApi.getNakamaSeries(
+        lookupSeriesCode.trim(),
+        signal,
+      );
+      if (mountedRef.current && !signal.aborted) setSeriesResult(res);
     });
   };
 
   const handleInspectPack = (targetPackId: string) => {
     if (!targetPackId) return;
-    return runAction(async () => {
-      const data = await studioApi.getNakamaPack(targetPackId);
-      if (mountedRef.current) {
+    return runAction(async (signal) => {
+      const data = await studioApi.getNakamaPack(targetPackId, signal);
+      if (mountedRef.current && !signal.aborted) {
         setInspectedPackId(targetPackId);
         setInspectedPack(data);
       }
@@ -182,9 +206,9 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
 
   const handleInspectReplay = (replayId: string) => {
     if (!replayId) return;
-    return runAction(async () => {
-      const data = await studioApi.getNakamaReplay(replayId);
-      if (mountedRef.current) setSelectedReplay(data);
+    return runAction(async (signal) => {
+      const data = await studioApi.getNakamaReplay(replayId, signal);
+      if (mountedRef.current && !signal.aborted) setSelectedReplay(data);
     });
   };
 
@@ -212,9 +236,20 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
       {error && (
         <div className="banner error row-between" role="alert">
           <span>{error}</span>
-          <button className="sm" onClick={() => setError(null)}>
-            Dismiss
-          </button>
+          <div className="row">
+            {!status && (
+              <button
+                type="button"
+                className="sm"
+                onClick={() => void refreshStatus()}
+              >
+                Retry
+              </button>
+            )}
+            <button type="button" className="sm" onClick={() => setError(null)}>
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -241,7 +276,11 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               ) : (
                 <span>{status.consoleUrl}</span>
               ))}
-            <button onClick={() => void refreshStatus()} disabled={loading}>
+            <button
+              type="button"
+              onClick={() => void refreshStatus()}
+              disabled={loading}
+            >
               {loading ? "Checking..." : "Refresh"}
             </button>
           </div>
@@ -254,7 +293,11 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
         )}
 
         {status && !status.online && (
-          <div className="banner warn row-between" role="status">
+          <div
+            className="banner warn row-between"
+            role="status"
+            aria-live="polite"
+          >
             <div>
               Nakama is offline at{" "}
               <span className="mono">{status.httpUrl}</span>. Start the local
@@ -268,6 +311,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               )}
             </div>
             <button
+              type="button"
               className="sm"
               disabled={loading}
               onClick={() => void refreshStatus()}
@@ -318,6 +362,9 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
                 onChange={(e) => handlePackChange(e.target.value)}
                 disabled={!status?.online}
               >
+                {status?.online && status.packs.length === 0 && (
+                  <option value="">No packs mounted on Nakama</option>
+                )}
                 {(status?.packs ?? []).map((p) => (
                   <option key={p.packId} value={p.packId}>
                     {p.packId} (v{p.packVersion})
@@ -333,6 +380,10 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
                 onChange={(e) => setFormatId(e.target.value)}
                 disabled={!status?.online}
               >
+                {status?.online &&
+                  (selectedPack?.formats ?? []).length === 0 && (
+                    <option value="">No formats available</option>
+                  )}
                 {(selectedPack?.formats ?? []).map((f) => (
                   <option key={f.formatId} value={f.formatId}>
                     {f.formatId} ({f.seatCount ?? 2}P)
@@ -376,6 +427,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
           </div>
 
           <button
+            type="button"
             className="primary"
             disabled={actionBusy || !status?.online || !packId || !formatId}
             onClick={() => void handleCreateRoom()}
@@ -386,7 +438,12 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
           </button>
 
           {createdRoom && (
-            <div className="banner ok stack" style={{ gap: 6 }}>
+            <div
+              className="banner ok stack"
+              style={{ gap: 6 }}
+              role="status"
+              aria-live="polite"
+            >
               <div className="row-between">
                 <div>
                   <strong>Room Code:</strong>{" "}
@@ -396,6 +453,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
                 </div>
                 {typeof createdRoom.roomCode === "string" && (
                   <button
+                    type="button"
                     className="sm"
                     onClick={() => void copyValue(String(createdRoom.roomCode))}
                   >
@@ -413,6 +471,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
                       <span className="mono">{createdRoom.matchId}</span>
                     </div>
                     <button
+                      type="button"
                       className="sm"
                       onClick={() =>
                         void copyValue(String(createdRoom.matchId))
@@ -450,6 +509,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               style={{ flex: 1 }}
             />
             <button
+              type="button"
               disabled={actionBusy || !status?.online || !lookupRoomCode.trim()}
               onClick={() => void handleLookupRoom()}
             >
@@ -457,7 +517,15 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
             </button>
           </div>
           {roomResult && (
-            <div className="console">{JSON.stringify(roomResult, null, 2)}</div>
+            <div
+              className="console"
+              role="region"
+              tabIndex={0}
+              aria-label="Room Inspection JSON"
+              aria-live="polite"
+            >
+              {JSON.stringify(roomResult, null, 2)}
+            </div>
           )}
 
           <div className="row">
@@ -480,6 +548,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               style={{ flex: 1 }}
             />
             <button
+              type="button"
               disabled={
                 actionBusy || !status?.online || !lookupSeriesCode.trim()
               }
@@ -489,7 +558,13 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
             </button>
           </div>
           {seriesResult && (
-            <div className="console">
+            <div
+              className="console"
+              role="region"
+              tabIndex={0}
+              aria-label="Team Series Inspection JSON"
+              aria-live="polite"
+            >
               {JSON.stringify(seriesResult, null, 2)}
             </div>
           )}
@@ -512,6 +587,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
             {(status?.packs ?? []).map((p) => (
               <button
                 key={p.packId}
+                type="button"
                 className={`sm ${inspectedPackId === p.packId ? "primary" : ""}`}
                 aria-pressed={inspectedPackId === p.packId}
                 aria-label={`Inspect pack ${p.packId}`}
@@ -527,6 +603,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
           <div
             className="console"
             role="region"
+            tabIndex={0}
             aria-label="Mounted Pack JSON"
             aria-live="polite"
           >
@@ -541,6 +618,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
             Studio Device Replays ({replays.length})
           </h3>
           <button
+            type="button"
             className="sm"
             disabled={actionBusy || loading || !status?.online}
             onClick={() => void reloadReplays(true)}
@@ -551,13 +629,15 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
 
         <div className="grid-2">
           <div className="table-wrap">
-            <table>
+            <table aria-label="Studio Device Replays">
               <thead>
                 <tr>
-                  <th>Replay ID</th>
-                  <th>Pack / Format</th>
-                  <th>Actions</th>
-                  <th></th>
+                  <th scope="col">Replay ID</th>
+                  <th scope="col">Pack / Format</th>
+                  <th scope="col">Actions</th>
+                  <th scope="col">
+                    <span className="sr-only">Inspect</span>
+                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -574,6 +654,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
                         if (!actionBusy) void handleInspectReplay(id);
                       }}
                       onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
                         if (
                           (e.key === "Enter" || e.key === " ") &&
                           !actionBusy
@@ -591,6 +672,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
                       <td>{String(rep.actionCount ?? 0)}</td>
                       <td>
                         <button
+                          type="button"
                           className="sm"
                           aria-label={`Inspect replay ${id}`}
                           disabled={actionBusy}
@@ -608,7 +690,9 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
                 {replays.length === 0 && (
                   <tr>
                     <td colSpan={4} className="muted">
-                      No replays recorded for the studio device yet.
+                      {status?.online
+                        ? "No replays recorded for the studio device yet."
+                        : "Connect to Nakama to load studio device replays."}
                     </td>
                   </tr>
                 )}
@@ -618,6 +702,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
           <div
             className="console"
             role="region"
+            tabIndex={0}
             aria-label="Selected Replay JSON"
             aria-live="polite"
           >

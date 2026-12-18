@@ -12,6 +12,7 @@ import type {
 import {
   StudioError,
   atomicWriteFileSync,
+  isPlainObject,
   parseCommandString,
   validateHttpUrl,
   resolveInsideDir,
@@ -181,8 +182,6 @@ function validateConfig(
 ): StudioConfigDiagnostic {
   if (!bytes) return { config: null };
   const raw = JSON.parse(bytes.toString("utf8")) as PackStudioPluginConfig;
-  const object = (v: unknown) =>
-    v !== null && typeof v === "object" && !Array.isArray(v);
   const command = (v: unknown) => {
     if (typeof v !== "string" || v.trim() === "") return false;
     try {
@@ -196,7 +195,8 @@ function validateConfig(
     config: null,
     error: "Invalid studio.config.json " + field,
   });
-  if (raw?.schema !== "tcg-pack-studio-1") return invalid("schema");
+  if (!isPlainObject(raw) || raw.schema !== "tcg-pack-studio-1")
+    return invalid("schema");
   if (raw.packId !== id) return invalid("packId");
   for (const key of ["inboxDir", "authoringDir"] as const) {
     if (key in raw) {
@@ -223,15 +223,15 @@ function validateConfig(
     }
   }
   if (raw.commands !== undefined) {
-    if (!object(raw.commands)) return invalid("commands");
+    if (!isPlainObject(raw.commands)) return invalid("commands");
     for (const [key, value] of Object.entries(raw.commands))
       if (!command(value)) return invalid("commands." + key);
   }
   if (raw.hooks !== undefined) {
-    if (!object(raw.hooks)) return invalid("hooks");
+    if (!isPlainObject(raw.hooks)) return invalid("hooks");
     for (const [key, hook] of Object.entries(raw.hooks)) {
       const prefix = "hooks." + key + ".";
-      if (!object(hook) || !command(hook.command))
+      if (!isPlainObject(hook) || !command(hook.command))
         return invalid(prefix + "command");
       const options = hook as Record<string, unknown>;
       const sets = options.supportedSets;
@@ -542,16 +542,39 @@ export class WorkspaceRegistry {
     };
     llm?: Partial<LlmProviderConfig> & { clearLocalApiKey?: boolean };
   }): PublicStudioSettings {
+    if (!isPlainObject(patch)) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        "Settings payload must be a JSON object",
+      );
+    }
     const persisted = this.readPersistedSettings();
 
-    if (
-      typeof patch.godotAssetDir === "string" &&
-      patch.godotAssetDir.trim() !== ""
-    ) {
-      persisted.godotAssetDir = patch.godotAssetDir.trim();
+    if (patch.godotAssetDir !== undefined) {
+      if (
+        typeof patch.godotAssetDir !== "string" ||
+        patch.godotAssetDir.includes("\0")
+      ) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          "godotAssetDir must be a valid string path",
+        );
+      }
+      if (patch.godotAssetDir.trim() !== "") {
+        persisted.godotAssetDir = patch.godotAssetDir.trim();
+      }
     }
 
-    if (patch.nakama) {
+    if (patch.nakama !== undefined) {
+      if (!isPlainObject(patch.nakama)) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          "nakama settings must be a JSON object",
+        );
+      }
       const nextNakama: Partial<StudioLocalSettings["nakama"]> = {
         ...(persisted.nakama ?? {}),
       };
@@ -567,29 +590,65 @@ export class WorkspaceRegistry {
           "nakama.consoleUrl",
         );
       }
-      if (
-        typeof patch.nakama.serverKey === "string" &&
-        patch.nakama.serverKey.trim() !== ""
-      ) {
-        nextNakama.serverKey = patch.nakama.serverKey.trim();
+      if (patch.nakama.serverKey !== undefined) {
+        if (typeof patch.nakama.serverKey !== "string") {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "nakama.serverKey must be a string",
+          );
+        }
+        if (patch.nakama.serverKey.trim() !== "") {
+          nextNakama.serverKey = patch.nakama.serverKey.trim();
+        }
       }
-      if (patch.nakama.clearServerKey === true) nextNakama.serverKey = "";
+      if (patch.nakama.clearServerKey !== undefined) {
+        if (typeof patch.nakama.clearServerKey !== "boolean") {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "nakama.clearServerKey must be a boolean",
+          );
+        }
+        if (patch.nakama.clearServerKey === true) nextNakama.serverKey = "";
+      }
       persisted.nakama = nextNakama;
     }
 
-    if (patch.llm) {
+    if (patch.llm !== undefined) {
+      if (!isPlainObject(patch.llm)) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          "llm settings must be a JSON object",
+        );
+      }
       const nextLlm: Partial<LlmProviderConfig> = { ...(persisted.llm ?? {}) };
-      const provider = parseProviderKind(patch.llm.provider);
-      if (provider) {
+      if (patch.llm.provider !== undefined) {
+        const provider = parseProviderKind(patch.llm.provider);
+        if (!provider) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "llm.provider must be one of: openai-compatible, gemini, anthropic",
+          );
+        }
         nextLlm.provider = provider;
       }
       if (patch.llm.baseUrl !== undefined) {
         nextLlm.baseUrl = validateHttpUrl(patch.llm.baseUrl, "llm.baseUrl");
       }
-      if (
-        typeof patch.llm.model === "string" &&
-        patch.llm.model.trim() !== ""
-      ) {
+      if (patch.llm.model !== undefined) {
+        if (
+          typeof patch.llm.model !== "string" ||
+          patch.llm.model.trim() === ""
+        ) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "llm.model must be a non-empty string",
+          );
+        }
         nextLlm.model = patch.llm.model.trim();
       }
       if (patch.llm.apiKeyEnv !== undefined) {
@@ -609,6 +668,25 @@ export class WorkspaceRegistry {
         if (trimmed) nextLlm.apiKeyEnv = trimmed;
         else delete nextLlm.apiKeyEnv;
       }
+      if (patch.llm.clearLocalApiKey !== undefined) {
+        if (typeof patch.llm.clearLocalApiKey !== "boolean") {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "llm.clearLocalApiKey must be a boolean",
+          );
+        }
+      }
+      if (
+        patch.llm.apiKey !== undefined &&
+        typeof patch.llm.apiKey !== "string"
+      ) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          "llm.apiKey must be a string",
+        );
+      }
       if (patch.llm.clearLocalApiKey) {
         delete nextLlm.apiKey;
       } else if (
@@ -625,6 +703,13 @@ export class WorkspaceRegistry {
   }
 
   mountPackPath(rawPath: string): DiscoveredPack {
+    if (typeof rawPath !== "string" || rawPath.includes("\0")) {
+      throw new StudioError(
+        400,
+        "INVALID_PACK_PATH",
+        "Pack directory path is invalid",
+      );
+    }
     const expanded = expandHomeDir(rawPath);
     if (!expanded) {
       throw new StudioError(
@@ -655,7 +740,9 @@ export class WorkspaceRegistry {
     const list = Array.isArray(persisted.mountedPackPaths)
       ? persisted.mountedPackPaths.slice()
       : [];
-    if (!list.includes(resolved)) {
+    if (
+      !list.some((p) => normalizeMountPath(this.platformRoot, p) === resolved)
+    ) {
       list.push(resolved);
       persisted.mountedPackPaths = list;
       this.writePersistedSettings(persisted);
@@ -671,6 +758,7 @@ export class WorkspaceRegistry {
   }
 
   unmountPackPath(rawPath: string): boolean {
+    if (typeof rawPath !== "string" || rawPath.includes("\0")) return false;
     const expanded = expandHomeDir(rawPath);
     if (!expanded) return false;
     const resolved = path.resolve(this.platformRoot, expanded);

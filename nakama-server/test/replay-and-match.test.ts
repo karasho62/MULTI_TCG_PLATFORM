@@ -52,6 +52,7 @@ import {
   buildMatchReplayFrames,
   getMatchReplay,
   listUserReplays,
+  listUserReplaysPage,
   saveMatchReplay,
 } from "../src/replay-service.js";
 import {
@@ -3271,5 +3272,699 @@ describe("bot-first cooldown, reject backoff, and human disconnect pause", () =>
     );
     h.nk.storageList = origList;
     h.nk.storageRead = origRead;
+  });
+
+  it("restores state after token-renewal reconnect (multiplayer, bot, non-0-based hotseat) and preserves requestId idempotency", (t) => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const d = createMockDispatcher();
+    const { ember, tide } = demoDecks(h);
+
+    // 1. Multiplayer token renewal (new sessionId) restores clocks, projection, legalActions, and idempotency
+    let nowMs = 7_000_000;
+    t.mock.method(Date, "now", () => nowMs);
+    const mpCtx = createMockContext({
+      matchId: "mp-token-renew.test",
+      executionMode: "match",
+    });
+    const mpInit = matchInit(
+      mpCtx,
+      logger,
+      h.nk,
+      makeMatchInitParams(h, { roomMode: "multiplayer" }),
+    );
+    const mpArgs = [mpCtx, logger, h.nk, d, 1, mpInit.state] as const;
+    try {
+      const p0a = createMockPresence("u0", { sessionId: "s-u0-tok1" });
+      const p0b = createMockPresence("u0", { sessionId: "s-u0-tok2" });
+      const p1 = createMockPresence("u1", { sessionId: "s-u1-tok1" });
+      matchJoin(...mpArgs, [p0a, p1]);
+
+      // u0 spends 15s and submits end_turn -> rev 1
+      nowMs += 15_000;
+      d.clear();
+      matchLoop(...mpArgs, [
+        createMatchMessage(p0a, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "mp-token-renew.test",
+          requestId: "u0-turn1-end",
+          expectedRevision: 0,
+          intent: { kind: "end_turn" },
+        }),
+      ]);
+      assert.equal(
+        d.parseJson<{ result: string; revision: number }>(
+          d.byOpCode(OP_RECEIPT)[0]!,
+        ).revision,
+        1,
+      );
+
+      // u0 disconnects (WS drop / expired JWT), p1 advances turn -> rev 2
+      nowMs += 5_000;
+      matchLeave(...mpArgs, [p0a]);
+      nowMs += 10_000;
+      matchLoop(...mpArgs, [
+        createMatchMessage(p1, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "mp-token-renew.test",
+          requestId: "u1-turn2-end",
+          expectedRevision: 1,
+          intent: { kind: "end_turn" },
+        }),
+      ]);
+
+      // u0 renews JWT and reconnects with new sessionId s-u0-tok2
+      nowMs += 10_000;
+      d.clear();
+      assert.equal(matchJoinAttempt(...mpArgs, p0b, {})?.accept, true);
+      matchJoin(...mpArgs, [p0b]);
+
+      const restoredClock = d.parseJson<ClockSnapshot>(
+        d.byOpCode(OP_CLOCKS).at(-1)!,
+      );
+      assert.equal(restoredClock.phase, "playing");
+      assert.equal(restoredClock.seats[0]?.connected, true);
+      assert.equal(restoredClock.seats[0]?.reconnectDeadlineMs, null);
+      assert.ok(restoredClock.seats[0]!.turnRemainingMs < 120_000);
+
+      const p0ProjMsg = d
+        .byOpCode(OP_PROJECTION)
+        .find((m) => m.targetSessionIds?.includes("s-u0-tok2"));
+      assert.ok(p0ProjMsg);
+      const p0Proj = d.parseJson<RecipientProjection>(p0ProjMsg);
+      assert.equal(p0Proj.revision, 2);
+      assert.deepEqual(p0Proj.viewer, { kind: "seat", seatIndex: 0 });
+      assert.ok(p0Proj.legalActions !== null);
+
+      // Replaying old requestId from renewed session returns cached accepted receipt without mutating rev 2
+      d.clear();
+      matchLoop(...mpArgs, [
+        createMatchMessage(p0b, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "mp-token-renew.test",
+          requestId: "u0-turn1-end",
+          expectedRevision: 0,
+          intent: { kind: "end_turn" },
+        }),
+      ]);
+      const idempReceipt = d.parseJson<{ result: string; revision: number }>(
+        d.byOpCode(OP_RECEIPT)[0]!,
+      );
+      assert.equal(idempReceipt.result, "accepted");
+      assert.equal(idempReceipt.revision, 1);
+      assert.equal(JSON.parse(matchSignal(...mpArgs, "")!.data!).revision, 2);
+
+      // New intent from renewed session succeeds at rev 2 -> rev 3
+      d.clear();
+      matchLoop(...mpArgs, [
+        createMatchMessage(p0b, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "mp-token-renew.test",
+          requestId: "u0-turn3-end",
+          expectedRevision: 2,
+          intent: { kind: "end_turn" },
+        }),
+      ]);
+      assert.equal(
+        d.parseJson<{ result: string; revision: number }>(
+          d.byOpCode(OP_RECEIPT)[0]!,
+        ).revision,
+        3,
+      );
+    } finally {
+      matchTerminate(...mpArgs, 0);
+    }
+
+    // 2. Bot match: human reconnect with renewed token clears emptySinceMs so match does not abandon
+    let botNow = 8_000_000;
+    t.mock.method(Date, "now", () => botNow);
+    const botCtx = createMockContext({
+      matchId: "bot-token-renew.test",
+      executionMode: "match",
+    });
+    const botInit = matchInit(botCtx, logger, h.nk, {
+      ...makeMatchInitParams(h, { roomMode: "bot", hostUserId: "human-0" }),
+      emptyAbandonTimeoutMs: 1_000,
+    });
+    const botArgs = [botCtx, logger, h.nk, d, 1, botInit.state] as const;
+    try {
+      const h0a = createMockPresence("human-0", { sessionId: "s-bot-tok1" });
+      const h0b = createMockPresence("human-0", { sessionId: "s-bot-tok2" });
+      matchJoin(...botArgs, [h0a]);
+      matchLeave(...botArgs, [h0a]);
+      botNow += 700;
+      assert.ok(matchLoop(...botArgs, []) !== null);
+      // Reconnect before 1000ms deadline resets emptySinceMs -> survives well past t=1000
+      assert.equal(matchJoinAttempt(...botArgs, h0b, {})?.accept, true);
+      matchJoin(...botArgs, [h0b]);
+      botNow += 800;
+      assert.ok(matchLoop(...botArgs, []) !== null);
+    } finally {
+      matchTerminate(...botArgs, 0);
+    }
+
+    // 3. Hotseat match with non-0-based seatIndices [1, 3]: marks both seats connected & preserves hotseatViewSeat across reconnect
+    const hsCtx = createMockContext({
+      matchId: "hs-nonseq-reconn.test",
+      executionMode: "match",
+    });
+    const hsInit = matchInit(hsCtx, logger, h.nk, {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      roomCode: "HS13",
+      roomMode: "hotseat",
+      hostUserId: "hs-owner",
+      randomSeed: "hs-nonseq-seed",
+      seats: [
+        {
+          seatIndex: 1,
+          userId: "hs-owner",
+          displayName: "Seat 1",
+          isBot: false,
+          deck: ember,
+        },
+        {
+          seatIndex: 3,
+          userId: "hotseat-seat-3",
+          displayName: "Seat 3",
+          isBot: false,
+          deck: tide,
+        },
+      ],
+    });
+    const hsArgs = [hsCtx, logger, h.nk, d, 1, hsInit.state] as const;
+    try {
+      const o1 = createMockPresence("hs-owner", { sessionId: "s-hs-1" });
+      const o2 = createMockPresence("hs-owner", { sessionId: "s-hs-2" });
+      matchJoin(...hsArgs, [o1]);
+      const hsClock = d.parseJson<ClockSnapshot>(d.byOpCode(OP_CLOCKS).at(-1)!);
+      assert.equal(hsClock.phase, "playing");
+      assert.deepEqual(
+        hsClock.seats.map((s) => ({ idx: s.seatIndex, ok: s.connected })),
+        [
+          { idx: 1, ok: true },
+          { idx: 3, ok: true },
+        ],
+      );
+      // Switch view to seat 3, disconnect, then reconnect with new sessionId -> view stays at seat 3
+      matchLoop(...hsArgs, [
+        createMatchMessage(o1, OP_SYNC, { hotseatViewSeat: 3 }),
+      ]);
+      matchLeave(...hsArgs, [o1]);
+      d.clear();
+      assert.equal(matchJoinAttempt(...hsArgs, o2, {})?.accept, true);
+      matchJoin(...hsArgs, [o2]);
+      const reconnProj = d.parseJson<RecipientProjection>(
+        d.byOpCode(OP_PROJECTION).at(-1)!,
+      );
+      assert.deepEqual(reconnProj.viewer, { kind: "seat", seatIndex: 3 });
+    } finally {
+      matchTerminate(...hsArgs, 0);
+    }
+  });
+
+  it("completes multi-step bot-first opening before first human prompt, prevents multi-bot starvation/exception loops, and orders terminal broadcasts before OP_REPLAY_READY", (t) => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const d = createMockDispatcher();
+
+    // Synthetic pack where seat 1 (bot) opens with a prompt + turn action before seat 0 (human) receives its first prompt
+    const deck = { sections: { main: ["BF-1"] } };
+    h.registerVirtualPack({
+      manifest: {
+        schema: "tcg-pack-manifest-1",
+        packId: "bot-first-pack",
+        packVersion: "1.0.0",
+        engineCompat: {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          minSdkVersion: "1.0.0",
+        },
+        name: { en: "Bot First Pack" },
+        locales: ["en"],
+        defaultLocale: "en",
+        formats: [
+          {
+            formatId: "bf-1v1",
+            name: { en: "Bot First 1v1" },
+            seatCount: 2,
+            turnSchedule: "alternating_seat",
+            roomKind: "single_table",
+            deckRules: {
+              sections: [
+                {
+                  sectionId: "main",
+                  label: { en: "Main" },
+                  minCards: 1,
+                  maxCards: 4,
+                  maxCopiesPerCard: 4,
+                  allowedCardTypes: ["unit"],
+                },
+              ],
+            },
+            banlist: {},
+          },
+          {
+            formatId: "bf-ffa3",
+            name: { en: "Bot First FFA3" },
+            seatCount: 3,
+            turnSchedule: "alternating_seat",
+            roomKind: "single_table",
+            deckRules: {
+              sections: [
+                {
+                  sectionId: "main",
+                  label: { en: "Main" },
+                  minCards: 1,
+                  maxCards: 4,
+                  maxCopiesPerCard: 4,
+                  allowedCardTypes: ["unit"],
+                },
+              ],
+            },
+            banlist: {},
+          },
+        ],
+        presets: [
+          {
+            id: "bf-p",
+            name: { en: "BF" },
+            colors: ["blue"],
+            formatIds: ["bf-1v1", "bf-ffa3"],
+            deck,
+          },
+        ],
+        cardFiles: ["cards.json"],
+        boardFile: "board.json",
+        rulesEntry: "rules.ts",
+      },
+      board: { layoutMode: "1v1", cardZones: [] },
+      catalog: {
+        packId: "bot-first-pack",
+        packVersion: "1.0.0",
+        cards: {
+          "BF-1": {
+            cardId: "BF-1",
+            setId: "S1",
+            name: { en: "Unit" },
+            cardType: "unit",
+            colors: ["blue"],
+            cost: 1,
+            stats: { ap: 1, hp: 1 },
+            traits: [],
+            keywords: [],
+          },
+        },
+      },
+      rulesSource: `
+        var k = sdk.kernel;
+        exports.default = {
+          packId: "bot-first-pack",
+          packVersion: "1.0.0",
+          boardTopology: { layoutMode: "1v1", cardZones: [] },
+          validateDeck: function() { return k.ok(true); },
+          createInitialState: function(_seed, format) {
+            return k.ok({ step: 0, seatCount: format.seatCount });
+          },
+          dispatch: function(state, seatIndex, intent) {
+            if (state.seatCount === 3) {
+              if (seatIndex === 1) return k.fail("REJECT_SEAT_1", "Seat 1 blocked");
+              return k.ok({ state: { step: state.step + 1, seatCount: 3 }, events: [], gameOver: null });
+            }
+            if (state.step === 0 && seatIndex === 1 && intent.kind === "prompt_response") {
+              return k.ok({ state: { step: 1, seatCount: 2 }, events: [], gameOver: null });
+            }
+            if (state.step === 1 && seatIndex === 1 && intent.kind === "end_turn") {
+              return k.ok({ state: { step: 2, seatCount: 2 }, events: [], gameOver: null });
+            }
+            if (state.step === 2 && seatIndex === 0) {
+              return k.ok({
+                state: { step: 3, seatCount: 2 },
+                events: [],
+                gameOver: { reason: "opening_done", winningSeats: [0], losingSeats: [1] }
+              });
+            }
+            return k.fail("BAD_STEP", "Unexpected intent");
+          },
+          queryLegalActions: function(state, seatIndex) {
+            if (state.seatCount === 3) {
+              return {
+                seatIndex: seatIndex,
+                revision: state.step,
+                actions: [{ kind: "pass_or_advance", actionId: "act", intentKind: "end_turn", label: "End" }],
+                prompt: null,
+                canConcede: false
+              };
+            }
+            if (state.step === 0 && seatIndex === 1) {
+              return {
+                seatIndex: 1,
+                revision: 0,
+                actions: [],
+                prompt: {
+                  promptId: "bot-open-1",
+                  seatIndex: 1,
+                  kind: "choose_option",
+                  title: { en: "Choose opening" },
+                  cancelable: false,
+                  options: [{ id: "opt-a", label: { en: "Option A" } }]
+                },
+                canConcede: false
+              };
+            }
+            if (state.step === 1 && seatIndex === 1) {
+              return {
+                seatIndex: 1,
+                revision: 1,
+                actions: [{ kind: "pass_or_advance", actionId: "bot-end", intentKind: "end_turn", label: "End" }],
+                prompt: null,
+                canConcede: false
+              };
+            }
+            if (state.step === 2 && seatIndex === 0) {
+              return {
+                seatIndex: 0,
+                revision: 2,
+                actions: [],
+                prompt: {
+                  promptId: "human-first-1",
+                  seatIndex: 0,
+                  kind: "choose_option",
+                  title: { en: "First Human Prompt" },
+                  cancelable: false,
+                  options: [{ id: "ready", label: { en: "Ready" } }]
+                },
+                canConcede: false
+              };
+            }
+            return null;
+          },
+          projectForSeat: function(state, viewer, ctx) {
+            var legal = !ctx.skipLegalActions && viewer.kind === "seat"
+              ? this.queryLegalActions(state, viewer.seatIndex)
+              : null;
+            return {
+              protocolVersion: k.PLATFORM_PROTOCOL_VERSION,
+              matchId: "bf.test",
+              packId: "bot-first-pack",
+              packVersion: "1.0.0",
+              formatId: state.seatCount === 3 ? "bf-ffa3" : "bf-1v1",
+              revision: state.step,
+              turnNumber: 1,
+              phase: state.step >= 3 ? "terminal" : "opening",
+              viewer: viewer,
+              seats: Array.from({ length: state.seatCount }, function(_, i) {
+                return { seatIndex: i, playerId: i === 0 ? "human-0" : "bot-seat-" + i, eliminated: false };
+              }),
+              turn: { activeSeats: [state.step < 2 ? 1 : 0], turnDirection: "clockwise", prioritySeats: [state.step < 2 ? 1 : 0] },
+              topology: { layoutMode: "1v1", cardZones: [] },
+              zones: [],
+              combat: null,
+              recentEvents: [],
+              legalActions: legal,
+              gameOver: state.step >= 3 ? { reason: "opening_done", winningSeats: [0], losingSeats: [1] } : null
+            };
+          },
+          extractClockFacts: function(state) {
+            return {
+              terminal: state.step >= 3,
+              turnNumber: 1,
+              turnOwnerSeats: [state.step < 2 ? 1 : 0],
+              decisionSeats: state.step === 0 ? [1] : state.step === 2 ? [0] : [],
+              turnClockRunning: state.step < 3,
+              decisionClockRunning: state.step === 0 || state.step === 2
+            };
+          }
+        };
+      `,
+    });
+
+    // Part A: Seat-1 bot performs 2 opening steps before human gets first prompt + terminal broadcast ordering
+    const bfCtx = createMockContext({ matchId: "bf-open.test" });
+    const bfInit = matchInit(bfCtx, logger, h.nk, {
+      packId: "bot-first-pack",
+      formatId: "bf-1v1",
+      roomCode: "BF01",
+      roomMode: "bot",
+      hostUserId: "human-0",
+      randomSeed: "bf-seed",
+      seats: [
+        {
+          seatIndex: 0,
+          userId: "human-0",
+          displayName: "Human",
+          isBot: false,
+          deck,
+        },
+        {
+          seatIndex: 1,
+          userId: "bot-seat-1",
+          displayName: "Bot 1",
+          isBot: true,
+          deck,
+        },
+      ],
+    });
+    const bfArgs = [bfCtx, logger, h.nk, d, 1, bfInit.state] as const;
+    try {
+      const human = createMockPresence("human-0", { sessionId: "s-bf-h0" });
+      matchJoin(...bfArgs, [human]);
+      // 4 cooldown ticks, then bot resolves opening prompt (rev 0 -> 1)
+      for (let i = 0; i < 4; i++) matchLoop(...bfArgs, []);
+      d.clear();
+      matchLoop(...bfArgs, []);
+      const afterStep1 = d.parseJson<RecipientProjection>(
+        d.byOpCode(OP_PROJECTION)[0]!,
+      );
+      assert.equal(afterStep1.revision, 1);
+      assert.equal(afterStep1.legalActions, null);
+
+      // 4 cooldown ticks, then bot ends turn (rev 1 -> 2), delivering human's first prompt
+      for (let i = 0; i < 4; i++) matchLoop(...bfArgs, []);
+      d.clear();
+      matchLoop(...bfArgs, []);
+      const firstHumanPromptProj = d.parseJson<RecipientProjection>(
+        d.byOpCode(OP_PROJECTION)[0]!,
+      );
+      assert.equal(firstHumanPromptProj.revision, 2);
+      assert.equal(
+        firstHumanPromptProj.legalActions?.prompt?.promptId,
+        "human-first-1",
+      );
+
+      // Human answers first prompt -> terminal: OP_PROJECTION + OP_CLOCKS (closing) MUST precede OP_REPLAY_READY
+      d.clear();
+      matchLoop(...bfArgs, [
+        createMatchMessage(human, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "bf-open.test",
+          requestId: "human-answer-1",
+          expectedRevision: 2,
+          intent: {
+            kind: "prompt_response",
+            promptId: "human-first-1",
+            optionId: "ready",
+          },
+        }),
+      ]);
+      const opSeq = d.messages.map((m) => m.opCode);
+      const projIdx = opSeq.indexOf(OP_PROJECTION);
+      const clockIdx = opSeq.indexOf(OP_CLOCKS);
+      const replayIdx = opSeq.indexOf(OP_REPLAY_READY);
+      assert.ok(projIdx >= 0 && clockIdx >= 0 && replayIdx >= 0);
+      assert.ok(projIdx < replayIdx);
+      assert.ok(clockIdx < replayIdx);
+      assert.equal(
+        d.parseJson<ClockSnapshot>(d.messages[clockIdx]!).phase,
+        "closing",
+      );
+    } finally {
+      matchTerminate(...bfArgs, 0);
+    }
+
+    // Part B: Multi-bot match (bot 1 rejected, bot 2 still acts) + bot exception backoff
+    const mbCtx = createMockContext({ matchId: "bf-multibot.test" });
+    const mbInit = matchInit(mbCtx, logger, h.nk, {
+      packId: "bot-first-pack",
+      formatId: "bf-ffa3",
+      roomCode: "BF02",
+      roomMode: "bot",
+      hostUserId: "human-0",
+      randomSeed: "bf-mb-seed",
+      seats: [
+        {
+          seatIndex: 0,
+          userId: "human-0",
+          displayName: "Human",
+          isBot: false,
+          deck,
+        },
+        {
+          seatIndex: 1,
+          userId: "bot-seat-1",
+          displayName: "Bot 1",
+          isBot: true,
+          deck,
+        },
+        {
+          seatIndex: 2,
+          userId: "bot-seat-2",
+          displayName: "Bot 2",
+          isBot: true,
+          deck,
+        },
+      ],
+    });
+    const mbArgs = [mbCtx, logger, h.nk, d, 1, mbInit.state] as const;
+    try {
+      const human = createMockPresence("human-0", { sessionId: "s-mb-h0" });
+      matchJoin(...mbArgs, [human]);
+      for (let i = 0; i < 4; i++) matchLoop(...mbArgs, []);
+      // Bot 1 is rejected by pack rules, yet Bot 2 is NOT starved and advances revision 0 -> 1
+      matchLoop(...mbArgs, []);
+      assert.equal(JSON.parse(matchSignal(...mbArgs, "")!.data!).revision, 1);
+
+      // Bot exception triggers 5-tick backoff instead of spinning every tick
+      for (let i = 0; i < 4; i++) matchLoop(...mbArgs, []);
+      let throwCalls = 0;
+      const origDispatch = AuthorityOwner.prototype.dispatch;
+      const dispMock = t.mock.method(
+        AuthorityOwner.prototype,
+        "dispatch",
+        function (
+          this: AuthorityOwner,
+          userId: string,
+          env: Parameters<AuthorityOwner["dispatch"]>[1],
+          now?: number,
+        ) {
+          if (userId.startsWith("bot-")) {
+            throwCalls++;
+            throw new Error("boom-bot");
+          }
+          return origDispatch.call(this, userId, env, now);
+        },
+      );
+      matchLoop(...mbArgs, []);
+      assert.equal(throwCalls, 1);
+      for (let i = 0; i < 5; i++) matchLoop(...mbArgs, []);
+      assert.equal(throwCalls, 1);
+      matchLoop(...mbArgs, []);
+      assert.equal(throwCalls, 2);
+      dispMock.mock.restore();
+    } finally {
+      matchTerminate(...mbArgs, 0);
+    }
+  });
+
+  it("handles replay chunking error paths, corrupted replay rows, and stuck pagination cursors safely", () => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const u0Ctx = createMockContext({ userId: "u0" });
+
+    assert.throws(
+      () => saveMatchReplay(h.nk, null as never, ["u0"]),
+      /INVALID_REPLAY/,
+    );
+
+    const replay = buildRealDemoReplay(h, {
+      replayId: "rep-bounds",
+      recordedAtMs: 9_000,
+      matchId: "m-bounds",
+    });
+    saveMatchReplay(h.nk, replay, ["u0", "u1"]);
+
+    // Invalid viewer object & invalid maxBuildMs fail cleanly
+    assert.throws(
+      () =>
+        buildMatchReplayFrames(h.nk, "u0", "rep-bounds", {
+          kind: "invalid" as never,
+        }),
+      /INVALID_VIEWER_SEAT/,
+    );
+    assert.throws(
+      () =>
+        buildMatchReplayFrames(
+          h.nk,
+          "u0",
+          "rep-bounds",
+          { kind: "spectator" },
+          { maxBuildMs: -1 },
+        ),
+      /INVALID_MAX_BUILD_MS/,
+    );
+    assert.throws(
+      () =>
+        buildMatchReplayFrames(
+          h.nk,
+          "u0",
+          "rep-bounds",
+          { kind: "spectator" },
+          { maxBuildMs: Number.NaN },
+        ),
+      /INVALID_MAX_BUILD_MS/,
+    );
+
+    // Corrupted replay row (missing seed/actions) fails closed as REPLAY_NOT_FOUND
+    h.storage.set(
+      "00000000-0000-0000-0000-000000000000::tcg_replays::rep-corrupt",
+      {
+        collection: "tcg_replays",
+        key: "rep-corrupt",
+        userId: "00000000-0000-0000-0000-000000000000",
+        value: {
+          summary: { participants: ["u0"] },
+          replay: { replayId: "rep-corrupt" },
+        } as unknown as Record<string, unknown>,
+        version: "v-corrupt",
+        permissionRead: 0,
+        permissionWrite: 0,
+        createTime: 0,
+        updateTime: 0,
+      },
+    );
+    assert.equal(getMatchReplay(h.nk, "u0", "rep-corrupt"), null);
+    assert.deepEqual(
+      parseRpc(
+        rpcReplayGet(
+          u0Ctx,
+          logger,
+          h.nk,
+          JSON.stringify({ replayId: "rep-corrupt" }),
+        ),
+      ),
+      { ok: false, error: "REPLAY_NOT_FOUND" },
+    );
+    assert.deepEqual(
+      parseRpc(
+        rpcReplayFrames(
+          u0Ctx,
+          logger,
+          h.nk,
+          JSON.stringify({ replayId: "rep-corrupt" }),
+        ),
+      ),
+      { ok: false, error: "REPLAY_NOT_FOUND" },
+    );
+
+    // listUserReplaysPage ignores malformed summaries and drops stuck identical cursors
+    const origList = h.nk.storageList;
+    h.nk.storageList = () => ({
+      objects: [
+        {
+          collection: "tcg_user_replays",
+          key: "bad",
+          userId: "u0",
+          value: { notReplayId: 123 },
+          version: "v1",
+          permissionRead: 1,
+          permissionWrite: 0,
+          createTime: 0,
+          updateTime: 0,
+        },
+      ],
+      cursor: "same-cur",
+    });
+    const page = listUserReplaysPage(h.nk, "u0", { cursor: "same-cur" });
+    assert.deepEqual(page, { replays: [] });
+    h.nk.storageList = origList;
   });
 });
