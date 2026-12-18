@@ -56,6 +56,187 @@ function parseJsonObject(raw: string, label: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
+type DiffKind = "added" | "removed" | "changed";
+
+type FormatDiffRow = {
+  id: string;
+  formatId: string;
+  kind: DiffKind;
+  seatSummary: { source?: number; target?: number };
+  deckSummary: {
+    source?: { min: number; max: number; copies: number; seats: number };
+    target?: { min: number; max: number; copies: number; seats: number };
+  };
+  banAddedCount: number;
+  banRemovedCount: number;
+  banSummaryText: string;
+};
+
+type PresetCardDeltaRow = {
+  id: string;
+  presetId: string;
+  cardId: string;
+  kind: DiffKind;
+  sourceCount: number;
+  targetCount: number;
+};
+
+function summarizeDeckSectionBounds(f: FormatPolicy): {
+  min: number;
+  max: number;
+  copies: number;
+  seats: number;
+} {
+  const sections = f.deckRules?.sections ?? [];
+  let min = 0;
+  let max = 0;
+  let copies = 0;
+  for (const s of sections) {
+    min += s.minCards;
+    max += s.maxCards;
+    copies = Math.max(copies, s.maxCopiesPerCard);
+  }
+  return { min, max, copies, seats: f.seatCount };
+}
+
+function countPresetCards(preset?: PresetDeckSpec): Map<string, number> {
+  const counts = new Map<string, number>();
+  if (!preset?.deck?.sections) return counts;
+  for (const list of Object.values(preset.deck.sections)) {
+    if (!Array.isArray(list)) continue;
+    for (const cardId of list) {
+      counts.set(cardId, (counts.get(cardId) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
+export function computeCrossPackDiff(
+  source: PackDetail,
+  target: PackDetail,
+): {
+  formatDiffs: FormatDiffRow[];
+  presetDiffs: PresetCardDeltaRow[];
+} {
+  const srcFormats = new Map(
+    source.manifest.formats.map((f) => [f.formatId, f]),
+  );
+  const tgtFormats = new Map(
+    target.manifest.formats.map((f) => [f.formatId, f]),
+  );
+  const formatIds = Array.from(
+    new Set([...srcFormats.keys(), ...tgtFormats.keys()]),
+  ).sort();
+
+  const formatDiffs: FormatDiffRow[] = [];
+  for (const formatId of formatIds) {
+    const src = srcFormats.get(formatId);
+    const tgt = tgtFormats.get(formatId);
+    if (!src && tgt) {
+      const banKeys = Object.keys(tgt.banlist ?? {}).sort();
+      formatDiffs.push({
+        id: `fmt:${formatId}`,
+        formatId,
+        kind: "added",
+        seatSummary: { target: tgt.seatCount },
+        deckSummary: { target: summarizeDeckSectionBounds(tgt) },
+        banAddedCount: banKeys.length,
+        banRemovedCount: 0,
+        banSummaryText: banKeys.join(", ") || "-",
+      });
+      continue;
+    }
+    if (src && !tgt) {
+      const banKeys = Object.keys(src.banlist ?? {}).sort();
+      formatDiffs.push({
+        id: `fmt:${formatId}`,
+        formatId,
+        kind: "removed",
+        seatSummary: { source: src.seatCount },
+        deckSummary: { source: summarizeDeckSectionBounds(src) },
+        banAddedCount: 0,
+        banRemovedCount: banKeys.length,
+        banSummaryText: banKeys.join(", ") || "-",
+      });
+      continue;
+    }
+    if (!src || !tgt) continue;
+    const srcBounds = summarizeDeckSectionBounds(src);
+    const tgtBounds = summarizeDeckSectionBounds(tgt);
+    const srcBan = src.banlist ?? {};
+    const tgtBan = tgt.banlist ?? {};
+    const allBanCards = Array.from(
+      new Set([...Object.keys(srcBan), ...Object.keys(tgtBan)]),
+    ).sort();
+    const banChanges: string[] = [];
+    let banAddedCount = 0;
+    let banRemovedCount = 0;
+    for (const cardId of allBanCards) {
+      const sVal = srcBan[cardId];
+      const tVal = tgtBan[cardId];
+      if (sVal === tVal) continue;
+      if (sVal === undefined && tVal !== undefined) {
+        banAddedCount++;
+        banChanges.push(`+${cardId}(${tVal})`);
+      } else if (tVal === undefined && sVal !== undefined) {
+        banRemovedCount++;
+        banChanges.push(`-${cardId}(${sVal})`);
+      } else {
+        banChanges.push(`${cardId}:${sVal}->${tVal}`);
+      }
+    }
+    const rulesChanged =
+      srcBounds.min !== tgtBounds.min ||
+      srcBounds.max !== tgtBounds.max ||
+      srcBounds.copies !== tgtBounds.copies ||
+      srcBounds.seats !== tgtBounds.seats;
+    if (rulesChanged || banChanges.length > 0) {
+      formatDiffs.push({
+        id: `fmt:${formatId}`,
+        formatId,
+        kind: "changed",
+        seatSummary: { source: src.seatCount, target: tgt.seatCount },
+        deckSummary: { source: srcBounds, target: tgtBounds },
+        banAddedCount,
+        banRemovedCount,
+        banSummaryText: banChanges.join(", ") || "-",
+      });
+    }
+  }
+
+  const srcPresets = new Map(source.manifest.presets.map((p) => [p.id, p]));
+  const tgtPresets = new Map(target.manifest.presets.map((p) => [p.id, p]));
+  const presetIds = Array.from(
+    new Set([...srcPresets.keys(), ...tgtPresets.keys()]),
+  ).sort();
+
+  const presetDiffs: PresetCardDeltaRow[] = [];
+  for (const presetId of presetIds) {
+    const srcCounts = countPresetCards(srcPresets.get(presetId));
+    const tgtCounts = countPresetCards(tgtPresets.get(presetId));
+    const cardIds = Array.from(
+      new Set([...srcCounts.keys(), ...tgtCounts.keys()]),
+    ).sort();
+    for (const cardId of cardIds) {
+      const sourceCount = srcCounts.get(cardId) ?? 0;
+      const targetCount = tgtCounts.get(cardId) ?? 0;
+      if (sourceCount === targetCount) continue;
+      const kind: DiffKind =
+        sourceCount === 0 ? "added" : targetCount === 0 ? "removed" : "changed";
+      presetDiffs.push({
+        id: `pre:${presetId}:${cardId}`,
+        presetId,
+        cardId,
+        kind,
+        sourceCount,
+        targetCount,
+      });
+    }
+  }
+
+  return { formatDiffs, presetDiffs };
+}
+
 type Props = {
   packs: PackSummary[];
   activePackId: string | null;
@@ -218,6 +399,10 @@ export function PacksTab({
     nextId: string;
     currentId: string;
   } | null>(null);
+  const [comparePackId, setComparePackId] = useState("");
+  const [compareDetail, setCompareDetail] = useState<PackDetail | null>(null);
+  const [loadingCompare, setLoadingCompare] = useState(false);
+  const compareAbortRef = useRef<AbortController | null>(null);
   const packRowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
   const presetRowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
   const stageAllBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -336,6 +521,7 @@ export function PacksTab({
       loadGenRef.current++;
       jobGenRef.current++;
       loadAbortRef.current?.abort();
+      compareAbortRef.current?.abort();
     };
   }, [activePackId, loadDetail]);
 
@@ -1878,6 +2064,264 @@ export function PacksTab({
                     )}
                   </div>
                 </div>
+              )}
+
+              {packs.some((p) => p.packId !== detail.summary.packId) && (
+                <section
+                  className="panel stack"
+                  style={{ marginTop: 12 }}
+                  aria-label={t("packs.compare.title")}
+                >
+                  <div className="panel-header" style={{ marginBottom: 0 }}>
+                    <h4
+                      className="panel-title"
+                      style={{ margin: 0, fontSize: 13 }}
+                    >
+                      {t("packs.compare.title")}
+                    </h4>
+                    <div className="row" style={{ gap: 8 }}>
+                      <label htmlFor="packs-compare-target">
+                        {t("packs.compare.target_label")}
+                      </label>
+                      <select
+                        id="packs-compare-target"
+                        value={comparePackId}
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          setComparePackId(nextId);
+                          compareAbortRef.current?.abort();
+                          if (!nextId || nextId === detail.summary.packId) {
+                            setCompareDetail(null);
+                            setLoadingCompare(false);
+                            return;
+                          }
+                          const controller = new AbortController();
+                          compareAbortRef.current = controller;
+                          setLoadingCompare(true);
+                          void studioApi
+                            .getPackDetail(nextId, controller.signal)
+                            .then((targetDoc) => {
+                              if (
+                                mountedRef.current &&
+                                !controller.signal.aborted
+                              ) {
+                                setCompareDetail(targetDoc);
+                              }
+                            })
+                            .catch((err) => {
+                              if (
+                                mountedRef.current &&
+                                !controller.signal.aborted &&
+                                !isAbortError(err)
+                              ) {
+                                setCompareDetail(null);
+                                setMessage({
+                                  kind: "error",
+                                  text:
+                                    err instanceof Error
+                                      ? err.message
+                                      : String(err),
+                                  error: err,
+                                });
+                              }
+                            })
+                            .finally(() => {
+                              if (
+                                mountedRef.current &&
+                                !controller.signal.aborted
+                              ) {
+                                setLoadingCompare(false);
+                              }
+                            });
+                        }}
+                      >
+                        <option value="">
+                          {t("packs.compare.select_placeholder")}
+                        </option>
+                        {packs
+                          .filter((p) => p.packId !== detail.summary.packId)
+                          .map((p) => (
+                            <option key={p.packId} value={p.packId}>
+                              {p.packId} (v{p.packVersion})
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {!comparePackId && (
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      {t("packs.compare.empty")}
+                    </div>
+                  )}
+
+                  {loadingCompare && (
+                    <div className="muted" role="status" aria-live="polite">
+                      {t("packs.compare.loading")}
+                    </div>
+                  )}
+
+                  {compareDetail &&
+                    !loadingCompare &&
+                    compareDetail.summary.packId !== detail.summary.packId &&
+                    (() => {
+                      const diff = computeCrossPackDiff(detail, compareDetail);
+                      const diffBadge = (kind: DiffKind) => {
+                        if (kind === "added") {
+                          return (
+                            <span className="pill ok">
+                              {t("packs.compare.prefix_added")}
+                            </span>
+                          );
+                        }
+                        if (kind === "removed") {
+                          return (
+                            <span className="pill error">
+                              {t("packs.compare.prefix_removed")}
+                            </span>
+                          );
+                        }
+                        return (
+                          <span className="pill warn">
+                            {t("packs.compare.prefix_changed")}
+                          </span>
+                        );
+                      };
+                      if (
+                        diff.formatDiffs.length === 0 &&
+                        diff.presetDiffs.length === 0
+                      ) {
+                        return (
+                          <div className="muted" style={{ fontSize: 12 }}>
+                            {t("packs.compare.no_diffs")}
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className="stack">
+                          {diff.formatDiffs.length > 0 && (
+                            <div className="table-wrap">
+                              <table>
+                                <caption>
+                                  {t("packs.compare.format_table")}
+                                </caption>
+                                <thead>
+                                  <tr>
+                                    <th scope="col">
+                                      {t("packs.compare.col_item")}
+                                    </th>
+                                    <th scope="col">
+                                      {t("packs.compare.col_status")}
+                                    </th>
+                                    <th scope="col">
+                                      {t("packs.compare.col_source", {
+                                        packId: detail.summary.packId,
+                                      })}
+                                    </th>
+                                    <th scope="col">
+                                      {t("packs.compare.col_target", {
+                                        packId: compareDetail.summary.packId,
+                                      })}
+                                    </th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {diff.formatDiffs.map((row) => (
+                                    <tr key={row.id}>
+                                      <td className="mono">{row.formatId}</td>
+                                      <td>
+                                        {diffBadge(row.kind)}
+                                        <div
+                                          className="muted mono"
+                                          style={{ fontSize: 11, marginTop: 4 }}
+                                        >
+                                          {t("packs.compare.banlist_delta", {
+                                            added: row.banAddedCount,
+                                            removed: row.banRemovedCount,
+                                            summary: row.banSummaryText,
+                                          })}
+                                        </div>
+                                      </td>
+                                      <td className="mono">
+                                        {row.deckSummary.source
+                                          ? t("packs.compare.deck_limits", {
+                                              min: row.deckSummary.source.min,
+                                              max: row.deckSummary.source.max,
+                                              copies:
+                                                row.deckSummary.source.copies,
+                                              seats:
+                                                row.deckSummary.source.seats,
+                                            })
+                                          : "-"}
+                                      </td>
+                                      <td className="mono">
+                                        {row.deckSummary.target
+                                          ? t("packs.compare.deck_limits", {
+                                              min: row.deckSummary.target.min,
+                                              max: row.deckSummary.target.max,
+                                              copies:
+                                                row.deckSummary.target.copies,
+                                              seats:
+                                                row.deckSummary.target.seats,
+                                            })
+                                          : "-"}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+
+                          {diff.presetDiffs.length > 0 && (
+                            <div className="table-wrap">
+                              <table>
+                                <caption>
+                                  {t("packs.compare.preset_table")}
+                                </caption>
+                                <thead>
+                                  <tr>
+                                    <th scope="col">
+                                      {t("packs.compare.col_preset")}
+                                    </th>
+                                    <th scope="col">
+                                      {t("packs.compare.col_status")}
+                                    </th>
+                                    <th scope="col">
+                                      {t("packs.compare.col_source", {
+                                        packId: detail.summary.packId,
+                                      })}
+                                    </th>
+                                    <th scope="col">
+                                      {t("packs.compare.col_target", {
+                                        packId: compareDetail.summary.packId,
+                                      })}
+                                    </th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {diff.presetDiffs.map((row) => (
+                                    <tr key={row.id}>
+                                      <td className="mono">
+                                        {row.presetId} / {row.cardId}
+                                      </td>
+                                      <td>{diffBadge(row.kind)}</td>
+                                      <td className="mono">
+                                        {row.sourceCount}
+                                      </td>
+                                      <td className="mono">
+                                        {row.targetCount}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+                </section>
               )}
             </fieldset>
           );

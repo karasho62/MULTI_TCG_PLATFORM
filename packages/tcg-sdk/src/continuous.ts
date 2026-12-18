@@ -47,12 +47,22 @@ export function sortContinuousLayers<T extends ContinuousLayerEntry>(
   entries: readonly T[],
 ): T[] {
   return entries.slice().sort((a, b) => {
-    if (a.layer !== b.layer) return a.layer < b.layer ? -1 : 1;
-    const tsA = a.timestamp ?? 0;
-    const tsB = b.timestamp ?? 0;
+    const layerA =
+      typeof a.layer === "number" && isFinite(a.layer) ? a.layer : 0;
+    const layerB =
+      typeof b.layer === "number" && isFinite(b.layer) ? b.layer : 0;
+    if (layerA !== layerB) return layerA < layerB ? -1 : 1;
+    const tsA =
+      typeof a.timestamp === "number" && isFinite(a.timestamp)
+        ? a.timestamp
+        : 0;
+    const tsB =
+      typeof b.timestamp === "number" && isFinite(b.timestamp)
+        ? b.timestamp
+        : 0;
     if (tsA !== tsB) return tsA < tsB ? -1 : 1;
-    const ordA = a.order ?? 0;
-    const ordB = b.order ?? 0;
+    const ordA = typeof a.order === "number" && isFinite(a.order) ? a.order : 0;
+    const ordB = typeof b.order === "number" && isFinite(b.order) ? b.order : 0;
     if (ordA !== ordB) return ordA < ordB ? -1 : 1;
     if (a.id === b.id) return 0;
     return a.id < b.id ? -1 : 1;
@@ -378,9 +388,12 @@ export function mergeContinuousContributions(
         }
       }
     }
+    const rawCost = c.costDelta;
     const costDelta =
-      typeof c.costDelta === "number" && isFinite(c.costDelta)
-        ? c.costDelta
+      typeof rawCost === "number" && isFinite(rawCost)
+        ? rawCost === 0
+          ? 0
+          : rawCost
         : 0;
     return { statDeltas, keywords, costDelta };
   }
@@ -400,7 +413,10 @@ export function mergeContinuousContributions(
           const prev = Object.prototype.hasOwnProperty.call(statDeltas, stat)
             ? statDeltas[stat]!
             : 0;
-          assignStatDelta(statDeltas, stat, prev + delta);
+          const nextDelta = prev + delta;
+          if (isFinite(nextDelta)) {
+            assignStatDelta(statDeltas, stat, nextDelta);
+          }
         }
       }
     }
@@ -420,7 +436,10 @@ export function mergeContinuousContributions(
       }
     }
     if (typeof c.costDelta === "number" && isFinite(c.costDelta)) {
-      costDelta += c.costDelta;
+      const nextCost = costDelta + c.costDelta;
+      if (isFinite(nextCost)) {
+        costDelta = nextCost === 0 ? 0 : nextCost;
+      }
     }
   }
 
@@ -442,7 +461,8 @@ export function sumStatModifiers(
       typeof m.delta === "number" &&
       isFinite(m.delta)
     ) {
-      total += m.delta;
+      const nextTotal = total + m.delta;
+      if (isFinite(nextTotal)) total = nextTotal;
     }
   }
   return total;

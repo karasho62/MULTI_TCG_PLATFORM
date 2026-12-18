@@ -2,7 +2,10 @@ import crypto from "node:crypto";
 
 type OpenApiMethod = "get" | "post" | "put" | "delete";
 
-// [method, path, tag, summary, responseSchema?, requestSchema?]
+export type OpenApiQuerySpec =
+  string | readonly [string, string | Record<string, unknown>];
+
+// [method, path, tag, summary, responseSchema?, requestSchema?, queryParams?]
 export type OpenApiRouteTuple = readonly [
   OpenApiMethod,
   string,
@@ -10,7 +13,15 @@ export type OpenApiRouteTuple = readonly [
   string,
   (string | undefined)?,
   (string | undefined)?,
+  (readonly OpenApiQuerySpec[])?,
 ];
+
+const int0 = { type: "integer", minimum: 0 };
+const intR = (minimum: number, maximum: number) => ({
+  type: "integer",
+  minimum,
+  maximum,
+});
 
 export const OPENAPI_ROUTE_SPECS: readonly OpenApiRouteTuple[] = [
   ["get", "/api/health", "Meta", "Health"],
@@ -57,7 +68,15 @@ export const OPENAPI_ROUTE_SPECS: readonly OpenApiRouteTuple[] = [
   ],
   ["put", "/api/packs/{packId}/board", "Packs", "Update board", "PackDetail"],
   ["post", "/api/packs/{packId}/validate-deck", "Packs", "Validate deck"],
-  ["get", "/api/packs/{packId}/cards", "Packs", "List cards"],
+  [
+    "get",
+    "/api/packs/{packId}/cards",
+    "Packs",
+    "List cards",
+    undefined,
+    undefined,
+    ["set", "q", "status", ["limit", int0], ["offset", int0]],
+  ],
   ["put", "/api/packs/{packId}/cards/{cardId}", "Packs", "Update card"],
   ["get", "/api/packs/{packId}/art/{cardId}", "Packs", "Card art"],
   ["get", "/api/packs/{packId}/inbox", "Authoring", "List inbox"],
@@ -76,7 +95,15 @@ export const OPENAPI_ROUTE_SPECS: readonly OpenApiRouteTuple[] = [
     "Art hook",
     "JobRecord",
   ],
-  ["get", "/api/packs/{packId}/drafts", "Authoring", "List drafts"],
+  [
+    "get",
+    "/api/packs/{packId}/drafts",
+    "Authoring",
+    "List drafts",
+    undefined,
+    undefined,
+    ["status", "q", ["limit", int0], ["offset", int0]],
+  ],
   ["put", "/api/packs/{packId}/drafts/{cardId}", "Authoring", "Upsert draft"],
   [
     "post",
@@ -125,10 +152,42 @@ export const OPENAPI_ROUTE_SPECS: readonly OpenApiRouteTuple[] = [
   ["get", "/api/nakama/rooms/{code}", "Nakama", "Room status"],
   ["get", "/api/nakama/series/{code}", "Nakama", "Series status"],
   ["post", "/api/nakama/series/{code}/recover", "Nakama", "Recover series"],
-  ["get", "/api/nakama/replays", "Nakama", "List replays"],
+  [
+    "get",
+    "/api/nakama/replays",
+    "Nakama",
+    "List replays",
+    undefined,
+    undefined,
+    [
+      "packId",
+      "formatId",
+      ["outcome", { type: "string", enum: ["win", "loss", "draw"] }],
+      ["sinceMs", int0],
+      ["untilMs", int0],
+    ],
+  ],
   ["post", "/api/nakama/replays/batch-delete", "Nakama", "Batch delete"],
   ["get", "/api/nakama/replays/{replayId}", "Nakama", "Get replay"],
   ["delete", "/api/nakama/replays/{replayId}", "Nakama", "Delete replay"],
+  [
+    "get",
+    "/api/nakama/replays/{replayId}/frames",
+    "Nakama",
+    "Fetch replay frames",
+    "ReplayTimelineChunk",
+    undefined,
+    [
+      ["viewerKind", { type: "string", enum: ["spectator", "seat"] }],
+      ["viewerSeat", int0],
+      ["startStep", int0],
+      ["maxFrames", intR(1, 200)],
+      ["includeLegalActions", "boolean"],
+      ["compactTopology", "boolean"],
+      ["deltaEncode", "boolean"],
+      ["maxResponseBytes", intR(1024, 2097152)],
+    ],
+  ],
   [
     "post",
     "/api/nakama/ops/prune-rooms",
@@ -163,13 +222,35 @@ export function getOpenApiSpec(): Record<string, unknown> {
     content: { "application/json": { schema: ref("ApiErrorBody") } },
   };
   const paths: Record<string, Record<string, unknown>> = {};
-  for (const [m, p, tag, summary, respRef, reqRef] of OPENAPI_ROUTE_SPECS) {
-    const params = Array.from(p.matchAll(/\{(\w+)\}/g), (g) => ({
-      name: g[1]!,
-      in: "path",
-      required: true,
-      schema: { type: "string" },
-    }));
+  for (const [
+    m,
+    p,
+    tag,
+    summary,
+    respRef,
+    reqRef,
+    querySpecs,
+  ] of OPENAPI_ROUTE_SPECS) {
+    const params: Array<Record<string, unknown>> = Array.from(
+      p.matchAll(/\{(\w+)\}/g),
+      (g) => ({
+        name: g[1]!,
+        in: "path",
+        required: true,
+        schema: { type: "string" },
+      }),
+    );
+    if (querySpecs) {
+      for (const spec of querySpecs) {
+        const [qName, qSchema] =
+          typeof spec === "string" ? [spec, "string"] : spec;
+        params.push({
+          name: qName,
+          in: "query",
+          schema: typeof qSchema === "string" ? { type: qSchema } : qSchema,
+        });
+      }
+    }
     const ok =
       m === "post" &&
       (p === "/api/packs/mount" ||
@@ -204,7 +285,7 @@ export function getOpenApiSpec(): Record<string, unknown> {
     };
   }
   const str = { type: "string" };
-  const int0 = { type: "integer", minimum: 0 };
+  const anyObj = { type: "object" };
   cachedSpec = {
     openapi: "3.1.0",
     info: { title: "Multi-TCG Pack Studio API", version: "1.0.0" },
@@ -212,11 +293,11 @@ export function getOpenApiSpec(): Record<string, unknown> {
     paths,
     components: {
       schemas: {
-        Obj: { type: "object" },
-        PublicStudioSettings: { type: "object" },
-        DoctorReport: { type: "object" },
-        PackDetail: { type: "object" },
-        NakamaStatusReport: { type: "object" },
+        Obj: anyObj,
+        PublicStudioSettings: anyObj,
+        DoctorReport: anyObj,
+        PackDetail: anyObj,
+        NakamaStatusReport: anyObj,
         ApiErrorBody: obj(
           {
             error: obj(
@@ -258,6 +339,19 @@ export function getOpenApiSpec(): Record<string, unknown> {
           maxDeletes: { type: "integer", minimum: 1, maximum: 100 },
           cursor: str,
         }),
+        ReplayTimelineChunk: obj(
+          {
+            totalFrames: int0,
+            startStep: int0,
+            nextStartStep: int0,
+            truncated: { type: "boolean" },
+            topology: anyObj,
+            checkpoint: anyObj,
+            frames: { type: "array", items: anyObj },
+            deltaFrames: { type: "array", items: anyObj },
+          },
+          ["totalFrames", "startStep", "nextStartStep", "truncated", "frames"],
+        ),
       },
     },
   };

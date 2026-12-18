@@ -51,6 +51,7 @@ import {
   getNakamaMetrics,
   getNakamaPack,
   getNakamaReplay,
+  getNakamaReplayFrames,
   getNakamaRoomStatus,
   getNakamaSeriesStatus,
   getNakamaStatus,
@@ -78,6 +79,7 @@ import type {
   ApiErrorBody,
   NakamaPruneReplaysOptions,
   NakamaPruneRoomsOptions,
+  NakamaReplayFramesOptions,
   NakamaReplayOutcome,
   ReviewStatus,
   StudioErrorCode,
@@ -279,30 +281,37 @@ const STATIC_MIME_TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
-function parseOptionalReplayTimestampParam(
+function parseOptionalStrictQueryInt(
   raw: string | null,
-  field: "sinceMs" | "untilMs",
-  errorCode: Extract<StudioErrorCode, "INVALID_SINCE_MS" | "INVALID_UNTIL_MS">,
+  field: string,
+  errorCode: StudioErrorCode,
+  minValue: number,
+  maxValue?: number,
 ): number | undefined {
-  if (raw === null) return undefined;
-  const trimmed = raw.trim();
-  if (trimmed === "") return undefined;
-  if (!/^\d+$/.test(trimmed)) {
-    throw new StudioError(
-      400,
-      errorCode,
-      `${field} must be a non-negative integer`,
-    );
-  }
-  const parsed = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(parsed) || parsed < 0) {
-    throw new StudioError(
-      400,
-      errorCode,
-      `${field} must be a non-negative integer`,
-    );
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const parsed = /^-?\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : NaN;
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < minValue ||
+    (maxValue !== undefined && parsed > maxValue)
+  ) {
+    throw new StudioError(400, errorCode, `${field} is out of range`);
   }
   return parsed;
+}
+
+function parseOptionalStrictQueryBool(
+  raw: string | null,
+  field: string,
+  errorCode: StudioErrorCode,
+  statusCode = 400,
+): boolean | undefined {
+  const trimmed = raw?.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  if (trimmed === "1" || trimmed === "true") return true;
+  if (trimmed === "0" || trimmed === "false") return false;
+  throw new StudioError(statusCode, errorCode, `${field} must be a boolean`);
 }
 
 function validateCardIdArray(
@@ -724,8 +733,20 @@ export type StudioAuditLogEvent = {
   path: string;
   statusCode: number;
   durationMs: number;
+  responseBytes?: number;
   errorCode?: string;
 };
+
+export function createStudioAuditLoggerFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): ((event: StudioAuditLogEvent) => void) | undefined {
+  if (env.STUDIO_AUDIT_LOG?.trim().toLowerCase() !== "json") {
+    return undefined;
+  }
+  return (event) => {
+    console.log(JSON.stringify(event));
+  };
+}
 
 export type StudioRateLimitOptions = {
   windowMs?: number;
@@ -910,6 +931,7 @@ export function createStudioApp(
       }
       const packCaches = getPackCacheStats();
       const authoringCaches = getAuthoringCacheStats();
+      const jobStats = jobManager.getRuntimeStats();
       await replyJson(200, {
         ok: true,
         service: "multi-tcg-pack-studio",
@@ -917,6 +939,9 @@ export function createStudioApp(
         packsCount: registry.listDiscoveredPacks().length,
         stagedPacksCount: getHealthStagedCount(registry.platformRoot),
         activeSseStreams: streams.size,
+        ...(jobStats.oldestRunningJobAgeMs !== undefined
+          ? { oldestRunningJobAgeMs: jobStats.oldestRunningJobAgeMs }
+          : {}),
         cacheCounts: {
           cardFiles: packCaches.cardFiles,
           catalogIndexes: packCaches.catalogIndexes,
@@ -2079,15 +2104,17 @@ export function createStudioApp(
         outcomeRaw !== null && outcomeRaw.trim() !== ""
           ? (outcomeRaw.trim() as NakamaReplayOutcome)
           : undefined;
-      const sinceMs = parseOptionalReplayTimestampParam(
+      const sinceMs = parseOptionalStrictQueryInt(
         url.searchParams.get("sinceMs"),
         "sinceMs",
         "INVALID_SINCE_MS",
+        0,
       );
-      const untilMs = parseOptionalReplayTimestampParam(
+      const untilMs = parseOptionalStrictQueryInt(
         url.searchParams.get("untilMs"),
         "untilMs",
         "INVALID_UNTIL_MS",
+        0,
       );
       const list = await listNakamaReplays(registry, {
         ...(packId !== undefined ? { packId } : {}),
@@ -2104,6 +2131,46 @@ export function createStudioApp(
       const body = await readJsonBody(req);
       const result = await deleteNakamaReplaysBatch(registry, body.replayIds);
       await replyJson(200, result);
+      return;
+    }
+
+    if (
+      method === "GET" &&
+      segments.length === 5 &&
+      segments[0] === "api" &&
+      segments[1] === "nakama" &&
+      segments[2] === "replays" &&
+      segments[4] === "frames"
+    ) {
+      const q = url.searchParams;
+      const vk = q.get("viewerKind")?.trim();
+      const opts: Record<string, unknown> = vk ? { viewerKind: vk } : {};
+      for (const [k, c, m, x] of [
+        ["viewerSeat", "INVALID_VIEWER_SEAT", 0],
+        ["startStep", "INVALID_START_STEP", 0],
+        ["maxFrames", "INVALID_LIMIT", 1, 200],
+        ["maxResponseBytes", "INVALID_MAX_RESPONSE_BYTES", 1024, 2_097_152],
+      ] as const) {
+        const v = parseOptionalStrictQueryInt(q.get(k), k, c, m, x);
+        if (v !== undefined) opts[k] = v;
+      }
+      for (const [k, c, st] of [
+        ["includeLegalActions", "VALIDATION_ERROR", 422],
+        ["compactTopology", "VALIDATION_ERROR", 422],
+        ["deltaEncode", "INVALID_DELTA_ENCODE", 400],
+      ] as const) {
+        const v = parseOptionalStrictQueryBool(q.get(k), k, c, st);
+        if (v !== undefined) opts[k] = v;
+      }
+      await replyJson(
+        200,
+        await getNakamaReplayFrames(
+          registry,
+          decodeSegment(segments[3]!),
+          opts as NakamaReplayFramesOptions,
+          requestAbortSignal,
+        ),
+      );
       return;
     }
 
@@ -2138,7 +2205,23 @@ export function createStudioApp(
     res.setHeader("X-Request-Id", requestId);
     let loggedPathname = "/";
     let loggedErrorCode: string | undefined;
+    let loggedResponseBytes = 0;
     if (auditLogger) {
+      for (const m of ["write", "end"] as const) {
+        const orig = res[m].bind(res) as (...args: unknown[]) => unknown;
+        res[m] = ((chunk?: unknown, ...rest: unknown[]) => {
+          if (typeof chunk === "string" || ArrayBuffer.isView(chunk)) {
+            loggedResponseBytes += Buffer.byteLength(
+              chunk as string | NodeJS.ArrayBufferView,
+              typeof rest[0] === "string"
+                ? (rest[0] as BufferEncoding)
+                : "utf8",
+            );
+          }
+          return orig(chunk, ...rest);
+        }) as never;
+      }
+
       let emitted = false;
       const emitLog = () => {
         if (emitted) return;
@@ -2151,6 +2234,7 @@ export function createStudioApp(
             path: sanitizeErrorText(loggedPathname),
             statusCode: res.statusCode,
             durationMs: Math.max(0, Date.now() - startedAtMs),
+            responseBytes: loggedResponseBytes,
             ...(loggedErrorCode ? { errorCode: loggedErrorCode } : {}),
           });
         } catch {
@@ -2299,7 +2383,10 @@ const isDirectEntry =
     path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectEntry) {
-  const app = createStudioApp();
+  const auditLogger = createStudioAuditLoggerFromEnv();
+  const app = createStudioApp(
+    auditLogger ? { logger: auditLogger } : undefined,
+  );
   let shuttingDown = false;
   const shutdown = (signal: NodeJS.Signals) => {
     if (shuttingDown) return;

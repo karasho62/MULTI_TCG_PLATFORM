@@ -49,6 +49,29 @@ export type Es5ParseFunction = (
 ) => acorn.Program;
 
 /**
+ * Structured diagnostic result from non-throwing ES5 Goja runtime stdlib checks.
+ */
+export type DiagnoseEs5RuntimeStdlibResult =
+  | { ok: true }
+  | {
+      ok: false;
+      code: "ES5_STDLIB_FORBIDDEN";
+      message: string;
+      line?: number;
+      column?: number;
+      snippet?: string;
+    };
+
+/**
+ * Walks the compiled ES5 AST and returns structured diagnostics when unguarded
+ * ES6+ runtime APIs or non-ES5 RegExp flags are found, without throwing.
+ */
+export function diagnoseEs5RuntimeStdlib(
+  ast: acorn.Program,
+  options?: ValidateEs5RuntimeStdlibOptions,
+): DiagnoseEs5RuntimeStdlibResult;
+
+/**
  * Walks the compiled ES5 AST and rejects unguarded ES6+ runtime globals,
  * static methods, prototype/instance methods, and non-ES5 RegExp flags
  * that fail under Nakama Goja ES5.

@@ -87,6 +87,7 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 	await _test_wave11_ops_replay_and_a11y(assets)
 	await _test_wave12_series_batch_and_polish(assets)
 	await _test_wave13_a11y_scale_and_resilience(assets)
+	await _test_wave14_delta_offline_and_export(assets)
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -129,6 +130,11 @@ func _test_i18n() -> void:
 		"art.local", "art.enlarge", "art.text",
 		"art.unavailable", "replay.play", "replay.pause", "replay.step_back", "replay.step_fwd",
 		"deck.save", "deck.delete", "deck.export", "deck.import", "deck.test_bot",
+		"lobby.series_reason_waiting_forfeit", "lobby.series_reason_clock_timeout", "lobby.retry_packs",
+		"deck.save_failed", "deck.delete_failed",
+		"table.banner_rejected", "table.banner_rpc_error", "table.banner_offline", "table.viewing_seat_fmt",
+		"replay.bookmark_add", "replay.bookmark_remove", "replay.bookmark_prev", "replay.bookmark_next",
+		"replay.tooltip_scrubber_step_fmt", "replay.export_json", "replay.import_json", "replay.json_title",
 	]:
 		_assert(TcgI18n.UI_STRINGS.has(scene_key), "UI_STRINGS contains referenced key %s" % scene_key)
 	var key_rx := RegEx.new()
@@ -5524,3 +5530,360 @@ func _assert_wave13_scenes_a11y_and_focus(assets: PackAssetLoader, shell: AppShe
 		"ReplayPlayerScene skips hidden _retry_chunk_btn in keyboard focus_neighbor chain")
 	i18n.set_locale("en")
 	cos.set_ui_scale(1.0)
+
+func _test_wave14_delta_offline_and_export(assets: PackAssetLoader) -> void:
+	# 1. TcgUtils.expand_replay_chunk parity with @tcg/platform-kernel expandReplayTimelineChunk
+	_assert(TcgUtils.expand_replay_chunk({"frames": [], "deltaFrames": [{"revision": 1}]}).is_empty(),
+		"expand_replay_chunk returns [] when anchor frames are empty even if deltaFrames present")
+	var base_zone_s0: Dictionary = {"zoneId": "hand", "ownerScope": "seat", "ownerSeat": 0, "entities": [{"cardId": "UNIT-1"}]}
+	var base_zone_s1: Dictionary = {"zoneId": "hand", "ownerScope": "seat", "ownerSeat": 1, "entities": [{"cardId": "UNIT-2"}]}
+	var temp_zone_s1: Dictionary = {"zoneId": "temp_stack", "ownerScope": "seat", "ownerSeat": 1, "entities": [{"cardId": "TOK-1"}]}
+	var chunk_in: Dictionary = {
+		"deltaEncode": true,
+		"topology": {"cardZones": [{"zoneId": "hand", "ownerScope": "seat"}]},
+		"frames": [{
+			"stepIndex": 0, "totalSteps": 2, "action": null,
+			"projection": {
+				"protocolVersion": "tcg-platform-v1", "matchId": "m-w14", "packId": "sample",
+				"packVersion": "1.0.0", "formatId": "std", "revision": 0, "turnNumber": 1,
+				"phase": "main", "viewer": {"kind": "seat", "seatIndex": 0},
+				"topologyOmitted": true,
+				"zones": [base_zone_s0, base_zone_s1, temp_zone_s1],
+				"seats": [{"seatIndex": 0, "life": 5}], "teams": [{"teamId": "a", "score": 0}],
+				"turn": {"activeSeatIndex": 0}, "recentEvents": [],
+			},
+		}],
+		"deltaFrames": [{
+			"stepIndex": 1, "totalSteps": 2, "action": {"seatIndex": 0, "intent": {"kind": "draw"}},
+			"revision": 1, "turnNumber": 1, "phase": "main", "turn": {"activeSeatIndex": 0},
+			"changedZones": [
+				{"zoneId": "hand", "ownerScope": "seat", "ownerSeat": 0, "entities": [{"cardId": "UNIT-1"}, {"cardId": "UNIT-3"}]},
+				{"zoneId": "new_field", "ownerScope": "team", "teamId": "a", "entities": []},
+			],
+			"removedZones": [{"zoneId": "temp_stack", "ownerScope": "seat", "ownerSeat": 1}],
+			"seatsChanged": [{"seatIndex": 0, "life": 4}],
+			"trackPositions": {"momentum": {"0": 2}},
+			"customFields": {"customBadge": "wave14", "__proto__": {"bad": true}, "phase": "hacked"},
+			"recentEvents": [], "combat": null, "legalActions": null, "gameOver": null,
+		}],
+	}
+	var expanded: Array = TcgUtils.expand_replay_chunk(chunk_in)
+	_assert(expanded.size() == 2, "expand_replay_chunk reconstructs 2 frames from anchor + delta")
+	var f0_proj: Dictionary = TcgUtils.as_dict((expanded[0] as Dictionary).get("projection"))
+	var f1_proj: Dictionary = TcgUtils.as_dict((expanded[1] as Dictionary).get("projection"))
+	_assert(f0_proj.has("topology") and not f0_proj.has("topologyOmitted"),
+		"expand_replay_chunk hydrates chunk.topology and strips topologyOmitted")
+	_assert(TcgUtils.as_array(TcgUtils.as_dict((chunk_in["frames"] as Array)[0]).get("projection").get("zones")).size() == 3,
+		"expand_replay_chunk does not mutate input anchor projection")
+	var f1_zones: Array = TcgUtils.as_array(f1_proj.get("zones"))
+	_assert(f1_zones.size() == 3
+		and TcgUtils.as_string((f1_zones[0] as Dictionary).get("zoneId")) == "hand"
+		and TcgUtils.as_array((f1_zones[0] as Dictionary).get("entities")).size() == 2
+		and TcgUtils.as_int((f1_zones[1] as Dictionary).get("ownerSeat"), -1) == 1
+		and TcgUtils.as_array((f1_zones[1] as Dictionary).get("entities")).size() == 1
+		and TcgUtils.as_string((f1_zones[2] as Dictionary).get("zoneId")) == "new_field"
+		and TcgUtils.as_int((TcgUtils.as_array(f1_proj.get("seats"))[0] as Dictionary).get("life")) == 4
+		and TcgUtils.as_array(f1_proj.get("teams")).size() == 1
+		and TcgUtils.as_string(f1_proj.get("customBadge")) == "wave14"
+		and not f1_proj.has("__proto__")
+		and TcgUtils.as_string(f1_proj.get("phase")) == "main",
+		"expand_replay_chunk enforces compound zone isolation, removes temp_stack, preserves teams, and sanitizes customFields")
+
+	# 2. SubViewport AppShell integration across Wave 14 scenes
+	var stamp := Time.get_ticks_usec()
+	var w14_settings := "user://w14-settings-%d.cfg" % stamp
+	var w14_profile := "user://w14-profile-%d.cfg" % stamp
+	var w14_bookmarks := "user://w14-bookmarks-%d.cfg" % stamp
+	var vp := SubViewport.new()
+	vp.size = Vector2i(1280, 760)
+	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	root.add_child(vp)
+
+	var shell := AppShell.new()
+	shell.settings_path_override = w14_settings
+	shell.profile_path_override = w14_profile
+	vp.add_child(shell)
+	await process_frame
+
+	var i18n := shell.i18n
+	var cos := shell.cosmetics
+
+	# 2a. LobbyScene lock reset, pack error + retry, series auto-resync & finishedReason pills + Esc bypass
+	shell._switch_page("lobby")
+	var ls := shell.lobby_scene
+	var lsess := _session()
+	lsess.auth_token = "tok"
+	ls.bind_services(lsess, i18n, assets, cos)
+	ls._room_req_in_flight = true
+	ls._recover_in_flight = true
+	ls._series_code_edit.text = "REC777"
+	lsess._reconnect_attempts = 1
+	ls._endpoint_edit.text = "invalid-url"
+	ls._on_connect()
+	_assert(not ls._room_req_in_flight and not ls._recover_in_flight,
+		"LobbyScene._on_connect resets _room_req_in_flight and _recover_in_flight")
+	ls._room_req_in_flight = true
+	ls._recover_in_flight = true
+	lsess.ws_error.emit(ERR_CANT_CONNECT, "Reconnect attempts exhausted")
+	_assert(not ls._room_req_in_flight and not ls._recover_in_flight and ls._status_state == "exhausted",
+		"LobbyScene resets in-flight locks on reconnect exhaustion")
+	lsess.rpc_error.emit("tcg_list_packs", "NETWORK_DOWN")
+	_assert(ls._status_state == "pack_error" and ls._status_label.text.begins_with("⚠") and ls._retry_packs_btn.visible,
+		"LobbyScene surfaces tcg_list_packs rpc_error with retry affordance")
+	lsess.requests.clear()
+	lsess.rpc_error.emit("tcg_series_status", "TIMEOUT")
+	_assert(ls._last_series_val.is_empty() and ls._active_series_code == "REC777",
+		"LobbyScene retains _active_series_code across transient series RPC error")
+	lsess.socket_connected.emit()
+	_assert(lsess.requests.size() >= 2 and lsess.requests.any(func(r): return r["id"] == "tcg_series_status" and r["payload"].get("seriesCode") == "REC777"),
+		"LobbyScene auto-dispatches tcg_series_status on socket_connected via _active_series_code")
+	ls._render_series_status({
+		"seriesCode": "REC777", "status": "completed", "boardCount": 3, "scoreA": 1, "scoreB": 2,
+		"boards": [
+			{"boardIndex": 0, "teamAUserId": "a", "teamBUserId": "b", "winnerTeam": "A", "finishedReason": "waiting_timeout_forfeit"},
+			{"boardIndex": 1, "teamAUserId": "a", "teamBUserId": "b", "winnerTeam": "B", "finishedReason": "clock_timeout:turn"},
+			{"boardIndex": 2, "teamAUserId": "a", "teamBUserId": "b", "winnerTeam": "B", "finishedReason": "watchdog_max_lifetime"},
+		],
+	})
+	var row0: Node = ls._series_boards_box.get_child(0)
+	var row1: Node = ls._series_boards_box.get_child(1)
+	var pill0_lbl := (row0.get_child(1) as PanelContainer).get_child(0) as Label
+	var pill1_lbl := (row1.get_child(1) as PanelContainer).get_child(0) as Label
+	_assert(ls._series_boards_box.get_child_count() == 3
+		and "waiting_timeout_forfeit" in pill0_lbl.text
+		and "clock_timeout:turn" in pill1_lbl.text,
+		"LobbyScene renders localized finishedReason pills including clock_timeout:<kind>")
+	i18n.set_locale("ja")
+	ls.refresh_locale()
+	pill1_lbl = ((ls._series_boards_box.get_child(1) as Node).get_child(1) as PanelContainer).get_child(0) as Label
+	_assert("clock_timeout:turn" in pill1_lbl.text and "持ち時間切れ" in pill1_lbl.text,
+		"LobbyScene refreshes finishedReason pills in JA on locale switch")
+	i18n.set_locale("en")
+	ls.refresh_locale()
+	ls._waiting_room_code = "WAIT99"
+	ls._room_code_edit.grab_focus()
+	await process_frame
+	var esc_ev := InputEventKey.new()
+	esc_ev.keycode = KEY_ESCAPE
+	esc_ev.pressed = true
+	Input.parse_input_event(esc_ev)
+	_assert(TcgUtils.should_bypass_scene_shortcuts(vp, [ls._pack_opt]),
+		"should_bypass_scene_shortcuts returns true when LineEdit is focused")
+	ls._input(esc_ev)
+	_assert(ls._waiting_room_code == "WAIT99",
+		"LobbyScene Esc ignores ui_cancel while LineEdit is focused")
+	lsess.queue_free()
+
+	# 2b. DeckLabScene save_failed/delete_failed, socket_connected retry & theme color retention
+	shell._switch_page("deck_lab")
+	var dl := shell.deck_lab_scene
+	var dsess := _session()
+	dsess.auth_token = "tok"
+	dl.bind_services(dsess, i18n, assets, cos)
+	dl.load_pack("sample")
+	dl._status_state = "saving"
+	dsess.rpc_error.emit("tcg_deck_save", "OFFLINE")
+	_assert(dl._status_state == "save_failed" and dl._status_label.text.begins_with("⚠"),
+		"DeckLabScene updates status cleanly on tcg_deck_save rpc_error")
+	dsess.rpc_error.emit("tcg_deck_delete", "DENIED")
+	_assert(dl._status_state == "delete_failed" and dl._status_label.text.begins_with("⚠"),
+		"DeckLabScene updates status cleanly on tcg_deck_delete rpc_error")
+	dsess.requests.clear()
+	dl._status_state = "retry_decks"
+	dsess.socket_connected.emit()
+	_assert(dsess.requests.size() == 1 and dsess.requests[0]["id"] == "tcg_deck_list",
+		"DeckLabScene auto-retries refresh_saved_decks on socket_connected from retry_decks")
+	dsess.reply(0, {"decks": []})
+	_assert(dl._status_state != "retry_decks",
+		"DeckLabScene clears retry_decks state once auto-retry succeeds")
+	dl._status_state = "saved_legal"
+	dl._status_args = ["dk-1"]
+	cos.set_high_contrast(true)
+	await process_frame
+	_assert(dl._status_label.get_theme_color("font_color") == TcgThemeFactory.GLOW_LEGAL,
+		"DeckLabScene preserves saved_legal status tint across live cosmetics_changed")
+	cos.set_high_contrast(false)
+	dl.add_card_to_deck("UNIT-1", "main")
+	cos.set_ui_scale(1.3)
+	await process_frame
+	var hdr0 := dl._deck_list_box.get_child(0) as Label
+	_assert(hdr0.get_theme_font_size("font_size") == TcgThemeFactory.scaled_font(11),
+		"DeckLabScene scales 11px deck headers via TcgThemeFactory.scaled_font(11)")
+	cos.set_ui_scale(1.0)
+	assets.register_client_pack({
+		"manifest": {
+			"packId": "demo-elements",
+			"formats": [{"formatId": "std", "name": {"en": "Std"}, "deckRules": {"sections": [{"sectionId": "main", "minCards": 1, "maxCards": 10}]}}],
+		},
+		"catalog": {"cards": {"DE-01": {"cardId": "DE-01", "cardType": "unit", "name": {"en": "Ember"}}}},
+	})
+	dl.load_pack("demo-elements")
+	dl.add_card_to_deck("DE-01", "main")
+	var pre_pack_tok := dl._pack_load_token
+	ls.pack_selected.emit("demo-elements")
+	_assert(dl._pack_id == "demo-elements" and dl._pack_load_token == pre_pack_tok and dl._sections.get("main", []) == ["DE-01"],
+		"AppShell ignores redundant lobby pack_selected when DeckLabScene already loaded that pack")
+	ls.pack_selected.emit("sample")
+	_assert(dl._pack_id == "sample" and dl._pack_load_token > pre_pack_tok,
+		"AppShell switches DeckLabScene pack cleanly when lobby pack_selected targets a different pack")
+	assets.unregister_pack("demo-elements")
+	dsess.queue_free()
+
+	# 2c. ReplayPlayerScene socket_disconnected recovery, bookmarks, shortcut bypass & JSON export/import
+	shell._switch_page("replays")
+	var rp := shell.replay_scene
+	rp.bookmarks_path = w14_bookmarks
+	var rsess := _session()
+	rsess.auth_token = "tok"
+	rp.bind_services(rsess, i18n, assets, cos)
+	rp._active_replay_id = "rep-w14"
+	rp._next_chunk_start = 50
+	rp._loading_chunks = true
+	rsess.socket_disconnected.emit()
+	_assert(not rp._loading_chunks and rp._retry_chunk_btn.visible
+		and rp._refresh_btn.focus_neighbor_bottom == rp._refresh_btn.get_path_to(rp._retry_chunk_btn),
+		"ReplayPlayerScene resets _loading_chunks and wires _retry_chunk_btn focus on socket_disconnected")
+	rsess.requests.clear()
+	rp.use_delta_encode = true
+	rp._retry_failed_chunks()
+	_assert(rp._loading_chunks and rsess.requests.size() == 1
+		and TcgUtils.as_int(rsess.requests[0]["payload"].get("startStep")) == 50
+		and TcgUtils.as_bool(rsess.requests[0]["payload"].get("deltaEncode")),
+		"ReplayPlayerScene._retry_failed_chunks dispatches from step 50")
+	rp.use_delta_encode = false
+	var local_frames: Array = [
+		expanded[0],
+		expanded[1],
+		{
+			"stepIndex": 2, "totalSteps": 3, "action": {"seatIndex": 0, "intent": {"kind": "pass"}},
+			"projection": f1_proj.duplicate(true),
+		},
+	]
+	rp.load_frames(local_frames)
+	rp._active_replay_id = "rep-w14"
+	_assert("1 / 3" in rp._scrubber.tooltip_text,
+		"ReplayPlayerScene updates _scrubber.tooltip_text with live Step X / Y")
+	rp._replay_search_edit.grab_focus()
+	await process_frame
+	var key_b := InputEventKey.new()
+	key_b.keycode = KEY_B
+	key_b.pressed = true
+	rp._handle_shortcut_key(key_b)
+	_assert(rp._bookmark_steps.is_empty(),
+		"ReplayPlayerScene ignores B shortcut while _replay_search_edit holds focus")
+	rp._play_btn.grab_focus()
+	await process_frame
+	rp._handle_shortcut_key(key_b)
+	_assert(rp._bookmark_steps == [0] and "★" in rp._status_label.text,
+		"ReplayPlayerScene B shortcut toggles bookmark and shows ★ on _status_label")
+	rp.toggle_bookmark_step(2)
+	var key_next := InputEventKey.new()
+	key_next.keycode = KEY_BRACKETRIGHT
+	key_next.pressed = true
+	rp._handle_shortcut_key(key_next)
+	_assert(rp._current_index == 2,
+		"ReplayPlayerScene ] jumps forward to bookmark step 2")
+	var key_prev := InputEventKey.new()
+	key_prev.keycode = KEY_BRACKETLEFT
+	key_prev.pressed = true
+	rp._handle_shortcut_key(key_prev)
+	_assert(rp._current_index == 0,
+		"ReplayPlayerScene [ jumps backward to bookmark step 0")
+	var exported_json := rp.export_replay_json()
+	var parsed_exp: Variant = JSON.parse_string(exported_json)
+	_assert(parsed_exp is Dictionary and (parsed_exp as Dictionary).get("schema") == "tcg-replay-export-1"
+		and TcgUtils.as_array((parsed_exp as Dictionary).get("frames")).size() == 3,
+		"ReplayPlayerScene.export_replay_json emits tcg-replay-export-1 bundle with 3 frames")
+	var chunk_with_id: Dictionary = chunk_in.duplicate()
+	chunk_with_id["replayId"] = "rep-w14"
+	_assert(rp.import_replay_json(JSON.stringify(chunk_with_id)),
+		"ReplayPlayerScene.import_replay_json expands deltaFrames bundles cleanly offline")
+	_assert(rp._frames.size() == 2 and rp._bookmark_steps == [0] and rp._action_label.text == "Initial Match State",
+		"ReplayPlayerScene preserves action label contract and reloads saved bookmarks cleanly")
+	rp._open_json_dialog("export")
+	shell._show_error("persist error")
+	var cancel_ev := InputEventAction.new()
+	cancel_ev.action = "ui_cancel"
+	cancel_ev.pressed = true
+	shell._input(cancel_ev)
+	_assert(shell._error_bar.visible and shell._active_page_id == "replays",
+		"AppShell._input suppresses ui_cancel while replay_scene._json_dialog is visible")
+	rp._json_dialog.hide()
+	shell._dismiss_error_bar()
+	rsess.queue_free()
+
+	# 2d. TabletopScene _rematch_in_flight reconnect reset, offline guard, receipt toast, spectator cycling & F1 drawer
+	shell._switch_page("tabletop")
+	var tbl := shell.tabletop_scene
+	var tsess := _session()
+	tsess.auth_token = "tok"
+	tsess.active_room_code = "RM14"
+	tsess._ws_connected = false
+	tbl.bind_services(tsess, i18n, assets, cos)
+	tbl._rematch_in_flight = true
+	tbl._rematch_seq = 9
+	tsess.socket_connected.emit()
+	_assert(not tbl._rematch_in_flight and tbl._rematch_seq == 0,
+		"TabletopScene resets _rematch_in_flight on socket_connected")
+	tsess.socket_disconnected.emit()
+	tbl._fx_bus._banner_queue.clear()
+	tbl._fx_bus._on_banner_finished()
+	tbl._on_rematch()
+	_assert(tbl._fx_bus._banner_label.text.begins_with("⚠"),
+		"TabletopScene surfaces localized offline banner when rematch pressed while disconnected")
+	tsess.socket_connected.emit()
+	tbl._fx_bus._banner_queue.clear()
+	tbl._fx_bus._on_banner_finished()
+	tbl._on_receipt({"result": "rejected", "code": "ILLEGAL", "message": "bad move"})
+	_assert("⚠" in tbl._fx_bus._banner_label.text and "ILLEGAL" in tbl._fx_bus._banner_label.text,
+		"TabletopScene prefixes rejected receipt banner cleanly")
+	var ffa_spec_proj: Dictionary = {
+		"protocolVersion": "tcg-platform-v1", "matchId": "m-ffa-w14", "packId": "sample",
+		"packVersion": "1.0.0", "formatId": "ffa", "revision": 1, "turnNumber": 1, "phase": "main",
+		"viewer": {"kind": "spectator"},
+		"seats": [
+			{"seatIndex": 0, "life": 10}, {"seatIndex": 1, "life": 10},
+			{"seatIndex": 2, "life": 10}, {"seatIndex": 3, "life": 10},
+		],
+		"turn": {"activeSeatIndex": 0},
+		"topology": {"boardLayout": "ffa_ring", "cardZones": []},
+		"zones": [], "recentEvents": [], "legalActions": null, "gameOver": null,
+	}
+	cos.set_reduced_motion(true)
+	tbl.apply_projection(ffa_spec_proj)
+	await process_frame
+	tbl._on_spectator_seat_selected(0)
+	var spec_prev := InputEventKey.new()
+	spec_prev.keycode = KEY_BRACKETLEFT
+	spec_prev.pressed = true
+	tbl._input(spec_prev)
+	_assert(tbl._surface.spectator_focus_seat == 3 and "Viewing Seat P4" in tbl._inspector._log_box.get_parsed_text()
+		and is_equal_approx(tbl._surface.modulate.a, 1.0),
+		"TabletopScene [ wraps 4P FFA spectator seat 0 -> 3 with reduced_motion instant opacity and feedback")
+	var spec_next := InputEventKey.new()
+	spec_next.keycode = KEY_BRACKETRIGHT
+	spec_next.pressed = true
+	tbl._input(spec_next)
+	_assert(tbl._surface.spectator_focus_seat == 0,
+		"TabletopScene ] wraps 4P FFA spectator seat 3 -> 0")
+	tbl._inspector._square_toggle.grab_focus()
+	await process_frame
+	var f1_ev := InputEventKey.new()
+	f1_ev.keycode = KEY_F1
+	f1_ev.pressed = true
+	tbl._input(f1_ev)
+	_assert(not tbl._inspector.visible and vp.gui_get_focus_owner() != tbl._inspector._square_toggle,
+		"TabletopScene F1 collapses InspectorPanel and moves focus safely onto surface")
+	tbl._input(f1_ev)
+	_assert(tbl._inspector.visible and vp.gui_get_focus_owner() == tbl._inspector._square_toggle,
+		"TabletopScene F1 reopens InspectorPanel and restores focus to previous inspector control")
+	tsess.queue_free()
+
+	TcgThemeFactory.ui_scale = 1.0
+	TcgThemeFactory.high_contrast = false
+	vp.remove_child(shell); shell.queue_free()
+	vp.queue_free()
+	await process_frame
+	for path in [w14_settings, w14_profile, w14_bookmarks]:
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))

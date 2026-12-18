@@ -15,6 +15,10 @@ var cosmetics: CosmeticsManager
 var _surface: CardTableSurface
 var _main_split: BoxContainer
 var _inspector: InspectorPanel
+var _inspector_toggle_btn: Button
+var _inspector_collapsed: bool = false
+var _pre_drawer_focus: Control = null
+var _spectator_fade_tween: Tween = null
 var _prompt_overlay: PromptOverlay
 var _arrow: TargetingArrow
 var _fx_bus: AnimationAudioBus
@@ -48,6 +52,11 @@ func _notification(what: int) -> void:
 	elif what == NOTIFICATION_EXIT_TREE or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree()):
 		if _arrow != null:
 			_arrow.clear_arrow()
+		if _spectator_fade_tween != null and _spectator_fade_tween.is_valid():
+			_spectator_fade_tween.kill()
+		_spectator_fade_tween = null
+		if _surface != null:
+			_surface.modulate.a = 1.0
 		if what == NOTIFICATION_EXIT_TREE and cosmetics != null and cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
 			cosmetics.cosmetics_changed.disconnect(_on_cosmetics_changed)
 
@@ -64,15 +73,42 @@ func _sync_responsive_layout() -> void:
 		_inspector.custom_minimum_size = Vector2(330, 0)
 		_inspector.size_flags_horizontal = Control.SIZE_FILL
 		_inspector.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_inspector.visible = not _inspector_collapsed
+	if _inspector_toggle_btn != null:
+		_inspector_toggle_btn.visible = _inspector_collapsed or (size.x > 0.0 and size.x <= 1024.0)
 
 func _input(event: InputEvent) -> void:
 	if _arrow != null and _arrow.active:
 		if event is InputEventMouseMotion:
 			_arrow.update_target((event as InputEventMouseMotion).global_position)
 		elif event.is_action_pressed("ui_cancel") and not event.is_echo():
-			_surface._cancel_selection()
-			_arrow.clear_arrow()
+			var art_dlg: AcceptDialog = _inspector._art_dialog if _inspector != null else null
+			if not TcgUtils.should_bypass_scene_shortcuts(get_viewport(), [art_dlg], true):
+				_surface._cancel_selection()
+				_arrow.clear_arrow()
+				if get_viewport() != null:
+					get_viewport().set_input_as_handled()
+		return
+	if not is_visible_in_tree():
+		return
+	if event is InputEventKey:
+		var key := event as InputEventKey
+		if not key.pressed or key.echo or key.ctrl_pressed or key.meta_pressed or key.alt_pressed:
+			return
+		if _prompt_overlay != null and _prompt_overlay.visible:
+			return
+		var art_dlg: AcceptDialog = _inspector._art_dialog if _inspector != null else null
+		if TcgUtils.should_bypass_scene_shortcuts(get_viewport(), [art_dlg]):
+			return
+		if key.keycode == KEY_F1:
+			toggle_inspector_drawer()
 			if get_viewport() != null:
+				get_viewport().set_input_as_handled()
+		elif key.keycode == KEY_BRACKETLEFT:
+			if cycle_spectator_seat(-1) and get_viewport() != null:
+				get_viewport().set_input_as_handled()
+		elif key.keycode == KEY_BRACKETRIGHT:
+			if cycle_spectator_seat(1) and get_viewport() != null:
 				get_viewport().set_input_as_handled()
 
 func _build_ui() -> void:
@@ -87,6 +123,17 @@ func _build_ui() -> void:
 	left_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	left_col.add_theme_constant_override("separation", 6)
 	_main_split.add_child(left_col)
+
+	var tools_row := HBoxContainer.new()
+	tools_row.alignment = BoxContainer.ALIGNMENT_END
+	_inspector_toggle_btn = Button.new()
+	_inspector_toggle_btn.text = "Toggle Inspector Panel"
+	_inspector_toggle_btn.tooltip_text = "Toggle Inspector Panel (F1)"
+	_inspector_toggle_btn.visible = false
+	TcgThemeFactory.style_button(_inspector_toggle_btn, false)
+	_inspector_toggle_btn.pressed.connect(toggle_inspector_drawer)
+	tools_row.add_child(_inspector_toggle_btn)
+	left_col.add_child(tools_row)
 
 	# Optional Multi-Table Team Series banner (2on2 / 3on3 live score & spectate jump)
 	_series_banner = PanelContainer.new()
@@ -232,12 +279,21 @@ func _on_session_refreshed(_uid: String, _uname: String) -> void:
 
 func _on_socket_connected() -> void:
 	_socket_banner_state = ""
+	_rematch_in_flight = false
+	_rematch_seq = 0
+	_last_intent_rev = -1
+	_last_intent_key = ""
+	_last_intent_sent_msec = 0
 	_inspector.append_log(_tr("table.log_socket_connected", "Socket connected"))
 	_update_waiting_banner()
+	if not _last_projection.is_empty():
+		_rerender()
 
 func _on_cosmetics_changed() -> void:
 	if cosmetics != null:
 		TcgThemeFactory.apply_cosmetics(cosmetics)
+	if _inspector_toggle_btn != null:
+		TcgThemeFactory.style_button(_inspector_toggle_btn, _inspector_collapsed)
 	_inspector.refresh_locale()
 	_prompt_overlay.refresh_locale()
 	_rerender()
@@ -283,8 +339,13 @@ func _on_session_rpc_error(method: String, err: String) -> void:
 		_rematch_in_flight = false
 		_rematch_seq = 0
 		if err != "":
+			var banner := _tr("table.banner_rpc_error", "⚠ Server error: %s") % err
 			_inspector.append_log(_tr("table.log_ws_error", "[WS Error] %d: %s") % [0, err])
-			_fx_bus.show_banner(err, TcgThemeFactory.GLOW_ATTACK)
+			_fx_bus.show_banner(banner, TcgThemeFactory.GLOW_ATTACK)
+	elif err != "":
+		var banner := _tr("table.banner_rpc_error", "⚠ Server error: %s") % err
+		_inspector.append_log(_tr("table.log_ws_error", "[WS Error] %d: %s") % [0, err])
+		_fx_bus.show_banner(banner, TcgThemeFactory.GLOW_ATTACK)
 
 func _on_clocks_received(c: Dictionary) -> void:
 	_inspector.update_clocks(c)
@@ -306,6 +367,9 @@ func _set_locked(locked: bool) -> void:
 func reset_for_match() -> void:
 	_pending_hotseat_seat = -1
 	_socket_banner_state = ""
+	_inspector_collapsed = false
+	_pre_drawer_focus = null
+	_sync_responsive_layout()
 	_last_projection = {}
 	_pre_prompt_card_ref_key = ""
 	_rematch_in_flight = false
@@ -397,6 +461,56 @@ func apply_projection(projection: Dictionary) -> void:
 				if fallback != null and fallback.is_visible_in_tree():
 					fallback.grab_focus()
 
+func toggle_inspector_drawer() -> void:
+	if _inspector == null:
+		return
+	var vp := get_viewport()
+	var owner := vp.gui_get_focus_owner() if vp != null else null
+	_inspector_collapsed = not _inspector_collapsed
+	_sync_responsive_layout()
+	if _inspector_toggle_btn != null:
+		TcgThemeFactory.style_button(_inspector_toggle_btn, _inspector_collapsed)
+	if _inspector_collapsed:
+		if owner != null and is_instance_valid(owner) and _inspector.is_ancestor_of(owner):
+			_pre_drawer_focus = owner
+			var surf_ctrl := _surface.get_primary_focus_control() if _surface != null else null
+			if surf_ctrl != null and surf_ctrl.is_visible_in_tree():
+				surf_ctrl.grab_focus()
+			elif _inspector_toggle_btn != null and _inspector_toggle_btn.is_visible_in_tree():
+				_inspector_toggle_btn.grab_focus()
+	else:
+		var restore: Control = _pre_drawer_focus
+		_pre_drawer_focus = null
+		if restore != null and is_instance_valid(restore) and restore.is_visible_in_tree() and restore.focus_mode != Control.FOCUS_NONE:
+			restore.grab_focus()
+		else:
+			var insp_ctrl := _inspector.get_primary_focus_control()
+			if insp_ctrl != null and insp_ctrl.is_visible_in_tree():
+				insp_ctrl.grab_focus()
+
+func cycle_spectator_seat(delta: int) -> bool:
+	if _last_projection.is_empty():
+		return false
+	if TcgUtils.as_dict(_last_projection.get("viewer")).get("kind") == "seat":
+		return false
+	var seats := TcgUtils.as_array(_last_projection.get("seats"))
+	if seats.size() <= 1:
+		return false
+	var indices: Array[int] = []
+	for s in seats:
+		if s is Dictionary:
+			indices.append(TcgUtils.as_int((s as Dictionary).get("seatIndex", 0)))
+	if indices.size() <= 1:
+		return false
+	indices.sort()
+	var cur := _surface.spectator_focus_seat if _surface != null and _surface.spectator_focus_seat >= 0 else indices[0]
+	var cur_pos := indices.find(cur)
+	if cur_pos < 0:
+		cur_pos = 0
+	var next_pos := posmod(cur_pos + delta, indices.size())
+	_on_spectator_seat_selected(indices[next_pos])
+	return true
+
 func _on_spectator_seat_selected(seat_index: int) -> void:
 	if _last_projection.is_empty():
 		return
@@ -408,6 +522,18 @@ func _on_spectator_seat_selected(seat_index: int) -> void:
 	var can_rematch := session != null and session.active_room_code != ""
 	_inspector.update_match_state(_last_projection, is_hotseat, hotseat_seat, can_rematch, _surface.spectator_focus_seat)
 	_sync_cross_panel_focus()
+	if _spectator_fade_tween != null and _spectator_fade_tween.is_valid():
+		_spectator_fade_tween.kill()
+	_spectator_fade_tween = null
+	if is_inside_tree() and (cosmetics == null or not cosmetics.reduced_motion):
+		_surface.modulate.a = 0.72
+		_spectator_fade_tween = create_tween()
+		_spectator_fade_tween.tween_property(_surface, "modulate:a", 1.0, 0.12)
+	else:
+		_surface.modulate.a = 1.0
+	var msg := _tr("table.viewing_seat_fmt", "Viewing Seat P%d") % (_surface.spectator_focus_seat + 1)
+	_inspector.append_log(msg)
+	_fx_bus.show_banner(msg, TcgThemeFactory.GLOW_SHIELD)
 
 func _rerender() -> void:
 	if _last_projection.is_empty():
@@ -466,6 +592,11 @@ func _update_waiting_banner() -> void:
 		_wait_label.text = _tr("table.waiting_opponent", "Waiting for opponent / bot…")
 
 func refresh_locale() -> void:
+	if _inspector_toggle_btn != null:
+		var lbl := _tr("table.inspector_toggle", "Toggle Inspector Panel")
+		_inspector_toggle_btn.text = lbl
+		_inspector_toggle_btn.tooltip_text = "%s (F1)" % lbl
+		TcgThemeFactory.style_button(_inspector_toggle_btn, _inspector_collapsed)
 	_inspector.refresh_locale()
 	_prompt_overlay.refresh_locale()
 	_update_waiting_banner()
@@ -520,6 +651,11 @@ func _on_end_phase() -> void:
 func _on_concede() -> void:
 	if session == null or session.is_spectating or _last_projection.is_empty():
 		return
+	if _socket_banner_state in ["reconnecting", "exhausted"]:
+		var off := _tr("table.banner_offline", "⚠ Offline — reconnect to continue")
+		_inspector.append_log(off)
+		_fx_bus.show_banner(off, TcgThemeFactory.GLOW_ATTACK)
+		return
 	var legal := TcgUtils.as_dict(_last_projection.get("legalActions"))
 	if TcgUtils.as_dict(_last_projection.get("viewer")).get("kind") != "seat":
 		return
@@ -530,6 +666,11 @@ func _on_concede() -> void:
 
 func _on_rematch() -> void:
 	if session == null or session.active_room_code == "" or _rematch_in_flight:
+		return
+	if _socket_banner_state in ["reconnecting", "exhausted"]:
+		var off := _tr("table.banner_offline", "⚠ Offline — reconnect to continue")
+		_inspector.append_log(off)
+		_fx_bus.show_banner(off, TcgThemeFactory.GLOW_ATTACK)
 		return
 	_rematch_in_flight = true
 	var my_session := session
@@ -551,7 +692,7 @@ func _on_receipt(receipt: Dictionary) -> void:
 		_last_intent_sent_msec = 0
 		var msg := "%s: %s" % [TcgUtils.as_string(receipt.get("code", "")), TcgUtils.as_string(receipt.get("message", ""))]
 		_inspector.append_log(_tr("table.log_rejected", "[Rejected] %s") % msg)
-		_fx_bus.show_banner(msg, TcgThemeFactory.GLOW_ATTACK)
+		_fx_bus.show_banner(_tr("table.banner_rejected", "⚠ Rejected: %s") % msg, TcgThemeFactory.GLOW_ATTACK)
 		if receipt.get("code") == "STALE_REVISION" and session != null:
 			session.request_sync()
 	elif result == "accepted":

@@ -76,7 +76,10 @@ export type ContinuationStack = {
 };
 
 export type ContinuationErrorCode =
-  "MAX_STEPS_EXCEEDED" | "OP_EXECUTION_FAILED" | "INVALID_CONTINUATION_STATE";
+  | "MAX_STEPS_EXCEEDED"
+  | "STACK_DEPTH_EXCEEDED"
+  | "OP_EXECUTION_FAILED"
+  | "INVALID_CONTINUATION_STATE";
 
 /**
  * Structured error raised by continuation execution when step budgets overflow
@@ -168,6 +171,7 @@ export function createContinuationFrame(params: {
 }
 
 export const MAX_CONTINUATION_STEPS = 1000;
+export const DEFAULT_MAX_CONTINUATION_FRAMES = 64;
 const HAS_MAP = typeof Map === "function";
 
 function isFiniteInt(value: unknown): value is number {
@@ -684,7 +688,8 @@ export function createContinuationStack(
 }
 
 /**
- * Pushes a continuation frame (or frame config) onto the top of a `ContinuationStack`.
+ * Pushes a continuation frame (or frame config) onto the top of a `ContinuationStack`,
+ * enforcing a configurable maximum stack depth (`DEFAULT_MAX_CONTINUATION_FRAMES = 64`).
  */
 export function pushContinuationFrame(
   stack: ContinuationStack,
@@ -699,11 +704,36 @@ export function pushContinuationFrame(
         steps: EffectStep[];
         initialBindings?: Record<string, unknown>;
       },
+  maxDepth = DEFAULT_MAX_CONTINUATION_FRAMES,
 ): ContinuationFrame {
   const frame =
     "remaining" in frameOrParams
       ? frameOrParams
       : createContinuationFrame(frameOrParams);
+  if (!isFiniteInt(maxDepth) || maxDepth < 1) {
+    throw createContinuationError(
+      "INVALID_CONTINUATION_STATE",
+      `maxDepth must be a positive integer, got ${String(maxDepth)}`,
+      {
+        frameId: frame.frameId,
+        cardId: frame.cardId,
+        abilityId: frame.abilityId,
+        stepIndex: 0,
+      },
+    );
+  }
+  if (stack.frames.length >= maxDepth) {
+    throw createContinuationError(
+      "STACK_DEPTH_EXCEEDED",
+      `Continuation stack depth (${stack.frames.length}) reached limit (${maxDepth})`,
+      {
+        frameId: frame.frameId,
+        cardId: frame.cardId,
+        abilityId: frame.abilityId,
+        stepIndex: 0,
+      },
+    );
+  }
   stack.frames.push(frame);
   return frame;
 }

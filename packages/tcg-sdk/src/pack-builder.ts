@@ -36,10 +36,12 @@ export { PACK_CATALOG_SCHEMA } from "@tcg/platform-kernel";
 export {
   DEFAULT_CLIENT_PACK_WARN_BYTES,
   DEFAULT_RULES_BUNDLE_WARN_BYTES,
+  diagnoseEs5RuntimeStdlib,
   ES5_PARSE_OPTIONS,
   extractAstSnippet,
   parseAndValidateEs5,
   validateEs5RuntimeStdlib,
+  type DiagnoseEs5RuntimeStdlibResult,
   type Es5ParseFunction,
   type ValidateEs5RuntimeStdlibOptions,
 } from "./es5-ast-guard.mjs";
@@ -184,6 +186,43 @@ function validateLocalizedText(
   }
   if (value.zh !== undefined && typeof value.zh !== "string") {
     throw new Error(`Invalid localized text for ${field}.zh: expected string`);
+  }
+}
+
+const UNSAFE_JSON_PROTO_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+function assertNoUnsafeProtoKeys(rootValue: unknown, context: string): void {
+  if (rootValue === null || typeof rootValue !== "object") return;
+  const seen = new Set<object>();
+  const stack: object[] = [rootValue];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) {
+        const el = cur[i];
+        if (el !== null && typeof el === "object") {
+          stack.push(el);
+        }
+      }
+      continue;
+    }
+    const keys = Object.getOwnPropertyNames(cur);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      if (UNSAFE_JSON_PROTO_KEYS.has(key)) {
+        throw new Error(`Unsafe property key '${key}' in ${context}`);
+      }
+      const val = (cur as Record<string, unknown>)[key];
+      if (val !== null && typeof val === "object") {
+        stack.push(val);
+      }
+    }
   }
 }
 
@@ -524,6 +563,21 @@ export async function buildGamePack(
         );
       }
       const cardId = cardRaw.cardId;
+      assertNoUnsafeProtoKeys(
+        cardRaw,
+        `card '${cardId}' metadata in ${relCardFile}`,
+      );
+      if (cardRaw.extra !== undefined) {
+        if (!isPlainObject(cardRaw.extra)) {
+          throw new Error(
+            `Invalid extra metadata for card '${cardId}' in ${relCardFile}: expected plain object`,
+          );
+        }
+        assertNoUnsafeProtoKeys(
+          cardRaw.extra,
+          `card '${cardId}' extra in ${relCardFile}`,
+        );
+      }
       validateLocalizedText(cardRaw.name, `card '${cardId}' name`);
       if (cardRaw.text !== undefined) {
         validateLocalizedText(cardRaw.text, `card '${cardId}' text`, true);
@@ -751,6 +805,15 @@ export async function buildGamePack(
         if (!isPlainObject(ov)) {
           throw new Error(
             `Invalid override payload for card '${cardId}' in format '${formatLabel}'`,
+          );
+        }
+        assertNoUnsafeProtoKeys(
+          ov,
+          `override '${cardId}' in format '${formatLabel}'`,
+        );
+        if (ov.extra !== undefined && !isPlainObject(ov.extra)) {
+          throw new Error(
+            `Invalid override extra for card '${cardId}' in format '${formatLabel}': expected plain object`,
           );
         }
         if (

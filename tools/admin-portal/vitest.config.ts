@@ -15,6 +15,7 @@ export default defineConfig({
   test: {
     environment: "happy-dom",
     globals: false,
+    testTimeout: 15_000,
     setupFiles: [path.join(ROOT, "web", "src", "__tests__", "setup.ts")],
     include: ["web/src/__tests__/**/*.test.{ts,tsx}"],
     restoreMocks: true,

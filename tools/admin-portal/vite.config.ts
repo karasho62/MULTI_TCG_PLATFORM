@@ -14,6 +14,26 @@ export default defineConfig({
     outDir: path.join(ROOT, "dist", "web"),
     emptyOutDir: true,
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (
+            id.includes("node_modules/react/") ||
+            id.includes("node_modules/react-dom/") ||
+            id.includes("node_modules/scheduler/")
+          ) {
+            return "react-vendor";
+          }
+          if (
+            id.includes("packages/platform-kernel") ||
+            id.includes("@tcg/platform-kernel")
+          ) {
+            return "kernel";
+          }
+          return undefined;
+        },
+      },
+    },
   },
   server: {
     port: 5173,

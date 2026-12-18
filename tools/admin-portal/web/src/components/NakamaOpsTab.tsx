@@ -1,12 +1,54 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { ReplayTimelineChunk } from "@tcg/platform-kernel/replay";
 import type {
   NakamaReplayOutcome,
   NakamaStatusReport,
 } from "../../../server/studio-types.js";
 import { isAbortError, isSafeHttpUrl, studioApi } from "../api.js";
-import { useI18n } from "../i18n.js";
+import { useI18n, type UiMessageKey } from "../i18n.js";
 import { ErrorBanner, type BannerState } from "./ErrorBanner.js";
 import { JsonPreviewPanel } from "./JsonPreviewPanel.js";
+import { ReplayTimelineScrubber } from "./ReplayTimelineScrubber.js";
+
+function classifySeriesFinishedReason(reason: string): {
+  pillClass: string;
+  key: UiMessageKey;
+} {
+  if (reason === "waiting_timeout_forfeit") {
+    return {
+      pillClass: "pill warn",
+      key: "nakama.series.reason.waiting_forfeit",
+    };
+  }
+  if (reason.startsWith("clock_timeout")) {
+    return {
+      pillClass: "pill warn",
+      key: "nakama.series.reason.clock_timeout",
+    };
+  }
+  if (reason === "watchdog_max_lifetime") {
+    return {
+      pillClass: "pill error",
+      key: "nakama.series.reason.watchdog",
+    };
+  }
+  if (reason === "abandoned") {
+    return {
+      pillClass: "pill error",
+      key: "nakama.series.reason.abandoned",
+    };
+  }
+  if (reason === "ko") {
+    return {
+      pillClass: "pill ok",
+      key: "nakama.series.reason.ko",
+    };
+  }
+  return {
+    pillClass: "pill info",
+    key: "nakama.series.reason.other",
+  };
+}
 
 const MAX_BATCH_REPLAY_DELETE = 25;
 const REPLAY_PAGE_SIZE = 50;
@@ -114,6 +156,15 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
     string,
     unknown
   > | null>(null);
+  const [replayChunk, setReplayChunk] = useState<ReplayTimelineChunk | null>(
+    null,
+  );
+  const [replayChunkLoading, setReplayChunkLoading] = useState(false);
+  const [frameViewerKind, setFrameViewerKind] = useState<"spectator" | "seat">(
+    "spectator",
+  );
+  const [frameViewerSeat, setFrameViewerSeat] = useState(0);
+  const framesAbortRef = useRef<AbortController | null>(null);
   const [inspectedPackId, setInspectedPackId] = useState<string>("");
   const [inspectedPack, setInspectedPack] = useState<Record<
     string,
@@ -300,6 +351,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       loadRef.current?.abort();
       replaysAbortRef.current?.abort();
       actionAbortRef.current?.abort();
+      framesAbortRef.current?.abort();
       if (copyTimerRef.current !== null)
         window.clearTimeout(copyTimerRef.current);
       if (announceTimerRef.current !== null)
@@ -415,11 +467,57 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       const data = await studioApi.getNakamaReplay(replayId, signal);
       if (mountedRef.current && !signal.aborted) {
         setSelectedReplay(data);
+        setReplayChunk(null);
         setStatusAnnouncement(
           t("nakama.announced.loaded_replay", { replayId }),
         );
       }
     });
+  };
+
+  const handleLoadReplayFrames = async (replayId: string) => {
+    if (!replayId) return;
+    framesAbortRef.current?.abort();
+    const controller = new AbortController();
+    framesAbortRef.current = controller;
+    setReplayChunkLoading(true);
+    setErrorBanner(null);
+    setErrorRetry(null);
+    try {
+      const chunk = await studioApi.getNakamaReplayFrames(
+        replayId,
+        {
+          deltaEncode: true,
+          compactTopology: true,
+          maxFrames: 100,
+          viewerKind: frameViewerKind,
+          ...(frameViewerKind === "seat"
+            ? { viewerSeat: frameViewerSeat }
+            : {}),
+        },
+        controller.signal,
+      );
+      if (mountedRef.current && !controller.signal.aborted) {
+        setReplayChunk(chunk);
+      }
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        !controller.signal.aborted &&
+        !isAbortError(err)
+      ) {
+        setErrorRetry(() => () => void handleLoadReplayFrames(replayId));
+        setErrorBanner({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+          error: err,
+        });
+      }
+    } finally {
+      if (mountedRef.current && !controller.signal.aborted) {
+        setReplayChunkLoading(false);
+      }
+    }
   };
 
   const handleConfirmDeleteReplay = (target: {
@@ -445,9 +543,13 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
         next.delete(target.replayId);
         return next;
       });
-      setSelectedReplay((prev) =>
-        prev && String(prev.replayId ?? "") === target.replayId ? null : prev,
-      );
+      setSelectedReplay((prev) => {
+        if (prev && String(prev.replayId ?? "") === target.replayId) {
+          setReplayChunk(null);
+          return null;
+        }
+        return prev;
+      });
       setStatusAnnouncement(
         t("nakama.announced.replay_deleted", { replayId: target.replayId }),
       );
@@ -476,9 +578,13 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
         for (const id of removed) next.delete(id);
         return next;
       });
-      setSelectedReplay((prev) =>
-        prev && removed.has(String(prev.replayId ?? "")) ? null : prev,
-      );
+      setSelectedReplay((prev) => {
+        if (prev && removed.has(String(prev.replayId ?? ""))) {
+          setReplayChunk(null);
+          return null;
+        }
+        return prev;
+      });
       setStatusAnnouncement(
         t("nakama.announced.replays_batch_deleted", {
           deleted: res.deletedIds.length,
@@ -1231,6 +1337,62 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
               {t("nakama.inspector.recover_series")}
             </button>
           </div>
+          {seriesResult &&
+            (() => {
+              const reasonItems: Array<{ label: string; reason: string }> = [];
+              const rawBoards = seriesResult.boards;
+              if (Array.isArray(rawBoards)) {
+                rawBoards.forEach((b, idx) => {
+                  if (
+                    b &&
+                    typeof b === "object" &&
+                    typeof (b as Record<string, unknown>).finishedReason ===
+                      "string"
+                  ) {
+                    const boardObj = b as Record<string, unknown>;
+                    const r = String(boardObj.finishedReason).trim();
+                    if (r) {
+                      const bIdx =
+                        typeof boardObj.boardIndex === "number"
+                          ? boardObj.boardIndex + 1
+                          : idx + 1;
+                      reasonItems.push({ label: `B${bIdx}`, reason: r });
+                    }
+                  }
+                });
+              } else if (
+                typeof seriesResult.finishedReason === "string" &&
+                seriesResult.finishedReason.trim()
+              ) {
+                reasonItems.push({
+                  label: "Series",
+                  reason: seriesResult.finishedReason.trim(),
+                });
+              }
+              if (reasonItems.length === 0) return null;
+              return (
+                <div
+                  className="row"
+                  style={{ gap: 6, flexWrap: "wrap" }}
+                  aria-label={t("nakama.series.reason_label")}
+                >
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    {t("nakama.series.reason_label")}:
+                  </span>
+                  {reasonItems.map((item) => {
+                    const meta = classifySeriesFinishedReason(item.reason);
+                    return (
+                      <span
+                        key={`${item.label}-${item.reason}`}
+                        className={meta.pillClass}
+                      >
+                        {item.label}: {t(meta.key, { reason: item.reason })}
+                      </span>
+                    );
+                  })}
+                </div>
+              );
+            })()}
           <JsonPreviewPanel
             data={seriesResult}
             label={t("nakama.inspector.series_json_aria")}
@@ -1844,11 +2006,75 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
               </nav>
             )}
           </div>
-          <JsonPreviewPanel
-            data={selectedReplay}
-            label={t("nakama.replays.json_aria")}
-            emptyText={t("nakama.replays.empty_json")}
-          />
+          <div className="stack" style={{ gap: 8 }}>
+            <JsonPreviewPanel
+              data={selectedReplay}
+              label={t("nakama.replays.json_aria")}
+              emptyText={t("nakama.replays.empty_json")}
+            />
+            <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+              <label htmlFor="replay-viewer-kind">
+                {t("nakama.replays.viewer_kind_label")}
+              </label>
+              <select
+                id="replay-viewer-kind"
+                value={frameViewerKind}
+                onChange={(e) =>
+                  setFrameViewerKind(e.target.value as "spectator" | "seat")
+                }
+              >
+                <option value="spectator">spectator</option>
+                <option value="seat">seat</option>
+              </select>
+              {frameViewerKind === "seat" && (
+                <>
+                  <label htmlFor="replay-viewer-seat">
+                    {t("nakama.replays.viewer_seat_label")}
+                  </label>
+                  <input
+                    id="replay-viewer-seat"
+                    type="number"
+                    min={0}
+                    max={7}
+                    value={frameViewerSeat}
+                    onChange={(e) =>
+                      setFrameViewerSeat(
+                        Math.max(0, Number(e.target.value) || 0),
+                      )
+                    }
+                    style={{ width: 72 }}
+                  />
+                </>
+              )}
+              <button
+                type="button"
+                className="sm primary"
+                aria-disabled={
+                  replayChunkLoading ||
+                  !status?.online ||
+                  typeof selectedReplay?.replayId !== "string"
+                }
+                onClick={() => {
+                  const rid =
+                    typeof selectedReplay?.replayId === "string"
+                      ? selectedReplay.replayId
+                      : "";
+                  if (rid && status?.online && !replayChunkLoading) {
+                    void handleLoadReplayFrames(rid);
+                  }
+                }}
+              >
+                {replayChunkLoading
+                  ? t("nakama.replays.loading_frames")
+                  : t("nakama.replays.fetch_frames")}
+              </button>
+            </div>
+            <ReplayTimelineScrubber
+              chunk={replayChunk}
+              loading={replayChunkLoading}
+              onImportChunk={(imported) => setReplayChunk(imported)}
+            />
+          </div>
         </div>
       </div>
     </div>

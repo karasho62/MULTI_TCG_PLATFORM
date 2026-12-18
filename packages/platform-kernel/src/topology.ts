@@ -233,6 +233,40 @@ export type LegalActionSet = {
 
 export const PROJECTION_SCHEMA = "tcg-projection-1" as const;
 
+export const STANDARD_PROJECTION_KEYS: Record<string, true> = {
+  protocolVersion: true,
+  schema: true,
+  topologyOmitted: true,
+  matchId: true,
+  packId: true,
+  packVersion: true,
+  formatId: true,
+  revision: true,
+  turnNumber: true,
+  phase: true,
+  viewer: true,
+  seats: true,
+  teams: true,
+  turn: true,
+  topology: true,
+  zones: true,
+  combat: true,
+  trackPositions: true,
+  recentEvents: true,
+  legalActions: true,
+  gameOver: true,
+};
+
+export type ReplayActionRecord = {
+  revision: number;
+  seatIndex: number;
+  terminate?: GameOverSummary;
+  concede?: boolean;
+  intent?: Record<string, unknown>;
+  events: MatchEvent[];
+  timestampMs: number;
+};
+
 export type RecipientProjection = {
   protocolVersion: string;
   schema?: typeof PROJECTION_SCHEMA;

@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./facilities": "./src/facilities.ts"
+    "./facilities": "./src/facilities.ts",
+    "./replay": "./src/replay-expand.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

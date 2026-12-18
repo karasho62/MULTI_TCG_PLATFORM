@@ -374,4 +374,99 @@ describe("ErrorBanner", () => {
       }),
     ).toBeInTheDocument();
   });
+
+  it("suppresses Reload Drafts on VERSION_CONFLICT, marks REPLAY_BUILD_FAILED retryable, and keeps REPLAY_TOO_LARGE non-retryable", () => {
+    render(
+      <I18nProvider initialLocale="en">
+        <div>
+          <ErrorBanner
+            banner={{
+              kind: "error",
+              text: "cas conflict",
+              error: new StudioApiError({
+                status: 409,
+                code: "VERSION_CONFLICT",
+                message: "cas conflict",
+              }),
+            }}
+            onDismiss={vi.fn()}
+            onReloadDrafts={vi.fn()}
+            onOpenSettings={vi.fn()}
+          />
+          <ErrorBanner
+            banner={{
+              kind: "error",
+              text: "build failed",
+              error: new StudioApiError({
+                status: 502,
+                code: "REPLAY_BUILD_FAILED",
+                message: "build failed",
+              }),
+            }}
+            onDismiss={vi.fn()}
+            onRetry={vi.fn()}
+            onOpenSettings={vi.fn()}
+          />
+          <ErrorBanner
+            banner={{
+              kind: "error",
+              text: "too large",
+              error: new StudioApiError({
+                status: 413,
+                code: "REPLAY_TOO_LARGE",
+                message: "too large",
+              }),
+            }}
+            onDismiss={vi.fn()}
+            onRetry={vi.fn()}
+            onOpenSettings={vi.fn()}
+            onReloadDrafts={vi.fn()}
+          />
+        </div>
+      </I18nProvider>,
+    );
+
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts[0]).toHaveTextContent(
+      `[VERSION_CONFLICT] ${ERROR_MESSAGES.VERSION_CONFLICT.en}`,
+    );
+    expect(
+      within(alerts[0]!).queryByRole("button", {
+        name: UI_STRINGS["err.cta.reload_drafts"].en,
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(alerts[1]).toHaveTextContent(
+      `[REPLAY_BUILD_FAILED] ${ERROR_MESSAGES.REPLAY_BUILD_FAILED.en}`,
+    );
+    expect(
+      within(alerts[1]!).getByRole("button", {
+        name: UI_STRINGS["common.retry"].en,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(alerts[1]!).queryByRole("button", {
+        name: UI_STRINGS["err.cta.open_settings"].en,
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(alerts[2]).toHaveTextContent(
+      `[REPLAY_TOO_LARGE] ${ERROR_MESSAGES.REPLAY_TOO_LARGE.en}`,
+    );
+    expect(
+      within(alerts[2]!).queryByRole("button", {
+        name: UI_STRINGS["common.retry"].en,
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(alerts[2]!).queryByRole("button", {
+        name: UI_STRINGS["err.cta.open_settings"].en,
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(alerts[2]!).queryByRole("button", {
+        name: UI_STRINGS["err.cta.reload_drafts"].en,
+      }),
+    ).not.toBeInTheDocument();
+  });
 });

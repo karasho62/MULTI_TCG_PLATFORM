@@ -1,6 +1,15 @@
 class_name TcgUtils
 extends RefCounted
 
+const _STANDARD_PROJECTION_KEYS := {
+	"protocolVersion": true, "schema": true, "topologyOmitted": true,
+	"matchId": true, "packId": true, "packVersion": true, "formatId": true,
+	"revision": true, "turnNumber": true, "phase": true, "viewer": true,
+	"seats": true, "teams": true, "turn": true, "topology": true,
+	"zones": true, "combat": true, "trackPositions": true,
+	"recentEvents": true, "legalActions": true, "gameOver": true,
+}
+
 static func as_dict(val: Variant) -> Dictionary:
 	return val if val is Dictionary else {}
 
@@ -181,4 +190,138 @@ static func is_loopback_url(url: String) -> bool:
 		if authority.begins_with(host + ":"):
 			var port := authority.substr(host.length() + 1)
 			return port.is_valid_int() and port.to_int() > 0 and port.to_int() <= 65535
+	return false
+
+static func _clone_variant(val: Variant) -> Variant:
+	if val is Dictionary:
+		return (val as Dictionary).duplicate(true)
+	if val is Array:
+		return (val as Array).duplicate(true)
+	return val
+
+static func _zone_compound_key(z: Dictionary) -> String:
+	var sep := String.chr(31)
+	var seat_str := str(as_int(z.get("ownerSeat"))) if z.has("ownerSeat") and z.get("ownerSeat") != null else ""
+	return as_string(z.get("zoneId")) + sep + as_string(z.get("ownerScope")) + sep + seat_str + sep + as_string(z.get("teamId"))
+
+static func expand_replay_chunk(chunk: Dictionary) -> Array:
+	var raw_frames := as_array(chunk.get("frames"))
+	if raw_frames.is_empty():
+		return []
+	var has_chunk_topology := chunk.has("topology") and chunk.get("topology") != null
+	var out: Array = []
+	for item in raw_frames:
+		if not (item is Dictionary and (item as Dictionary).get("projection") is Dictionary):
+			continue
+		var f := item as Dictionary
+		var proj := as_dict(f.get("projection")).duplicate(true)
+		if not proj.has("topology") and has_chunk_topology:
+			proj["topology"] = _clone_variant(chunk.get("topology"))
+			proj.erase("topologyOmitted")
+		var act: Variant = as_dict(f.get("action")).duplicate(true) if f.get("action") is Dictionary else null
+		out.append({
+			"stepIndex": as_int(f.get("stepIndex")),
+			"totalSteps": as_int(f.get("totalSteps")),
+			"action": act,
+			"projection": proj,
+		})
+	var delta_frames := as_array(chunk.get("deltaFrames"))
+	if delta_frames.is_empty():
+		return out
+	var prev_proj: Dictionary = (out[out.size() - 1] as Dictionary)["projection"]
+	for d_item in delta_frames:
+		var d := as_dict(d_item)
+		var removed: Dictionary = {}
+		for rz_item in as_array(d.get("removedZones")):
+			removed[_zone_compound_key(as_dict(rz_item))] = true
+		var changed_zones := as_array(d.get("changedZones"))
+		var changed_by_key: Dictionary = {}
+		var changed_seen: Dictionary = {}
+		for cz_item in changed_zones:
+			var cz := as_dict(cz_item)
+			changed_by_key[_zone_compound_key(cz)] = cz.duplicate(true)
+		var zones: Array = []
+		for prev_z_item in as_array(prev_proj.get("zones")):
+			var existing := as_dict(prev_z_item)
+			var k := _zone_compound_key(existing)
+			if removed.has(k):
+				continue
+			if changed_by_key.has(k):
+				zones.append(changed_by_key[k])
+				changed_seen[k] = true
+			else:
+				zones.append(existing.duplicate(true))
+		for cz_item in changed_zones:
+			var k := _zone_compound_key(as_dict(cz_item))
+			if not changed_seen.has(k):
+				zones.append(changed_by_key[k])
+				changed_seen[k] = true
+		var next_proj: Dictionary = {
+			"protocolVersion": as_string(prev_proj.get("protocolVersion")),
+			"matchId": as_string(prev_proj.get("matchId")),
+			"packId": as_string(prev_proj.get("packId")),
+			"packVersion": as_string(prev_proj.get("packVersion")),
+			"formatId": as_string(prev_proj.get("formatId")),
+			"revision": as_int(d.get("revision")),
+			"turnNumber": as_int(d.get("turnNumber")),
+			"phase": as_string(d.get("phase")),
+			"viewer": as_dict(prev_proj.get("viewer")).duplicate(true),
+			"seats": as_array(d.get("seatsChanged")).duplicate(true) if d.get("seatsChanged") is Array else as_array(prev_proj.get("seats")).duplicate(true),
+			"turn": as_dict(d.get("turn")).duplicate(true),
+			"zones": zones,
+			"combat": as_dict(d.get("combat")).duplicate(true) if d.get("combat") is Dictionary else null,
+			"recentEvents": as_array(d.get("recentEvents")).duplicate(true),
+			"legalActions": as_dict(d.get("legalActions")).duplicate(true) if d.get("legalActions") is Dictionary else null,
+			"gameOver": as_dict(d.get("gameOver")).duplicate(true) if d.get("gameOver") is Dictionary else null,
+		}
+		if prev_proj.has("topology"):
+			next_proj["topology"] = _clone_variant(prev_proj.get("topology"))
+		elif has_chunk_topology:
+			next_proj["topology"] = _clone_variant(chunk.get("topology"))
+		if prev_proj.has("schema") and prev_proj.get("schema") != null:
+			next_proj["schema"] = prev_proj.get("schema")
+		if d.has("teamsChanged") and d.get("teamsChanged") is Array:
+			next_proj["teams"] = as_array(d.get("teamsChanged")).duplicate(true)
+		elif prev_proj.has("teams") and prev_proj.get("teams") is Array:
+			next_proj["teams"] = as_array(prev_proj.get("teams")).duplicate(true)
+		if d.has("trackPositions") and d.get("trackPositions") is Dictionary:
+			next_proj["trackPositions"] = as_dict(d.get("trackPositions")).duplicate(true)
+		if d.get("customFields") is Dictionary:
+			var custom := as_dict(d.get("customFields"))
+			for ck in custom.keys():
+				var ks := as_string(ck)
+				if ks == "" or ks == "__proto__" or _STANDARD_PROJECTION_KEYS.has(ks):
+					continue
+				next_proj[ks] = _clone_variant(custom.get(ck))
+		var d_act: Variant = as_dict(d.get("action")).duplicate(true) if d.get("action") is Dictionary else null
+		out.append({
+			"stepIndex": as_int(d.get("stepIndex")),
+			"totalSteps": as_int(d.get("totalSteps")),
+			"action": d_act,
+			"projection": next_proj,
+		})
+		prev_proj = next_proj
+	return out
+
+static func should_bypass_scene_shortcuts(vp: Viewport, open_options: Array = [], allow_text_edit: bool = false) -> bool:
+	for opt in open_options:
+		if opt is OptionButton:
+			var pop: PopupMenu = (opt as OptionButton).get_popup()
+			if pop != null and pop.visible:
+				return true
+		elif opt is Window and (opt as Window).visible:
+			return true
+	if vp == null:
+		return false
+	var focus_owner: Control = vp.gui_get_focus_owner()
+	if focus_owner == null:
+		return false
+	if not allow_text_edit:
+		if focus_owner is LineEdit or focus_owner is TextEdit or focus_owner is SpinBox or focus_owner is OptionButton or focus_owner is ItemList or focus_owner.get_parent() is SpinBox:
+			return true
+	var p: Node = focus_owner
+	while p != null:
+		if p is Popup or p is AcceptDialog:
+			return true
+		p = p.get_parent()
 	return false

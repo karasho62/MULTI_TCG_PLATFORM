@@ -14,9 +14,12 @@ import {
 } from "./game-module.js";
 import {
   PROJECTION_SCHEMA,
+  STANDARD_PROJECTION_KEYS,
   type MatchEvent,
   type RecipientProjection,
+  type ReplayActionRecord,
 } from "./topology.js";
+export { STANDARD_PROJECTION_KEYS, type ReplayActionRecord };
 import {
   applyFormatOverrides,
   fail,
@@ -152,30 +155,6 @@ export function visibleTo(
   };
 }
 
-export const STANDARD_PROJECTION_KEYS: Record<string, true> = {
-  protocolVersion: true,
-  schema: true,
-  topologyOmitted: true,
-  matchId: true,
-  packId: true,
-  packVersion: true,
-  formatId: true,
-  revision: true,
-  turnNumber: true,
-  phase: true,
-  viewer: true,
-  seats: true,
-  teams: true,
-  turn: true,
-  topology: true,
-  zones: true,
-  combat: true,
-  trackPositions: true,
-  recentEvents: true,
-  legalActions: true,
-  gameOver: true,
-};
-
 function copyProjectionOmitTopology(
   raw: RecipientProjection,
   skipClone: boolean,
@@ -238,16 +217,6 @@ type Ledger = {
 function emptyLedger(): Ledger {
   return { entries: Object.create(null), ids: [], bytes: 0 };
 }
-
-export type ReplayActionRecord = {
-  revision: number;
-  seatIndex: number;
-  terminate?: GameOverSummary;
-  concede?: boolean;
-  intent?: Record<string, unknown>;
-  events: MatchEvent[];
-  timestampMs: number;
-};
 
 export type AuthorityDispatchOutput = {
   receipt: AuthorityReceipt;

@@ -7,10 +7,140 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { BoardTopologySpec, ZoneStateView } from "@tcg/platform-kernel";
+import type { ReplayTimelineChunk } from "@tcg/platform-kernel/replay";
 import type { NakamaStatusReport } from "../../../server/studio-types.js";
 import { StudioApiError, studioApi } from "../api.js";
 import { NakamaOpsTab } from "../components/NakamaOpsTab.js";
 import { I18nProvider, UI_STRINGS } from "../i18n.js";
+
+const MOCK_TOPOLOGY: BoardTopologySpec = {
+  layoutMode: "1v1",
+  cardZones: [
+    {
+      zoneId: "hand",
+      label: { en: "Hand", ja: "手札", zh: "手牌" },
+      owner: "seat",
+      visibility: "owner_only",
+      kind: "fan",
+      anchor: "hand",
+      ordered: true,
+    },
+    {
+      zoneId: "temp_stack",
+      label: { en: "Temp Stack", ja: "一時スタック", zh: "临时区" },
+      owner: "seat",
+      visibility: "public",
+      kind: "stack",
+      anchor: "shared_center",
+      ordered: true,
+    },
+  ],
+};
+
+const handSeat0 = (count: number): ZoneStateView => ({
+  zoneId: "hand",
+  ownerScope: "seat",
+  ownerSeat: 0,
+  visibility: "owner_only",
+  count,
+  entities: [],
+});
+
+const tempSeat1: ZoneStateView = {
+  zoneId: "temp_stack",
+  ownerScope: "seat",
+  ownerSeat: 1,
+  visibility: "public",
+  count: 1,
+  entities: [],
+};
+
+const MOCK_DELTA_REPLAY_CHUNK: ReplayTimelineChunk = {
+  totalFrames: 3,
+  startStep: 0,
+  nextStartStep: 3,
+  truncated: false,
+  topology: MOCK_TOPOLOGY,
+  frames: [
+    {
+      stepIndex: 0,
+      totalSteps: 3,
+      action: null,
+      projection: {
+        protocolVersion: "1.0.0",
+        schema: "tcg-projection-1",
+        matchId: "m-w14-1",
+        packId: "demo-elements",
+        packVersion: "1.0.0",
+        formatId: "demo-1v1",
+        revision: 0,
+        turnNumber: 1,
+        phase: "main",
+        viewer: { kind: "spectator" },
+        seats: [
+          { seatIndex: 0, playerId: "p0", eliminated: false },
+          { seatIndex: 1, playerId: "p1", eliminated: false },
+        ],
+        turn: {
+          activeSeats: [0],
+          turnDirection: "clockwise",
+          prioritySeats: [0],
+        },
+        topology: MOCK_TOPOLOGY,
+        zones: [handSeat0(5), tempSeat1],
+        combat: null,
+        recentEvents: [],
+        legalActions: null,
+        gameOver: null,
+      },
+    },
+  ],
+  deltaFrames: [
+    {
+      stepIndex: 1,
+      totalSteps: 3,
+      action: null,
+      revision: 1,
+      turnNumber: 1,
+      phase: "main",
+      turn: {
+        activeSeats: [0],
+        turnDirection: "clockwise",
+        prioritySeats: [0],
+      },
+      changedZones: [handSeat0(6)],
+      combat: null,
+      trackPositions: { life: { "0": 20, "1": 20 } },
+      recentEvents: [],
+      legalActions: null,
+      gameOver: null,
+      customFields: { customPhaseBadge: "draw_bonus" },
+    },
+    {
+      stepIndex: 2,
+      totalSteps: 3,
+      action: null,
+      revision: 2,
+      turnNumber: 1,
+      phase: "end",
+      turn: {
+        activeSeats: [0],
+        turnDirection: "clockwise",
+        prioritySeats: [0],
+      },
+      changedZones: [handSeat0(4)],
+      removedZones: [
+        { zoneId: "temp_stack", ownerScope: "seat", ownerSeat: 1 },
+      ],
+      combat: null,
+      trackPositions: { life: { "0": 20, "1": 18 } },
+      recentEvents: [],
+      legalActions: null,
+      gameOver: null,
+    },
+  ],
+};
 
 function makeOnlineStatus(
   overrides: Partial<NakamaStatusReport> = {},
@@ -725,4 +855,171 @@ describe("NakamaOpsTab", () => {
       ).toHaveFocus();
     });
   }, 15_000);
+
+  it("hydrates deltaEncode replay chunks in ReplayTimelineScrubber, handles IME & offline JSON import, and renders series finishedReason pills", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(studioApi, "getNakamaStatus").mockResolvedValue(
+      makeOnlineStatus(),
+    );
+    vi.spyOn(studioApi, "listNakamaReplays").mockResolvedValue({
+      replays: [
+        {
+          replayId: "rep-delta-1",
+          packId: "demo-elements",
+          formatId: "demo-1v1",
+          actionCount: 2,
+        },
+      ],
+    });
+    vi.spyOn(studioApi, "getNakamaReplay").mockResolvedValue({
+      replayId: "rep-delta-1",
+      packId: "demo-elements",
+    });
+    const framesSpy = vi
+      .spyOn(studioApi, "getNakamaReplayFrames")
+      .mockResolvedValue(MOCK_DELTA_REPLAY_CHUNK);
+    vi.spyOn(studioApi, "getNakamaSeries").mockResolvedValue({
+      seriesCode: "SER-9",
+      boards: [
+        { boardIndex: 0, finishedReason: "clock_timeout:turn" },
+        { boardIndex: 1, finishedReason: "clock_timeout:decision" },
+        { boardIndex: 2, finishedReason: "waiting_timeout_forfeit" },
+        { boardIndex: 3, finishedReason: "watchdog_max_lifetime" },
+        { boardIndex: 4, finishedReason: "abandoned" },
+        { boardIndex: 5, finishedReason: "ko" },
+      ],
+    });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <NakamaOpsTab onStatusUpdated={vi.fn()} />
+      </I18nProvider>,
+    );
+
+    // Wait for initial status + replays list load before inspecting series (runAction aborts in-flight list)
+    const inspectBtn = await screen.findByRole("button", {
+      name: `${UI_STRINGS["nakama.replays.inspect_btn"].en} rep-delta-1`,
+    });
+
+    // Inspect series and verify finishedReason pill localization & clock_timeout prefix matching
+    const seriesInput = screen.getByLabelText(
+      UI_STRINGS["nakama.inspector.series_aria"].en,
+    );
+    await user.type(seriesInput, "SER-9");
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["nakama.inspector.inspect_series"].en,
+      }),
+    );
+    expect(
+      await screen.findByText(/Clock Timeout \(clock_timeout:turn\)/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Clock Timeout \(clock_timeout:decision\)/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Waiting Forfeit \(waiting_timeout_forfeit\)/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Match Lifetime Limit \(watchdog_max_lifetime\)/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Abandoned \(abandoned\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Knockout \(ko\)/)).toBeInTheDocument();
+
+    // Inspect replay and load delta frames
+    await user.click(inspectBtn);
+    await user.selectOptions(
+      screen.getByLabelText(UI_STRINGS["nakama.replays.viewer_kind_label"].en),
+      "seat",
+    );
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["nakama.replays.fetch_frames"].en,
+      }),
+    );
+    await waitFor(() => {
+      expect(framesSpy).toHaveBeenCalledWith(
+        "rep-delta-1",
+        expect.objectContaining({
+          deltaEncode: true,
+          compactTopology: true,
+          viewerKind: "seat",
+          viewerSeat: 0,
+        }),
+        expect.any(AbortSignal),
+      );
+    });
+
+    const scrubberRegion = screen.getByRole("region", {
+      name: UI_STRINGS["nakama.replays.scrubber_title"].en,
+    });
+    expect(scrubberRegion).toHaveTextContent("Step 1 / 3");
+    expect(
+      within(scrubberRegion).getByText(
+        UI_STRINGS["nakama.replays.non_delta_hint"].en,
+      ),
+    ).toBeInTheDocument();
+
+    // IME composition keyCode 229 is ignored; real Next Step / ArrowRight advances cleanly
+    fireEvent.keyDown(scrubberRegion, { key: "ArrowRight", keyCode: 229 });
+    expect(scrubberRegion).toHaveTextContent("Step 1 / 3");
+
+    await user.click(
+      within(scrubberRegion).getByRole("button", {
+        name: UI_STRINGS["nakama.replays.next_step"].en,
+      }),
+    );
+    expect(scrubberRegion).toHaveTextContent("Step 2 / 3");
+    expect(scrubberRegion).toHaveTextContent("hand (seat #0)");
+
+    // Step 3 shows removedZones temp_stack (seat #1) and Raw Delta toggle
+    await user.click(
+      within(scrubberRegion).getByRole("button", {
+        name: UI_STRINGS["nakama.replays.next_step"].en,
+      }),
+    );
+    expect(scrubberRegion).toHaveTextContent("Step 3 / 3");
+    expect(scrubberRegion).toHaveTextContent("temp_stack (seat #1)");
+
+    const rawToggle = within(scrubberRegion).getByRole("button", {
+      name: UI_STRINGS["nakama.replays.raw_delta_toggle"].en,
+    });
+    await user.click(rawToggle);
+    expect(rawToggle).toHaveAttribute("aria-pressed", "true");
+    expect(scrubberRegion).toHaveTextContent(/"changedZones"/);
+
+    // Offline JSON import rejects malformed payload and accepts valid chunk in ja/zh
+    const importBox = within(scrubberRegion).getByLabelText(
+      UI_STRINGS["nakama.replays.import_chunk_json"].en,
+    );
+    await user.click(importBox);
+    fireEvent.change(importBox, { target: { value: '{"bad":true}' } });
+    await user.click(
+      within(scrubberRegion).getByRole("button", {
+        name: UI_STRINGS["nakama.replays.import_chunk_json"].en,
+      }),
+    );
+    expect(
+      within(scrubberRegion).getByText(
+        UI_STRINGS["nakama.replays.import_chunk_invalid"].en,
+      ),
+    ).toBeInTheDocument();
+
+    fireEvent.change(importBox, {
+      target: {
+        value: JSON.stringify({
+          ...MOCK_DELTA_REPLAY_CHUNK,
+          truncated: true,
+          nextStartStep: 3,
+        }),
+      },
+    });
+    await user.click(
+      within(scrubberRegion).getByRole("button", {
+        name: UI_STRINGS["nakama.replays.import_chunk_json"].en,
+      }),
+    );
+    expect(scrubberRegion).toHaveTextContent("Step 1 / 3");
+    expect(scrubberRegion).toHaveTextContent("nextStartStep: 3");
+  });
 });

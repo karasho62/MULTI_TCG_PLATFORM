@@ -56,7 +56,7 @@ Type=oneshot
 WorkingDirectory=/opt/multi-tcg/MULTI_TCG_PLATFORM
 Environment=ENV_FILE=.env.nas
 Environment=COMPOSE_PROJECT_NAME=multi-tcg
-Environment=BACKUP_DIR=backups
+Environment=NAS_BACKUP_DIR=backups
 Environment=KEEP=7
 ExecStart=/bin/sh scripts/nas-backup.sh cron-backup
 
@@ -98,8 +98,10 @@ Environment=COMPOSE_PROJECT_NAME=multi-tcg
 Environment=EXPECT_PACKS=1
 Environment=MAX_AGE_HOURS=26
 Environment=NAKAMA_HTTP_URL=http://nakama:7350
-# Optional when `--profile studio` is active (`docker-compose.nas.yml` appends `studio:4173,studio` to STUDIO_ALLOWED_HOSTS):
+# Optional when `--profile studio` is active (`docker-compose.nas.yml` appends `studio:4173,studio` to STUDIO_ALLOWED_HOSTS; setting STUDIO_URL automatically enables `--check-metrics`):
 # Environment=STUDIO_URL=http://studio:4173
+# Or force `--check-metrics` without Studio via `Environment=VERIFY_CHECK_METRICS=1`:
+# Environment=VERIFY_CHECK_METRICS=1
 ExecStart=/bin/sh scripts/nas-backup.sh verify
 
 [Install]
@@ -165,6 +167,46 @@ scrape_configs:
       - targets: ["127.0.0.1:4173"]
 ```
 
+## Optional TLS Reverse-Proxy Hardening (NGINX & Caddy)
+
+When exposing Nakama or Pack Studio remotely via `docker-compose.tls.yml` (`--profile tls`, `:7443`), Prometheus `/metrics` and `/studio/metrics` must remain blocked (`HTTP 404`) at the WAN edge while `/v2/rpc/` and `/studio/api/` are rate-limited (`limit_req_zone` `30r/s`, `burst=60`), leaving `/ws` WebSocket upgrades and `/studio/` static bundle fetches unthrottled.
+
+Equivalent standalone `Caddyfile` reference (TLS 1.2/1.3 automatic certificates, `/studio/*` subpath stripping, WebSocket upgrade passthrough, and edge `/metrics` blocking):
+
+```caddyfile
+example.com {
+	tls {
+		protocols tls1.2 tls1.3
+	}
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "no-referrer"
+	}
+
+	@blocked_metrics path /metrics /studio/metrics
+	handle @blocked_metrics {
+		respond 404
+	}
+
+	redir /studio /studio/ 301
+
+	handle_path /studio/* {
+		reverse_proxy 127.0.0.1:4173 {
+			flush_interval -1
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:7350
+	}
+}
+```
+
+Keep `prometheus.yml` scrape targets bound strictly to loopback (`127.0.0.1:9100` and `127.0.0.1:4173`), never via the public TLS proxy.
+
 ## Restore & Diagnostics Reference
 
 - List backups: `sh scripts/nas-backup.sh --project multi-tcg list`
@@ -172,8 +214,11 @@ scrape_configs:
 - Inspect timer logs: `journalctl -u tcg-nas-backup.service -u tcg-nas-verify.service -n 100 --no-pager`
 
 See also:
+
 - [Platform README](../../README.md)
 - [Backup Shell Wrapper](../../scripts/nas-backup.sh)
 - [ADR-0004: NAS Compose Overlay, Containerized Pack Studio, and Multi-Pack Deployment](../adr/0004-nas-compose-overlay-and-multi-pack-deployment.md)
 - [ADR-0005: Optional NAS TLS Reverse-Proxy, Automated Backups, and Zero-Config Pack Hygiene](../adr/0005-nas-tls-and-backup-ops.md)
 - [ADR-0006: Non-Root NAS Ops, TLS Studio Subpath, Backup-Age Monitoring, and Same-Version Pack Hot-Reload](../adr/0006-ops-health-and-replay-lifecycle.md)
+- [ADR-0007: Telemetry, Ops Envelope Consistency, and Container Hardening](../adr/0007-telemetry-openapi-and-ops-hardening.md)
+- [ADR-0008: TLS Edge Rate-Limiting, Delta Replay Expansion, and Series Resilience](../adr/0008-tls-rate-limiting-delta-replay-and-series-resilience.md)

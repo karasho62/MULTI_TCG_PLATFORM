@@ -4,10 +4,18 @@ All notable changes to the Multi-TCG Platform Engine (`MULTI_TCG_PLATFORM`) are 
 
 The format follows Conventional Releases while keeping repository history 100% IP-free.
 
-## [Unreleased] — Wave 13
+## [Unreleased] — Wave 14
 
-- Telemetry & Prometheus observability (`metrics.prometheus_port: 9100` loopback-bound, `tcg_metrics`, Studio `GET /api/nakama/metrics`, `verify-deploy.mjs --check-metrics` / `--expect-pack-ids` / `--expect-studio-staged-packs` / failure-budget flags, and `nakama-smoke.mjs` checks for `tcg_metrics`, `tcg_ops_prune_rooms`, `tcg_ops_prune_replays`, and bidirectional `tcg_replay_list` outcome/time filters).
-- Ops CLI & container hardening: `schema: "tcg-ops-report-1"` structured `--json` error envelopes + `EACCES`/`HOST_UID` hints across `verify-deploy.mjs`, `nas-backup.mjs` (`--project`/`-p`), and `run-perf-bench.mjs` (`summary`, `effectiveSoftWarnMs`/`effectiveHardFailMs`, fail-closed `--filter`, `GITHUB_ACTIONS` annotations); read-only `studio` NAS container + parameterized `NAS_BACKUP_DIR`; `stage-packs.mjs` soft bundle-size warnings (`@tcg/sdk/es5-ast-guard`); `check-ip-hygiene.mjs` ADR/`docs/**`/`scripts/*.sh` guards; and `docs/adr/0007-telemetry-openapi-and-ops-hardening.md`.
+- **TLS Edge Hardening, Backup Script Parity & Multi-Pack CI E2E**:
+  - Hardened `docker-compose.tls.yml` `tls-proxy` with NGINX `limit_req_zone`/`limit_req` rate limiting (`30r/s`, `burst=60`) on `/studio/api/` and `/v2/rpc/` (keeping `/ws` and static `/studio/` assets unthrottled), defensive response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`), WAN edge `404` blocks on `/metrics` and `/studio/metrics`, and container sandboxing (`read_only: true`, `tmpfs`, `cap_drop: ["ALL"]`, `no-new-privileges:true`).
+  - Aligned `scripts/nas-backup.sh` with `NAS_BACKUP_DIR` resolution from `$ENV_FILE`, Compose `NAS_BACKUP_DIR` export, automatic `--check-metrics` forwarding when `STUDIO_URL` (or `VERIFY_CHECK_METRICS=1`) is set, and NUL-delimited `(mtime, path)` `do_prune` retention with `scripts/test/nas-backup.test.mjs` coverage.
+  - Updated `.github/workflows/ci.yml` to report `effectiveSoftWarnMs`/`effectiveHardFailMs` in `$GITHUB_STEP_SUMMARY` and verify multi-pack (`demo-elements` + synthetic `scan-dir` pack) NAS overlay `:9100/metrics`, Studio `/api/openapi.json` (`ETag`/`304`/`gzip`) + bounded `prune-replays`, TLS edge `404` metrics blocks, and `NAS_BACKUP_DIR` backup/prune/restore/verify E2E.
+  - Added Caddy TLS/loopback scrape documentation in `docs/ops/systemd-and-cron.md`, `docs/adr/0008-tls-rate-limiting-delta-replay-and-series-resilience.md`, and updated `README.md`/`CONTEXT.md`.
+
+## [0.2.6] — Wave 13 (PR [#38](https://github.com/karasho62/MULTI_TCG_PLATFORM/pull/38))
+
+- **Telemetry & Observability**: Enabled `metrics.prometheus_port: 9100` (loopback-bound in `docker-compose.nas.yml`), added Nakama `tcg_metrics` + `tcg_ops_prune_replays` + bidirectional `tcg_replay_list` outcome/time filters + `2v2`/`3on3` Team Series live checks, Studio `GET /api/nakama/metrics` + `GET /api/openapi.json` (`3.1.0`) + `POST /api/nakama/ops/prune-replays`, `verify-deploy.mjs --check-metrics` / `--expect-pack-ids` / `--expect-studio-staged-packs` / failure-budget flags, and `nakama-smoke.mjs` Wave 13 coverage.
+- **Ops CLI, Container Hardening & Cross-Stack Parity**: Added `schema: "tcg-ops-report-1"` structured `--json` error envelopes + `EACCES`/`HOST_UID` hints across `verify-deploy.mjs`, `nas-backup.mjs` (`--project`/`-p`), and `run-perf-bench.mjs` (`summary`, `effectiveSoftWarnMs`/`effectiveHardFailMs`, fail-closed `--filter`, `GITHUB_ACTIONS` annotations); hardened `studio` NAS container (`read_only: true`, `cap_drop: ALL`, `no-new-privileges:true`) + parameterized `NAS_BACKUP_DIR`; added `stage-packs.mjs` soft bundle-size warnings (`@tcg/sdk/es5-ast-guard`), `check-ip-hygiene.mjs` ADR/`docs/**`/`scripts/*.sh` guards, `docs/adr/0007-telemetry-openapi-and-ops-hardening.md`, replay `deltaEncode` across Kernel/Nakama/Godot, and full Pack Studio Web Vitest + a11y coverage.
 
 ## [0.2.5] — Wave 12 (PR [#36](https://github.com/karasho62/MULTI_TCG_PLATFORM/pull/36))
 

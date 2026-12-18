@@ -304,4 +304,66 @@ describe("DoctorTab Wave 10 telemetry, guards, errorRetry & stream focus", () =>
       }),
     ).toBeInTheDocument();
   });
+
+  it("renders writableSettings warning banner, oldestRunningJobAgeMs, archive-retention check, and API Docs button", async () => {
+    const onOpenApiExplorer = vi.fn();
+    const onWritableChange = vi.fn();
+    const report = makeDoctorReport({
+      checks: [
+        {
+          id: "archive-retention",
+          label: "Archive Retention",
+          status: "warn",
+          value: "stale",
+          details: "Newest .dump older than 26h",
+        },
+        {
+          id: "settings-recovery",
+          label: "Settings Recovery",
+          status: "warn",
+          value: "1 backup",
+        },
+      ],
+      runtime: makeRuntime({
+        writableSettings: false,
+        oldestRunningJobAgeMs: 42_000,
+      }),
+    });
+    vi.spyOn(studioApi, "getDoctor").mockResolvedValue(report);
+    vi.spyOn(studioApi, "listJobs").mockResolvedValue({ jobs: [] });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <DoctorTab
+          activePackId="demo-elements"
+          onPacksChanged={vi.fn()}
+          onOpenApiExplorer={onOpenApiExplorer}
+          onWritableSettingsChange={onWritableChange}
+        />
+      </I18nProvider>,
+    );
+
+    expect(
+      await screen.findByText(
+        UI_STRINGS["doctor.runtime.settings_readonly_hint"].en,
+      ),
+    ).toBeInTheDocument();
+    expect(onWritableChange).toHaveBeenCalledWith(false);
+    expect(screen.getByText("Archive Retention")).toBeInTheDocument();
+    expect(screen.getByText("Settings Recovery")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        UI_STRINGS["doctor.runtime.oldest_job_age"].en.replace(
+          "{seconds}",
+          "42",
+        ),
+      ),
+    ).toBeInTheDocument();
+
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: UI_STRINGS["app.openapi_button"].en }),
+    );
+    expect(onOpenApiExplorer).toHaveBeenCalledTimes(1);
+  });
 });

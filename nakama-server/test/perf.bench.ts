@@ -1,6 +1,7 @@
 import {
   AuthorityOwner,
   PLATFORM_PROTOCOL_VERSION,
+  expandReplayTimelineChunk,
   type BoardTopologySpec,
   type CardCatalog,
   type PackManifest,
@@ -38,6 +39,7 @@ import {
   getRedactedMatchReplay,
   getReplayCheckpointCacheStats,
   listUserReplaysPage,
+  pruneOrphanAndExpiredReplays,
   saveMatchReplay,
 } from "../src/replay-service.js";
 import {
@@ -603,6 +605,7 @@ async function main() {
               }),
             ]);
           }
+          let lastTickFanout = 0;
           for (let tick = 0; tick < 20; tick++) {
             d.clear();
             matchLoop(ctx, logger, hDemo.nk, d, tick + 3, init.state, [
@@ -614,6 +617,12 @@ async function main() {
                 intent: { kind: "end_turn" },
               }),
             ]);
+            lastTickFanout = d.byOpCode(OP_PROJECTION).length;
+          }
+          if (lastTickFanout !== 36) {
+            throw new Error(
+              `Expected 36 OP_PROJECTION broadcasts across 4 seats + 32 spectators, got ${lastTickFanout}`,
+            );
           }
         } finally {
           matchTerminate(ctx, logger, hDemo.nk, d, 99, init.state, 0);
@@ -1166,6 +1175,189 @@ async function main() {
             throw new Error(
               `Unexpected B5o prometheus output (loadedLines=${loadedLines.length})`,
             );
+          }
+        };
+      })(),
+    },
+    {
+      id: "B5p",
+      name: "buildMatchReplayFrames(deltaEncode+compactTopology) 150-action 4P + expand parity",
+      softWarnMs: 25,
+      hardFailMs: 75,
+      warmupRuns: 1,
+      samples: 5,
+      fn: (() => {
+        const hB5p = createMockNakama({ includeDemoElements: false });
+        registerFast4pPack(hB5p);
+        loadPack(hB5p.nk, "fast-4p");
+        saveMatchReplay(
+          hB5p.nk,
+          {
+            ...replay500,
+            replayId: "rep-b5p-150",
+            actions: replay500.actions.slice(0, 150),
+            gameOver: null,
+          },
+          ["u0", "u1", "u2", "u3"],
+        );
+        const fullChunk = buildMatchReplayFrames(
+          hB5p.nk,
+          "u0",
+          "rep-b5p-150",
+          { kind: "seat", seatIndex: 0 },
+          {
+            startStep: 0,
+            maxFrames: 200,
+            compactTopology: true,
+            deltaEncode: false,
+          },
+        );
+        const fullBytes = Buffer.byteLength(JSON.stringify(fullChunk), "utf8");
+        return () => {
+          clearReplayCheckpointCacheForTests();
+          const deltaChunk = buildMatchReplayFrames(
+            hB5p.nk,
+            "u0",
+            "rep-b5p-150",
+            { kind: "seat", seatIndex: 0 },
+            {
+              startStep: 0,
+              maxFrames: 200,
+              compactTopology: true,
+              deltaEncode: true,
+            },
+          );
+          const expanded = expandReplayTimelineChunk(deltaChunk);
+          const deltaBytes = Buffer.byteLength(
+            JSON.stringify(deltaChunk),
+            "utf8",
+          );
+          if (expanded.length !== 151 || deltaBytes >= fullBytes) {
+            throw new Error(
+              `Unexpected B5p result: expanded=${expanded.length}, deltaBytes=${deltaBytes}, fullBytes=${fullBytes}`,
+            );
+          }
+        };
+      })(),
+    },
+    {
+      id: "B5q",
+      name: "pruneOrphanAndExpiredReplays 100-item CAS batch across 200 mixed rows",
+      softWarnMs: 12,
+      hardFailMs: 45,
+      warmupRuns: 1,
+      samples: 5,
+      fn: (() => {
+        const hPrune = createMockNakama({ includeDemoElements: false });
+        const fakeNowMs = 1_000_000;
+        const smallRep: ReplayRecord = {
+          ...replay500,
+          actions: [],
+          recordedAtMs: fakeNowMs - 1_000,
+          gameOver: null,
+          seed: {
+            ...replay500.seed,
+            seats: [replay500.seed.seats[0]!],
+          },
+        };
+        for (let i = 0; i < 100; i++) {
+          saveMatchReplay(
+            hPrune.nk,
+            {
+              ...smallRep,
+              replayId: `b5q-live-${String(i).padStart(3, "0")}`,
+            },
+            ["u0"],
+          );
+        }
+        for (let i = 0; i < 20; i++) {
+          hPrune.nk.storageWrite([
+            {
+              collection: "tcg_replays",
+              key: `b5q-mal-${i}`,
+              userId: "00000000-0000-0000-0000-000000000000",
+              value: { broken: true },
+            },
+          ]);
+        }
+        for (let i = 0; i < 20; i++) {
+          saveMatchReplay(
+            hPrune.nk,
+            { ...smallRep, replayId: `b5q-hot-${i}` },
+            ["hotseat-seat-0"],
+          );
+        }
+        for (let i = 0; i < 20; i++) {
+          hPrune.nk.storageWrite([
+            {
+              collection: "tcg_replays",
+              key: `b5q-dang-${i}`,
+              userId: "00000000-0000-0000-0000-000000000000",
+              value: {
+                summary: {
+                  replayId: `b5q-dang-${i}`,
+                  packId: smallRep.packId,
+                  packVersion: smallRep.packVersion,
+                  formatId: smallRep.formatId,
+                  seatCount: 1,
+                  recordedAtMs: 1_000,
+                  actionCount: 0,
+                  participants: ["u-missing"],
+                  gameOver: null,
+                },
+                replay: { ...smallRep, replayId: `b5q-dang-${i}` },
+              },
+            },
+          ]);
+        }
+        for (let i = 0; i < 40; i++) {
+          saveMatchReplay(
+            hPrune.nk,
+            {
+              ...smallRep,
+              replayId: `b5q-exp-${i}`,
+              recordedAtMs: 10_000,
+              seed: {
+                ...smallRep.seed,
+                seats: [{ ...smallRep.seed.seats[0]!, playerId: "u1" }],
+              },
+            },
+            ["u1"],
+          );
+        }
+        const snapshot = Array.from(
+          hPrune.storage.entries(),
+          ([k, v]) => [k, { ...v }] as const,
+        );
+        return () => {
+          hPrune.storage.clear();
+          for (const [k, v] of snapshot) {
+            hPrune.storage.set(k, { ...v });
+          }
+          const origRead = hPrune.nk.storageRead;
+          let readBatches = 0;
+          hPrune.nk.storageRead = (reqs) => {
+            readBatches++;
+            return origRead(reqs);
+          };
+          try {
+            const res = pruneOrphanAndExpiredReplays(hPrune.nk, fakeNowMs, {
+              maxAgeMs: 60_000,
+              maxDeletes: 100,
+              maxScanPages: 5,
+            });
+            if (
+              res.deletedOrphans !== 60 ||
+              res.deletedExpired !== 40 ||
+              res.deletedReplays !== 100 ||
+              readBatches > 4
+            ) {
+              throw new Error(
+                `Unexpected B5q result: orphans=${res.deletedOrphans}, expired=${res.deletedExpired}, readBatches=${readBatches}`,
+              );
+            }
+          } finally {
+            hPrune.nk.storageRead = origRead;
           }
         };
       })(),

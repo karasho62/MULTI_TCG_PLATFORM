@@ -38,7 +38,9 @@ export function ErrorBanner({
     info !== null &&
     (info.code === "REVISION_CONFLICT" ||
       info.code === "STALE_DIGEST" ||
-      (info.status === 409 && info.code !== "SERIES_ALREADY_STARTED"));
+      (info.status === 409 &&
+        info.code !== "SERIES_ALREADY_STARTED" &&
+        info.code !== "VERSION_CONFLICT"));
   const isUntrusted =
     info !== null &&
     (info.code === "PACK_NOT_TRUSTED" ||
@@ -116,11 +118,13 @@ export function ErrorBanner({
               {t("err.cta.open_settings")}
             </button>
           )}
-          {(onRetry || isUpstreamOrRetryable) && onRetry && (
-            <button type="button" className="sm" onClick={onRetry}>
-              {t("common.retry")}
-            </button>
-          )}
+          {(onRetry || isUpstreamOrRetryable) &&
+            onRetry &&
+            info?.code !== "REPLAY_TOO_LARGE" && (
+              <button type="button" className="sm" onClick={onRetry}>
+                {t("common.retry")}
+              </button>
+            )}
           <button type="button" className="sm" onClick={onDismiss}>
             {t("common.dismiss")}
           </button>

@@ -1141,3 +1141,9 @@ mark.json-match.active {
   gap: 6px;
   align-items: center;
 }
+
+.replay-scrubber-range {
+  flex: 1 1 180px;
+  min-width: 120px;
+  accent-color: var(--accent);
+}

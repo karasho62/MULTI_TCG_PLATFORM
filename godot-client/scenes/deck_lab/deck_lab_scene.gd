@@ -82,6 +82,10 @@ func _notification(what: int) -> void:
 	if what == NOTIFICATION_ENTER_TREE:
 		if session != null and not session.rpc_error.is_connected(_on_rpc_error):
 			session.rpc_error.connect(_on_rpc_error)
+		if session != null and not session.socket_connected.is_connected(_on_socket_connected):
+			session.socket_connected.connect(_on_socket_connected)
+		if session != null and not session.socket_disconnected.is_connected(_on_socket_disconnected):
+			session.socket_disconnected.connect(_on_socket_disconnected)
 		if assets != null and not assets.textures_cleared.is_connected(refresh_locale):
 			assets.textures_cleared.connect(refresh_locale)
 		if cosmetics != null and not cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
@@ -91,6 +95,10 @@ func _notification(what: int) -> void:
 			_search_timer.stop()
 		if session != null and session.rpc_error.is_connected(_on_rpc_error):
 			session.rpc_error.disconnect(_on_rpc_error)
+		if session != null and session.socket_connected.is_connected(_on_socket_connected):
+			session.socket_connected.disconnect(_on_socket_connected)
+		if session != null and session.socket_disconnected.is_connected(_on_socket_disconnected):
+			session.socket_disconnected.disconnect(_on_socket_disconnected)
 		if assets != null and assets.textures_cleared.is_connected(refresh_locale):
 			assets.textures_cleared.disconnect(refresh_locale)
 		if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
@@ -417,9 +425,15 @@ func bind_services(
 ) -> void:
 	if session != null and session.rpc_error.is_connected(_on_rpc_error):
 		session.rpc_error.disconnect(_on_rpc_error)
+	if session != null and session.socket_connected.is_connected(_on_socket_connected):
+		session.socket_connected.disconnect(_on_socket_connected)
+	if session != null and session.socket_disconnected.is_connected(_on_socket_disconnected):
+		session.socket_disconnected.disconnect(_on_socket_disconnected)
 	session = p_session
 	if session != null:
 		session.rpc_error.connect(_on_rpc_error)
+		session.socket_connected.connect(_on_socket_connected)
+		session.socket_disconnected.connect(_on_socket_disconnected)
 	i18n = p_i18n
 	if assets and assets.textures_cleared.is_connected(refresh_locale):
 		assets.textures_cleared.disconnect(refresh_locale)
@@ -465,6 +479,8 @@ func _apply_theme_from_cosmetics() -> void:
 		if btn != null and is_instance_valid(btn):
 			TcgThemeFactory.style_button(btn, bkey == "save" or bkey == "test_bot")
 	_refresh_status_label()
+	if _pack_id != "":
+		_render_deck_list()
 
 func load_pack(pack_id: String) -> void:
 	_pack_load_token += 1
@@ -546,6 +562,8 @@ func _tr(key: String, fallback: String) -> String:
 	return i18n.tr_key(key) if i18n != null else fallback
 
 func _refresh_status_label() -> void:
+	var status_col := TcgThemeFactory.text_muted()
+	_status_label.tooltip_text = ""
 	match _status_state:
 		"select_pack":
 			_status_label.text = _tr("deck.select_pack_hint", "Select a pack in Lobby to begin")
@@ -553,21 +571,29 @@ func _refresh_status_label() -> void:
 			var errors := validate_local_deck()
 			_status_label.text = _tr("deck.unsaved_draft", "Unsaved draft") + (": " + errors[0] if not errors.is_empty() else "")
 			_status_label.tooltip_text = "\n".join(errors)
+			status_col = TcgThemeFactory.GLOW_LINK
 		"unknown_section":
 			_status_label.text = _tr("deck.err_unknown_section", "Unknown section: %s") % _status_args
+			status_col = Color("#fca5a5")
 		"section_full":
 			_status_label.text = _tr("deck.err_section_full", "Section full: %s") % _status_args
+			status_col = Color("#fca5a5")
 		"invalid_json":
 			_status_label.text = _tr("deck.err_invalid_json", "Invalid deck JSON format.")
+			status_col = Color("#fca5a5")
 		"pack_mismatch":
 			_status_label.text = _tr("deck.err_pack_mismatch", "Import rejected: packId mismatch (%s != %s)") % _status_args
+			status_col = Color("#fca5a5")
 		"saved_legal":
 			_status_label.text = _tr("deck.saved_status", "Saved [%s] — %s") % [_status_args[0], _tr("deck.legal", "LEGAL")]
+			status_col = TcgThemeFactory.GLOW_LEGAL
 		"saved_draft":
 			var detail_msg := str(_status_args[0]) if not _status_args.is_empty() and str(_status_args[0]) != "" else _tr("deck.incomplete", "Incomplete")
 			_status_label.text = "%s: %s" % [_tr("deck.draft", "DRAFT / INCOMPLETE"), detail_msg]
+			status_col = TcgThemeFactory.GLOW_LINK
 		"loaded_draft":
 			_status_label.text = _tr("deck.saved_draft_status", "Saved — %s") % _tr("deck.draft", "DRAFT / INCOMPLETE")
+			status_col = TcgThemeFactory.GLOW_LINK
 		"deleted":
 			_status_label.text = _tr("deck.deleted_status", "Deck deleted · Unsaved draft")
 		"saving":
@@ -576,19 +602,46 @@ func _refresh_status_label() -> void:
 			_status_label.text = _tr("deck.loading_pack", "Loading pack catalog...")
 		"retry_decks":
 			_status_label.text = _tr("deck.retry_decks", "Failed to load saved decks (%s)") % (_status_args[0] if not _status_args.is_empty() else "")
-			_status_label.add_theme_color_override("font_color", Color("#fca5a5"))
+			status_col = Color("#fca5a5")
+		"save_failed":
+			_status_label.text = _tr("deck.save_failed", "⚠ Save failed: %s") % (_status_args[0] if not _status_args.is_empty() else "")
+			status_col = Color("#fca5a5")
+		"delete_failed":
+			_status_label.text = _tr("deck.delete_failed", "⚠ Delete failed: %s") % (_status_args[0] if not _status_args.is_empty() else "")
+			status_col = Color("#fca5a5")
 		"card_err":
 			if _status_args.size() >= 3 and _status_args[0] is Dictionary:
 				_status_label.text = _card_error(_status_args[0], str(_status_args[1]), int(_status_args[2]))
+			status_col = Color("#fca5a5")
+	_status_label.add_theme_color_override("font_color", status_col)
+
+func _on_socket_connected() -> void:
+	if _pack_id != "" and (_status_state == "retry_decks" or _saved_decks.is_empty()):
+		refresh_saved_decks()
+
+func _on_socket_disconnected() -> void:
+	if _save_in_flight:
+		_save_in_flight = false
+		if _save_btn != null:
+			_save_btn.disabled = false
+	if _delete_in_flight:
+		_delete_in_flight = false
+		_update_delete_btn()
 
 func _on_rpc_error(rpc_id: String, msg: String) -> void:
 	if rpc_id == "tcg_deck_save":
 		_save_in_flight = false
 		if _save_btn != null:
 			_save_btn.disabled = false
+		_status_state = "save_failed"
+		_status_args = [msg]
+		_refresh_status_label()
 	elif rpc_id == "tcg_deck_delete":
 		_delete_in_flight = false
 		_update_delete_btn()
+		_status_state = "delete_failed"
+		_status_args = [msg]
+		_refresh_status_label()
 	elif rpc_id == "tcg_deck_list":
 		if session != null and session.last_error_req_id > 0 and _expected_list_req_id != 0 and session.last_error_req_id != _expected_list_req_id:
 			return
@@ -900,7 +953,6 @@ func _mark_dirty() -> void:
 	_status_state = "dirty"
 	_status_args = []
 	_refresh_status_label()
-	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LINK)
 
 func add_card_to_deck(card_id: String, section_id: String = "") -> void:
 	var sec := section_id if section_id != "" else _active_section_id
@@ -1031,7 +1083,7 @@ func _render_deck_list() -> void:
 		total += arr.size()
 		var hdr := Label.new()
 		hdr.text = _tr("deck.section_header", "[%s] (%d cards)") % [str(sec_id).to_upper(), arr.size()]
-		hdr.add_theme_font_size_override("font_size", 11)
+		hdr.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 		hdr.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LINK)
 		_deck_list_box.add_child(hdr)
 
@@ -1057,7 +1109,7 @@ func _render_deck_list() -> void:
 			lbl.clip_text = true
 			lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-			lbl.add_theme_font_size_override("font_size", 11)
+			lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 			row.add_child(lbl)
 
 			var minus_btn := Button.new()
@@ -1164,14 +1216,12 @@ func save_current_deck() -> void:
 				_status_state = "saved_legal"
 				_status_args = [_deck_id]
 				_refresh_status_label()
-				_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
 			else:
 				var errs := TcgUtils.as_array(val.get("validationErrors"))
 				var first_msg := TcgUtils.as_string(TcgUtils.as_dict(errs[0]).get("message")) if errs.size() > 0 else ""
 				_status_state = "saved_draft"
 				_status_args = [first_msg]
 				_refresh_status_label()
-				_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LINK)
 			refresh_saved_decks()
 	)
 
@@ -1185,6 +1235,10 @@ func refresh_saved_decks() -> void:
 		if token != _pack_load_token or request != _list_token or not val is Dictionary:
 			return
 		_saved_decks = TcgUtils.as_array(val.get("decks")).filter(func(d): return d is Dictionary)
+		if _status_state == "retry_decks":
+			_status_state = "dirty"
+			_status_args = []
+			_refresh_status_label()
 		_saved_list.clear()
 		for d in _saved_decks:
 			if d is Dictionary:
@@ -1207,7 +1261,6 @@ func _on_saved_deck_selected(idx: int) -> void:
 	_status_state = "saved_legal" if legal else "loaded_draft"
 	_status_args = [_deck_id]
 	_refresh_status_label()
-	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL if legal else TcgThemeFactory.GLOW_LINK)
 	_render_deck_list()
 	_update_delete_btn()
 
