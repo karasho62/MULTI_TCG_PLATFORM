@@ -505,4 +505,72 @@ describe("pack boundaries", () => {
     assert.equal(protoMatch[1], PLATFORM_PROTOCOL_VERSION);
     assert.equal(sdkMatch[1], SDK_API_VERSION);
   });
+
+  it("handles null index payloads, validates board/catalog/client JSON shapes, and supports single-pack cache invalidation", () => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+
+    // 1. Null/array index payloads do not throw; null entry inside packs is skipped
+    h.setFile("packs/index.json", "null");
+    assert.deepEqual(readPackIndex(h.nk), []);
+    h.setFile("packs/index.json", "[]");
+    assert.deepEqual(readPackIndex(h.nk), []);
+
+    h.setFile(
+      "packs/index.json",
+      JSON.stringify({
+        packs: [
+          null,
+          {
+            packId: "demo-elements",
+            packVersion: "1.0.0",
+            manifestPath: "packs/demo-elements/manifest.json",
+            rulesPath: "packs/demo-elements/rules.es5.js",
+          },
+        ],
+      }),
+    );
+    const summaries = listInstalledPacksSummary(h.nk, logger);
+    assert.equal(summaries.length, 1);
+    assert.equal(summaries[0]?.packId, "demo-elements");
+
+    // 2. loadPack validates board, catalog, and client-pack JSON shapes + catalog.packId
+    const badBoard = makeVirtualPackFixture({ packId: "bad-board" });
+    h.registerVirtualPack(badBoard);
+    h.setFile("packs/bad-board/board.json", "[]");
+    assert.throws(
+      () => loadPack(h.nk, "bad-board"),
+      /INVALID_PACK_BOARD:bad-board/,
+    );
+
+    const badCat = makeVirtualPackFixture({ packId: "bad-cat" });
+    h.registerVirtualPack(badCat);
+    h.setFile(
+      "packs/bad-cat/catalog.json",
+      JSON.stringify({ ...badCat.catalog, packId: "other-pack" }),
+    );
+    assert.throws(
+      () => loadPack(h.nk, "bad-cat"),
+      /INVALID_PACK_CATALOG:bad-cat/,
+    );
+
+    const badClient = makeVirtualPackFixture({ packId: "bad-client" });
+    h.registerVirtualPack(badClient);
+    h.setFile("packs/bad-client/client-pack.json", "null");
+    assert.throws(
+      () => loadPack(h.nk, "bad-client"),
+      /INVALID_PACK_CLIENT:bad-client/,
+    );
+
+    // 3. Single-pack invalidatePackCache evicts only the targeted pack
+    h.registerVirtualPack(makeVirtualPackFixture({ packId: "peer-a" }));
+    h.registerVirtualPack(makeVirtualPackFixture({ packId: "peer-b" }));
+    const a1 = loadPack(h.nk, "peer-a");
+    const b1 = loadPack(h.nk, "peer-b");
+    invalidatePackCache("peer-a");
+    h.setFile("packs/peer-a/rules.es5.js", "this is invalid js {{{");
+    assert.throws(() => loadPack(h.nk, "peer-a"));
+    assert.equal(loadPack(h.nk, "peer-b"), b1);
+    assert.notEqual(a1, b1);
+  });
 });

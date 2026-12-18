@@ -932,5 +932,48 @@ describe("room and series safeguards", () => {
     const recoveredRematch = rematchPrivateRoom(nk, "h0", room.roomCode);
     assert.equal(recoveredRematch.launchState, "launched");
     assert.notEqual(recoveredRematch.matchId, prevMatchId);
+
+    // Case-insensitive roomCode + matchSignal malformed vs active rematch checks
+    const lowerRoom = createPrivateRoom(nk, "h1", "Host 1", duel);
+    const lowerJoined = joinPrivateRoom(nk, "g2", "Guest 2", {
+      roomCode: lowerRoom.roomCode.toLowerCase(),
+    });
+    assert.equal(lowerJoined.launchState, "launched");
+    assert.equal(
+      getPrivateRoom(nk, lowerRoom.roomCode.toLowerCase()).roomCode,
+      lowerRoom.roomCode,
+    );
+
+    // Active match signal blocks rematch
+    h.setMatchSignal(lowerJoined.matchId!, () =>
+      JSON.stringify({ revision: 2, gameOver: null }),
+    );
+    assert.throws(
+      () => rematchPrivateRoom(nk, "h1", lowerRoom.roomCode.toLowerCase()),
+      /MATCH_STILL_ACTIVE/,
+    );
+
+    // Malformed / non-JSON signal is safely ignored so rematch still succeeds
+    h.setMatchSignal(lowerJoined.matchId!, () => "{not-valid-json");
+    const rematchedAfterBadSignal = rematchPrivateRoom(
+      nk,
+      "h1",
+      lowerRoom.roomCode.toLowerCase(),
+    );
+    assert.equal(rematchedAfterBadSignal.launchState, "launched");
+    assert.notEqual(rematchedAfterBadSignal.matchId, lowerJoined.matchId);
+
+    // Case-insensitive team series code lookup & join
+    const lowerSeries = createTeamSeries(nk, "sa0", team);
+    const joinedLowerSeries = joinTeamSeries(nk, "sb0", {
+      seriesCode: lowerSeries.seriesCode.toLowerCase(),
+      team: "B",
+      boardIndex: 0,
+    });
+    assert.equal(joinedLowerSeries.boards[0]?.teamBUserId, "sb0");
+    assert.equal(
+      getTeamSeries(nk, lowerSeries.seriesCode.toLowerCase()).seriesCode,
+      lowerSeries.seriesCode,
+    );
   });
 });
