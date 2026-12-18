@@ -36,84 +36,112 @@ const SHA256_K = [
   0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-export function sha256(text: string): string {
-  const state = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-    0x1f83d9ab, 0x5be0cd19,
-  ];
-  const words: number[] = new Array(64);
-  const pending: number[] = new Array(64);
+const SHA256_IV = [
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+  0x1f83d9ab, 0x5be0cd19,
+];
+
+function makeZeroArray(length: number): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < length; i++) out.push(0);
+  return out;
+}
+
+const STATE_SCRATCH = [0, 0, 0, 0, 0, 0, 0, 0];
+const WORDS_SCRATCH = makeZeroArray(64);
+const PENDING_SCRATCH = makeZeroArray(64);
+let shaScratchInUse = false;
+
+function processSha256Block(
+  state: number[],
+  words: number[],
+  bytes: number[],
+): void {
+  for (let i = 0; i < 16; i++) {
+    const s = i * 4;
+    words[i] =
+      (bytes[s]! << 24) |
+      (bytes[s + 1]! << 16) |
+      (bytes[s + 2]! << 8) |
+      bytes[s + 3]!;
+  }
+  for (let i = 16; i < 64; i++) {
+    const l = words[i - 15]!;
+    const r = words[i - 2]!;
+    const s0 = ((l >>> 7) | (l << 25)) ^ ((l >>> 18) | (l << 14)) ^ (l >>> 3);
+    const s1 = ((r >>> 17) | (r << 15)) ^ ((r >>> 19) | (r << 13)) ^ (r >>> 10);
+    words[i] = (words[i - 16]! + s0 + words[i - 7]! + s1) | 0;
+  }
+  let a = state[0]!,
+    b = state[1]!,
+    c = state[2]!,
+    d = state[3]!,
+    e = state[4]!,
+    f = state[5]!,
+    g = state[6]!,
+    h = state[7]!;
+  for (let i = 0; i < 64; i++) {
+    const S1 =
+      ((e >>> 6) | (e << 26)) ^
+      ((e >>> 11) | (e << 21)) ^
+      ((e >>> 25) | (e << 7));
+    const ch = (e & f) ^ (~e & g);
+    const t1 = (h + S1 + ch + SHA256_K[i]! + words[i]!) | 0;
+    const S0 =
+      ((a >>> 2) | (a << 30)) ^
+      ((a >>> 13) | (a << 19)) ^
+      ((a >>> 22) | (a << 10));
+    const maj = (a & b) ^ (a & c) ^ (b & c);
+    const t2 = (S0 + maj) | 0;
+    h = g;
+    g = f;
+    f = e;
+    e = (d + t1) | 0;
+    d = c;
+    c = b;
+    b = a;
+    a = (t1 + t2) | 0;
+  }
+  state[0] = (state[0]! + a) | 0;
+  state[1] = (state[1]! + b) | 0;
+  state[2] = (state[2]! + c) | 0;
+  state[3] = (state[3]! + d) | 0;
+  state[4] = (state[4]! + e) | 0;
+  state[5] = (state[5]! + f) | 0;
+  state[6] = (state[6]! + g) | 0;
+  state[7] = (state[7]! + h) | 0;
+}
+
+function computeSha256Into(
+  text: string,
+  state: number[],
+  words: number[],
+  pending: number[],
+): void {
+  state[0] = 0x6a09e667;
+  state[1] = 0xbb67ae85;
+  state[2] = 0x3c6ef372;
+  state[3] = 0xa54ff53a;
+  state[4] = 0x510e527f;
+  state[5] = 0x9b05688c;
+  state[6] = 0x1f83d9ab;
+  state[7] = 0x5be0cd19;
+
   let position = 0;
-
-  function processBlock(bytes: number[]): void {
-    for (let i = 0; i < 16; i++) {
-      const s = i * 4;
-      words[i] =
-        (bytes[s]! << 24) |
-        (bytes[s + 1]! << 16) |
-        (bytes[s + 2]! << 8) |
-        bytes[s + 3]!;
-    }
-    for (let i = 16; i < 64; i++) {
-      const l = words[i - 15]!;
-      const r = words[i - 2]!;
-      const s0 = ((l >>> 7) | (l << 25)) ^ ((l >>> 18) | (l << 14)) ^ (l >>> 3);
-      const s1 =
-        ((r >>> 17) | (r << 15)) ^ ((r >>> 19) | (r << 13)) ^ (r >>> 10);
-      words[i] = (words[i - 16]! + s0 + words[i - 7]! + s1) | 0;
-    }
-    let a = state[0]!,
-      b = state[1]!,
-      c = state[2]!,
-      d = state[3]!,
-      e = state[4]!,
-      f = state[5]!,
-      g = state[6]!,
-      h = state[7]!;
-    for (let i = 0; i < 64; i++) {
-      const S1 =
-        ((e >>> 6) | (e << 26)) ^
-        ((e >>> 11) | (e << 21)) ^
-        ((e >>> 25) | (e << 7));
-      const ch = (e & f) ^ (~e & g);
-      const t1 = (h + S1 + ch + SHA256_K[i]! + words[i]!) | 0;
-      const S0 =
-        ((a >>> 2) | (a << 30)) ^
-        ((a >>> 13) | (a << 19)) ^
-        ((a >>> 22) | (a << 10));
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const t2 = (S0 + maj) | 0;
-      h = g;
-      g = f;
-      f = e;
-      e = (d + t1) | 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (t1 + t2) | 0;
-    }
-    state[0] = (state[0]! + a) | 0;
-    state[1] = (state[1]! + b) | 0;
-    state[2] = (state[2]! + c) | 0;
-    state[3] = (state[3]! + d) | 0;
-    state[4] = (state[4]! + e) | 0;
-    state[5] = (state[5]! + f) | 0;
-    state[6] = (state[6]! + g) | 0;
-    state[7] = (state[7]! + h) | 0;
-  }
-
   let byteLength = 0;
-  function append(byte: number): void {
-    pending[position++] = byte;
-    byteLength++;
-    if (position === 64) {
-      processBlock(pending);
-      position = 0;
-    }
-  }
+  const len = text.length;
 
-  for (let i = 0; i < text.length; i++) {
+  for (let i = 0; i < len; i++) {
     let pt = text.charCodeAt(i);
+    if (pt < 0x80) {
+      pending[position++] = pt;
+      byteLength++;
+      if (position === 64) {
+        processSha256Block(state, words, pending);
+        position = 0;
+      }
+      continue;
+    }
     if (pt >= 0xd800 && pt <= 0xdbff) {
       const low = text.charCodeAt(i + 1);
       if (low >= 0xdc00 && low <= 0xdfff) {
@@ -122,40 +150,133 @@ export function sha256(text: string): string {
       } else pt = 0xfffd;
     } else if (pt >= 0xdc00 && pt <= 0xdfff) pt = 0xfffd;
 
-    if (pt < 0x80) append(pt);
-    else if (pt < 0x800) {
-      append(0xc0 | (pt >>> 6));
-      append(0x80 | (pt & 0x3f));
+    if (pt < 0x800) {
+      pending[position++] = 0xc0 | (pt >>> 6);
+      if (position === 64) {
+        processSha256Block(state, words, pending);
+        position = 0;
+      }
+      pending[position++] = 0x80 | (pt & 0x3f);
+      if (position === 64) {
+        processSha256Block(state, words, pending);
+        position = 0;
+      }
+      byteLength += 2;
     } else if (pt < 0x10000) {
-      append(0xe0 | (pt >>> 12));
-      append(0x80 | ((pt >>> 6) & 0x3f));
-      append(0x80 | (pt & 0x3f));
+      pending[position++] = 0xe0 | (pt >>> 12);
+      if (position === 64) {
+        processSha256Block(state, words, pending);
+        position = 0;
+      }
+      pending[position++] = 0x80 | ((pt >>> 6) & 0x3f);
+      if (position === 64) {
+        processSha256Block(state, words, pending);
+        position = 0;
+      }
+      pending[position++] = 0x80 | (pt & 0x3f);
+      if (position === 64) {
+        processSha256Block(state, words, pending);
+        position = 0;
+      }
+      byteLength += 3;
     } else {
-      append(0xf0 | (pt >>> 18));
-      append(0x80 | ((pt >>> 12) & 0x3f));
-      append(0x80 | ((pt >>> 6) & 0x3f));
-      append(0x80 | (pt & 0x3f));
+      pending[position++] = 0xf0 | (pt >>> 18);
+      if (position === 64) {
+        processSha256Block(state, words, pending);
+        position = 0;
+      }
+      pending[position++] = 0x80 | ((pt >>> 12) & 0x3f);
+      if (position === 64) {
+        processSha256Block(state, words, pending);
+        position = 0;
+      }
+      pending[position++] = 0x80 | ((pt >>> 6) & 0x3f);
+      if (position === 64) {
+        processSha256Block(state, words, pending);
+        position = 0;
+      }
+      pending[position++] = 0x80 | (pt & 0x3f);
+      if (position === 64) {
+        processSha256Block(state, words, pending);
+        position = 0;
+      }
+      byteLength += 4;
     }
   }
 
   const bitLength = byteLength * 8;
-  append(0x80);
-  while (position !== 56) append(0);
+  pending[position++] = 0x80;
+  if (position === 64) {
+    processSha256Block(state, words, pending);
+    position = 0;
+  }
+  while (position !== 56) {
+    pending[position++] = 0;
+    if (position === 64) {
+      processSha256Block(state, words, pending);
+      position = 0;
+    }
+  }
   const hi = Math.floor(bitLength / 0x100000000);
   const lo = bitLength >>> 0;
-  append((hi >>> 24) & 255);
-  append((hi >>> 16) & 255);
-  append((hi >>> 8) & 255);
-  append(hi & 255);
-  append((lo >>> 24) & 255);
-  append((lo >>> 16) & 255);
-  append((lo >>> 8) & 255);
-  append(lo & 255);
+  pending[56] = (hi >>> 24) & 255;
+  pending[57] = (hi >>> 16) & 255;
+  pending[58] = (hi >>> 8) & 255;
+  pending[59] = hi & 255;
+  pending[60] = (lo >>> 24) & 255;
+  pending[61] = (lo >>> 16) & 255;
+  pending[62] = (lo >>> 8) & 255;
+  pending[63] = lo & 255;
+  processSha256Block(state, words, pending);
+}
+
+function formatHexDigest(state: number[]): string {
   let out = "";
   for (let i = 0; i < 8; i++) {
     out += ("00000000" + (state[i]! >>> 0).toString(16)).slice(-8);
   }
   return out;
+}
+
+export function sha256(text: string): string {
+  if (typeof text !== "string") {
+    throw new TypeError("sha256 input must be a string");
+  }
+  if (shaScratchInUse) {
+    const state = SHA256_IV.slice();
+    const words = makeZeroArray(64);
+    const pending = makeZeroArray(64);
+    computeSha256Into(text, state, words, pending);
+    return formatHexDigest(state);
+  }
+  shaScratchInUse = true;
+  try {
+    computeSha256Into(text, STATE_SCRATCH, WORDS_SCRATCH, PENDING_SCRATCH);
+    return formatHexDigest(STATE_SCRATCH);
+  } finally {
+    shaScratchInUse = false;
+  }
+}
+
+/** Returns the leading unsigned 32-bit big-endian word of `sha256(text)` without hex allocation. */
+export function sha256FirstUint32(text: string): number {
+  if (typeof text !== "string") {
+    throw new TypeError("sha256 input must be a string");
+  }
+  if (shaScratchInUse) {
+    const state = SHA256_IV.slice();
+    const words = makeZeroArray(64);
+    const pending = makeZeroArray(64);
+    computeSha256Into(text, state, words, pending);
+    return state[0]! >>> 0;
+  }
+  shaScratchInUse = true;
+  try {
+    computeSha256Into(text, STATE_SCRATCH, WORDS_SCRATCH, PENDING_SCRATCH);
+    return STATE_SCRATCH[0]! >>> 0;
+  } finally {
+    shaScratchInUse = false;
+  }
 }
 
 const hasOwnProp = Object.prototype.hasOwnProperty;

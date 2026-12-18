@@ -191,6 +191,30 @@ export class LifecycleClockManager {
     }
   }
 
+  /**
+   * Adds a bounded bonus to a seat's remaining turn budget, capped at `min(turnBudgetMs, maxMs)`.
+   * Never modifies decision or reconnect budgets.
+   */
+  extendTurnBudget(seatIndex: number, bonusMs: number, maxMs?: number): number {
+    const s = this.findSeat(seatIndex);
+    if (!s) return 0;
+    if (!isFiniteNumber(bonusMs) || bonusMs <= 0) {
+      return s.turnRemainingMs;
+    }
+    const ceiling =
+      maxMs !== undefined && isFiniteNumber(maxMs) && maxMs >= 0
+        ? Math.min(this.budgets.turnBudgetMs, maxMs)
+        : this.budgets.turnBudgetMs;
+    const next = Math.min(ceiling, s.turnRemainingMs + bonusMs);
+    if (next > s.turnRemainingMs) {
+      s.turnRemainingMs = next;
+      if (next > 0) {
+        this.turnExpiredAtMs[s.seatIndex] = null;
+      }
+    }
+    return s.turnRemainingMs;
+  }
+
   syncFacts(facts: ClockFacts, nowMs: number): void {
     const safeNow = this.settleElapsed(this.lastFacts, nowMs);
     if (facts.turnNumber !== this.lastTurnNumber) {

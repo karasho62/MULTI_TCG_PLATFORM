@@ -603,5 +603,74 @@ describe("subscribeToJobStream", () => {
       method: "POST",
       body: JSON.stringify({ maxDeletes: 20 }),
     });
+
+    // Wave 13: pruneNakamaReplays, RATE_LIMITED vs INVALID_CURSOR retryability, and SSE shutdown event
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ deletedReplays: 4, scanned: 10 }), {
+        status: 200,
+      }),
+    );
+    await expect(
+      studioApi.pruneNakamaReplays({ maxDeletes: 50, cursor: "c1" }),
+    ).resolves.toEqual({ deletedReplays: 4, scanned: 10 });
+    expect(fetchMock.mock.calls.at(-1)![0]).toBe(
+      "/api/nakama/ops/prune-replays",
+    );
+    expect(fetchMock.mock.calls.at(-1)![1]).toMatchObject({
+      method: "POST",
+      body: JSON.stringify({ maxDeletes: 50, cursor: "c1" }),
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: { code: "RATE_LIMITED", message: "slow down" },
+        }),
+        { status: 429 },
+      ),
+    );
+    await expect(
+      studioApi.pruneNakamaReplays({ maxDeletes: 10 }),
+    ).rejects.toMatchObject({
+      status: 429,
+      code: "RATE_LIMITED",
+      retryable: true,
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: { code: "INVALID_CURSOR", message: "bad cursor" },
+        }),
+        { status: 400 },
+      ),
+    );
+    await expect(
+      studioApi.pruneNakamaReplays({ cursor: "bad" }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "INVALID_CURSOR",
+      retryable: false,
+    });
+
+    const onShutdownError = vi.fn();
+    const unsubShutdown = subscribeToJobStream("job-shutdown", {
+      onSnapshot: vi.fn(),
+      onChunk: vi.fn(),
+      onDone: vi.fn(),
+      onError: onShutdownError,
+    });
+    const shutdownEs = MockEventSource.instances.at(-1)!;
+    shutdownEs.emit("shutdown", JSON.stringify({ reason: "maintenance" }));
+    expect(shutdownEs.closed).toBe(true);
+    expect(onShutdownError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 503,
+        code: "SHUTDOWN",
+        message: "maintenance",
+        retryable: false,
+      }),
+    );
+    unsubShutdown();
   });
 });

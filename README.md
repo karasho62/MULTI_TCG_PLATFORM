@@ -105,3 +105,4 @@ For turnkey Ubuntu 24.04 systemd `.service`/`.timer` units, `crontab` entries, a
 - [ADR-0004: NAS Compose Overlay, Containerized Pack Studio, and Multi-Pack Deployment](docs/adr/0004-nas-compose-overlay-and-multi-pack-deployment.md)
 - [ADR-0005: Optional NAS TLS Reverse-Proxy, Automated Backups, and Zero-Config Pack Hygiene](docs/adr/0005-nas-tls-and-backup-ops.md)
 - [ADR-0006: Non-Root NAS Ops, TLS Studio Subpath, Backup-Age Monitoring, and Same-Version Pack Hot-Reload](docs/adr/0006-ops-health-and-replay-lifecycle.md)
+- [ADR-0007: Telemetry, Ops Envelope Consistency, and Container Hardening](docs/adr/0007-telemetry-openapi-and-ops-hardening.md)

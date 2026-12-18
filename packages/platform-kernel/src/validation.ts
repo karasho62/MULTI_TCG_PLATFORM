@@ -150,6 +150,18 @@ export function validateDeckAgainstFormat(
     return fail("INVALID_DECK", "Deck must contain a sections map");
   }
   const rules = format.deckRules;
+  if (
+    (rules.minColors !== undefined && !isSafeNonNegativeInt(rules.minColors)) ||
+    (rules.maxColors !== undefined && !isSafeNonNegativeInt(rules.maxColors)) ||
+    (rules.minColors !== undefined &&
+      rules.maxColors !== undefined &&
+      rules.minColors > rules.maxColors)
+  ) {
+    return fail(
+      "COLOR_COUNT_INVALID",
+      `Format color bounds invalid (${String(rules.minColors ?? 0)}..${String(rules.maxColors ?? "unbounded")})`,
+    );
+  }
   const globalColors: Record<string, true> = Object.create(null);
   let colorCount = 0;
   let colorSection = rules.sections[0]?.sectionId;
@@ -169,6 +181,17 @@ export function validateDeckAgainstFormat(
       return fail(
         "MISSING_SECTION",
         `Missing deck section '${spec.sectionId}'`,
+        `/sections/${spec.sectionId}`,
+      );
+    }
+    if (
+      !isSafeNonNegativeInt(spec.minCards) ||
+      !isSafeNonNegativeInt(spec.maxCards) ||
+      spec.minCards > spec.maxCards
+    ) {
+      return fail(
+        "SECTION_SIZE_INVALID",
+        `Section '${spec.sectionId}' has invalid bounds ${String(spec.minCards)}..${String(spec.maxCards)}`,
         `/sections/${spec.sectionId}`,
       );
     }

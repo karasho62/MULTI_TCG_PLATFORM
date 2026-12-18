@@ -20,7 +20,15 @@ tools/admin-portal/.studio.local.json
 .serena
 .ci-diagnostics
 ci-diagnostics
+docs
 godot-client
+nakama-server/src
+nakama-server/test
+tools/admin-portal/test
+**/*.test.ts
+**/*.test.mts
+**/*.test.mjs
+**/*.bench.ts
 *.log
 .tmp
 coverage

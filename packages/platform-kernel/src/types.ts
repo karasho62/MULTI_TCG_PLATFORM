@@ -170,7 +170,10 @@ export type CardStatOverride = {
   extra?: Record<string, unknown>;
 };
 
+export const PACK_CATALOG_SCHEMA = "tcg-card-catalog-1" as const;
+
 export type CardCatalog = {
+  schema?: typeof PACK_CATALOG_SCHEMA;
   packId: string;
   packVersion: string;
   cards: Record<string, CardMetadata>;

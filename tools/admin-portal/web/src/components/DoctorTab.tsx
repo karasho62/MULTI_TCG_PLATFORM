@@ -116,8 +116,26 @@ const PackMatrixRow = memo(function PackMatrixRow({
           {p.stagingStatus}
           {p.stagedVersion ? ` (v${p.stagedVersion})` : ""}
         </span>
+        {p.orphan && (
+          <span className="pill warn" style={{ marginLeft: 4 }}>
+            {t("doctor.staging.orphan")}
+          </span>
+        )}
       </td>
       <td style={{ maxWidth: 340 }}>
+        {p.distContentSha256 &&
+          p.stagedContentSha256 &&
+          p.distContentSha256 !== p.stagedContentSha256 && (
+            <div
+              className="mono"
+              style={{ color: "var(--warn)", fontSize: 11.5 }}
+            >
+              {t("doctor.staging.sha_diff", {
+                distSha: p.distContentSha256.slice(0, 8),
+                stagedSha: p.stagedContentSha256.slice(0, 8),
+              })}
+            </div>
+          )}
         {p.compat.errors.map((e, i) => (
           <div key={i} style={{ color: "var(--err)", fontSize: 12 }}>
             {e}
@@ -351,7 +369,7 @@ const LiveJobConsole = memo(function LiveJobConsole({
       </div>
       {activeJob && (
         <div className="muted mono" style={{ marginBottom: 8 }}>
-          cwd: {activeJob.cwd}
+          {t("doctor.job_cwd", { cwd: activeJob.cwd })}
         </div>
       )}
       <div
@@ -503,6 +521,8 @@ export function DoctorTab({
       }
     } catch (err) {
       if (mountedRef.current) {
+        setErrorRetry(() => () => void handleCancelActiveJob());
+        setRetryPackId(null);
         setErrorBanner({
           kind: "error",
           text: err instanceof Error ? err.message : String(err),
@@ -638,7 +658,7 @@ export function DoctorTab({
                   <div className="row-between">
                     <span className="stat-label">{chk.label}</span>
                     <span className={`pill ${chk.status}`}>
-                      <span className="dot" />
+                      <span className="dot" aria-hidden="true" />
                       {chk.status.toUpperCase()}
                     </span>
                   </div>
@@ -734,6 +754,29 @@ export function DoctorTab({
                             })
                           : t("doctor.runtime.llm_circuit_ok")}
                       </span>
+                      {(report.runtime.llmStats.llmTimeouts !== undefined ||
+                        report.runtime.llmStats.llmInvalidJson !== undefined ||
+                        report.runtime.llmStats.llmUpstreamErrors !==
+                          undefined) && (
+                        <span
+                          className={`pill ${
+                            (report.runtime.llmStats.llmTimeouts ?? 0) +
+                              (report.runtime.llmStats.llmInvalidJson ?? 0) +
+                              (report.runtime.llmStats.llmUpstreamErrors ?? 0) >
+                            0
+                              ? "warn"
+                              : ""
+                          }`}
+                        >
+                          {t("doctor.runtime.llm_failures", {
+                            timeouts: report.runtime.llmStats.llmTimeouts ?? 0,
+                            invalidJson:
+                              report.runtime.llmStats.llmInvalidJson ?? 0,
+                            upstream:
+                              report.runtime.llmStats.llmUpstreamErrors ?? 0,
+                          })}
+                        </span>
+                      )}
                     </>
                   )}
                 </div>

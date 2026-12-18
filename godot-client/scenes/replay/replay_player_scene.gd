@@ -24,10 +24,13 @@ var _step_back_btn: Button
 var _step_fwd_btn: Button
 var _scrubber: HSlider
 var _status_label: Label
+var _action_icon_lbl: Label
 var _action_label: Label
 var _surface: CardTableSurface
 var _inspector: InspectorPanel
 var _title_lbl: Label
+var _left_panel: PanelContainer
+var _controls_panel: PanelContainer
 var _refresh_btn: Button
 var _retry_chunk_btn: Button
 var _viewer_lbl: Label
@@ -75,6 +78,8 @@ func _notification(what: int) -> void:
 			session.rpc_error.connect(_on_rpc_error)
 		if assets != null and not assets.textures_cleared.is_connected(refresh_locale):
 			assets.textures_cleared.connect(refresh_locale)
+		if cosmetics != null and not cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
+			cosmetics.cosmetics_changed.connect(_apply_theme_from_cosmetics)
 	elif what == NOTIFICATION_EXIT_TREE:
 		_load_seq += 1
 		_pending_scrub_render = false
@@ -83,6 +88,8 @@ func _notification(what: int) -> void:
 			session.rpc_error.disconnect(_on_rpc_error)
 		if assets != null and assets.textures_cleared.is_connected(refresh_locale):
 			assets.textures_cleared.disconnect(refresh_locale)
+		if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
+			cosmetics.cosmetics_changed.disconnect(_apply_theme_from_cosmetics)
 
 func _build_ui() -> void:
 	var root := HBoxContainer.new()
@@ -92,16 +99,17 @@ func _build_ui() -> void:
 
 	# Left sidebar: saved replays list
 	var left_panel := PanelContainer.new()
-	left_panel.custom_minimum_size = Vector2(210, 0)
+	left_panel.custom_minimum_size = Vector2(roundi(240.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 	left_panel.add_theme_stylebox_override(
 		"panel",
-		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL, TcgThemeFactory.BORDER_SUBTLE, 8, 1, 10),
+		TcgThemeFactory.make_panel_style(TcgThemeFactory.panel_bg(), TcgThemeFactory.border_subtle(), 8, 1, 10),
 	)
+	_left_panel = left_panel
 	var left_v := VBoxContainer.new()
 	left_v.add_theme_constant_override("separation", 8)
 	var title := Label.new()
 	title.text = "MATCH REPLAYS"
-	title.add_theme_font_size_override("font_size", 12)
+	title.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(12))
 	title.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
 	_title_lbl = title
 	left_v.add_child(title)
@@ -185,8 +193,8 @@ func _build_ui() -> void:
 
 	var viewer_lbl := Label.new()
 	viewer_lbl.text = "Perspective"
-	viewer_lbl.add_theme_font_size_override("font_size", 11)
-	viewer_lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
+	viewer_lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+	viewer_lbl.add_theme_color_override("font_color", TcgThemeFactory.text_muted())
 	_viewer_lbl = viewer_lbl
 	left_v.add_child(viewer_lbl)
 
@@ -250,8 +258,9 @@ func _build_ui() -> void:
 	var controls := PanelContainer.new()
 	controls.add_theme_stylebox_override(
 		"panel",
-		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL_ELEVATED, TcgThemeFactory.BORDER_SUBTLE, 8, 1, 8),
+		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL_ELEVATED, TcgThemeFactory.border_subtle(), 8, 1, 8),
 	)
+	_controls_panel = controls
 	var ctrl_v := VBoxContainer.new()
 	ctrl_v.add_theme_constant_override("separation", 6)
 	var row := HBoxContainer.new()
@@ -261,7 +270,7 @@ func _build_ui() -> void:
 	_step_back_btn.text = "◀ Rewind"
 	_step_back_btn.clip_text = true
 	_step_back_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	_step_back_btn.custom_minimum_size = Vector2(90, 0)
+	_step_back_btn.custom_minimum_size = Vector2(roundi(104.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 	TcgThemeFactory.style_button(_step_back_btn, false)
 	_step_back_btn.pressed.connect(step_back)
 	row.add_child(_step_back_btn)
@@ -270,7 +279,7 @@ func _build_ui() -> void:
 	_play_btn.text = "Play"
 	_play_btn.clip_text = true
 	_play_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	_play_btn.custom_minimum_size = Vector2(72, 0)
+	_play_btn.custom_minimum_size = Vector2(roundi(88.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 	TcgThemeFactory.style_button(_play_btn, true)
 	_play_btn.pressed.connect(toggle_play)
 	row.add_child(_play_btn)
@@ -279,7 +288,7 @@ func _build_ui() -> void:
 	_step_fwd_btn.text = "Next ▶"
 	_step_fwd_btn.clip_text = true
 	_step_fwd_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	_step_fwd_btn.custom_minimum_size = Vector2(90, 0)
+	_step_fwd_btn.custom_minimum_size = Vector2(roundi(96.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 	TcgThemeFactory.style_button(_step_fwd_btn, false)
 	_step_fwd_btn.pressed.connect(step_forward)
 	row.add_child(_step_fwd_btn)
@@ -288,7 +297,7 @@ func _build_ui() -> void:
 	_speed_btn.text = "1.0x"
 	_speed_btn.clip_text = true
 	_speed_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	_speed_btn.custom_minimum_size = Vector2(56, 0)
+	_speed_btn.custom_minimum_size = Vector2(roundi(64.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 	TcgThemeFactory.style_button(_speed_btn, false)
 	_speed_btn.pressed.connect(_toggle_speed)
 	row.add_child(_speed_btn)
@@ -303,6 +312,14 @@ func _build_ui() -> void:
 
 	ctrl_v.add_child(row)
 
+	var action_row := HBoxContainer.new()
+	action_row.add_theme_constant_override("separation", 6)
+	_action_icon_lbl = Label.new()
+	_action_icon_lbl.text = ""
+	_action_icon_lbl.visible = false
+	_action_icon_lbl.add_theme_color_override("font_color", Color("#93c5fd"))
+	action_row.add_child(_action_icon_lbl)
+
 	_action_label = Label.new()
 	_action_label.text = "Select a replay to inspect"
 	_action_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
@@ -313,7 +330,8 @@ func _build_ui() -> void:
 	_action_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_action_label.tooltip_text = _action_label.text
 	_action_label.add_theme_color_override("font_color", Color("#93c5fd"))
-	ctrl_v.add_child(_action_label)
+	action_row.add_child(_action_label)
+	ctrl_v.add_child(action_row)
 
 	_scrubber = HSlider.new()
 	_scrubber.min_value = 0
@@ -366,15 +384,84 @@ func bind_services(
 	assets = p_assets
 	if assets:
 		assets.textures_cleared.connect(refresh_locale)
+	if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
+		cosmetics.cosmetics_changed.disconnect(_apply_theme_from_cosmetics)
 	cosmetics = p_cosmetics
+	if cosmetics != null and not cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
+		cosmetics.cosmetics_changed.connect(_apply_theme_from_cosmetics)
 	_inspector.configure(i18n, assets, cosmetics)
+	_apply_theme_from_cosmetics()
 	refresh_locale()
+
+func _apply_theme_from_cosmetics() -> void:
+	if cosmetics != null:
+		TcgThemeFactory.apply_cosmetics(cosmetics)
+	var scale_x := maxf(1.0, TcgThemeFactory.ui_scale)
+	if _left_panel != null:
+		_left_panel.custom_minimum_size = Vector2(roundi(240.0 * scale_x), 0)
+		_left_panel.add_theme_stylebox_override(
+			"panel",
+			TcgThemeFactory.make_panel_style(TcgThemeFactory.panel_bg(), TcgThemeFactory.border_subtle(), 8, 1, 10),
+		)
+	if _controls_panel != null:
+		_controls_panel.add_theme_stylebox_override(
+			"panel",
+			TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL_ELEVATED, TcgThemeFactory.border_subtle(), 8, 1, 8),
+		)
+	if _title_lbl != null:
+		_title_lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(12))
+	if _viewer_lbl != null:
+		_viewer_lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+		_viewer_lbl.add_theme_color_override("font_color", TcgThemeFactory.text_muted())
+	if _step_back_btn != null:
+		_step_back_btn.custom_minimum_size = Vector2(roundi(104.0 * scale_x), 0)
+		TcgThemeFactory.style_button(_step_back_btn, false)
+	if _play_btn != null:
+		_play_btn.custom_minimum_size = Vector2(roundi(88.0 * scale_x), 0)
+		TcgThemeFactory.style_button(_play_btn, true)
+	if _step_fwd_btn != null:
+		_step_fwd_btn.custom_minimum_size = Vector2(roundi(96.0 * scale_x), 0)
+		TcgThemeFactory.style_button(_step_fwd_btn, false)
+	if _speed_btn != null:
+		_speed_btn.custom_minimum_size = Vector2(roundi(64.0 * scale_x), 0)
+		TcgThemeFactory.style_button(_speed_btn, false)
+	if _refresh_btn != null:
+		TcgThemeFactory.style_button(_refresh_btn, false)
+	if _retry_chunk_btn != null:
+		TcgThemeFactory.style_button(_retry_chunk_btn, true)
+	if _delete_replay_btn != null:
+		TcgThemeFactory.style_button(_delete_replay_btn, false)
+	if _replay_search_edit != null:
+		TcgThemeFactory.style_input(_replay_search_edit)
+	for opt in [_pack_filter_opt, _outcome_filter_opt, _viewer_opt]:
+		if opt != null and is_instance_valid(opt):
+			TcgThemeFactory.style_option(opt)
+	if _replay_list != null:
+		TcgThemeFactory.style_list(_replay_list)
+	if _scrubber != null:
+		TcgThemeFactory.style_slider(_scrubber)
+	_sync_retry_chunk_neighbors()
+
+func _sync_retry_chunk_neighbors() -> void:
+	if _refresh_btn == null or _replay_search_edit == null or _retry_chunk_btn == null:
+		return
+	if _retry_chunk_btn.visible:
+		_refresh_btn.focus_neighbor_bottom = _refresh_btn.get_path_to(_retry_chunk_btn)
+		_retry_chunk_btn.focus_neighbor_top = _retry_chunk_btn.get_path_to(_refresh_btn)
+		_retry_chunk_btn.focus_neighbor_bottom = _retry_chunk_btn.get_path_to(_replay_search_edit)
+		_replay_search_edit.focus_neighbor_top = _replay_search_edit.get_path_to(_retry_chunk_btn)
+	else:
+		_refresh_btn.focus_neighbor_bottom = _refresh_btn.get_path_to(_replay_search_edit)
+		_replay_search_edit.focus_neighbor_top = _replay_search_edit.get_path_to(_refresh_btn)
+		_retry_chunk_btn.focus_neighbor_top = NodePath("")
+		_retry_chunk_btn.focus_neighbor_bottom = NodePath("")
 
 func _tr(key: String, fallback: String) -> String:
 	return i18n.tr_key(key) if i18n != null else fallback
 
 func _refresh_action_label() -> void:
 	var action_col := Color("#93c5fd")
+	var icon_txt := ""
 	match _action_state:
 		"select_prompt":
 			_action_label.text = _tr("replay.select_prompt", "Select a replay to inspect")
@@ -386,30 +473,42 @@ func _refresh_action_label() -> void:
 			_action_label.text = _tr("replay.loading_list", "Loading replay list...")
 		"error":
 			_action_label.text = _tr("replay.error_fmt", "Replay error: %s") % str(_action_arg)
+			icon_txt = "⚠"
 			action_col = Color("#fca5a5")
 		"err_invalid_list":
 			_action_label.text = _tr("replay.error_fmt", "Replay error: %s") % _tr("replay.err_invalid_list", "Invalid replay list")
+			icon_txt = "⚠"
 			action_col = Color("#fca5a5")
 		"err_invalid_frames":
 			_action_label.text = _tr("replay.error_fmt", "Replay error: %s") % _tr("replay.err_invalid_frames", "Invalid frames")
+			icon_txt = "⚠"
 			action_col = Color("#fca5a5")
 		"deleted":
 			_action_label.text = _tr("replay.deleted", "Deleted replay %s") % str(_action_arg)
+			icon_txt = "✓"
 			action_col = Color("#86efac")
 		"delete_not_owned":
 			_action_label.text = _tr("replay.delete_not_owned", "Cannot delete replay (not found or not owned)")
+			icon_txt = "⚠"
 			action_col = Color("#fde68a")
 		"batch_limit":
 			_action_label.text = _tr("replay.batch_limit", "Select up to 25 replays per batch delete")
+			icon_txt = "⚠"
 			action_col = Color("#fde68a")
 		"batch_deleted":
 			var counts: Array = _action_arg if _action_arg is Array else [0, 0]
-			_action_label.text = _tr("replay.batch_deleted_fmt", "Deleted %d replays (%d skipped)") % [TcgUtils.as_int(counts[0]), TcgUtils.as_int(counts[1])]
-			action_col = Color("#86efac") if TcgUtils.as_int(counts[1]) == 0 else Color("#fde68a")
+			var skipped := TcgUtils.as_int(counts[1])
+			_action_label.text = _tr("replay.batch_deleted_fmt", "Deleted %d replays (%d skipped)") % [TcgUtils.as_int(counts[0]), skipped]
+			icon_txt = "✓" if skipped == 0 else "⚠"
+			action_col = Color("#86efac") if skipped == 0 else Color("#fde68a")
 		_:
 			_action_label.text = str(_action_arg) if _action_arg != null else ""
+	if _action_icon_lbl != null:
+		_action_icon_lbl.text = icon_txt
+		_action_icon_lbl.visible = icon_txt != ""
+		_action_icon_lbl.add_theme_color_override("font_color", action_col)
 	_action_label.add_theme_color_override("font_color", action_col)
-	_action_label.tooltip_text = _action_label.text
+	_action_label.tooltip_text = ("%s %s" % [icon_txt, _action_label.text]) if icon_txt != "" else _action_label.text
 
 func _selected_pack_filter() -> String:
 	if _pack_filter_opt == null or _pack_filter_opt.selected < 0:
@@ -623,8 +722,16 @@ func refresh_locale() -> void:
 	_refresh_btn.text = i18n.tr_key("replay.refresh")
 	if _replay_search_edit != null:
 		_replay_search_edit.placeholder_text = i18n.tr_key("replay.search_placeholder")
+		_replay_search_edit.tooltip_text = i18n.tr_key("replay.tooltip_search")
+	if _pack_filter_opt != null:
+		_pack_filter_opt.tooltip_text = i18n.tr_key("replay.tooltip_pack_filter")
+	if _outcome_filter_opt != null:
+		_outcome_filter_opt.tooltip_text = i18n.tr_key("replay.tooltip_outcome_filter")
+	if _viewer_opt != null:
+		_viewer_opt.tooltip_text = i18n.tr_key("replay.tooltip_viewer")
 	if _delete_replay_btn != null:
 		_delete_replay_btn.text = i18n.tr_key("replay.delete")
+		_delete_replay_btn.tooltip_text = i18n.tr_key("replay.tooltip_delete")
 	if _delete_dialog != null:
 		_delete_dialog.title = i18n.tr_key("replay.confirm_delete_title")
 		var ok_btn := _delete_dialog.get_ok_button()
@@ -632,12 +739,19 @@ func refresh_locale() -> void:
 			ok_btn.text = i18n.tr_key("replay.confirm_delete_ok")
 	if _retry_chunk_btn != null:
 		_retry_chunk_btn.text = i18n.tr_key("replay.retry_chunks")
+		_retry_chunk_btn.tooltip_text = i18n.tr_key("replay.retry_chunks")
 	_viewer_lbl.text = i18n.tr_key("replay.perspective")
 	_step_back_btn.text = i18n.tr_key("replay.step_back")
+	_step_back_btn.tooltip_text = i18n.tr_key("replay.tooltip_step_back")
 	_step_fwd_btn.text = i18n.tr_key("replay.step_fwd")
+	_step_fwd_btn.tooltip_text = i18n.tr_key("replay.tooltip_step_fwd")
 	_play_btn.text = i18n.tr_key("replay.pause") if _playing else i18n.tr_key("replay.play")
+	_play_btn.tooltip_text = i18n.tr_key("replay.tooltip_play")
 	if _speed_btn != null:
 		_speed_btn.tooltip_text = i18n.tr_key("replay.speed_tooltip")
+	if _scrubber != null:
+		_scrubber.tooltip_text = i18n.tr_key("replay.tooltip_scrubber")
+	_apply_theme_from_cosmetics()
 	_sync_pack_filter_options()
 	_sync_outcome_filter_locales()
 	_rebuild_viewer_options(_viewer_seat_count)
@@ -672,6 +786,7 @@ func _on_rpc_error(id: String, msg: String) -> void:
 			_action_arg = msg
 			if _retry_chunk_btn != null:
 				_retry_chunk_btn.visible = _next_chunk_start > 0 and _active_replay_id != ""
+				_sync_retry_chunk_neighbors()
 			_refresh_action_label()
 			_update_status_label()
 			_update_transport_controls()
@@ -768,6 +883,7 @@ func _retry_failed_chunks() -> void:
 		return
 	if _retry_chunk_btn != null:
 		_retry_chunk_btn.visible = false
+		_sync_retry_chunk_neighbors()
 	_loading_chunks = true
 	_load_seq += 1
 	var seq := _load_seq
@@ -799,6 +915,7 @@ func _fetch_replay_chunk(replay_id: String, viewer_seat: int, start_step: int, s
 					_action_arg = ""
 					if _retry_chunk_btn != null:
 						_retry_chunk_btn.visible = _next_chunk_start > 0 and _active_replay_id != ""
+						_sync_retry_chunk_neighbors()
 					_refresh_action_label()
 					_update_status_label()
 					_update_transport_controls()
@@ -828,6 +945,7 @@ func _fetch_replay_chunk(replay_id: String, viewer_seat: int, start_step: int, s
 			_next_chunk_start = int(next_start) if has_more else -1
 			if _retry_chunk_btn != null and not has_more:
 				_retry_chunk_btn.visible = false
+				_sync_retry_chunk_neighbors()
 			if _frames.is_empty() and not has_more:
 				_clear_replay_view_state("no_frames")
 				return
@@ -858,6 +976,7 @@ func _clear_replay_view_state(state: String, arg: Variant = null) -> void:
 	_next_chunk_start = -1
 	if _retry_chunk_btn != null:
 		_retry_chunk_btn.visible = false
+		_sync_retry_chunk_neighbors()
 	_chunk_topology = {}
 	_total_frames = 0
 	_loading_chunks = false

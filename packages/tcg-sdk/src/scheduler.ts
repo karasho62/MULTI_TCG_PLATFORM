@@ -371,11 +371,18 @@ export function settleTriggerQueue(
     if (!cachedRing) {
       cachedRing = orderedPriorityRing(seats, activeSeat, direction, true);
       if (cachedRing.length === 0) {
-        const firstAlive = seats.find((s) => !s.eliminated);
-        if (firstAlive) {
+        let firstAliveSeat: number | undefined;
+        for (let sIdx = 0; sIdx < seats.length; sIdx++) {
+          const seat = seats[sIdx]!;
+          if (!seat.eliminated) {
+            firstAliveSeat = seat.seatIndex;
+            break;
+          }
+        }
+        if (firstAliveSeat !== undefined) {
           cachedRing = orderedPriorityRing(
             seats,
-            firstAlive.seatIndex,
+            firstAliveSeat,
             direction,
             true,
           );

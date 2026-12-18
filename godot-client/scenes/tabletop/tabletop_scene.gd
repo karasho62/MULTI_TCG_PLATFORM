@@ -22,6 +22,7 @@ var _series_banner: PanelContainer
 var _series_label: Label
 var _wait_banner: PanelContainer
 var _wait_label: Label
+var _socket_banner_state: String = ""
 var _pending_hotseat_seat: int = -1
 var _last_projection: Dictionary = {}
 var _pre_prompt_card_ref_key: String = ""
@@ -230,7 +231,9 @@ func _on_session_refreshed(_uid: String, _uname: String) -> void:
 	_inspector.append_log(_tr("table.log_token_refreshed", "Session token refreshed"))
 
 func _on_socket_connected() -> void:
+	_socket_banner_state = ""
 	_inspector.append_log(_tr("table.log_socket_connected", "Socket connected"))
+	_update_waiting_banner()
 
 func _on_cosmetics_changed() -> void:
 	if cosmetics != null:
@@ -240,7 +243,8 @@ func _on_cosmetics_changed() -> void:
 	_rerender()
 
 func _on_socket_disconnected() -> void:
-	var reconnecting := session != null and session.auto_reconnect
+	var reconnecting := session != null and session._can_reconnect()
+	_socket_banner_state = "reconnecting" if reconnecting else "exhausted"
 	if not reconnecting:
 		_rematch_in_flight = false
 		_rematch_seq = 0
@@ -252,6 +256,7 @@ func _on_socket_disconnected() -> void:
 	var msg := _tr("table.log_socket_reconnecting", "Socket disconnected — reconnecting...") if reconnecting else _tr("table.log_socket_disconnected", "Socket disconnected")
 	_inspector.append_log(msg)
 	_fx_bus.show_banner(msg, Color("#fbbf24") if reconnecting else TcgThemeFactory.GLOW_ATTACK)
+	_update_waiting_banner()
 
 func _on_session_match_changed(_id: String, _spectate: bool, _hotseat: bool) -> void:
 	reset_for_match()
@@ -265,7 +270,9 @@ func _on_session_ws_error(code: int, message: String) -> void:
 	if _pending_hotseat_seat >= 0:
 		_pending_hotseat_seat = -1
 		_set_locked(false)
-		_update_waiting_banner()
+	if code == ERR_CANT_CONNECT and message == "Reconnect attempts exhausted":
+		_socket_banner_state = "exhausted"
+	_update_waiting_banner()
 	var msg := _tr("table.log_ws_error", "[WS Error] %d: %s") % [code, message]
 	_inspector.append_log(msg)
 	_fx_bus.show_banner(msg, TcgThemeFactory.GLOW_ATTACK)
@@ -298,6 +305,7 @@ func _set_locked(locked: bool) -> void:
 
 func reset_for_match() -> void:
 	_pending_hotseat_seat = -1
+	_socket_banner_state = ""
 	_last_projection = {}
 	_pre_prompt_card_ref_key = ""
 	_rematch_in_flight = false
@@ -427,6 +435,15 @@ func _sync_cross_panel_focus() -> void:
 	_inspector.set_surface_focus_target(surf_ctrl)
 
 func _update_waiting_banner() -> void:
+	if _socket_banner_state == "reconnecting" and session != null and session._can_reconnect():
+		_wait_banner.visible = true
+		var attempt := mini(session.max_reconnect_attempts, session._reconnect_attempts + 1)
+		_wait_label.text = _tr("lobby.reconnecting_attempt_fmt", "↻ Reconnecting (%d/%d)...") % [attempt, session.max_reconnect_attempts]
+		return
+	if _socket_banner_state == "exhausted":
+		_wait_banner.visible = true
+		_wait_label.text = _tr("lobby.disconnected_exhausted", "⚠ Disconnected (reconnect exhausted)")
+		return
 	if _pending_hotseat_seat >= 0:
 		_wait_banner.visible = true
 		var seat_num := _pending_hotseat_seat + 1

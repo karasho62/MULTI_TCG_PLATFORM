@@ -107,6 +107,13 @@ services:
       - studio_data:/data
       - ./nakama-server/dist:/app/nakama-server/dist:ro
       - ./.local-packs:/app/.local-packs:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     mem_limit: 512m
     cpus: "1.0"
     logging:
@@ -128,7 +135,7 @@ services:
       PGDATABASE: nakama
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set URL-safe POSTGRES_PASSWORD in .env.nas}
     volumes:
-      - ./backups:/backups
+      - ${NAS_BACKUP_DIR:-./backups}:/backups
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - >-

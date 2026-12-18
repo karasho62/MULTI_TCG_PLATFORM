@@ -5,7 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { stagePacks } from "../stage-packs.mjs";
+import {
+  checkPackBundleSizes,
+  parseBundleSizeThresholds,
+  stagePacks,
+} from "../stage-packs.mjs";
 
 const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -445,4 +449,55 @@ test("stagePacks enforces Goja ES5 stdlib AST guard, emits contentSha256, and de
   const sha2 = staged2.index.packs[0].contentSha256;
   assert.match(sha2, /^[a-f0-9]{64}$/);
   assert.notEqual(sha2, sha1);
+});
+
+test("stagePacks emits non-blocking soft bundle-size warnings from @tcg/sdk thresholds", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "stage-packs-warn-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const packDir = makeValidPack(path.join(tmp, "large-pack"), {
+    packId: "large-pack",
+    rules: "exports.v = 1;\n// " + "a".repeat(200) + "\n",
+  });
+  const outDir = path.join(tmp, "out");
+
+  assert.throws(
+    () => parseBundleSizeThresholds({}, { TCG_RULES_BUNDLE_WARN_BYTES: "0" }),
+    /Invalid TCG_RULES_BUNDLE_WARN_BYTES/,
+  );
+
+  const check = checkPackBundleSizes(packDir, "large-pack", {
+    rulesWarnBytes: 64,
+    clientPackWarnBytes: 64,
+  });
+  assert.equal(check.warnings.length, 2);
+
+  const res = stagePacks({
+    root: tmp,
+    outDir,
+    skipDemo: true,
+    tcgPacks: packDir,
+    rulesWarnBytes: 64,
+    clientPackWarnBytes: 64,
+  });
+  assert.equal(res.packs.length, 1);
+  assert.equal(res.warnings.length, 2);
+  assert.match(res.warnings[0], /rules\.es5\.js/);
+  assert.match(res.warnings[1], /client-pack\.json/);
+
+  // CLI override via env var warns without failing exit status
+  const cli = spawnSync(
+    process.execPath,
+    [STAGE_SCRIPT, "--skip-demo", "--out", outDir],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        TCG_PACKS: packDir,
+        TCG_RULES_BUNDLE_WARN_BYTES: "64",
+      },
+    },
+  );
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.match(cli.stderr, /WARN: Pack "large-pack" rules\.es5\.js/);
 });

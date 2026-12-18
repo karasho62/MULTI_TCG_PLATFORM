@@ -7,6 +7,7 @@ import {
   closeActiveSockets,
   connectSocket,
   deriveNakamaWsUrl,
+  fetchRawRpcText,
   normalizeNakamaHttpUrl,
   resolvePositiveTimeoutMs,
   resolveSmokeConfig,
@@ -267,5 +268,49 @@ test("connectSocket reports connection failures and timeouts cleanly without lea
       /WebSocket connect timeout after 100ms/.test(err.message) &&
       err.message.includes(timeoutCfg.wsBase) &&
       !err.message.includes("super-secret-jwt-token"),
+  );
+});
+
+test("fetchRawRpcText unwraps JSON string payloads, accepts plain text, and fails cleanly on timeout", async (t) => {
+  const srv = await startHttpServer((req, res) => {
+    if (req.url === "/v2/rpc/tcg_metrics") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          payload: "# TYPE tcg_active_matches gauge\ntcg_active_matches 0\n",
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v2/rpc/plain_text") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("# TYPE raw_metric gauge\nraw_metric 1\n");
+      return;
+    }
+    res.writeHead(500);
+    res.end("boom");
+  });
+  t.after(() => srv.close());
+
+  const cfg = resolveSmokeConfig({
+    NAKAMA_HTTP_URL: srv.url,
+    NAKAMA_HTTP_TIMEOUT_MS: "500",
+  });
+  const prom = await fetchRawRpcText("tok-a", "tcg_metrics", {}, cfg);
+  assert.match(prom, /# TYPE tcg_active_matches gauge/);
+  const plain = await fetchRawRpcText("tok-a", "plain_text", {}, cfg);
+  assert.match(plain, /raw_metric 1/);
+
+  const slowSrv = await startHttpServer(() => {});
+  t.after(() => slowSrv.close());
+  const slowCfg = resolveSmokeConfig({
+    NAKAMA_HTTP_URL: slowSrv.url,
+    NAKAMA_HTTP_TIMEOUT_MS: "60",
+  });
+  await assert.rejects(
+    () => fetchRawRpcText("secret-tok", "tcg_metrics", {}, slowCfg),
+    (err) =>
+      /timed out after 60ms/.test(err.message) &&
+      !err.message.includes("secret-tok"),
   );
 });

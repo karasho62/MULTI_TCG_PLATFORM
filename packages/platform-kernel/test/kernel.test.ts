@@ -5,6 +5,7 @@ import {
   AuthorityOwner,
   clone,
   canonicalJson,
+  expandReplayTimelineChunk,
   isEntityRef,
   isPlainObject,
   validateBoundedJsonValue,
@@ -17,6 +18,9 @@ import {
   chooseDefaultBotAction,
   MAX_INPUT_BYTES,
   MAX_REJECTED_LEDGER_RECORDS,
+  MAX_REPLAY_ACTIONS,
+  PACK_CATALOG_SCHEMA,
+  PROJECTION_SCHEMA,
   utf8ByteLength,
   type DiagnosticError,
   type KernelErrorCode,
@@ -40,6 +44,7 @@ import {
   orderedPriorityRing,
   resolveLocalizedText,
   sha256,
+  sha256FirstUint32,
   validateDeckAgainstFormat,
   type CardCatalog,
   type FormatPolicy,
@@ -767,8 +772,9 @@ test("receipts, terminal outcomes, events and nested projections are isolated", 
   assert.ok(res.receipt.result === "accepted");
   res.receipt.revision = 9;
   res.events[0]!.payload.opp = 9;
-  const proj = auth.project(spectator);
+  const proj = auth.project({ kind: "seat", seatIndex: 0 });
   assert.equal(proj.legalActions?.revision, 1);
+  assert.equal(auth.project(spectator).legalActions, null);
   proj.topology.cardZones.length = 3;
   assert.equal(auth.project(spectator).topology.cardZones.length, 0);
   assert.equal(auth.getAllEvents()[0]!.payload.opp, 1);
@@ -941,7 +947,7 @@ test("seat membership uses sparse IDs during hotseat viewing and replay", () => 
   );
 });
 test("empty option prompt yields no bot decision", () => {
-  const proj = start(scenario()).project(spectator);
+  const proj = start(scenario()).project({ kind: "seat", seatIndex: 0 });
   const legal = proj.legalActions!;
   legal.prompt = {
     kind: "choose_option",
@@ -1275,7 +1281,7 @@ test("chunked replay matches full replay for 4-seat 150-action match, respects r
 });
 
 test("practice bot scores passive play_or_act as 2, falls back to poolRefs on pay_cost, and cancels empty/insufficient cancelable prompts", () => {
-  const proj = start(scenario()).project(spectator);
+  const proj = start(scenario()).project({ kind: "seat", seatIndex: 0 });
   const legal = proj.legalActions!;
 
   // Passive play_or_act intentKinds score 2 (preferred over pass_or_advance=1, below active=50+)
@@ -4201,4 +4207,527 @@ test("Wave 12: pre-parsed envelope UTF-8 byte estimator parity at MAX_INPUT_BYTE
   const d3 = computeCardSourceDigest({ ...minCard, extra: extraProto });
   assert.equal(d1, d2);
   assert.notEqual(d3, d1);
+});
+
+test("Wave 13: AuthorityOwner.project enforces live spectator/recentEvents parity and invalid hotseat fallback", () => {
+  const base = scenario();
+  const baseMod = base.module;
+  const teamFormat: FormatPolicy = {
+    ...base.format,
+    teams: [
+      { teamId: "alpha", seats: [0], leaderSeat: 0 },
+      { teamId: "beta", seats: [1], leaderSeat: 1 },
+    ],
+  };
+  const leakyAuth = AuthorityOwner.create({
+    ...base,
+    format: teamFormat,
+    module: {
+      ...baseMod,
+      projectForSeat(state, viewer, ctx) {
+        const proj = baseMod.projectForSeat(state, viewer, ctx);
+        return {
+          ...proj,
+          recentEvents: [
+            {
+              seq: 1,
+              kind: "pub",
+              visibility: { kind: "public" },
+              payload: {},
+            },
+            {
+              seq: 2,
+              kind: "priv0",
+              visibility: { kind: "seat", seatIndex: 0 },
+              payload: {},
+            },
+            {
+              seq: 3,
+              kind: "priv1",
+              visibility: { kind: "seat", seatIndex: 1 },
+              payload: {},
+            },
+            {
+              seq: 4,
+              kind: "teamB",
+              visibility: { kind: "team", teamId: "beta" },
+              payload: {},
+            },
+          ],
+          // Intentionally return non-null legalActions even when viewer is spectator
+          legalActions: proj.legalActions ?? {
+            seatIndex: 0,
+            revision: 0,
+            actions: [
+              {
+                kind: "pass_or_advance",
+                actionId: "pass",
+                intentKind: "end",
+                label: { en: "End" },
+              },
+            ],
+            prompt: null,
+            canConcede: false,
+          },
+        };
+      },
+    },
+  });
+  assert.ok(leakyAuth.ok);
+  const auth = leakyAuth.value;
+
+  const specProj = auth.project({ kind: "spectator" });
+  assert.equal(specProj.protocolVersion, PLATFORM_PROTOCOL_VERSION);
+  assert.equal(specProj.schema, PROJECTION_SCHEMA);
+  assert.equal("topologyOmitted" in specProj, false);
+  assert.equal(specProj.legalActions, null);
+  assert.deepEqual(
+    specProj.recentEvents.map((e) => e.kind),
+    ["pub"],
+  );
+
+  const seat0Proj = auth.project({ kind: "seat", seatIndex: 0 });
+  assert.deepEqual(
+    seat0Proj.recentEvents.map((e) => e.kind),
+    ["pub", "priv0"],
+  );
+  assert.ok(seat0Proj.legalActions !== null);
+
+  const markedCompact = auth.project(
+    { kind: "seat", seatIndex: 0 },
+    { omitTopology: true, markTopologyOmitted: true },
+  );
+  assert.equal("topology" in markedCompact, false);
+  assert.equal(markedCompact.topologyOmitted, true);
+  assert.equal(markedCompact.schema, PROJECTION_SCHEMA);
+
+  // Hotseat fallback for invalid hotseatViewSeat / unknown user
+  assert.deepEqual(auth.projectForUser("u0", 99).viewer, {
+    kind: "seat",
+    seatIndex: 0,
+  });
+  assert.deepEqual(auth.projectForUser("u0", -1).viewer, {
+    kind: "seat",
+    seatIndex: 0,
+  });
+  const unknownProj = auth.projectForUser("outsider", 0);
+  assert.deepEqual(unknownProj.viewer, { kind: "spectator" });
+  assert.equal(unknownProj.legalActions, null);
+
+  // LifecycleClockManager.extendTurnBudget caps cleanly and leaves decision/reconnect clocks untouched
+  const clocks = new LifecycleClockManager(2, 0, {
+    turnBudgetMs: 1000,
+    decisionBudgetMs: 500,
+    reconnectBudgetMs: 800,
+  });
+  clocks.markConnected(0, 0);
+  clocks.setPhase("playing", 0);
+  const f: ClockFacts = {
+    terminal: false,
+    turnNumber: 1,
+    turnOwnerSeats: [0],
+    decisionSeats: [0],
+    turnClockRunning: true,
+    decisionClockRunning: false,
+  };
+  const fTurn: ClockFacts = { ...f, decisionSeats: [] };
+  clocks.tick({ ...f, decisionClockRunning: true }, 200);
+  assert.equal(clocks.snapshot(f, 200).seats[0]!.decisionRemainingMs, 300);
+  clocks.tick(fTurn, 200);
+  clocks.tick(fTurn, 900);
+  assert.equal(clocks.snapshot(fTurn, 900).seats[0]!.turnRemainingMs, 300);
+  assert.equal(clocks.extendTurnBudget(0, 400, 900), 700);
+  assert.equal(clocks.extendTurnBudget(0, 500, 850), 850);
+  assert.equal(clocks.extendTurnBudget(0, 500), 1000);
+  assert.equal(clocks.extendTurnBudget(0, -100), 1000);
+  assert.equal(clocks.extendTurnBudget(99, 200), 0);
+  assert.equal(clocks.snapshot(fTurn, 900).seats[0]!.decisionRemainingMs, 300);
+  assert.equal(clocks.snapshot(fTurn, 900).seats[1]!.reconnectDeadlineMs, 800);
+  clocks.markConnected(1, 900);
+  assert.equal(clocks.tick(fTurn, 1900)[0]?.kind, "turn");
+  assert.equal(clocks.extendTurnBudget(0, 250), 250);
+  assert.deepEqual(clocks.tick(fTurn, 1900), []);
+});
+
+test("Wave 13: validateFormatSeatRing single_table minSeats bounds and format/deck validation diagnostics", () => {
+  const mkSeats = (n: number) =>
+    Array.from({ length: n }, (_, seatIndex) => ({ seatIndex }));
+
+  const fmt = {
+    roomKind: "single_table" as const,
+    seatCount: 4,
+    minSeats: 2,
+    turnSchedule: "alternating_seat" as const,
+  };
+  assert.equal(validateFormatSeatRing(fmt, mkSeats(1)).ok, false);
+  assert.equal(validateFormatSeatRing(fmt, mkSeats(2)).ok, true);
+  assert.equal(validateFormatSeatRing(fmt, mkSeats(3)).ok, true);
+  assert.equal(validateFormatSeatRing(fmt, mkSeats(4)).ok, true);
+  assert.equal(validateFormatSeatRing(fmt, mkSeats(5)).ok, false);
+  assert.equal(
+    validateFormatSeatRing({ ...fmt, minSeats: 5 }, mkSeats(4)).ok,
+    false,
+  );
+  assert.equal(
+    validateFormatSeatRing({ ...fmt, minSeats: 0 }, mkSeats(2)).ok,
+    false,
+  );
+  assert.equal(
+    validateFormatSeatRing(
+      {
+        roomKind: "single_table",
+        seatCount: 0,
+        turnSchedule: "alternating_seat",
+      },
+      mkSeats(1),
+    ).ok,
+    false,
+  );
+
+  const { catalog, format } = deckFixture();
+  const invColors = validateDeckAgainstFormat(
+    { sections: { main: ["C-01", "C-01"] } },
+    {
+      ...format,
+      deckRules: { ...format.deckRules, minColors: 3, maxColors: 1 },
+    },
+    catalog,
+  );
+  assert.equal(invColors.ok, false);
+  if (!invColors.ok)
+    assert.equal(invColors.errors[0]!.code, "COLOR_COUNT_INVALID");
+
+  const invSection = validateDeckAgainstFormat(
+    { sections: { main: ["C-01", "C-01"] } },
+    {
+      ...format,
+      deckRules: {
+        sections: [
+          { ...format.deckRules.sections[0]!, minCards: 5, maxCards: 2 },
+        ],
+      },
+    },
+    catalog,
+  );
+  assert.equal(invSection.ok, false);
+  if (!invSection.ok) {
+    assert.equal(invSection.errors[0]!.code, "SECTION_SIZE_INVALID");
+  }
+});
+
+test("Wave 13: ReplayRecord strict envelope checks, expandReplayTimelineChunk delta parity, and RecipientProjection additive schema", () => {
+  const { catalog, format } = deckFixture();
+  const baseFormat: FormatPolicy = { ...format };
+  delete baseFormat.overrides;
+  const replayTopology = {
+    layoutMode: "1v1" as const,
+    cardZones: [
+      {
+        zoneId: "hand",
+        label: { en: "Hand 0" },
+        owner: "seat" as const,
+        visibility: "owner_only" as const,
+        kind: "fan" as const,
+        anchor: "hand" as const,
+      },
+      {
+        zoneId: "temp",
+        label: { en: "Temp" },
+        owner: "shared" as const,
+        visibility: "public" as const,
+        kind: "row" as const,
+        anchor: "removal" as const,
+      },
+    ],
+  };
+  type DeltaState = { step: number; dropTemp?: boolean };
+  const deltaMod = {
+    packId: "p-delta",
+    packVersion: "1.0.0",
+    boardTopology: replayTopology,
+    validateDeck: () => ok(true as const),
+    createInitialState: () => ok<DeltaState>({ step: 0 }),
+    dispatch(state: DeltaState, seatIndex: number, intent: { kind: string }) {
+      const next: DeltaState = {
+        step: state.step + 1,
+        dropTemp: state.step + 1 === 2,
+      };
+      return ok({
+        state: next,
+        events: [
+          {
+            seq: 1,
+            kind: intent.kind,
+            visibility: { kind: "public" as const },
+            payload: { s: next.step, seatIndex },
+          },
+        ],
+        gameOver:
+          next.step >= 3
+            ? { winningSeats: [0], losingSeats: [1], reason: "win" }
+            : null,
+      });
+    },
+    projectForSeat(
+      state: DeltaState,
+      viewer: { kind: "seat"; seatIndex: number } | { kind: "spectator" },
+    ) {
+      const zones = [
+        {
+          zoneId: "hand",
+          ownerScope: "seat" as const,
+          ownerSeat: 0,
+          visibility: "owner_only" as const,
+          count: state.step + 1,
+          entities: [],
+        },
+        {
+          zoneId: "hand",
+          ownerScope: "seat" as const,
+          ownerSeat: 1,
+          visibility: "owner_only" as const,
+          count: 1,
+          entities: [],
+        },
+      ];
+      if (!state.dropTemp) {
+        zones.push({
+          zoneId: "temp",
+          ownerScope: "shared" as const,
+          visibility: "public" as const,
+          count: state.step,
+          entities: [],
+        } as unknown as (typeof zones)[number]);
+      }
+      return {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: "m-delta",
+        packId: "p-delta",
+        packVersion: "1.0.0",
+        formatId: format.formatId,
+        revision: state.step,
+        turnNumber: 1,
+        phase: "playing",
+        viewer,
+        seats: [
+          {
+            seatIndex: 0,
+            playerId: "p0",
+            connected: true,
+            eliminated: false,
+          },
+          {
+            seatIndex: 1,
+            playerId: "p1",
+            connected: true,
+            eliminated: false,
+          },
+        ],
+        turn: {
+          activeSeats: [state.step % 2],
+          turnDirection: "clockwise" as const,
+          prioritySeats: [state.step % 2],
+        },
+        topology: replayTopology,
+        zones,
+        combat: null,
+        recentEvents: [],
+        legalActions: null,
+        gameOver: null,
+        customBadge: `b-${state.step}`,
+      };
+    },
+    queryLegalActions: (state: DeltaState, seatIndex: number) => ({
+      seatIndex,
+      revision: state.step,
+      actions: [],
+      prompt: null,
+      canConcede: true,
+    }),
+    extractClockFacts: (state: DeltaState) => ({
+      terminal: state.step >= 3,
+      turnNumber: 1,
+      turnOwnerSeats: [0],
+      decisionSeats: [],
+      turnClockRunning: true,
+      decisionClockRunning: false,
+    }),
+  };
+
+  const seed = {
+    matchId: "m-delta",
+    packId: "p-delta",
+    packVersion: "1.0.0",
+    formatId: format.formatId,
+    randomSeed: "seed-delta",
+    seats: [
+      {
+        seatIndex: 0,
+        playerId: "p0",
+        deck: { sections: { main: ["C-01", "C-01"] } },
+      },
+      {
+        seatIndex: 1,
+        playerId: "p1",
+        deck: { sections: { main: ["C-01", "C-01"] } },
+      },
+    ],
+  };
+  const authRes = AuthorityOwner.create({
+    module: deltaMod,
+    seed,
+    format: baseFormat,
+    catalog: { ...catalog, schema: PACK_CATALOG_SCHEMA },
+    membership: [
+      { userId: "p0", seatIndex: 0 },
+      { userId: "p1", seatIndex: 1 },
+    ],
+  });
+  assert.ok(authRes.ok);
+  const auth = authRes.value;
+  for (let s = 0; s < 3; s++) {
+    const r = auth.dispatch(`p${s % 2}`, {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: "m-delta",
+      requestId: `d-${s}`,
+      expectedRevision: s,
+      intent: { kind: "step" },
+    });
+    assert.equal(r.receipt.result, "accepted");
+  }
+  const legacyReplay: ReplayRecord = {
+    replayId: "rep-legacy",
+    packId: "p-delta",
+    packVersion: "1.0.0",
+    formatId: format.formatId,
+    recordedAtMs: 100,
+    seed,
+    actions: auth.getActionLog(),
+    gameOver: auth.getGameOver(),
+  };
+
+  // Legacy undefined schema passes both buildReplayTimelineChunk and redactReplayRecord
+  const full = buildReplayTimeline({
+    replay: legacyReplay,
+    module: deltaMod,
+    format: baseFormat,
+    catalog,
+    viewer: { kind: "spectator" },
+  });
+  assert.ok(full.ok);
+  const redactedLegacy = redactReplayRecord(legacyReplay);
+  assert.equal(redactedLegacy.schema, "tcg-replay-1");
+
+  // Full chunk deltaEncode round-trip + compound zone removal & re-add
+  const deltaChunk = buildReplayTimelineChunk({
+    replay: { ...legacyReplay, schema: "tcg-replay-1" },
+    module: deltaMod,
+    format: baseFormat,
+    catalog,
+    viewer: { kind: "spectator" },
+    includeLegalActions: true,
+    omitFrameTopology: true,
+    deltaEncode: true,
+  });
+  assert.ok(deltaChunk.ok);
+  assert.equal(deltaChunk.value.frames.length, 1);
+  assert.equal(deltaChunk.value.deltaFrames?.length, 3);
+  assert.equal(
+    deltaChunk.value.deltaFrames![1]!.removedZones?.[0]?.zoneId,
+    "temp",
+  );
+  const expanded = expandReplayTimelineChunk(
+    JSON.parse(JSON.stringify(deltaChunk.value)),
+  );
+  assert.deepEqual(expanded, full.value);
+
+  // Paginated deltaEncode truncation aligns maxFrames across frames[0] + deltaFrames
+  const page1 = buildReplayTimelineChunk({
+    replay: legacyReplay,
+    module: deltaMod,
+    format: baseFormat,
+    catalog,
+    viewer: { kind: "spectator" },
+    includeLegalActions: true,
+    omitFrameTopology: true,
+    deltaEncode: true,
+    maxFrames: 2,
+  });
+  assert.ok(page1.ok);
+  assert.equal(page1.value.truncated, true);
+  assert.equal(page1.value.nextStartStep, 2);
+  assert.deepEqual(
+    expandReplayTimelineChunk(page1.value),
+    full.value.slice(0, 2),
+  );
+
+  // Strict ReplayRecord envelope rejections
+  const badSchema = buildReplayTimelineChunk({
+    replay: {
+      ...legacyReplay,
+      schema: "tcg-replay-99" as unknown as "tcg-replay-1",
+    },
+    module: deltaMod,
+    format: baseFormat,
+    catalog,
+    viewer: { kind: "spectator" },
+  });
+  assert.equal(badSchema.ok, false);
+  if (!badSchema.ok)
+    assert.equal(badSchema.errors[0]!.code, "INVALID_REPLAY_PARAMS");
+
+  assert.throws(
+    () =>
+      redactReplayRecord({
+        ...legacyReplay,
+        actions: new Array(MAX_REPLAY_ACTIONS + 1).fill(
+          legacyReplay.actions[0]!,
+        ),
+      }),
+    /MAX_REPLAY_ACTIONS/,
+  );
+  assert.throws(
+    () =>
+      redactReplayRecord({
+        ...legacyReplay,
+        seed: {
+          ...seed,
+          seats: [{ seatIndex: 0, playerId: "", deck: { sections: {} } }],
+        },
+      }),
+    /Malformed SeatSeed/,
+  );
+});
+
+test("Wave 13: pooled sha256 scratch buffers and sha256FirstUint32 match NIST vectors and slice-hex outputs", () => {
+  assert.equal(
+    sha256(""),
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  );
+  assert.equal(
+    sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+    "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+  );
+
+  // Error recovery leaves pooled scratch buffers uncorrupted
+  assert.throws(() => sha256(123 as unknown as string), TypeError);
+  assert.throws(() => sha256FirstUint32(null as unknown as string), TypeError);
+
+  const samples = [
+    "",
+    "abc",
+    "a".repeat(55),
+    "a".repeat(56),
+    "a".repeat(64),
+    "a".repeat(128),
+    "Unicode-日本語-🛡️-test-\uD800",
+  ];
+  for (let round = 0; round < 10; round++) {
+    for (const s of samples) {
+      const hex = sha256(s);
+      const u32 = sha256FirstUint32(s);
+      assert.equal(u32, parseInt(hex.slice(0, 8), 16));
+      assert.ok(u32 >= 0 && u32 <= 0xffffffff);
+    }
+  }
 });

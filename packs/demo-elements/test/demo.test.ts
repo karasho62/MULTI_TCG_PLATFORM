@@ -5,11 +5,18 @@ import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import * as acorn from "acorn";
-import { parseAndValidateEs5 } from "@tcg/sdk/es5-ast-guard";
 import {
+  DEFAULT_CLIENT_PACK_WARN_BYTES,
+  DEFAULT_RULES_BUNDLE_WARN_BYTES,
+  parseAndValidateEs5,
+} from "@tcg/sdk/es5-ast-guard";
+import {
+  applyFormatOverrides,
   AuthorityOwner,
   buildReplayTimeline,
   buildReplayTimelineChunk,
+  expandReplayTimelineChunk,
+  PACK_CATALOG_SCHEMA,
   type Outcome,
   type EntityRef,
   type ReplayFrame,
@@ -18,6 +25,7 @@ import {
   chooseDefaultBotAction,
   type CardCatalog,
   type PackManifest,
+  type ReplayCheckpoint,
 } from "@tcg/platform-kernel";
 import { createRuntimeSdk } from "@tcg/sdk";
 import demoElementsModule, {
@@ -2019,4 +2027,145 @@ test("Wave 12: multi-seed ES5-blanked VM cross-realm parity across 1v1, 2v2, 3P 
     assert.ok(tsAuth.getGameOver() !== null);
     assert.deepEqual(es5Auth.getGameOver(), tsAuth.getGameOver());
   }
+});
+
+test("Wave 13: demo-elements standalone applyFormatOverrides, replayMode checkpoint parity, and rules.es5.js budget", () => {
+  const baseEl001 = catalog.cards["EL-001"]!;
+  const origCost = baseEl001.cost;
+  const patched = applyFormatOverrides(catalog, {
+    "EL-001": { cost: (origCost ?? 1) + 2, stats: { ap: 9 } },
+  });
+  assert.equal(patched.cards["EL-001"]!.cost, (origCost ?? 1) + 2);
+  assert.equal(patched.cards["EL-001"]!.stats.ap, 9);
+  assert.equal(catalog.cards["EL-001"]!.cost, origCost);
+
+  for (const formatId of ["demo-1v1", "demo-2v2"] as const) {
+    const format = manifest.formats.find((f) => f.formatId === formatId)!;
+    const preset = manifest.presets.find((p) =>
+      p.formatIds.includes(formatId),
+    )!;
+    const seatCount = format.seatCount;
+    const seats = Array.from({ length: seatCount }, (_, seatIndex) => ({
+      seatIndex,
+      playerId: `p-${seatIndex}`,
+      deck: preset.deck,
+      ...(format.teams
+        ? {
+            teamId: format.teams.find((t) => t.seats.includes(seatIndex))!
+              .teamId,
+          }
+        : {}),
+    }));
+    const seed = {
+      matchId: `w13-${formatId}`,
+      packId: manifest.packId,
+      packVersion: manifest.packVersion,
+      formatId,
+      randomSeed: `w13-seed-${formatId}`,
+      seats,
+    };
+    const membership = seats.map((s) => ({
+      userId: s.playerId,
+      seatIndex: s.seatIndex,
+    }));
+    const auth = unwrap(
+      AuthorityOwner.create({
+        module: rules,
+        seed,
+        format,
+        catalog,
+        membership,
+      }),
+    );
+    let steps = 0;
+    while (!auth.getGameOver() && steps < 40) {
+      let progressed = false;
+      for (const s of seats) {
+        const proj = auth.project({ kind: "seat", seatIndex: s.seatIndex });
+        if (
+          !proj.legalActions ||
+          (!proj.legalActions.prompt && proj.legalActions.actions.length === 0)
+        ) {
+          continue;
+        }
+        const decision = chooseDefaultBotAction(
+          proj,
+          proj.legalActions,
+          `w13-${formatId}-${s.seatIndex}-${steps}`,
+        );
+        if (!decision) continue;
+        const r = auth.dispatch(s.playerId, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: seed.matchId,
+          requestId: `w13-${steps}`,
+          expectedRevision: auth.getRevision(),
+          intent: decision.intent,
+        });
+        assert.equal(r.receipt.result, "accepted");
+        progressed = true;
+        break;
+      }
+      assert.ok(progressed);
+      steps++;
+    }
+    const replay: ReplayRecord = {
+      schema: "tcg-replay-1",
+      replayId: `rep-${formatId}`,
+      packId: manifest.packId,
+      packVersion: manifest.packVersion,
+      formatId,
+      recordedAtMs: 1000,
+      seed,
+      actions: auth.getActionLog(),
+      gameOver: auth.getGameOver(),
+    };
+    for (const viewer of [
+      { kind: "spectator" } as const,
+      { kind: "seat", seatIndex: 0 } as const,
+    ]) {
+      const full = unwrap(
+        buildReplayTimeline({ replay, module: rules, format, catalog, viewer }),
+      );
+      const restored: ReplayFrame[] = [];
+      let cursor = 0;
+      let cp: ReplayCheckpoint | undefined;
+      let guard = 0;
+      while (guard++ < 30) {
+        const ch = unwrap(
+          buildReplayTimelineChunk({
+            replay,
+            module: rules,
+            format,
+            catalog,
+            viewer,
+            startStep: cursor,
+            maxFrames: 4,
+            includeLegalActions: true,
+            omitFrameTopology: true,
+            deltaEncode: true,
+            ...(cp ? { checkpoint: cp } : {}),
+          }),
+        );
+        restored.push(...expandReplayTimelineChunk(ch));
+        if (!ch.truncated) break;
+        cp = ch.checkpoint;
+        cursor = ch.nextStartStep;
+      }
+      assert.deepEqual(restored, full);
+    }
+  }
+
+  const emittedCatalog = JSON.parse(
+    fs.readFileSync(path.join(DIR, "dist/catalog.json"), "utf8"),
+  ) as { schema?: string };
+  assert.equal(emittedCatalog.schema, PACK_CATALOG_SCHEMA);
+  const rulesEs5 = fs.readFileSync(path.join(DIR, "dist/rules.es5.js"), "utf8");
+  parseAndValidateEs5(rulesEs5, acorn.parse, { label: "demo-elements" });
+  const rulesBytes = Buffer.byteLength(rulesEs5, "utf8");
+  const clientPackBytes = fs.statSync(
+    path.join(DIR, "dist/client-pack.json"),
+  ).size;
+  assert.ok(rulesBytes > 0 && rulesBytes < 60 * 1024);
+  assert.ok(rulesBytes < DEFAULT_RULES_BUNDLE_WARN_BYTES);
+  assert.ok(clientPackBytes < DEFAULT_CLIENT_PACK_WARN_BYTES);
 });

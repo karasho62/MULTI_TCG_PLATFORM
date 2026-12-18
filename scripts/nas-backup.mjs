@@ -63,9 +63,26 @@ function assertSafeDumpTarget(filePath, rootDir) {
   return resolved;
 }
 
+function wrapPermissionError(err, targetPath) {
+  if (err?.code === "EACCES" || err?.code === "EPERM") {
+    const uid =
+      typeof process.getuid === "function" ? process.getuid() : "unknown";
+    return new Error(
+      `Permission denied accessing ${targetPath} as uid=${uid} (verify HOST_UID/HOST_GID matches 0700/0600 backup owner)`,
+      { cause: err },
+    );
+  }
+  return err;
+}
+
 function sha256File(filePath) {
   const hash = crypto.createHash("sha256");
-  const fd = fs.openSync(filePath, "r");
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+  } catch (err) {
+    throw wrapPermissionError(err, filePath);
+  }
   const buf = Buffer.allocUnsafe(64 * 1024);
   try {
     let bytesRead = 0;
@@ -96,6 +113,9 @@ function defaultExec(cmd, args, options = {}) {
 
 function buildComposeBaseArgs(options = {}) {
   const args = ["compose"];
+  if (options.project) {
+    args.push("-p", options.project);
+  }
   if (options.envFile) {
     args.push("--env-file", options.envFile);
   }
@@ -123,6 +143,7 @@ export function parseBackupArgs(argv) {
     json: false,
     subcommand: null,
     backupDir: "backups",
+    project: null,
     envFile: null,
     composeFiles: [],
     file: null,
@@ -153,6 +174,11 @@ export function parseBackupArgs(argv) {
     } else if (arg.startsWith("--env-file=")) {
       opts.envFile = arg.slice(11);
       if (!opts.envFile) throw new Error("Missing value for --env-file");
+    } else if (arg === "--project" || arg === "-p") {
+      opts.project = readNamedValue(argv, i++, arg);
+    } else if (arg.startsWith("--project=")) {
+      opts.project = arg.slice(10);
+      if (!opts.project) throw new Error("Missing value for --project");
     } else if (arg === "--compose-file" || arg === "-f") {
       opts.composeFiles.push(readNamedValue(argv, i++, arg));
     } else if (arg.startsWith("--compose-file=")) {
@@ -181,7 +207,7 @@ export function parseBackupArgs(argv) {
   if (!opts.help) {
     if (positionals.length === 0) {
       throw new Error(
-        "Missing subcommand: expected backup, restore, list, or prune",
+        "Missing subcommand: expected backup, restore, list, prune, or verify",
       );
     }
     const sub = positionals[0];
@@ -224,7 +250,12 @@ export function verifyBackupChecksum(dumpPath, rootDir = DEFAULT_ROOT) {
   if (!shaStat || !shaStat.isFile()) {
     throw new Error(`Missing checksum file: ${shaPath}`);
   }
-  const raw = fs.readFileSync(shaPath, "utf8").trim();
+  let raw;
+  try {
+    raw = fs.readFileSync(shaPath, "utf8").trim();
+  } catch (err) {
+    throw wrapPermissionError(err, shaPath);
+  }
   const match = raw.match(SHA256_LINE_RE);
   if (!match) {
     throw new Error(`Malformed SHA-256 checksum file: ${shaPath}`);
@@ -250,9 +281,14 @@ export function listBackups(options = {}) {
   if (!dirStat.isDirectory()) {
     throw new Error(`Backup path is not a directory: ${backupDir}`);
   }
-  const entries = fs
-    .readdirSync(backupDir)
-    .filter((name) => !name.startsWith(".") && BACKUP_FILE_RE.test(name));
+  let entries;
+  try {
+    entries = fs
+      .readdirSync(backupDir)
+      .filter((name) => !name.startsWith(".") && BACKUP_FILE_RE.test(name));
+  } catch (err) {
+    throw wrapPermissionError(err, backupDir);
+  }
   const backups = [];
   for (const name of entries) {
     const abs = path.join(backupDir, name);
@@ -304,6 +340,7 @@ export function verifyBackupHealth(options = {}) {
     sha256 = verifyBackupChecksum(latest.path, root).sha256;
   }
   return {
+    schema: "tcg-ops-report-1",
     ok: true,
     backupDir,
     latest: latest.name,
@@ -329,6 +366,7 @@ export function pruneBackups(options = {}) {
     removed.push(entry.name);
   }
   return {
+    schema: "tcg-ops-report-1",
     ok: true,
     backupDir,
     kept: backups.slice(0, keep).map((b) => b.name),
@@ -394,6 +432,7 @@ export function runBackup(options = {}) {
   fs.chmodSync(shaPath, 0o600);
 
   return {
+    schema: "tcg-ops-report-1",
     ok: true,
     dumpPath,
     shaPath,
@@ -513,6 +552,7 @@ export async function runRestore(options = {}) {
   }
 
   return {
+    schema: "tcg-ops-report-1",
     ok: true,
     restored: verified.dumpPath,
     sha256: verified.sha256,
@@ -525,19 +565,36 @@ const isMain =
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
+function emitBackupJsonError(jsonEnabled, code, err) {
+  const message = String(err?.message || err);
+  console.error(`${code}: ${message}`);
+  if (jsonEnabled) {
+    console.log(
+      JSON.stringify({
+        schema: "tcg-ops-report-1",
+        ok: false,
+        code,
+        error: message,
+      }),
+    );
+  }
+}
+
 async function main() {
+  const rawArgv = process.argv.slice(2);
+  const wantJson = rawArgv.includes("--json");
   let opts;
   try {
-    opts = parseBackupArgs(process.argv.slice(2));
+    opts = parseBackupArgs(rawArgv);
   } catch (err) {
-    console.error(`NAS_BACKUP_CLI_ERROR: ${err?.message || err}`);
+    emitBackupJsonError(wantJson, "NAS_BACKUP_CLI_ERROR", err);
     process.exit(2);
   }
   if (opts.help) {
     console.log(
       "Usage: node scripts/nas-backup.mjs <backup|restore|list|prune|verify> [options]\n" +
-        "  backup [--backup-dir backups] [--env-file .env.nas] [-f compose.yml ...]\n" +
-        "  restore --file <dump> [--env-file .env.nas] [-f compose.yml ...] [--expect-packs <n>] [--skip-verify]\n" +
+        "  backup [--backup-dir backups] [--project <name>] [--env-file .env.nas] [-f compose.yml ...]\n" +
+        "  restore --file <dump> [--project <name>] [--env-file .env.nas] [-f compose.yml ...] [--expect-packs <n>] [--skip-verify]\n" +
         "  list [--backup-dir backups] [--json]\n" +
         "  prune [--keep 7] [--backup-dir backups] [--json]\n" +
         "  verify [--backup-dir backups] [--max-age-hours 24] [--no-verify-sha256] [--json]",
@@ -551,7 +608,7 @@ async function main() {
     } else if (opts.subcommand === "restore") {
       result = await runRestore(opts);
     } else if (opts.subcommand === "list") {
-      result = { ok: true, ...listBackups(opts) };
+      result = { schema: "tcg-ops-report-1", ok: true, ...listBackups(opts) };
     } else if (opts.subcommand === "verify") {
       result = verifyBackupHealth(opts);
     } else {
@@ -587,7 +644,7 @@ async function main() {
       );
     }
   } catch (err) {
-    console.error(`NAS_BACKUP_FAILED: ${err?.message || err}`);
+    emitBackupJsonError(opts.json, "NAS_BACKUP_FAILED", err);
     process.exitCode = 1;
   }
 }

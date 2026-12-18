@@ -171,7 +171,6 @@ func set_sfx_volume(pct: int) -> void:
 		return
 	sfx_volume_pct = clamped
 	save_settings()
-	cosmetics_changed.emit()
 
 func set_ui_scale(scale_val: float) -> void:
 	var clamped := clampf(scale_val, 0.85, 1.5)
@@ -180,7 +179,6 @@ func set_ui_scale(scale_val: float) -> void:
 	ui_scale = clamped
 	TcgThemeFactory.apply_cosmetics(self)
 	save_settings()
-	cosmetics_changed.emit()
 
 func set_high_contrast(enabled: bool) -> void:
 	if high_contrast_mode == enabled:
@@ -188,7 +186,17 @@ func set_high_contrast(enabled: bool) -> void:
 	high_contrast_mode = enabled
 	TcgThemeFactory.apply_cosmetics(self)
 	save_settings()
-	cosmetics_changed.emit()
+
+func set_custom_asset_root(path: String) -> void:
+	var cleaned := _sanitize_asset_root(path)
+	if custom_asset_root == cleaned:
+		return
+	custom_asset_root = cleaned
+	save_settings()
+
+func reset_defaults() -> void:
+	_reset_defaults()
+	save_settings()
 
 func set_connection(preset: String, url: String = "") -> void:
 	var next_preset := preset.strip_edges().to_lower()

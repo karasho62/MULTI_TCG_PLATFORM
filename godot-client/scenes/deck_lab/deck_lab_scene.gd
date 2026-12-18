@@ -59,6 +59,7 @@ var _deck_name_edit: LineEdit
 var _catalog_scroll: ScrollContainer
 var _catalog_grid: GridContainer
 var _deck_list_box: VBoxContainer
+var _deck_panel: PanelContainer
 var _saved_list: ItemList
 var _curve_label: Label
 var _status_label: Label
@@ -83,6 +84,8 @@ func _notification(what: int) -> void:
 			session.rpc_error.connect(_on_rpc_error)
 		if assets != null and not assets.textures_cleared.is_connected(refresh_locale):
 			assets.textures_cleared.connect(refresh_locale)
+		if cosmetics != null and not cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
+			cosmetics.cosmetics_changed.connect(_apply_theme_from_cosmetics)
 	elif what == NOTIFICATION_EXIT_TREE:
 		if _search_timer != null:
 			_search_timer.stop()
@@ -90,6 +93,8 @@ func _notification(what: int) -> void:
 			session.rpc_error.disconnect(_on_rpc_error)
 		if assets != null and assets.textures_cleared.is_connected(refresh_locale):
 			assets.textures_cleared.disconnect(refresh_locale)
+		if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
+			cosmetics.cosmetics_changed.disconnect(_apply_theme_from_cosmetics)
 
 func _build_ui() -> void:
 	var root := HBoxContainer.new()
@@ -174,20 +179,20 @@ func _build_ui() -> void:
 	left_v.add_child(_catalog_scroll)
 
 	# Middle: Current Deck List + Curve + Actions
-	var deck_panel := PanelContainer.new()
-	deck_panel.custom_minimum_size = Vector2(310, 0)
+	_deck_panel = PanelContainer.new()
+	_deck_panel.custom_minimum_size = Vector2(310, 0)
 	resized.connect(func() -> void:
 		if size.x > 0.0:
-			deck_panel.custom_minimum_size = Vector2(260, 0) if size.x < 1200.0 else Vector2(310, 0)
+			_deck_panel.custom_minimum_size = Vector2(260, 0) if size.x < 1200.0 else Vector2(310, 0)
 	)
-	deck_panel.add_theme_stylebox_override(
+	_deck_panel.add_theme_stylebox_override(
 		"panel",
-		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL, TcgThemeFactory.BORDER_SUBTLE, 8, 1, 10),
+		TcgThemeFactory.make_panel_style(TcgThemeFactory.panel_bg(), TcgThemeFactory.border_subtle(), 8, 1, 10),
 	)
 	var dv := VBoxContainer.new()
 	dv.add_theme_constant_override("separation", 8)
-	deck_panel.add_child(dv)
-	root.add_child(deck_panel)
+	_deck_panel.add_child(dv)
+	root.add_child(_deck_panel)
 
 	var dtitle := Label.new()
 	dtitle.text = "DECK BUILDER"
@@ -327,9 +332,29 @@ func _build_ui() -> void:
 	_inspector = InspectorPanel.new()
 	_inspector.set_read_only(true)
 	root.add_child(_inspector)
+	_search_edit.focus_neighbor_right = _search_edit.get_path_to(_color_opt)
+	_search_edit.focus_neighbor_bottom = _search_edit.get_path_to(_prev_btn)
+	_color_opt.focus_neighbor_left = _color_opt.get_path_to(_search_edit)
+	_color_opt.focus_neighbor_right = _color_opt.get_path_to(_type_opt)
+	_color_opt.focus_neighbor_bottom = _color_opt.get_path_to(_next_btn)
+	_type_opt.focus_neighbor_left = _type_opt.get_path_to(_color_opt)
+	_type_opt.focus_neighbor_right = _type_opt.get_path_to(_section_opt)
+	_type_opt.focus_neighbor_bottom = _type_opt.get_path_to(_next_btn)
+	_section_opt.focus_neighbor_left = _section_opt.get_path_to(_type_opt)
 	_section_opt.focus_neighbor_right = _section_opt.get_path_to(_format_opt)
+	_section_opt.focus_neighbor_bottom = _section_opt.get_path_to(_next_btn)
+	_prev_btn.focus_neighbor_top = _prev_btn.get_path_to(_search_edit)
+	_prev_btn.focus_neighbor_right = _prev_btn.get_path_to(_next_btn)
+	_next_btn.focus_neighbor_left = _next_btn.get_path_to(_prev_btn)
+	_next_btn.focus_neighbor_top = _next_btn.get_path_to(_color_opt)
+	_next_btn.focus_neighbor_right = _next_btn.get_path_to(_deck_name_edit)
 	_format_opt.focus_neighbor_left = _format_opt.get_path_to(_section_opt)
+	_format_opt.focus_neighbor_bottom = _format_opt.get_path_to(_deck_name_edit)
 	_format_opt.focus_neighbor_right = _format_opt.get_path_to(_inspector._card_text)
+	_deck_name_edit.focus_neighbor_left = _deck_name_edit.get_path_to(_section_opt)
+	_deck_name_edit.focus_neighbor_top = _deck_name_edit.get_path_to(_format_opt)
+	_deck_name_edit.focus_neighbor_bottom = _deck_name_edit.get_path_to(_saved_list)
+	_saved_list.focus_neighbor_top = _saved_list.get_path_to(_deck_name_edit)
 	_inspector._card_text.focus_neighbor_left = _inspector._card_text.get_path_to(_format_opt)
 	_localized_buttons = {"save": save_btn, "delete": _delete_btn, "export": exp_btn,
 		"import": imp_btn, "test_bot": bot_btn, "test_hotseat": _hs_btn,
@@ -401,9 +426,45 @@ func bind_services(
 	assets = p_assets
 	if assets:
 		assets.textures_cleared.connect(refresh_locale)
+	if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
+		cosmetics.cosmetics_changed.disconnect(_apply_theme_from_cosmetics)
 	cosmetics = p_cosmetics
+	if cosmetics != null and not cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
+		cosmetics.cosmetics_changed.connect(_apply_theme_from_cosmetics)
 	_inspector.configure(i18n, assets, cosmetics)
+	_apply_theme_from_cosmetics()
 	refresh_locale()
+
+func _apply_theme_from_cosmetics() -> void:
+	if cosmetics != null:
+		TcgThemeFactory.apply_cosmetics(cosmetics)
+	if _deck_panel != null:
+		_deck_panel.add_theme_stylebox_override(
+			"panel",
+			TcgThemeFactory.make_panel_style(TcgThemeFactory.panel_bg(), TcgThemeFactory.border_subtle(), 8, 1, 10),
+		)
+	if _dtitle_lbl != null:
+		_dtitle_lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(12))
+	if _saved_lbl != null:
+		_saved_lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+		_saved_lbl.add_theme_color_override("font_color", TcgThemeFactory.text_muted())
+	if _json_preview_lbl != null:
+		_json_preview_lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+		_json_preview_lbl.add_theme_color_override("font_color", TcgThemeFactory.text_muted())
+	if _search_edit != null:
+		TcgThemeFactory.style_input(_search_edit)
+	if _deck_name_edit != null:
+		TcgThemeFactory.style_input(_deck_name_edit)
+	for opt in [_color_opt, _type_opt, _section_opt, _format_opt]:
+		if opt != null and is_instance_valid(opt):
+			TcgThemeFactory.style_option(opt)
+	if _saved_list != null:
+		TcgThemeFactory.style_list(_saved_list)
+	for bkey in _localized_buttons:
+		var btn: Button = _localized_buttons[bkey]
+		if btn != null and is_instance_valid(btn):
+			TcgThemeFactory.style_button(btn, bkey == "save" or bkey == "test_bot")
+	_refresh_status_label()
 
 func load_pack(pack_id: String) -> void:
 	_pack_load_token += 1
@@ -539,11 +600,21 @@ func refresh_locale() -> void:
 	if not i18n:
 		return
 	for key in _localized_buttons:
-		_localized_buttons[key].text = i18n.tr_key("deck." + key)
+		_localized_buttons[key].text = i18n.tr_key("deck." + str(key))
+		var tip_key := "deck.tooltip_" + str(key)
+		var tip_txt := i18n.tr_key(tip_key)
+		_localized_buttons[key].tooltip_text = tip_txt if tip_txt != tip_key else _localized_buttons[key].text
 	_dtitle_lbl.text = i18n.tr_key("deck.title")
 	_saved_lbl.text = i18n.tr_key("deck.saved_decks")
 	_search_edit.placeholder_text = i18n.tr_key("deck.search_placeholder")
+	_search_edit.tooltip_text = i18n.tr_key("deck.tooltip_search")
+	_color_opt.tooltip_text = i18n.tr_key("deck.tooltip_color")
+	_type_opt.tooltip_text = i18n.tr_key("deck.tooltip_type")
+	_section_opt.tooltip_text = i18n.tr_key("deck.tooltip_section")
+	_format_opt.tooltip_text = i18n.tr_key("deck.tooltip_format")
 	_deck_name_edit.placeholder_text = i18n.tr_key("deck.name_placeholder")
+	_deck_name_edit.tooltip_text = i18n.tr_key("deck.tooltip_name")
+	_saved_list.tooltip_text = i18n.tr_key("deck.tooltip_saved_list")
 	if _deck_name_edit.text in ["New Custom Deck", "新規カスタムデッキ", "新自定义卡组"]:
 		_deck_name_edit.text = i18n.tr_key("deck.default_name")
 	if _color_opt.item_count > 0:
@@ -576,8 +647,10 @@ func refresh_locale() -> void:
 		_json_dialog.title = i18n.tr_key("deck.json_title")
 	if _json_copy_btn != null:
 		_json_copy_btn.text = i18n.tr_key("deck.copy_json")
+		_json_copy_btn.tooltip_text = i18n.tr_key("deck.tooltip_copy_json")
 	if _json_paste_btn != null:
 		_json_paste_btn.text = i18n.tr_key("deck.paste_json")
+		_json_paste_btn.tooltip_text = i18n.tr_key("deck.tooltip_paste_json")
 	_update_json_preview()
 	_inspector.refresh_locale()
 	if _pack_id != "":
@@ -636,8 +709,21 @@ func _reset_catalog() -> void:
 	_render_catalog()
 
 func _change_page(delta: int) -> void:
+	var focus_owner: Control = get_viewport().gui_get_focus_owner() if is_inside_tree() and get_viewport() != null else null
+	var was_paging_focus := focus_owner == _prev_btn or focus_owner == _next_btn
 	_catalog_page += delta
 	_render_catalog()
+	if was_paging_focus and focus_owner != null and focus_owner.disabled:
+		if focus_owner == _prev_btn and not _next_btn.disabled and _next_btn.is_visible_in_tree():
+			_next_btn.grab_focus()
+		elif focus_owner == _next_btn and not _prev_btn.disabled and _prev_btn.is_visible_in_tree():
+			_prev_btn.grab_focus()
+		elif _catalog_grid != null and _catalog_grid.get_child_count() > 0:
+			var first_card := _catalog_grid.get_child(0) as Control
+			if first_card != null and first_card.focus_mode != Control.FOCUS_NONE:
+				first_card.grab_focus()
+		elif _search_edit != null and _search_edit.is_visible_in_tree():
+			_search_edit.grab_focus()
 
 func _rebuild_catalog_index() -> void:
 	_catalog_entries = []
@@ -738,6 +824,46 @@ func _render_catalog() -> void:
 			add_card_to_deck(cid)
 		)
 		_catalog_grid.add_child(cv)
+	_wire_catalog_focus_neighbors()
+
+func _wire_catalog_focus_neighbors() -> void:
+	if _catalog_grid == null:
+		return
+	var cards: Array[Control] = []
+	for child in _catalog_grid.get_children():
+		if child is Control and child.focus_mode != Control.FOCUS_NONE:
+			cards.append(child)
+	var cols := maxi(1, _catalog_grid.columns)
+	var top_fallback: Control = _prev_btn if not _prev_btn.disabled else (_next_btn if not _next_btn.disabled else _search_edit)
+	if not cards.is_empty():
+		_prev_btn.focus_neighbor_bottom = _prev_btn.get_path_to(cards[0])
+		_next_btn.focus_neighbor_bottom = _next_btn.get_path_to(cards[mini(cols - 1, cards.size() - 1)])
+	else:
+		_prev_btn.focus_neighbor_bottom = NodePath("")
+		_next_btn.focus_neighbor_bottom = NodePath("")
+	for idx in range(cards.size()):
+		var cur := cards[idx]
+		var col := idx % cols
+		var top_idx := idx - cols
+		var bot_idx := idx + cols
+		if col > 0:
+			cur.focus_neighbor_left = cur.get_path_to(cards[idx - 1])
+		else:
+			cur.focus_neighbor_left = cur.get_path_to(cards[idx - 1]) if idx > 0 else NodePath("")
+		if col + 1 < cols and idx + 1 < cards.size():
+			cur.focus_neighbor_right = cur.get_path_to(cards[idx + 1])
+		elif _deck_name_edit != null:
+			cur.focus_neighbor_right = cur.get_path_to(_deck_name_edit)
+		if top_idx >= 0:
+			cur.focus_neighbor_top = cur.get_path_to(cards[top_idx])
+		elif top_fallback != null:
+			cur.focus_neighbor_top = cur.get_path_to(top_fallback)
+		if bot_idx < cards.size():
+			cur.focus_neighbor_bottom = cur.get_path_to(cards[bot_idx])
+		elif idx + 1 < cards.size():
+			cur.focus_neighbor_bottom = cur.get_path_to(cards[cards.size() - 1])
+		else:
+			cur.focus_neighbor_bottom = NodePath("")
 
 func _card_error(rule: Dictionary, id: String, copies: int) -> String:
 	var allowed := TcgUtils.as_array(rule.get("allowedCardTypes"))
@@ -886,11 +1012,19 @@ func _deck_preview(card_id: String, title: String, meta: Dictionary) -> Button:
 	return preview
 
 func _render_deck_list() -> void:
+	var focus_owner: Control = get_viewport().gui_get_focus_owner() if is_inside_tree() and get_viewport() != null else null
+	var was_in_deck_box := focus_owner != null and _deck_list_box != null and _deck_list_box.is_ancestor_of(focus_owner)
+	var prev_focus_sec := str(focus_owner.get_meta("deck_sec", "")) if was_in_deck_box else ""
+	var prev_focus_cid := str(focus_owner.get_meta("deck_cid", "")) if was_in_deck_box else ""
+	var prev_focus_kind := str(focus_owner.get_meta("deck_kind", "")) if was_in_deck_box else ""
+	var prev_focus_idx := int(focus_owner.get_meta("deck_row_idx", -1)) if was_in_deck_box else -1
 	for c in _deck_list_box.get_children():
 		_deck_list_box.remove_child(c)
 		c.queue_free()
 	var cost_bins := {0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
 	var total := 0
+	var row_btns: Array[Array] = []
+	var row_counter := 0
 
 	for sec_id in _sections.keys():
 		var arr: Array = _sections[sec_id]
@@ -933,6 +1067,10 @@ func _render_deck_list() -> void:
 			TcgThemeFactory.style_button(minus_btn, false)
 			var cap_cid := str(cid)
 			var cap_sec := str(sec_id)
+			minus_btn.set_meta("deck_sec", cap_sec)
+			minus_btn.set_meta("deck_cid", cap_cid)
+			minus_btn.set_meta("deck_kind", "minus")
+			minus_btn.set_meta("deck_row_idx", row_counter)
 			minus_btn.pressed.connect(func() -> void: remove_card_from_deck(cap_cid, cap_sec))
 			row.add_child(minus_btn)
 
@@ -941,9 +1079,50 @@ func _render_deck_list() -> void:
 			plus_btn.custom_minimum_size = Vector2(32, 32)
 			plus_btn.tooltip_text = _tr("deck.card_add_fmt", "Add 1 %s") % title
 			TcgThemeFactory.style_button(plus_btn, false)
+			plus_btn.set_meta("deck_sec", cap_sec)
+			plus_btn.set_meta("deck_cid", cap_cid)
+			plus_btn.set_meta("deck_kind", "plus")
+			plus_btn.set_meta("deck_row_idx", row_counter)
 			plus_btn.pressed.connect(func() -> void: add_card_to_deck(cap_cid, cap_sec))
 			row.add_child(plus_btn)
 			_deck_list_box.add_child(row)
+			minus_btn.focus_neighbor_right = minus_btn.get_path_to(plus_btn)
+			plus_btn.focus_neighbor_left = plus_btn.get_path_to(minus_btn)
+			row_btns.append([minus_btn, plus_btn, cap_sec, cap_cid])
+			row_counter += 1
+
+	for ri in range(row_btns.size()):
+		var cur_m: Button = row_btns[ri][0]
+		var cur_p: Button = row_btns[ri][1]
+		if ri > 0:
+			cur_m.focus_neighbor_top = cur_m.get_path_to(row_btns[ri - 1][0])
+			cur_p.focus_neighbor_top = cur_p.get_path_to(row_btns[ri - 1][1])
+		elif _deck_name_edit != null:
+			cur_m.focus_neighbor_top = cur_m.get_path_to(_deck_name_edit)
+			cur_p.focus_neighbor_top = cur_p.get_path_to(_deck_name_edit)
+		if ri + 1 < row_btns.size():
+			cur_m.focus_neighbor_bottom = cur_m.get_path_to(row_btns[ri + 1][0])
+			cur_p.focus_neighbor_bottom = cur_p.get_path_to(row_btns[ri + 1][1])
+		elif _saved_list != null:
+			cur_m.focus_neighbor_bottom = cur_m.get_path_to(_saved_list)
+			cur_p.focus_neighbor_bottom = cur_p.get_path_to(_saved_list)
+
+	if was_in_deck_box:
+		var restored: Control = null
+		for entry_rb in row_btns:
+			if entry_rb[2] == prev_focus_sec and entry_rb[3] == prev_focus_cid:
+				restored = entry_rb[1] if prev_focus_kind == "plus" else entry_rb[0]
+				break
+		if restored == null and not row_btns.is_empty():
+			var fallback_ri := clampi(prev_focus_idx, 0, row_btns.size() - 1)
+			restored = row_btns[fallback_ri][1] if prev_focus_kind == "plus" else row_btns[fallback_ri][0]
+		if restored == null:
+			if _deck_name_edit != null and _deck_name_edit.is_visible_in_tree():
+				restored = _deck_name_edit
+			elif _search_edit != null and _search_edit.is_visible_in_tree():
+				restored = _search_edit
+		if restored != null and restored.is_inside_tree():
+			restored.grab_focus()
 
 	_curve_label.text = _tr("deck.cost_curve", "Cost Curve (Total %d): C0:%d | C1:%d | C2:%d | C3:%d | C4:%d | C5+:%d") % [
 		total, cost_bins[0], cost_bins[1], cost_bins[2], cost_bins[3], cost_bins[4], cost_bins[5]

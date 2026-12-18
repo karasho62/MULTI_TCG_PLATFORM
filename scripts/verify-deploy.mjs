@@ -57,7 +57,12 @@ export function parseVerifyArgs(argv) {
     skipNakamaSmoke: false,
     healthOnly: false,
     expectPacks: null,
+    expectPackIds: null,
     expectZeroSkipped: false,
+    maxReplaySaveFailures: null,
+    maxSeriesReportFailures: null,
+    expectStudioStagedPacks: null,
+    checkMetrics: false,
     maxBackupAgeHours: null,
     backupDir: "backups",
     skipStudio: false,
@@ -71,7 +76,51 @@ export function parseVerifyArgs(argv) {
     else if (arg === "--skip-nakama-smoke") opts.skipNakamaSmoke = true;
     else if (arg === "--health-only") opts.healthOnly = true;
     else if (arg === "--expect-zero-skipped") opts.expectZeroSkipped = true;
-    else if (arg === "--max-backup-age-hours") {
+    else if (arg === "--check-metrics") opts.checkMetrics = true;
+    else if (arg === "--expect-pack-ids") {
+      const val = argv[++i];
+      if (!val || val.startsWith("-")) {
+        throw new Error("Missing value for --expect-pack-ids");
+      }
+      opts.expectPackIds = parsePackIdsCsv(val);
+    } else if (arg.startsWith("--expect-pack-ids=")) {
+      const val = arg.slice(18);
+      if (!val) throw new Error("Missing value for --expect-pack-ids");
+      opts.expectPackIds = parsePackIdsCsv(val);
+    } else if (arg === "--max-replay-save-failures") {
+      const val = argv[++i];
+      if (!val || val.startsWith("-")) {
+        throw new Error("Missing value for --max-replay-save-failures");
+      }
+      opts.maxReplaySaveFailures = Number(val);
+    } else if (arg.startsWith("--max-replay-save-failures=")) {
+      const val = arg.slice(27);
+      if (!val) throw new Error("Missing value for --max-replay-save-failures");
+      opts.maxReplaySaveFailures = Number(val);
+    } else if (arg === "--max-series-report-failures") {
+      const val = argv[++i];
+      if (!val || val.startsWith("-")) {
+        throw new Error("Missing value for --max-series-report-failures");
+      }
+      opts.maxSeriesReportFailures = Number(val);
+    } else if (arg.startsWith("--max-series-report-failures=")) {
+      const val = arg.slice(29);
+      if (!val)
+        throw new Error("Missing value for --max-series-report-failures");
+      opts.maxSeriesReportFailures = Number(val);
+    } else if (arg === "--expect-studio-staged-packs") {
+      const val = argv[++i];
+      if (!val || val.startsWith("-")) {
+        throw new Error("Missing value for --expect-studio-staged-packs");
+      }
+      opts.expectStudioStagedPacks = Number(val);
+    } else if (arg.startsWith("--expect-studio-staged-packs=")) {
+      const val = arg.slice(29);
+      if (!val) {
+        throw new Error("Missing value for --expect-studio-staged-packs");
+      }
+      opts.expectStudioStagedPacks = Number(val);
+    } else if (arg === "--max-backup-age-hours") {
       const val = argv[++i];
       if (!val || val.startsWith("-")) {
         throw new Error("Missing value for --max-backup-age-hours");
@@ -123,12 +172,61 @@ export function parseVerifyArgs(argv) {
     throw new Error("--expect-packs must be a positive integer >= 1");
   }
   if (
+    opts.maxReplaySaveFailures !== null &&
+    (!Number.isSafeInteger(opts.maxReplaySaveFailures) ||
+      opts.maxReplaySaveFailures < 0)
+  ) {
+    throw new Error(
+      "--max-replay-save-failures must be a non-negative integer >= 0",
+    );
+  }
+  if (
+    opts.maxSeriesReportFailures !== null &&
+    (!Number.isSafeInteger(opts.maxSeriesReportFailures) ||
+      opts.maxSeriesReportFailures < 0)
+  ) {
+    throw new Error(
+      "--max-series-report-failures must be a non-negative integer >= 0",
+    );
+  }
+  if (
+    opts.expectStudioStagedPacks !== null &&
+    (!Number.isSafeInteger(opts.expectStudioStagedPacks) ||
+      opts.expectStudioStagedPacks < 0)
+  ) {
+    throw new Error(
+      "--expect-studio-staged-packs must be a non-negative integer >= 0",
+    );
+  }
+  if (
     opts.maxBackupAgeHours !== null &&
     (!Number.isFinite(opts.maxBackupAgeHours) || opts.maxBackupAgeHours <= 0)
   ) {
     throw new Error("--max-backup-age-hours must be a positive number > 0");
   }
   return opts;
+}
+
+function parsePackIdsCsv(raw) {
+  const parts = String(raw)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error("--expect-pack-ids must include at least one packId");
+  }
+  const seen = new Set();
+  const out = [];
+  for (const id of parts) {
+    if (!/^[A-Za-z0-9._-]+$/.test(id)) {
+      throw new Error(`Invalid packId in --expect-pack-ids: "${id}"`);
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
 }
 
 export function parseEnvFileText(content) {
@@ -168,7 +266,19 @@ export function loadEnvFileSafe(envFilePath, root = DEFAULT_ROOT) {
   if (!stat.isFile()) {
     throw new Error(`Env file must be a regular file: ${resolved}`);
   }
-  return parseEnvFileText(fs.readFileSync(resolved, "utf8"));
+  try {
+    return parseEnvFileText(fs.readFileSync(resolved, "utf8"));
+  } catch (err) {
+    if (err?.code === "EACCES" || err?.code === "EPERM") {
+      const uid =
+        typeof process.getuid === "function" ? process.getuid() : "unknown";
+      throw new Error(
+        `Permission denied reading ${resolved} as uid=${uid} (verify HOST_UID/HOST_GID matches 0600 file owner)`,
+        { cause: err },
+      );
+    }
+    throw err;
+  }
 }
 
 export function validateNasEnv(env) {
@@ -202,7 +312,11 @@ export function validateNasEnv(env) {
   return { ok: true, checkedKeys: REQUIRED_NAS_KEYS.length };
 }
 
-export async function verifyStudioEndpoint(studioUrl, timeoutMs = 10_000) {
+export async function verifyStudioEndpoint(
+  studioUrl,
+  timeoutMs = 10_000,
+  options = {},
+) {
   const base = normalizeNakamaHttpUrl(studioUrl, "STUDIO_URL");
 
   async function fetchChecked(urlPath, expectJson = false) {
@@ -229,9 +343,13 @@ export async function verifyStudioEndpoint(studioUrl, timeoutMs = 10_000) {
         `Studio ${urlPath} returned HTTP ${res.status} at ${base}: ${text.slice(0, 200)}`,
       );
     }
-    if (!expectJson) return { status: res.status, text };
+    if (!expectJson) return { status: res.status, text, headers: res.headers };
     try {
-      return { status: res.status, json: JSON.parse(text) };
+      return {
+        status: res.status,
+        json: JSON.parse(text),
+        headers: res.headers,
+      };
     } catch (err) {
       throw new Error(`Studio ${urlPath} returned invalid JSON at ${base}`, {
         cause: err,
@@ -244,14 +362,28 @@ export async function verifyStudioEndpoint(studioUrl, timeoutMs = 10_000) {
     throw new Error(`Studio GET / at ${base} did not return HTML UI`);
   }
 
-  const healthRes = await fetchChecked("/api/health", true);
+  const expectStagedPacks = options.expectStudioStagedPacks ?? null;
+  const healthPath =
+    expectStagedPacks !== null ? "/api/health?detail=1" : "/api/health";
+  const healthRes = await fetchChecked(healthPath, true);
   if (
     healthRes.json?.ok !== true ||
     healthRes.json?.service !== "multi-tcg-pack-studio"
   ) {
     throw new Error(
-      `Studio GET /api/health returned unexpected payload at ${base}`,
+      `Studio GET ${healthPath} returned unexpected payload at ${base}`,
     );
+  }
+  const stagedPacksCount =
+    typeof healthRes.json?.stagedPacksCount === "number"
+      ? healthRes.json.stagedPacksCount
+      : null;
+  if (expectStagedPacks !== null) {
+    if (stagedPacksCount === null || stagedPacksCount < expectStagedPacks) {
+      throw new Error(
+        `Studio GET /api/health?detail=1 reported stagedPacksCount=${String(stagedPacksCount)}; expected >= ${expectStagedPacks}`,
+      );
+    }
   }
 
   const nakamaRes = await fetchChecked("/api/nakama/status", true);
@@ -265,6 +397,34 @@ export async function verifyStudioEndpoint(studioUrl, timeoutMs = 10_000) {
     );
   }
 
+  let metricsChecked = false;
+  if (options.checkMetrics === true) {
+    const metricsRes = await fetchChecked("/api/nakama/metrics", false);
+    const contentType = String(
+      metricsRes.headers.get("content-type") || "",
+    ).toLowerCase();
+    if (!contentType.includes("text/plain")) {
+      throw new Error(
+        `Studio GET /api/nakama/metrics returned unexpected Content-Type "${contentType}" at ${base}`,
+      );
+    }
+    if (!metricsRes.text.includes("# TYPE tcg_active_matches gauge")) {
+      throw new Error(
+        `Studio GET /api/nakama/metrics missing expected Prometheus metric "# TYPE tcg_active_matches gauge" at ${base}`,
+      );
+    }
+    if (
+      typeof options.redactCheckSecret === "string" &&
+      options.redactCheckSecret.length >= 6 &&
+      metricsRes.text.includes(options.redactCheckSecret)
+    ) {
+      throw new Error(
+        `Studio GET /api/nakama/metrics reflected a secret credential at ${base}`,
+      );
+    }
+    metricsChecked = true;
+  }
+
   return {
     ok: true,
     studioUrl: base,
@@ -273,13 +433,21 @@ export async function verifyStudioEndpoint(studioUrl, timeoutMs = 10_000) {
     packCount: Array.isArray(nakamaRes.json?.packs)
       ? nakamaRes.json.packs.length
       : null,
+    stagedPacksCount,
+    metricsChecked,
   };
 }
 
 export async function verifyNakamaHealth(env = process.env, options = {}) {
   const config = resolveSmokeConfig(env);
   const expectPacks = options.expectPacks ?? null;
+  const expectPackIds = Array.isArray(options.expectPackIds)
+    ? options.expectPackIds
+    : null;
   const expectZeroSkipped = options.expectZeroSkipped === true;
+  const maxReplaySaveFailures = options.maxReplaySaveFailures ?? null;
+  const maxSeriesReportFailures = options.maxSeriesReportFailures ?? null;
+  const checkMetrics = options.checkMetrics === true;
 
   const token = await withStartupRetry(
     () => authDevice("verify-deploy-health-probe", config),
@@ -295,11 +463,33 @@ export async function verifyNakamaHealth(env = process.env, options = {}) {
     );
   }
   const packCount = health.value.packCount;
-  const minPacks = expectPacks ?? 1;
+  const minPacks = expectPacks ?? (expectPackIds ? expectPackIds.length : 1);
   if (typeof packCount !== "number" || packCount < minPacks) {
     throw new Error(
       `Nakama tcg_health expected at least ${minPacks} pack(s), got ${String(packCount)}`,
     );
+  }
+  const packs = Array.isArray(health.value.packs) ? health.value.packs : [];
+  if (expectPackIds && expectPackIds.length > 0) {
+    const loadedIds = new Set();
+    for (const entry of packs) {
+      const rawId =
+        typeof entry === "string"
+          ? entry
+          : typeof entry?.packId === "string"
+            ? entry.packId
+            : "";
+      if (!rawId) continue;
+      loadedIds.add(rawId);
+      const atIdx = rawId.indexOf("@");
+      if (atIdx > 0) loadedIds.add(rawId.slice(0, atIdx));
+    }
+    const missingPackIds = expectPackIds.filter((id) => !loadedIds.has(id));
+    if (missingPackIds.length > 0) {
+      throw new Error(
+        `Nakama tcg_health missing expected pack(s): ${missingPackIds.join(", ")}`,
+      );
+    }
   }
   const skipped = health.value.skippedPackCount;
   if (typeof skipped === "number") {
@@ -314,12 +504,67 @@ export async function verifyNakamaHealth(env = process.env, options = {}) {
     );
   }
 
+  const metricsObj =
+    health.value.metrics && typeof health.value.metrics === "object"
+      ? health.value.metrics
+      : null;
+  if (maxReplaySaveFailures !== null) {
+    const val = metricsObj?.replaySaveFailures;
+    if (typeof val !== "number" || val > maxReplaySaveFailures) {
+      throw new Error(
+        `Nakama tcg_health.metrics.replaySaveFailures=${String(val)} exceeded max ${maxReplaySaveFailures}`,
+      );
+    }
+  }
+  if (maxSeriesReportFailures !== null) {
+    const val = metricsObj?.seriesReportFailures;
+    if (typeof val !== "number" || val > maxSeriesReportFailures) {
+      throw new Error(
+        `Nakama tcg_health.metrics.seriesReportFailures=${String(val)} exceeded max ${maxSeriesReportFailures}`,
+      );
+    }
+  }
+
+  let metricsChecked = false;
+  if (checkMetrics) {
+    const res = await fetch(`${config.httpBase}/v2/rpc/tcg_metrics`, {
+      signal: AbortSignal.timeout(config.httpTimeoutMs),
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify("{}"),
+    });
+    const raw = await res.text();
+    if (res.status !== 200) {
+      throw new Error(
+        `Nakama tcg_metrics RPC HTTP ${res.status} at ${config.httpBase}: ${raw}`,
+      );
+    }
+    let promText = raw;
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed?.payload === "string") promText = parsed.payload;
+    } catch {
+      /* raw Prometheus text */
+    }
+    if (!promText.includes("# TYPE tcg_active_matches gauge")) {
+      throw new Error(
+        `Nakama tcg_metrics at ${config.httpBase} missing "# TYPE tcg_active_matches gauge"`,
+      );
+    }
+    metricsChecked = true;
+  }
+
   return {
     ok: true,
     httpBase: config.httpBase,
     packCount,
     skippedPackCount: typeof skipped === "number" ? skipped : null,
-    packs: Array.isArray(health.value.packs) ? health.value.packs : [],
+    packs,
+    ...(expectPackIds ? { expectedPackIds: expectPackIds } : {}),
+    metricsChecked,
   };
 }
 
@@ -388,11 +633,16 @@ export async function runVerifyDeploy(options = {}) {
   let nakamaSmoke = null;
   let nakamaHealth = null;
   if (!options.skipNakamaSmoke) {
+    const healthOpts = {
+      expectPacks: options.expectPacks ?? null,
+      expectPackIds: options.expectPackIds ?? null,
+      expectZeroSkipped: options.expectZeroSkipped === true,
+      maxReplaySaveFailures: options.maxReplaySaveFailures ?? null,
+      maxSeriesReportFailures: options.maxSeriesReportFailures ?? null,
+      checkMetrics: options.checkMetrics === true,
+    };
     if (options.healthOnly) {
-      nakamaHealth = await verifyNakamaHealth(mergedEnv, {
-        expectPacks: options.expectPacks ?? null,
-        expectZeroSkipped: options.expectZeroSkipped === true,
-      });
+      nakamaHealth = await verifyNakamaHealth(mergedEnv, healthOpts);
     } else {
       try {
         await runNakamaSmoke(mergedEnv);
@@ -401,14 +651,17 @@ export async function runVerifyDeploy(options = {}) {
         closeActiveSockets();
       }
       if (options.expectPacks !== null && options.expectPacks !== undefined) {
-        nakamaHealth = await verifyNakamaHealth(mergedEnv, {
-          expectPacks: options.expectPacks,
-          expectZeroSkipped: options.expectZeroSkipped === true,
-        });
-      } else if (options.expectZeroSkipped === true) {
-        nakamaHealth = await verifyNakamaHealth(mergedEnv, {
-          expectZeroSkipped: true,
-        });
+        nakamaHealth = await verifyNakamaHealth(mergedEnv, healthOpts);
+      } else if (
+        options.expectZeroSkipped === true ||
+        (options.expectPackIds && options.expectPackIds.length > 0) ||
+        (options.maxReplaySaveFailures !== null &&
+          options.maxReplaySaveFailures !== undefined) ||
+        (options.maxSeriesReportFailures !== null &&
+          options.maxSeriesReportFailures !== undefined) ||
+        options.checkMetrics === true
+      ) {
+        nakamaHealth = await verifyNakamaHealth(mergedEnv, healthOpts);
       }
     }
   }
@@ -422,7 +675,11 @@ export async function runVerifyDeploy(options = {}) {
       10_000,
       "STUDIO_TIMEOUT_MS",
     );
-    studio = await verifyStudioEndpoint(rawStudioUrl, studioTimeoutMs);
+    studio = await verifyStudioEndpoint(rawStudioUrl, studioTimeoutMs, {
+      expectStudioStagedPacks: options.expectStudioStagedPacks ?? null,
+      checkMetrics: options.checkMetrics === true,
+      redactCheckSecret: mergedEnv.NAKAMA_SERVER_KEY,
+    });
   }
 
   let backupHealth = null;
@@ -446,6 +703,7 @@ export async function runVerifyDeploy(options = {}) {
   }
 
   return {
+    schema: "tcg-ops-report-1",
     ok: true,
     envChecked: envResult,
     nakamaSmoke,
@@ -459,18 +717,35 @@ const isMain =
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
+function emitVerifyJsonError(jsonEnabled, code, err) {
+  const message = String(err?.message || err);
+  console.error(`${code}: ${message}`);
+  if (jsonEnabled) {
+    console.log(
+      JSON.stringify({
+        schema: "tcg-ops-report-1",
+        ok: false,
+        code,
+        error: message,
+      }),
+    );
+  }
+}
+
 async function main() {
+  const rawArgv = process.argv.slice(2);
+  const wantJson = rawArgv.includes("--json");
   let opts;
   try {
-    opts = parseVerifyArgs(process.argv.slice(2));
+    opts = parseVerifyArgs(rawArgv);
   } catch (err) {
-    console.error(`VERIFY_DEPLOY_CLI_ERROR: ${err?.message || err}`);
+    emitVerifyJsonError(wantJson, "VERIFY_DEPLOY_CLI_ERROR", err);
     process.exit(2);
   }
   if (opts.help) {
     console.log(
-      "Usage: node scripts/verify-deploy.mjs [--env-file <path>] [--require-non-default-env] [--health-only] [--expect-packs <n>] [--expect-zero-skipped] [--max-backup-age-hours <n>] [--backup-dir <dir>] [--skip-nakama-smoke] [--skip-studio] [--json] [--help]\n" +
-        "Validates non-default NAS secrets, checks Nakama health/pack counts or runs scripts/nakama-smoke.mjs, checks backup freshness, and probes STUDIO_URL when set.",
+      "Usage: node scripts/verify-deploy.mjs [--env-file <path>] [--require-non-default-env] [--health-only] [--expect-packs <n>] [--expect-pack-ids <csv>] [--expect-zero-skipped] [--check-metrics] [--max-replay-save-failures <n>] [--max-series-report-failures <n>] [--expect-studio-staged-packs <n>] [--max-backup-age-hours <n>] [--backup-dir <dir>] [--skip-nakama-smoke] [--skip-studio] [--json] [--help]\n" +
+        "Validates non-default NAS secrets, checks Nakama health/pack IDs/metrics or runs scripts/nakama-smoke.mjs, checks backup freshness, and probes STUDIO_URL when set.",
     );
     process.exit(0);
   }
@@ -504,7 +779,7 @@ async function main() {
       }
     }
   } catch (err) {
-    console.error(`VERIFY_DEPLOY_FAILED: ${err?.message || err}`);
+    emitVerifyJsonError(opts.json, "VERIFY_DEPLOY_FAILED", err);
     process.exitCode = 1;
   }
 }

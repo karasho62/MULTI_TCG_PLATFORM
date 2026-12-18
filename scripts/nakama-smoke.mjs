@@ -52,6 +52,47 @@ export function deriveNakamaWsUrl(httpBaseUrl) {
   return `${wsProtocol}//${parsed.host}${cleanPath}`;
 }
 
+export async function fetchRawRpcText(token, id, body = {}, config) {
+  let res;
+  try {
+    res = await fetch(`${config.httpBase}/v2/rpc/${id}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(config.httpTimeoutMs),
+    });
+  } catch (err) {
+    if (err?.name === "TimeoutError") {
+      throw new Error(
+        `RPC ${id} timed out after ${config.httpTimeoutMs}ms at ${config.httpBase}`,
+        { cause: err },
+      );
+    }
+    throw new Error(
+      `RPC ${id} failed at ${config.httpBase}: ${err?.message || err}`,
+      { cause: err },
+    );
+  }
+  const rawText = await res.text();
+  assert.equal(
+    res.status,
+    200,
+    `RPC ${id} HTTP ${res.status} at ${config.httpBase}: ${rawText}`,
+  );
+  try {
+    const outer = JSON.parse(rawText);
+    if (outer && typeof outer.payload === "string") {
+      return outer.payload;
+    }
+  } catch {
+    // Plain text response returned directly without JSON envelope
+  }
+  return rawText;
+}
+
 export function resolvePositiveTimeoutMs(rawValue, fallbackMs, envName) {
   if (rawValue === undefined || rawValue === null) return fallbackMs;
   const raw = String(rawValue).trim();
@@ -461,6 +502,68 @@ export async function main(env = process.env) {
   assert.ok(health.value.packCount >= 1);
   console.log("✔ tcg_health:", health.value.packs.join(", "));
 
+  const promText = await fetchRawRpcText(tokA, "tcg_metrics", {}, config);
+  assert.ok(
+    promText.includes("# TYPE tcg_active_matches gauge"),
+    "tcg_metrics must expose tcg_active_matches gauge",
+  );
+  assert.ok(
+    promText.includes("# TYPE tcg_match_loop_duration_seconds histogram"),
+    "tcg_metrics must expose tcg_match_loop_duration_seconds histogram",
+  );
+  assert.ok(
+    promText.includes('tcg_pack_loaded{pack_id="demo-elements"} 1'),
+    "tcg_metrics must report demo-elements loaded",
+  );
+  assert.ok(
+    !promText.includes(tokA) &&
+      !promText.includes(tokB) &&
+      (!config.serverKey ||
+        config.serverKey.length < 4 ||
+        !promText.includes(config.serverKey)),
+    "tcg_metrics output must never leak tokens or server keys",
+  );
+  console.log("✔ tcg_metrics Prometheus exposition verified");
+
+  // Non-destructive ops prune bounds & RPC smoke checks
+  const badRoomPrune = await rpc(
+    tokA,
+    "tcg_ops_prune_rooms",
+    { maxDeletes: 101 },
+    config,
+  );
+  assert.equal(badRoomPrune.ok, false);
+  const safeRoomPrune = await rpc(
+    tokA,
+    "tcg_ops_prune_rooms",
+    {
+      maxDeletes: 10,
+      finishedTtlMs: 86_400_000,
+      abandonedTtlMs: 86_400_000,
+    },
+    config,
+  );
+  assert.equal(safeRoomPrune.ok, true, JSON.stringify(safeRoomPrune));
+  assert.equal(typeof safeRoomPrune.value.deletedRooms, "number");
+
+  const badReplayPrune = await rpc(
+    tokA,
+    "tcg_ops_prune_replays",
+    { maxDeletes: 101 },
+    config,
+  );
+  assert.equal(badReplayPrune.ok, false);
+  const safeReplayPrune = await rpc(
+    tokA,
+    "tcg_ops_prune_replays",
+    { maxDeletes: 10, maxAgeMs: 86_400_000 },
+    config,
+  );
+  assert.equal(safeReplayPrune.ok, true, JSON.stringify(safeReplayPrune));
+  assert.equal(typeof safeReplayPrune.value.deletedOrphans, "number");
+  assert.equal(typeof safeReplayPrune.value.deletedExpired, "number");
+  console.log("✔ Ops prune RPC bounds checks passed");
+
   const list = await rpc(tokA, "tcg_list_packs", {}, config);
   assert.equal(list.ok, true);
   const demoPack = list.value.packs.find((p) => p.packId === "demo-elements");
@@ -789,6 +892,48 @@ export async function main(env = process.env) {
     replayListA.value.replays.some((r) => r.replayId === repNotif.replayId),
     "Participant replay list must include saved replay",
   );
+  const replayListLoss = await rpc(
+    tokA,
+    "tcg_replay_list",
+    {
+      limit: 10,
+      outcome: "loss",
+      sinceMs: 0,
+      untilMs: Date.now() + 60_000,
+    },
+    config,
+  );
+  assert.equal(replayListLoss.ok, true, JSON.stringify(replayListLoss));
+  assert.ok(
+    replayListLoss.value.replays.some((r) => r.replayId === repNotif.replayId),
+    "Conceding seat must match outcome=loss filter",
+  );
+  const replayListWin = await rpc(
+    tokA,
+    "tcg_replay_list",
+    { limit: 10, outcome: "win" },
+    config,
+  );
+  assert.equal(replayListWin.ok, true);
+  assert.ok(
+    !replayListWin.value.replays.some((r) => r.replayId === repNotif.replayId),
+    "Conceded match must not appear under outcome=win for conceding player",
+  );
+  const badOutcome = await rpc(
+    tokA,
+    "tcg_replay_list",
+    { limit: 10, outcome: "bogus" },
+    config,
+  );
+  assert.equal(badOutcome.ok, false);
+  assert.match(String(badOutcome.error), /^INVALID_/);
+  const badTimeWindow = await rpc(
+    tokA,
+    "tcg_replay_list",
+    { limit: 10, sinceMs: 2000, untilMs: 1000 },
+    config,
+  );
+  assert.equal(badTimeWindow.ok, false);
   const outsiderReplay = await rpc(
     tokB,
     "tcg_replay_get",
@@ -878,6 +1023,89 @@ export async function main(env = process.env) {
     assert.equal(seat.deckReady, true);
     assert.ok(!Object.hasOwn(seat, "deck"));
   }
+
+  // Exercise bidirectional win/loss replay outcomes in a real 2P multiplayer match
+  const pvpSockA = await connectSocket(tokA, config);
+  const pvpSockB = await connectSocket(tokB, config);
+  pvpSockA.send({
+    cid: "pvp-a-1",
+    match_join: { match_id: joined.value.matchId },
+  });
+  pvpSockB.send({
+    cid: "pvp-b-1",
+    match_join: { match_id: joined.value.matchId },
+  });
+  await pvpSockA.waitFor(
+    (m) => m.match_data && Number(m.match_data.op_code) === 3,
+  );
+  const pvpProjB = decodeMatchData(
+    await pvpSockB.waitFor(
+      (m) => m.match_data && Number(m.match_data.op_code) === 3,
+    ),
+  );
+  pvpSockB.send({
+    match_data_send: {
+      match_id: joined.value.matchId,
+      op_code: 1,
+      data: Buffer.from(
+        JSON.stringify({
+          protocolVersion: "tcg-platform-v1",
+          matchId: joined.value.matchId,
+          requestId: "pvp-b-concede",
+          expectedRevision: pvpProjB.revision,
+          concede: true,
+        }),
+      ).toString("base64"),
+    },
+  });
+  const pvpReplayNotif = decodeMatchData(
+    await pvpSockA.waitFor(
+      (m) => m.match_data && Number(m.match_data.op_code) === 6,
+    ),
+  );
+  pvpSockA.close();
+  pvpSockB.close();
+  assert.ok(pvpReplayNotif.replayId);
+
+  const [winListA, lossListA, lossListB, winListB] = await Promise.all([
+    rpc(
+      tokA,
+      "tcg_replay_list",
+      { limit: 20, outcome: "win", sinceMs: 0, untilMs: Date.now() + 60_000 },
+      config,
+    ),
+    rpc(tokA, "tcg_replay_list", { limit: 20, outcome: "loss" }, config),
+    rpc(
+      tokB,
+      "tcg_replay_list",
+      { limit: 20, outcome: "loss", sinceMs: 0, untilMs: Date.now() + 60_000 },
+      config,
+    ),
+    rpc(tokB, "tcg_replay_list", { limit: 20, outcome: "win" }, config),
+  ]);
+  assert.equal(winListA.ok, true);
+  assert.equal(lossListA.ok, true);
+  assert.equal(lossListB.ok, true);
+  assert.equal(winListB.ok, true);
+  assert.ok(
+    winListA.value.replays.some((r) => r.replayId === pvpReplayNotif.replayId),
+    "Winner replay list must include PvP replay under outcome=win",
+  );
+  assert.ok(
+    !lossListA.value.replays.some(
+      (r) => r.replayId === pvpReplayNotif.replayId,
+    ),
+    "Winner replay list must exclude PvP replay under outcome=loss",
+  );
+  assert.ok(
+    lossListB.value.replays.some((r) => r.replayId === pvpReplayNotif.replayId),
+    "Conceding opponent must see PvP replay under outcome=loss",
+  );
+  assert.ok(
+    !winListB.value.replays.some((r) => r.replayId === pvpReplayNotif.replayId),
+    "Conceding opponent must exclude PvP replay under outcome=win",
+  );
+  console.log("✔ Bidirectional PvP win/loss replay outcome filters verified");
 
   // 4. Verify 2on2 Parallel Team Series room creation
   const series = await rpc(

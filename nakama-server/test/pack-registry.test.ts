@@ -787,7 +787,13 @@ describe("pack boundaries", () => {
     let stats = getPackCacheStats();
     assert.equal(stats.misses, 1);
     assert.equal(stats.hits, 0);
-    assert.deepEqual(stats.packs["pack-hot"], { loaded: true, loadCount: 1 });
+    assert.equal(stats.hotReloads, 0);
+    assert.equal(stats.reloadFailures, 0);
+    assert.deepEqual(stats.packs["pack-hot"], {
+      loaded: true,
+      loadCount: 1,
+      contentSha256: "aaa",
+    });
 
     // Warm hit increments hits without reloading
     assert.equal(loadPack(h.nk, "pack-hot", "1.0.0"), vA);
@@ -795,7 +801,39 @@ describe("pack boundaries", () => {
     assert.equal(stats.hits, 1);
     assert.equal(stats.misses, 1);
 
-    // Restage same packVersion ("1.0.0") with updated rules and new contentSha256
+    // Failed candidate hot-reload rolls back cleanly without evicting vA
+    h.setFile("packs/pack-hot/rules.es5.js", "function broken( {");
+    h.setFile(
+      "packs/index.json",
+      JSON.stringify({
+        packs: [
+          {
+            packId: "pack-hot",
+            packVersion: "1.0.0",
+            manifestPath: "packs/pack-hot/manifest.json",
+            rulesPath: "packs/pack-hot/rules.es5.js",
+            contentSha256: "bad-sha",
+          },
+        ],
+      }),
+    );
+    const failedReport = listInstalledPacksReport(h.nk, logger);
+    assert.equal(failedReport.skippedCount, 1);
+    assert.equal(getPackCacheStats().reloadFailures, 1);
+    assert.equal(getPackCacheStats().packs["pack-hot"]?.loaded, true);
+    assert.equal(getPackCacheStats().packs["pack-hot"]?.contentSha256, "aaa");
+    assert.equal(loadPack(h.nk, "pack-hot", "1.0.0"), vA);
+    assert.equal(
+      logger.entries.some(
+        (e) =>
+          e.level === "warn" &&
+          (e.format.includes("pack_hot_reload_rollback") ||
+            e.args.some((a) => String(a).includes("pack_hot_reload_rollback"))),
+      ),
+      true,
+    );
+
+    // Restage same packVersion ("1.0.0") with valid updated rules and new contentSha256
     h.setFile("packs/pack-hot/rules.es5.js", makeRules("bbb"));
     h.setFile(
       "packs/index.json",
@@ -814,7 +852,8 @@ describe("pack boundaries", () => {
 
     const report = listInstalledPacksReport(h.nk, logger);
     assert.equal(report.packs.length, 1);
-    assert.equal(getPackCacheStats().packs["pack-hot"]?.loaded, false);
+    assert.equal(getPackCacheStats().packs["pack-hot"]?.loaded, true);
+    assert.equal(getPackCacheStats().hotReloads, 1);
 
     const vB = loadPack(h.nk, "pack-hot", "1.0.0");
     assert.notEqual(vB, vA);
@@ -834,8 +873,13 @@ describe("pack boundaries", () => {
       { hotTag: "bbb" },
     );
     stats = getPackCacheStats();
-    assert.equal(stats.misses, 2);
-    assert.deepEqual(stats.packs["pack-hot"], { loaded: true, loadCount: 2 });
+    assert.equal(stats.hits, 3);
+    assert.equal(stats.hotReloads, 1);
+    assert.deepEqual(stats.packs["pack-hot"], {
+      loaded: true,
+      loadCount: 2,
+      contentSha256: "bbb",
+    });
 
     // ES5 AST guard rejects forbidden ES6+ runtime calls and validates dist/index.js when built
     assert.throws(
@@ -857,5 +901,19 @@ describe("pack boundaries", () => {
         }),
       );
     }
+  });
+
+  it("config.yml enables graceful shutdown, prometheus port 9100, and VM pool docs", () => {
+    const cfgPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../config.yml",
+    );
+    const raw = fs.readFileSync(cfgPath, "utf8");
+    assert.match(raw, /^shutdown_grace_sec:\s*15\b/m);
+    assert.equal(raw.match(/shutdown_grace_sec/g)?.length, 1);
+    assert.match(raw, /^metrics:\s*$/m);
+    assert.match(raw, /^  prometheus_port:\s*9100\b/m);
+    assert.match(raw, /js_min_count/);
+    assert.match(raw, /js_max_count/);
   });
 });

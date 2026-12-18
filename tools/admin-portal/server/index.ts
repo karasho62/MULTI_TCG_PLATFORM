@@ -32,9 +32,11 @@ import {
 import {
   JobManager,
   StudioError,
+  formatSseFrame,
   isPlainObject,
   packLockKey,
   resolveInsideDirReal,
+  sanitizeErrorText,
 } from "./command-utils.js";
 import {
   getHealthStagedCount,
@@ -53,10 +55,13 @@ import {
   getNakamaSeriesStatus,
   getNakamaStatus,
   listNakamaReplays,
+  pruneNakamaReplays,
   pruneNakamaRooms,
   recoverNakamaSeries,
 } from "./nakama-ops-service.js";
+import { getOpenApiEtag, getOpenApiSpec } from "./openapi.js";
 import {
+  evictPackCaches,
   filterPackCardLazyEntries,
   getPackCacheStats,
   getPackCatalogSignature,
@@ -71,6 +76,7 @@ import {
 import type {
   AgentBatchImportEntry,
   ApiErrorBody,
+  NakamaPruneReplaysOptions,
   NakamaPruneRoomsOptions,
   NakamaReplayOutcome,
   ReviewStatus,
@@ -86,6 +92,13 @@ const MAX_DEFAULT_JSON_BODY_BYTES = 1024 * 1024; // 1 MB default for general JSO
 const GZIP_MIN_BYTES = 4096;
 const MAX_SSE_CLIENTS = 32;
 const MAX_SSE_BUFFER_BYTES = 512 * 1024;
+const MAX_MUTATION_CARD_IDS = 2_000;
+const MAX_AGENT_BATCH_IMPORT_ITEMS = 2_000;
+const MAX_RATE_LIMIT_BUCKETS = 256;
+const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
+const DEFAULT_MUTATION_RATE_LIMIT = 2_000;
+const DEFAULT_LLM_OPS_RATE_LIMIT = 500;
+const VALID_REQUEST_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const COMPRESSIBLE_STATIC_MIME_PREFIXES = [
   "text/",
   "application/javascript",
@@ -292,7 +305,10 @@ function parseOptionalReplayTimestampParam(
   return parsed;
 }
 
-function validateCardIdArray(val: unknown): string[] {
+function validateCardIdArray(
+  val: unknown,
+  maxItems = MAX_MUTATION_CARD_IDS,
+): string[] {
   if (!Array.isArray(val) || !val.every((id) => typeof id === "string")) {
     throw new StudioError(
       400,
@@ -300,7 +316,23 @@ function validateCardIdArray(val: unknown): string[] {
       "Expected an array of card IDs",
     );
   }
+  if (val.length > maxItems) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `Too many cardIds (maximum ${maxItems})`,
+    );
+  }
   return val;
+}
+
+function normalizeRequestId(raw: string | string[] | undefined): string {
+  const first = Array.isArray(raw) ? raw[0] : raw;
+  const trimmed = typeof first === "string" ? first.trim() : "";
+  if (trimmed && VALID_REQUEST_ID_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return crypto.randomUUID();
 }
 
 function stripWeakEtagPrefix(tag: string): string {
@@ -443,15 +475,24 @@ function assertLocalhostMutationSafety(
     );
   }
   const originHeader = req.headers.origin;
-  if (originHeader !== undefined) {
+  const originOrReferer =
+    originHeader !== undefined
+      ? originHeader
+      : typeof req.headers.referer === "string" &&
+          req.headers.referer.trim() !== ""
+        ? req.headers.referer
+        : undefined;
+  if (originOrReferer !== undefined) {
     let parsedOrigin: URL;
     try {
-      parsedOrigin = new URL(originHeader);
+      parsedOrigin = new URL(originOrReferer);
     } catch {
       throw new StudioError(
         403,
         "CSRF_ORIGIN_REJECTED",
-        "Malformed Origin header on mutating request",
+        originHeader !== undefined
+          ? "Malformed Origin header on mutating request"
+          : "Malformed Referer header on mutating request",
       );
     }
     const isHttp =
@@ -462,7 +503,7 @@ function assertLocalhostMutationSafety(
       throw new StudioError(
         403,
         "CSRF_ORIGIN_REJECTED",
-        `Cross-origin mutating request from '${originHeader}' is not permitted`,
+        `Cross-origin mutating request from '${parsedOrigin.origin}' is not permitted`,
       );
     }
   }
@@ -482,6 +523,23 @@ async function readJsonBody(
   req: http.IncomingMessage,
   maxBytes = MAX_DEFAULT_JSON_BODY_BYTES,
 ): Promise<Record<string, unknown>> {
+  const limitLabel =
+    maxBytes >= 1024 * 1024
+      ? `${Math.round(maxBytes / (1024 * 1024))} MB`
+      : `${maxBytes} bytes`;
+  const clHeader = req.headers["content-length"];
+  const declaredLen =
+    typeof clHeader === "string" && /^\d+$/.test(clHeader.trim())
+      ? Number.parseInt(clHeader.trim(), 10)
+      : undefined;
+  if (declaredLen !== undefined && declaredLen > maxBytes) {
+    throw new StudioError(
+      413,
+      "PAYLOAD_TOO_LARGE",
+      `Request payload exceeds ${limitLabel} limit`,
+    );
+  }
+
   const chunks: Buffer[] = [];
   let total = 0;
 
@@ -489,10 +547,6 @@ async function readJsonBody(
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > maxBytes) {
-      const limitLabel =
-        maxBytes >= 1024 * 1024
-          ? `${Math.round(maxBytes / (1024 * 1024))} MB`
-          : `${maxBytes} bytes`;
       throw new StudioError(
         413,
         "PAYLOAD_TOO_LARGE",
@@ -663,10 +717,28 @@ function serveStaticFile(
   return true;
 }
 
+export type StudioAuditLogEvent = {
+  timestamp: string;
+  requestId: string;
+  method: string;
+  path: string;
+  statusCode: number;
+  durationMs: number;
+  errorCode?: string;
+};
+
+export type StudioRateLimitOptions = {
+  windowMs?: number;
+  maxRequests?: number;
+  mutatingMaxRequests?: number;
+};
+
 export type CreateStudioAppOptions = WorkspaceRegistryOptions & {
   webDistDir?: string;
   allowedHosts?: ReadonlyArray<string>;
   allowedOrigins?: ReadonlyArray<string>;
+  logger?: (event: StudioAuditLogEvent) => void;
+  rateLimit?: StudioRateLimitOptions;
 };
 
 export type StudioAppHandle = {
@@ -720,14 +792,88 @@ export function createStudioApp(
   const webDistDir = path.resolve(
     options?.webDistDir ?? path.join(registry.portalRoot, "dist", "web"),
   );
+  const auditLogger = options?.logger;
+  const rateLimitWindowMs = Math.max(
+    100,
+    Math.trunc(options?.rateLimit?.windowMs ?? DEFAULT_RATE_LIMIT_WINDOW_MS),
+  );
+  const llmOpsMaxRequests = Math.max(
+    1,
+    Math.trunc(
+      options?.rateLimit?.maxRequests ??
+        (process.env.STUDIO_RATE_LIMIT_MAX
+          ? Number.parseInt(process.env.STUDIO_RATE_LIMIT_MAX, 10) ||
+            DEFAULT_LLM_OPS_RATE_LIMIT
+          : DEFAULT_LLM_OPS_RATE_LIMIT),
+    ),
+  );
+  const mutatingMaxRequests = Math.max(
+    1,
+    Math.trunc(
+      options?.rateLimit?.mutatingMaxRequests ??
+        options?.rateLimit?.maxRequests ??
+        DEFAULT_MUTATION_RATE_LIMIT,
+    ),
+  );
+  const rateBuckets = new Map<string, { count: number; resetAtMs: number }>();
+
+  const enforceRateLimit = (
+    req: http.IncomingMessage,
+    method: string,
+    pathname: string,
+  ): void => {
+    const isLlmOrOps =
+      pathname.endsWith("/authoring/llm-generate") ||
+      pathname.startsWith("/api/nakama/ops/");
+    const isMutating = MUTATING_METHODS.has(method);
+    if (!isLlmOrOps && !isMutating) return;
+
+    const bucketScope = isLlmOrOps ? "llm-ops" : "mutate";
+    const maxAllowed = isLlmOrOps ? llmOpsMaxRequests : mutatingMaxRequests;
+    const remote = req.socket?.remoteAddress || "local";
+    const key = `${bucketScope}:${remote}`;
+    const now = Date.now();
+
+    for (const [bKey, bVal] of rateBuckets) {
+      if (bVal.resetAtMs <= now) rateBuckets.delete(bKey);
+    }
+
+    let bucket = rateBuckets.get(key);
+    if (!bucket || bucket.resetAtMs <= now) {
+      bucket = { count: 0, resetAtMs: now + rateLimitWindowMs };
+    }
+    bucket.count++;
+    rateBuckets.delete(key);
+    rateBuckets.set(key, bucket);
+    while (rateBuckets.size > MAX_RATE_LIMIT_BUCKETS) {
+      const oldestKey = rateBuckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      rateBuckets.delete(oldestKey);
+    }
+    if (bucket.count > maxAllowed) {
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((bucket.resetAtMs - now) / 1000),
+      );
+      throw new StudioError(
+        429,
+        "RATE_LIMITED",
+        `Rate limit exceeded for ${bucketScope} requests; retry in ${retryAfterSec}s`,
+        undefined,
+        { "Retry-After": String(retryAfterSec) },
+      );
+    }
+  };
 
   const handleApiRequest = async (
     req: http.IncomingMessage,
     res: http.ServerResponse,
     url: URL,
+    requestAbortSignal?: AbortSignal,
   ): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
     assertLocalhostMutationSafety(req, method, allowedOrigins);
+    enforceRateLimit(req, method, url.pathname);
     const replyJson = (
       statusCode: number,
       body: unknown,
@@ -737,6 +883,18 @@ export function createStudioApp(
 
     const pathname = url.pathname;
     const segments = pathname.split("/").filter(Boolean); // ["api", ...]
+
+    if (method === "GET" && pathname === "/api/openapi.json") {
+      await replyJson(
+        200,
+        getOpenApiSpec(),
+        {
+          "Cache-Control": "public, max-age=60",
+        },
+        { etag: getOpenApiEtag() },
+      );
+      return;
+    }
 
     // --- Health & Settings ---
     if (method === "GET" && pathname === "/api/health") {
@@ -887,6 +1045,10 @@ export function createStudioApp(
       let keepalive: NodeJS.Timeout | undefined;
       let unsubscribe = () => {};
       let cleaned = false;
+      let awaitingDrain = false;
+      const onDrain = () => {
+        awaitingDrain = false;
+      };
       const cleanup = (shutdownReason?: string) => {
         if (cleaned) return;
         cleaned = true;
@@ -894,12 +1056,24 @@ export function createStudioApp(
         streams.delete(res);
         streamCleanups.delete(res);
         unsubscribe();
+        res.off("drain", onDrain);
         res.off("close", onDisconnect);
         res.off("error", onDisconnect);
         req.off("close", onDisconnect);
         if (shutdownReason && !res.destroyed && !res.writableEnded) {
           res.write(
-            `event: shutdown\ndata: ${JSON.stringify({ reason: shutdownReason })}\n\nevent: done\ndata: ${JSON.stringify({ status: "failed", exitCode: -1, reason: shutdownReason })}\n\n`,
+            formatSseFrame({
+              event: "shutdown",
+              data: { reason: shutdownReason },
+            }) +
+              formatSseFrame({
+                event: "done",
+                data: {
+                  status: "failed",
+                  exitCode: -1,
+                  reason: shutdownReason,
+                },
+              }),
           );
           res.end();
         }
@@ -908,14 +1082,21 @@ export function createStudioApp(
 
       streams.add(res);
       streamCleanups.set(res, cleanup);
+      res.on("drain", onDrain);
       const writeEvent = (data: string) => {
         if (cleaned || res.destroyed || res.writableEnded) return;
-        if (res.writableLength > MAX_SSE_BUFFER_BYTES) {
+        if (
+          res.writableLength + Buffer.byteLength(data, "utf8") >
+          MAX_SSE_BUFFER_BYTES
+        ) {
           cleanup();
           if (!res.destroyed) res.destroy();
           return;
         }
-        res.write(data);
+        const ok = res.write(data);
+        if (!ok || res.writableNeedDrain) {
+          awaitingDrain = true;
+        }
       };
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
@@ -943,21 +1124,28 @@ export function createStudioApp(
       }
 
       writeEvent(
-        `id: ${totalOffset}\nevent: snapshot\ndata: ${JSON.stringify({
-          jobId: job.jobId,
-          status: job.status,
-          exitCode: job.exitCode,
-          output: snapshotOutput,
-          offset: totalOffset,
-          resumed,
-        })}\n\n`,
+        formatSseFrame({
+          id: totalOffset,
+          event: "snapshot",
+          data: {
+            jobId: job.jobId,
+            status: job.status,
+            exitCode: job.exitCode,
+            output: snapshotOutput,
+            offset: totalOffset,
+            resumed,
+          },
+        }),
       );
       if (job.status !== "running") {
         writeEvent(
-          `event: done\ndata: ${JSON.stringify({
-            status: job.status,
-            exitCode: job.exitCode ?? 0,
-          })}\n\n`,
+          formatSseFrame({
+            event: "done",
+            data: {
+              status: job.status,
+              exitCode: job.exitCode ?? 0,
+            },
+          }),
         );
         cleanup();
         if (!res.destroyed && !res.writableEnded) res.end();
@@ -965,7 +1153,9 @@ export function createStudioApp(
       }
 
       keepalive = setInterval(() => {
-        writeEvent(": keepalive\n\n");
+        if (!awaitingDrain) {
+          writeEvent(": keepalive\n\n");
+        }
       }, 15_000);
       keepalive.unref();
 
@@ -973,17 +1163,24 @@ export function createStudioApp(
         if (cleaned || res.destroyed || res.writableEnded) return;
         if (event.type === "chunk") {
           writeEvent(
-            `id: ${event.offset}\nevent: chunk\ndata: ${JSON.stringify({
-              chunk: event.chunk,
-              offset: event.offset,
-            })}\n\n`,
+            formatSseFrame({
+              id: event.offset,
+              event: "chunk",
+              data: {
+                chunk: event.chunk,
+                offset: event.offset,
+              },
+            }),
           );
         } else {
           writeEvent(
-            `event: done\ndata: ${JSON.stringify({
-              status: event.status,
-              exitCode: event.exitCode,
-            })}\n\n`,
+            formatSseFrame({
+              event: "done",
+              data: {
+                status: event.status,
+                exitCode: event.exitCode,
+              },
+            }),
           );
           cleanup();
           if (!res.destroyed && !res.writableEnded) res.end();
@@ -1015,7 +1212,11 @@ export function createStudioApp(
     if (method === "POST" && pathname === "/api/packs/unmount") {
       const body = await readJsonBody(req);
       const rawPath = typeof body.path === "string" ? body.path : "";
+      const targetDir = registry.resolveMountTargetDir(rawPath);
       const removed = registry.unmountPackPath(rawPath);
+      if (removed && targetDir) {
+        evictPackCaches(targetDir);
+      }
       sendJson(res, 200, { removed, packs: listPackSummaries(registry) });
       return;
     }
@@ -1086,6 +1287,18 @@ export function createStudioApp(
         const setId = (url.searchParams.get("setId") ?? "").trim();
         const cardType = (url.searchParams.get("cardType") ?? "").trim();
         const color = (url.searchParams.get("color") ?? "").trim();
+        if (
+          q.length > 256 ||
+          setId.length > 128 ||
+          cardType.length > 128 ||
+          color.length > 64
+        ) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "Card filter parameters exceed maximum length",
+          );
+        }
         const offsetRaw = url.searchParams.get("offset");
         const limitRaw = url.searchParams.get("limit");
 
@@ -1695,6 +1908,13 @@ export function createStudioApp(
               "items must be an array",
             );
           }
+          if (body.items.length > MAX_AGENT_BATCH_IMPORT_ITEMS) {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              `items must not exceed ${MAX_AGENT_BATCH_IMPORT_ITEMS} entries`,
+            );
+          }
           importInput.items = body.items as AgentBatchImportEntry[];
         }
         const result = await importAgentBatch(pack, importInput);
@@ -1711,7 +1931,9 @@ export function createStudioApp(
       ) {
         const body = await readJsonBody(req);
         const cardId = typeof body.cardId === "string" ? body.cardId : "";
-        const result = await runTargetedCardTest(pack, registry, cardId);
+        const result = await runTargetedCardTest(pack, registry, cardId, {
+          ...(requestAbortSignal ? { signal: requestAbortSignal } : {}),
+        });
         sendJson(res, 200, result);
         return;
       }
@@ -1738,6 +1960,7 @@ export function createStudioApp(
         const report = await runPackAudit(pack, {
           registry,
           executeCustomCommand: method === "POST",
+          ...(requestAbortSignal ? { signal: requestAbortSignal } : {}),
         });
         await replyJson(200, report);
         return;
@@ -1767,6 +1990,18 @@ export function createStudioApp(
       const result = await pruneNakamaRooms(
         registry,
         body as NakamaPruneRoomsOptions,
+        requestAbortSignal,
+      );
+      await replyJson(200, result);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/nakama/ops/prune-replays") {
+      const body = await readJsonBody(req);
+      const result = await pruneNakamaReplays(
+        registry,
+        body as NakamaPruneReplaysOptions,
+        requestAbortSignal,
       );
       await replyJson(200, result);
       return;
@@ -1898,12 +2133,41 @@ export function createStudioApp(
   };
 
   const server = http.createServer((req, res) => {
+    const startedAtMs = Date.now();
+    const requestId = normalizeRequestId(req.headers["x-request-id"]);
+    res.setHeader("X-Request-Id", requestId);
+    let loggedPathname = "/";
+    let loggedErrorCode: string | undefined;
+    if (auditLogger) {
+      let emitted = false;
+      const emitLog = () => {
+        if (emitted) return;
+        emitted = true;
+        try {
+          auditLogger({
+            timestamp: new Date().toISOString(),
+            requestId,
+            method: (req.method ?? "GET").toUpperCase(),
+            path: sanitizeErrorText(loggedPathname),
+            statusCode: res.statusCode,
+            durationMs: Math.max(0, Date.now() - startedAtMs),
+            ...(loggedErrorCode ? { errorCode: loggedErrorCode } : {}),
+          });
+        } catch {
+          // Structured logging must never crash request completion
+        }
+      };
+      res.once("finish", emitLog);
+      res.once("close", emitLog);
+    }
+
     void (async () => {
       try {
         assertLocalhostHost(req, boundPort, allowedHosts);
         const rawUrl = req.url ?? "/";
         const qIdx = rawUrl.indexOf("?");
         const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+        loggedPathname = rawPath;
         const lowerPath = rawPath.toLowerCase();
 
         // Guard against encoded or literal path traversal and NUL bytes across API & static paths
@@ -1934,8 +2198,18 @@ export function createStudioApp(
         } catch {
           throw new StudioError(400, "INVALID_URL", "Malformed request URL");
         }
+        loggedPathname = url.pathname;
         if (url.pathname.startsWith("/api/")) {
-          await handleApiRequest(req, res, url);
+          const reqAc = new AbortController();
+          const onClose = () => {
+            if (!res.writableFinished) reqAc.abort();
+          };
+          res.once("close", onClose);
+          try {
+            await handleApiRequest(req, res, url, reqAc.signal);
+          } finally {
+            res.off("close", onClose);
+          }
           return;
         }
 
@@ -1949,6 +2223,8 @@ export function createStudioApp(
           "Multi-TCG Pack Studio UI has not been built yet. Run `npm run build --workspace=@tcg/admin-portal` or open Vite dev server.",
         );
       } catch (err) {
+        loggedErrorCode =
+          err instanceof StudioError ? err.code : "INTERNAL_ERROR";
         if (!res.headersSent) {
           sendError(res, err);
         } else {

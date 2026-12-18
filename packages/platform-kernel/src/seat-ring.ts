@@ -325,12 +325,23 @@ export function validateSeatRing(
 export function validateFormatSeatRing(
   policy: Pick<
     FormatPolicy,
-    "roomKind" | "seatCount" | "parallelBoards" | "turnSchedule" | "teams"
+    | "roomKind"
+    | "seatCount"
+    | "minSeats"
+    | "parallelBoards"
+    | "turnSchedule"
+    | "teams"
   >,
   seats: readonly { seatIndex: number }[],
 ): Outcome<true, SeatRingErrorCode> {
   const ring = validateSeatRing(seats, policy.teams);
   if (!ring.ok) return ring;
+  if (!isSafeNonNegativeInt(policy.seatCount) || policy.seatCount <= 0) {
+    return fail(
+      "INVALID_SEAT_RING",
+      "Format seatCount must be a positive integer",
+    );
+  }
   if (
     policy.turnSchedule !== "alternating_seat" &&
     (!policy.teams || policy.teams.length === 0)
@@ -350,6 +361,21 @@ export function validateFormatSeatRing(
       return fail(
         "INVALID_SEAT_RING",
         "team_series requires parallelBoards * 2 === seatCount matching seats",
+      );
+    }
+  } else {
+    const minSeats =
+      policy.minSeats !== undefined ? policy.minSeats : policy.seatCount;
+    if (
+      !isSafeNonNegativeInt(minSeats) ||
+      minSeats <= 0 ||
+      minSeats > policy.seatCount ||
+      seats.length < minSeats ||
+      seats.length > policy.seatCount
+    ) {
+      return fail(
+        "INVALID_SEAT_RING",
+        `single_table requires seats (${seats.length}) within [${minSeats}..${policy.seatCount}]`,
       );
     }
   }

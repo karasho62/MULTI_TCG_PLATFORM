@@ -42,7 +42,7 @@ func _init() -> void:
 	_banner_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_banner_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_banner_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	_banner_label.add_theme_font_size_override("font_size", 22)
+	_banner_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(22))
 	_banner_label.add_theme_color_override("font_color", Color.WHITE)
 	_banner.add_child(_banner_label)
 	add_child(_banner)
@@ -71,6 +71,8 @@ func _notification(what: int) -> void:
 			_banner.modulate = Color.WHITE
 
 func _on_cosmetics_changed() -> void:
+	if _banner_label != null:
+		_banner_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(22))
 	if cosmetics != null and cosmetics.reduced_motion and _banner != null and _banner.visible:
 		if _banner_tween != null and _banner_tween.is_valid():
 			_banner_tween.kill()

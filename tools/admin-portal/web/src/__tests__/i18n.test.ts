@@ -1,4 +1,6 @@
 import { createElement, type ReactNode } from "react";
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import type { StudioErrorCode } from "../../../server/studio-types.js";
@@ -32,6 +34,7 @@ const REQUIRED_STUDIO_ERROR_CODES: StudioErrorCode[] = [
   "DUPLICATE_ZONE_ID",
   "EMPTY_BATCH",
   "FORMAT_NOT_FOUND",
+  "FORBIDDEN",
   "HOOK_OPTION_UNSUPPORTED",
   "HOOK_UNCONFIGURED",
   "INBOX_FILE_NOT_FOUND",
@@ -44,11 +47,15 @@ const REQUIRED_STUDIO_ERROR_CODES: StudioErrorCode[] = [
   "INVALID_CARD_ID",
   "INVALID_COMMAND",
   "INVALID_COMPILER_OUTPUT",
+  "INVALID_CURSOR",
   "INVALID_FILENAME",
   "INVALID_HOST",
   "INVALID_JSON",
   "INVALID_JSON_OBJECT",
+  "INVALID_LIMIT",
   "INVALID_MANIFEST",
+  "INVALID_MAX_AGE_MS",
+  "INVALID_MAX_RESPONSE_BYTES",
   "INVALID_OUTCOME",
   "INVALID_PACK_ID",
   "INVALID_PACK_PATH",
@@ -91,6 +98,7 @@ const REQUIRED_STUDIO_ERROR_CODES: StudioErrorCode[] = [
   "PATH_TRAVERSAL",
   "PAYLOAD_TOO_LARGE",
   "PROPOSAL_NOT_FOUND",
+  "RATE_LIMITED",
   "READ_ONLY_PACK",
   "REPLAY_NOT_FOUND",
   "REQUEST_ABORTED",
@@ -133,7 +141,7 @@ describe("i18n", () => {
     }
   });
 
-  it("covers all 90 StudioErrorCode and 6 web error codes across en/ja/zh", () => {
+  it("covers all 96 StudioErrorCode and 6 web error codes across en/ja/zh", () => {
     const expectedCodes = new Set<string>([
       ...REQUIRED_STUDIO_ERROR_CODES,
       ...WEB_ONLY_ERROR_CODES,
@@ -286,5 +294,46 @@ describe("i18n", () => {
     expect(
       result.current.t("nakama.replays.batch_delete_confirm", { count: 3 }),
     ).toContain("3");
+  });
+
+  it("has zero dead/unused UI_STRINGS keys across web/src", () => {
+    expect("common.save" in UI_STRINGS).toBe(false);
+    const srcRoot = path.resolve(import.meta.dirname, "..");
+    const i18nTail = readFileSync(path.join(srcRoot, "i18n.ts"), "utf8");
+    const helperBody = i18nTail.slice(
+      i18nTail.indexOf("export function interpolate"),
+    );
+    const collectFiles = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) out.push(...collectFiles(full));
+        else if (
+          /\.(ts|tsx)$/.test(ent.name) &&
+          !full.includes("__tests__") &&
+          !full.endsWith("i18n.ts")
+        ) {
+          out.push(full);
+        }
+      }
+      return out;
+    };
+    const combinedSrc =
+      collectFiles(srcRoot)
+        .map((f) => readFileSync(f, "utf8"))
+        .join("\n") +
+      "\n" +
+      helperBody;
+    const dynPrefixes = [
+      "studio.catalog.filters.",
+      "studio.status.",
+      "studio.lock.",
+    ];
+    const dead = Object.keys(UI_STRINGS).filter(
+      (k) =>
+        !combinedSrc.includes(JSON.stringify(k)) &&
+        !dynPrefixes.some((p) => k.startsWith(p)),
+    );
+    expect(dead).toEqual([]);
   });
 });

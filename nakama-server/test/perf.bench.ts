@@ -11,7 +11,7 @@ import {
   type BenchCaseSpec,
 } from "../../packages/platform-kernel/test/perf-harness.js";
 import { listUserDecksPage, saveUserDeck } from "../src/deck-service.js";
-import { rpcHealth } from "../src/index.js";
+import { formatPrometheusMetrics, rpcHealth } from "../src/index.js";
 import {
   MAX_SYNC_PER_SEC,
   OP_INTENT,
@@ -1088,6 +1088,84 @@ async function main() {
           } finally {
             hOut.nk.storageList = origList;
             hOut.nk.storageRead = origRead;
+          }
+        };
+      })(),
+    },
+    {
+      id: "B5o",
+      name: "formatPrometheusMetrics + cardinality cap (80 packs capped at 64 + histogram)",
+      softWarnMs: 8,
+      hardFailMs: 30,
+      fn: (() => {
+        const h80 = createMockNakama({ includeDemoElements: false });
+        const logger = createMockLogger();
+        const manifestEntries: Array<Record<string, unknown>> = [];
+        const baseDeck = { name: "B", sections: { main: [] } };
+        for (let i = 0; i < 80; i++) {
+          const pid = `syn-card-${String(i).padStart(3, "0")}`;
+          const mPath = `packs/${pid}/manifest.json`;
+          h80.setFile(
+            mPath,
+            JSON.stringify({
+              schema: "tcg-pack-manifest-1",
+              packId: pid,
+              packVersion: "1.0.0",
+              engineCompat: {
+                protocolVersion: PLATFORM_PROTOCOL_VERSION,
+                minSdkVersion: "1.0.0",
+              },
+              name: { en: pid },
+              locales: ["en"],
+              defaultLocale: "en",
+              formats: [
+                {
+                  formatId: "fmt-1v1",
+                  name: { en: "1v1" },
+                  seatCount: 2,
+                  turnSchedule: "alternating",
+                  roomKind: "single_table",
+                  deckRules: {
+                    sections: [{ id: "main", minCards: 0, maxCards: 60 }],
+                  },
+                },
+              ],
+              presets: [
+                {
+                  id: "p0",
+                  name: { en: "P0" },
+                  colors: [],
+                  formatIds: ["fmt-1v1"],
+                  deck: baseDeck,
+                },
+              ],
+            }),
+          );
+          manifestEntries.push({
+            packId: pid,
+            packVersion: "1.0.0",
+            manifestPath: mPath,
+            rulesPath: `packs/${pid}/rules.es5.js`,
+            contentSha256: `sha-${i}`,
+          });
+        }
+        h80.setFile(
+          "packs/index.json",
+          JSON.stringify({ packs: manifestEntries }),
+        );
+        return () => {
+          const text = formatPrometheusMetrics(h80.nk, logger);
+          const loadedLines = text
+            .split("\n")
+            .filter((l) => l.startsWith("tcg_pack_loaded{"));
+          if (
+            loadedLines.length !== 65 ||
+            !loadedLines.some((l) => l.includes('pack_id="__other__"')) ||
+            !text.includes('tcg_match_loop_duration_seconds_bucket{le="+Inf"}')
+          ) {
+            throw new Error(
+              `Unexpected B5o prometheus output (loadedLines=${loadedLines.length})`,
+            );
           }
         };
       })(),

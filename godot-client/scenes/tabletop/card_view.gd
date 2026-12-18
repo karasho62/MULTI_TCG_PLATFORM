@@ -292,17 +292,24 @@ func setup(
 		if b is Dictionary and TcgUtils.as_string(b.get("id", "")) == "link":
 			has_link = true
 
-	var border_col := TcgThemeFactory.BORDER_SUBTLE
+	var border_col := TcgThemeFactory.border_subtle()
 	var border_w := 1
+	var state_markers: PackedStringArray = []
 	if is_selected:
 		border_col = TcgThemeFactory.BORDER_ACCENT
 		border_w = 3
+		state_markers.append(_i18n.tr_key("table.state_selected") if _i18n != null else "[Selected]")
 	elif is_actionable:
 		border_col = TcgThemeFactory.GLOW_LEGAL
 		border_w = 2
+		state_markers.append(_i18n.tr_key("table.state_actionable") if _i18n != null else "[Actionable]")
 	elif has_link:
 		border_col = TcgThemeFactory.GLOW_LINK
 		border_w = 2
+	for act_v in drag_actions:
+		if act_v is Dictionary and "attack" in TcgUtils.as_string(act_v.get("actionKind", "")).to_lower():
+			state_markers.append(_i18n.tr_key("table.state_attack") if _i18n != null else "[Targetable]")
+			break
 
 	_base_panel_style = TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL_ELEVATED, border_col, 8, border_w, 4)
 	add_theme_stylebox_override("panel", _base_panel_style)
@@ -328,7 +335,8 @@ func setup(
 		_cost_label.text = TcgUtils.as_string(card_meta.get("cardType", entity.get("entityKind", ""))).to_upper()
 
 	_seat_chip.text = "P%d" % (TcgUtils.as_int(entity.get("controllerSeat", 0)) + 1) if p_show_seat_chip else ""
-	_title_label.text = _i18n.resolve_text(card_meta.get("name", card_id))
+	var state_glyph := "★ " if is_selected else ("▶ " if is_actionable else ("⚡ " if has_link else ""))
+	_title_label.text = state_glyph + _i18n.resolve_text(card_meta.get("name", card_id))
 
 	var tex := _assets.get_card_texture(pack_id, card_id)
 	if tex != null:
@@ -356,9 +364,14 @@ func setup(
 			badge_texts.append(b_lbl)
 		if i < max_badges:
 			var pill := Label.new()
-			pill.text = b_lbl
-			pill.add_theme_font_size_override("font_size", 9)
 			var tone := TcgUtils.as_string(b_all.get("tone", "neutral"))
+			var tone_glyph := "🔗 " if tone == "link" else (
+				"🛡 " if tone == "shield" else (
+					"◆ " if tone == "accent" else ""
+				)
+			)
+			pill.text = tone_glyph + b_lbl
+			pill.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(10))
 			var col := TcgThemeFactory.GLOW_LINK if tone == "link" else (
 				TcgThemeFactory.GLOW_SHIELD if tone == "shield" else (
 					TcgThemeFactory.GLOW_LEGAL if tone == "accent" else Color("#fbbf24")
@@ -369,6 +382,8 @@ func setup(
 	var tip_parts: PackedStringArray = [_title_label.text]
 	if _cost_label.text != "":
 		tip_parts.append(_cost_label.text)
+	for sm in state_markers:
+		tip_parts.append(sm)
 	if not badge_texts.is_empty():
 		tip_parts.append("[" + ", ".join(badge_texts) + "]")
 	tooltip_text = " · ".join(tip_parts)

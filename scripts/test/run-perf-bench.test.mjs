@@ -208,4 +208,69 @@ echo '{"cases":[{"id":"B1","medianMs":5,"softWarnMs":10,"hardFailMs":20,"peakHea
   });
   assert.equal(ok.ok, true);
   assert.equal(ok.multiplier, 1.75);
+  assert.equal(ok.schema, "tcg-ops-report-1");
+  assert.equal(ok.summary.totalSuites, 1);
+  assert.equal(ok.summary.passedSuites, 1);
+  assert.equal(ok.summary.totalCases, 1);
+  assert.equal(ok.summary.passedCases, 1);
+  assert.equal(ok.suites[0].cases[0].effectiveSoftWarnMs, 10);
+  assert.equal(ok.suites[0].cases[0].effectiveHardFailMs, 35);
+
+  // Unmatched --filter returning 0 cases must fail closed even without --require-all
+  const tmpEmpty = fs.mkdtempSync(path.join(os.tmpdir(), "perf-filter-empty-"));
+  t.after(() => fs.rmSync(tmpEmpty, { recursive: true, force: true }));
+  const emptyBinDir = path.join(tmpEmpty, "node_modules", ".bin");
+  fs.mkdirSync(emptyBinDir, { recursive: true });
+  const emptyTsx = path.join(emptyBinDir, "tsx");
+  fs.writeFileSync(
+    emptyTsx,
+    "#!/usr/bin/env node\nconsole.log(JSON.stringify({ suite: 'admin-portal', results: [] }));\n",
+  );
+  fs.chmodSync(emptyTsx, 0o755);
+  const emptyPkgDir = path.join(tmpEmpty, "tools", "admin-portal");
+  fs.mkdirSync(path.join(emptyPkgDir, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(emptyPkgDir, "test", "perf.bench.ts"),
+    "// stub\n",
+  );
+  fs.writeFileSync(
+    path.join(emptyPkgDir, "package.json"),
+    JSON.stringify({ name: "@tcg/admin-portal-stub" }),
+  );
+  assert.throws(
+    () =>
+      runBenchRunner({
+        root: tmpEmpty,
+        suites: ["admin-portal"],
+        filter: "nonexistent-case-xyz",
+      }),
+    /Benchmark filter "nonexistent-case-xyz" matched 0 cases/,
+  );
+
+  // CLI --skip --json emits tcg-ops-report-1 with strict + multiplier
+  const benchScript = fileURLToPath(
+    new URL("../run-perf-bench.mjs", import.meta.url),
+  );
+  const skipped = spawnSync(
+    process.execPath,
+    [benchScript, "--skip", "--strict", "--json"],
+    { cwd: tmp, encoding: "utf8" },
+  );
+  assert.equal(skipped.status, 0, skipped.stderr);
+  const skipJson = JSON.parse(skipped.stdout);
+  assert.equal(skipJson.schema, "tcg-ops-report-1");
+  assert.equal(skipJson.skipped, true);
+  assert.equal(skipJson.strict, true);
+
+  // CLI invalid flag with --json emits structured error envelope on stdout
+  const badJson = spawnSync(
+    process.execPath,
+    [benchScript, "--bogus-flag", "--json"],
+    { cwd: tmp, encoding: "utf8" },
+  );
+  assert.equal(badJson.status, 2);
+  const errEnv = JSON.parse(badJson.stdout);
+  assert.equal(errEnv.schema, "tcg-ops-report-1");
+  assert.equal(errEnv.ok, false);
+  assert.equal(errEnv.code, "BENCH_CLI_ERROR");
 });

@@ -137,6 +137,16 @@ const BUILTIN_PROTOTYPE_OWNERS = new Set([
 
 const GLOBAL_HOST_ALIASES = new Set(["globalThis", "window", "self", "global"]);
 
+/** Default soft warning threshold for compiled Goja `rules.es5.js` bundles (512 KiB). */
+export const DEFAULT_RULES_BUNDLE_WARN_BYTES = 512 * 1024;
+
+/** Default soft warning threshold for compiled `client-pack.json` artifacts (8 MiB). */
+export const DEFAULT_CLIENT_PACK_WARN_BYTES = 8 * 1024 * 1024;
+
+const DEFAULT_SNIPPET_RADIUS = 36;
+const MIN_SNIPPET_RADIUS = 8;
+const MAX_SNIPPET_RADIUS = 120;
+
 /**
  * Standard Acorn parser options for strict ES5 Goja runtime bundles.
  */
@@ -418,12 +428,67 @@ function statementAlwaysTerminates(stmt) {
   return false;
 }
 
-function formatAstError(label, message, node) {
+function sanitizeSnippetSlice(text) {
+  return text.replace(/[\x00-\x1f\x7f]+/g, " ");
+}
+
+/**
+ * Extracts a single-line source diagnostic snippet highlighting `[node.start, node.end]`.
+ *
+ * @param {string | undefined} source
+ * @param {{ start?: number; end?: number } | null | undefined} node
+ * @param {number} [snippetRadius]
+ * @returns {string | null}
+ */
+export function extractAstSnippet(source, node, snippetRadius) {
+  if (
+    typeof source !== "string" ||
+    source.length === 0 ||
+    !node ||
+    typeof node.start !== "number" ||
+    typeof node.end !== "number" ||
+    !Number.isFinite(node.start) ||
+    !Number.isFinite(node.end)
+  ) {
+    return null;
+  }
+  const start = Math.max(0, Math.min(source.length, Math.floor(node.start)));
+  const end = Math.max(start, Math.min(source.length, Math.floor(node.end)));
+  if (end <= start) return null;
+
+  const rawRadius =
+    typeof snippetRadius === "number" && Number.isFinite(snippetRadius)
+      ? Math.floor(snippetRadius)
+      : DEFAULT_SNIPPET_RADIUS;
+  const radius = Math.max(
+    MIN_SNIPPET_RADIUS,
+    Math.min(MAX_SNIPPET_RADIUS, rawRadius),
+  );
+
+  const sliceStart = Math.max(0, start - radius);
+  const sliceEnd = Math.min(source.length, end + radius);
+  const lead = sliceStart > 0 ? "..." : "";
+  const trail = sliceEnd < source.length ? "..." : "";
+  const before = sanitizeSnippetSlice(source.slice(sliceStart, start));
+  const hitMax = radius * 2;
+  const hit =
+    end - start > hitMax
+      ? `${sanitizeSnippetSlice(source.slice(start, start + radius))}...${sanitizeSnippetSlice(
+          source.slice(end - Math.min(16, radius), end),
+        )}`
+      : sanitizeSnippetSlice(source.slice(start, end));
+  const after = sanitizeSnippetSlice(source.slice(end, sliceEnd));
+  return `${lead}${before}>>>${hit}<<<${after}${trail}`;
+}
+
+function formatAstError(label, message, node, source, snippetRadius) {
   const loc = node.loc?.start
     ? ` (line ${node.loc.start.line}:${node.loc.start.column + 1})`
     : "";
+  const snippet = extractAstSnippet(source, node, snippetRadius);
+  const near = snippet ? `; near "${snippet}"` : "";
   return new Error(
-    `${label} ${message}${loc}; incompatible with Nakama Goja ES5`,
+    `${label} ${message}${loc}; incompatible with Nakama Goja ES5${near}`,
   );
 }
 
@@ -433,7 +498,7 @@ function formatAstError(label, message, node) {
  * that fail under Nakama Goja ES5.
  *
  * @param {import("acorn").Program} ast
- * @param {{ readonly label?: string }} [options]
+ * @param {{ readonly label?: string; readonly source?: string; readonly snippetRadius?: number }} [options]
  * @returns {void}
  * @throws {Error} When unguarded ES6+ runtime APIs or non-ES5 RegExp flags are found.
  */
@@ -444,6 +509,11 @@ export function validateEs5RuntimeStdlib(ast, options) {
     options.label.trim().length > 0
       ? options.label.trim()
       : "Pack rules.es5.js";
+  const source =
+    options && typeof options.source === "string" ? options.source : undefined;
+  const snippetRadius = options?.snippetRadius;
+  const failAst = (message, node) =>
+    formatAstError(label, message, node, source, snippetRadius);
 
   function createFunctionScope(statements, extraParams, parent) {
     const locals = new Set(extraParams);
@@ -485,8 +555,7 @@ export function validateEs5RuntimeStdlib(ast, options) {
           ES6_FORBIDDEN_STATIC_MEMBERS[objName] ||
           GLOBAL_HOST_ALIASES.has(objName)
         ) {
-          throw formatAstError(
-            label,
+          throw failAst(
             `uses dynamic property lookup on '${objName}' which bypasses ES5 stdlib checks`,
             mem,
           );
@@ -497,8 +566,7 @@ export function validateEs5RuntimeStdlib(ast, options) {
         if (getMemberName(inner) === "prototype") {
           for (const owner of getStaticAliases(inner.object, scope)) {
             if (BUILTIN_PROTOTYPE_OWNERS.has(owner)) {
-              throw formatAstError(
-                label,
+              throw failAst(
                 `uses dynamic property lookup on '${owner}.prototype' which bypasses ES5 stdlib checks`,
                 mem,
               );
@@ -515,11 +583,7 @@ export function validateEs5RuntimeStdlib(ast, options) {
         !isPredicate &&
         !guards.has(`member:${objName}.${prop}`)
       ) {
-        throw formatAstError(
-          label,
-          `uses unguarded ES6+ API '${objName}.${prop}'`,
-          mem,
-        );
+        throw failAst(`uses unguarded ES6+ API '${objName}.${prop}'`, mem);
       }
       if (
         GLOBAL_HOST_ALIASES.has(objName) &&
@@ -528,11 +592,7 @@ export function validateEs5RuntimeStdlib(ast, options) {
         !guards.has(`member:${objName}.${prop}`) &&
         !guards.has(`global:${prop}`)
       ) {
-        throw formatAstError(
-          label,
-          `uses unguarded ES6+ API '${objName}.${prop}'`,
-          mem,
-        );
+        throw failAst(`uses unguarded ES6+ API '${objName}.${prop}'`, mem);
       }
     }
     if (mem.object.type === "MemberExpression") {
@@ -546,8 +606,7 @@ export function validateEs5RuntimeStdlib(ast, options) {
             !guards.has(`proto:${owner}.${prop}`) &&
             !guards.has(`method:${prop}`)
           ) {
-            throw formatAstError(
-              label,
+            throw failAst(
               `uses unguarded ES6+ API '${owner}.prototype.${prop}'`,
               mem,
             );
@@ -566,11 +625,7 @@ export function validateEs5RuntimeStdlib(ast, options) {
           ES6_FORBIDDEN_GLOBALS.has(name) &&
           !guards.has(`global:${name}`)
         ) {
-          throw formatAstError(
-            label,
-            `uses unguarded ES6+ global '${name}'`,
-            node,
-          );
+          throw failAst(`uses unguarded ES6+ global '${name}'`, node);
         }
         return;
       }
@@ -722,11 +777,7 @@ export function validateEs5RuntimeStdlib(ast, options) {
             ES6_FORBIDDEN_INSTANCE_METHODS.has(prop) &&
             !guards.has(`method:${prop}`)
           ) {
-            throw formatAstError(
-              label,
-              `uses unguarded ES6+ method '.${prop}()'`,
-              node,
-            );
+            throw failAst(`uses unguarded ES6+ method '.${prop}()'`, node);
           }
         } else {
           visitExpr(node.callee, scope, guards, false);
@@ -741,11 +792,7 @@ export function validateEs5RuntimeStdlib(ast, options) {
             if (aliases.indexOf("RegExp") >= 0) {
               const flags = flagsArg.value;
               if (/[^gim]/.test(flags)) {
-                throw formatAstError(
-                  label,
-                  `uses non-ES5 RegExp flags '${flags}'`,
-                  node,
-                );
+                throw failAst(`uses non-ES5 RegExp flags '${flags}'`, node);
               }
             }
           }
@@ -929,7 +976,7 @@ export function validateEs5RuntimeStdlib(ast, options) {
  *
  * @param {string} code
  * @param {(code: string, options: typeof ES5_PARSE_OPTIONS) => import("acorn").Program} parseFn
- * @param {{ readonly label?: string }} [options]
+ * @param {{ readonly label?: string; readonly source?: string; readonly snippetRadius?: number }} [options]
  * @returns {import("acorn").Program}
  * @throws {TypeError} When `parseFn` is not a function.
  * @throws {Error} When `code` fails ES5 parsing or Goja ES5 stdlib checks.
@@ -941,6 +988,14 @@ export function parseAndValidateEs5(code, parseFn, options) {
     );
   }
   const ast = parseFn(code, ES5_PARSE_OPTIONS);
-  validateEs5RuntimeStdlib(ast, options);
+  const resolvedOptions =
+    options && typeof options === "object"
+      ? {
+          label: options.label,
+          source: typeof options.source === "string" ? options.source : code,
+          snippetRadius: options.snippetRadius,
+        }
+      : { source: code };
+  validateEs5RuntimeStdlib(ast, resolvedOptions);
   return ast;
 }

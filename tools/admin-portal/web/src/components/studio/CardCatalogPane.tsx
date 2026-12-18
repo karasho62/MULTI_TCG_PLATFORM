@@ -246,30 +246,29 @@ export const CardCatalogPane = memo(function CardCatalogPane({
 
   return (
     <div className="panel stack">
-      <div className="row">
-        <div
-          className="row"
-          style={{
-            flex: "2 1 200px",
-            minWidth: 170,
-            gap: 4,
-            flexWrap: "nowrap",
-          }}
-        >
+      <div className="catalog-filter-row">
+        <div className="catalog-search-group">
           <input
             ref={searchInputRef}
             type="text"
+            className="catalog-search-input"
             aria-label={t("studio.catalog.search_aria")}
             placeholder={t("studio.catalog.search_placeholder")}
             value={query}
             onChange={(e) => onQueryChange(e.target.value)}
             onKeyDown={(e) => {
+              if (
+                e.nativeEvent.isComposing ||
+                e.keyCode === 229 ||
+                e.key === "Process"
+              ) {
+                return;
+              }
               if (e.key === "Escape" && query) {
                 e.preventDefault();
                 onQueryChange("");
               }
             }}
-            style={{ flex: 1, minWidth: 140 }}
           />
           {query && (
             <button
@@ -287,7 +286,7 @@ export const CardCatalogPane = memo(function CardCatalogPane({
         </div>
         <select
           aria-label={t("studio.catalog.filter_set")}
-          style={{ flex: "1 1 105px", minWidth: 100 }}
+          className="catalog-filter-select"
           value={setFilter}
           onChange={(e) => onSetFilterChange(e.target.value)}
         >
@@ -300,7 +299,7 @@ export const CardCatalogPane = memo(function CardCatalogPane({
         </select>
         <select
           aria-label={t("studio.catalog.filter_type")}
-          style={{ flex: "1 1 105px", minWidth: 100 }}
+          className="catalog-filter-select"
           value={typeFilter}
           onChange={(e) => onTypeFilterChange(e.target.value)}
         >
@@ -313,7 +312,7 @@ export const CardCatalogPane = memo(function CardCatalogPane({
         </select>
         <select
           aria-label={t("studio.catalog.filter_color")}
-          style={{ flex: "1 1 105px", minWidth: 100 }}
+          className="catalog-filter-select"
           value={colorFilter}
           onChange={(e) => onColorFilterChange(e.target.value)}
         >
@@ -326,7 +325,7 @@ export const CardCatalogPane = memo(function CardCatalogPane({
         </select>
         <select
           aria-label={t("studio.catalog.filter_status")}
-          style={{ flex: "1 1 115px", minWidth: 110 }}
+          className="catalog-filter-select"
           value={statusFilter}
           onChange={(e) =>
             onStatusFilterChange(e.target.value as "" | ReviewStatus)
@@ -341,7 +340,7 @@ export const CardCatalogPane = memo(function CardCatalogPane({
         </select>
         <select
           aria-label={t("studio.catalog.filter_flag")}
-          style={{ flex: "1 1 120px", minWidth: 115 }}
+          className="catalog-filter-select"
           value={flagFilter}
           onChange={(e) =>
             onFlagFilterChange(
@@ -379,12 +378,14 @@ export const CardCatalogPane = memo(function CardCatalogPane({
               !writable
                 ? t("studio.readonly_action_hint")
                 : batchCount === 0
-                  ? "No target cards available"
+                  ? t("studio.catalog.tooltip.no_targets")
                   : compileHook && !trusted
-                    ? "Trust pack scripts to run hooks.compile"
+                    ? t("studio.catalog.tooltip.trust_compile")
                     : compileHook
-                      ? `Uses hooks.compile (${compileHook.command})`
-                      : "Uses built-in deterministic compiler scaffold"
+                      ? t("studio.catalog.tooltip.uses_compile_hook", {
+                          command: compileHook.command,
+                        })
+                      : t("studio.catalog.tooltip.uses_builtin_compiler")
             }
             onClick={() => {
               if (
@@ -417,10 +418,13 @@ export const CardCatalogPane = memo(function CardCatalogPane({
               !writable && !llmDryRun
                 ? t("studio.readonly_action_hint")
                 : batchCount === 0
-                  ? "No target cards available"
+                  ? t("studio.catalog.tooltip.no_targets")
                   : settings?.llm.hasEffectiveApiKey
-                    ? `Using ${settings.llm.provider}/${settings.llm.model}`
-                    : "Configure LLM API key in Settings"
+                    ? t("studio.catalog.tooltip.llm_ready", {
+                        provider: settings.llm.provider,
+                        model: settings.llm.model,
+                      })
+                    : t("studio.catalog.tooltip.llm_missing_key")
             }
           >
             {t("studio.catalog.llm_generate")}
@@ -707,6 +711,13 @@ export const CardCatalogPane = memo(function CardCatalogPane({
               onChange={(e) => setPageInput(e.target.value)}
               onBlur={commitPageJump}
               onKeyDown={(e) => {
+                if (
+                  e.nativeEvent.isComposing ||
+                  e.keyCode === 229 ||
+                  e.key === "Process"
+                ) {
+                  return;
+                }
                 if (e.key === "Enter") {
                   e.preventDefault();
                   commitPageJump();

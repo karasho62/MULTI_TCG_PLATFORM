@@ -251,3 +251,53 @@ test("runHygieneCheck flags RFC1918 and CGNAT private IPv4 literals in Compose, 
   const ipViolations = dirty.violations.filter((v) => v.check === "private-ip");
   assert.equal(ipViolations.length, 4);
 });
+
+test("runHygieneCheck guards docs/**, scripts/*.sh, nakama:9100, CRLF/4-backtick fences, <...> links, and ADR sequence/README coverage", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hygiene-wave13-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const git = initTempGitRepo(tmp);
+  fs.mkdirSync(path.join(tmp, "docs", "adr"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "docs", "ops"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "scripts"), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmp, "docs", "adr", "0001-alpha.md"),
+    "# ADR-0001\r\n````bash\r\n# fenced [ignored](./does-not-exist.md)\r\n````\r\n~~~txt\r\n[also-ignored](./missing-in-tilde.md)\r\n~~~\r\n",
+  );
+  fs.writeFileSync(
+    path.join(tmp, "docs", "ops", "runbook.md"),
+    "# Ops Runbook\r\nScrape http://nakama:9100/metrics via loopback.\r\n",
+  );
+  fs.writeFileSync(
+    path.join(tmp, "scripts", "ops.sh"),
+    "#!/bin/sh\necho loopback-127.0.0.1\n",
+  );
+  fs.writeFileSync(
+    path.join(tmp, "README.md"),
+    "- [ADR-0001](<docs/adr/0001-alpha.md>)\n- [Runbook](docs/ops/runbook.md)\n",
+  );
+  git(["add", "."]);
+  git(["commit", "-m", "chore: wave13 hygiene baseline"]);
+
+  const clean = runHygieneCheck({ root: tmp });
+  assert.equal(clean.ok, true, JSON.stringify(clean));
+
+  // Unlinked ADR + duplicate prefix + private IP in docs/** and scripts/*.sh
+  fs.writeFileSync(
+    path.join(tmp, "docs", "adr", "0001-dup.md"),
+    "# Dup\nhost: " + "192.168." + "2.10\n",
+  );
+  fs.writeFileSync(
+    path.join(tmp, "scripts", "ops.sh"),
+    "#!/bin/sh\nHOST=" + "100.64." + "9.9\n",
+  );
+
+  const dirty = runHygieneCheck({ root: tmp, includeUntracked: true });
+  assert.equal(dirty.ok, false);
+  assert.ok(
+    dirty.violations.some((v) => v.check === "adr-hygiene"),
+    "must flag duplicate/unlinked ADRs",
+  );
+  const privIps = dirty.violations.filter((v) => v.check === "private-ip");
+  assert.equal(privIps.length, 2);
+});

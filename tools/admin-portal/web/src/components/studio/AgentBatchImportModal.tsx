@@ -127,7 +127,10 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
     } catch (err) {
       return {
         valid: false as const,
-        error: err instanceof Error ? err.message : "Invalid JSON",
+        error:
+          err instanceof Error
+            ? err.message
+            : t("studio.import_modal.invalid_json_fallback"),
       };
     }
   }, [debouncedText, isTooLargeForAutoPreview, cardById, allCardsLoaded, t]);
@@ -146,6 +149,7 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
         className="modal stack"
         role="dialog"
         aria-modal="true"
+        aria-busy={busy || undefined}
         aria-labelledby="import-modal-title"
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}

@@ -15,6 +15,7 @@ import {
 } from "../server/authoring-service.js";
 import {
   computeCardSourceDigest as computeFastDigest,
+  evictPackCaches,
   filterPackCardLazyEntries,
   findPackCardMetadata,
   getPackDetail,
@@ -29,6 +30,8 @@ import {
   resolveInsideDirForWrite,
   JobManager,
   StudioError,
+  buildIsolatedHookEnv,
+  formatSseFrame,
   runSubprocess,
   readBoundedResponseText,
   parseUpstreamJson,
@@ -36,14 +39,18 @@ import {
   withReadOnlyPackGuard,
   withReadOnlyPackGuardAsync,
 } from "../server/command-utils.js";
+import { clearDoctorToolchainCacheForTests } from "../server/doctor-service.js";
 import {
   generateCardRulesWithLlm,
+  getLlmRuntimeStats,
   resetLlmCircuitBreakersForTests,
+  resetLlmRuntimeStatsForTests,
 } from "../server/llm-client.js";
 import {
   callNakamaRpc,
   clearNakamaReadCache,
 } from "../server/nakama-ops-service.js";
+import { getOpenApiSpec, OPENAPI_ROUTE_SPECS } from "../server/openapi.js";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -66,6 +73,7 @@ import type {
   InboxScanResult,
   LlmGenerateResult,
   NakamaBatchDeleteResult,
+  NakamaPruneReplaysResult,
   NakamaPruneRoomsResult,
   NakamaStatusReport,
   PackAuditReport,
@@ -7260,5 +7268,1134 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
       docInsecure.data.checks.find((c) => c.id === "studio-runtime")?.status,
       "warn",
     );
+  });
+
+  test("Wave 13 SSE, JobManager Reaper & UTF-8 Subprocess Hardening", async (t) => {
+    // 1. formatSseFrame discriminated formatting
+    const snapFrame = formatSseFrame({
+      id: 42,
+      event: "snapshot",
+      data: {
+        jobId: "job-1",
+        status: "running",
+        exitCode: null,
+        output: "hi",
+        offset: 42,
+        resumed: false,
+      },
+    });
+    assert.match(snapFrame, /^id: 42\nevent: snapshot\ndata: /);
+    assert.ok(snapFrame.endsWith("\n\n"));
+
+    const chunkFrame = formatSseFrame({
+      id: 45,
+      event: "chunk",
+      data: { chunk: "abc", offset: 45 },
+    });
+    assert.match(chunkFrame, /^id: 45\nevent: chunk\n/);
+
+    const doneFrame = formatSseFrame({
+      event: "done",
+      data: { status: "succeeded", exitCode: 0 },
+    });
+    assert.match(doneFrame, /^event: done\ndata: /);
+
+    const shutdownFrame = formatSseFrame({
+      event: "shutdown",
+      data: { reason: "shutdown" },
+    });
+    assert.match(shutdownFrame, /^event: shutdown\ndata: /);
+
+    // 2. Partial UTF-8 multi-byte tail trimming in runSubprocess capture
+    const utf8Proc = await runSubprocess(
+      process.execPath,
+      ["-e", 'process.stdout.write(Buffer.from("a😀", "utf8"));'],
+      { cwd: platformRoot, timeoutMs: 5000, maxOutputBytes: 3 },
+    );
+    assert.equal(utf8Proc.exitCode, 0);
+    assert.equal(utf8Proc.stdout, "a\n[output truncated]");
+    assert.equal(utf8Proc.stdout.includes("\uFFFD"), false);
+
+    // 3. SIGTERM -> 2s -> SIGKILL escalation & JobManager finishedAt TTL reaper
+    const jm = new JobManager();
+    const trapChild = jm.startJob({
+      task: "wave13-trap-term",
+      label: "Trap SIGTERM",
+      executable: process.execPath,
+      args: [
+        "-e",
+        "process.on('SIGTERM', () => {}); console.log('PID=' + process.pid); setInterval(() => {}, 1000);",
+      ],
+      cwd: platformRoot,
+      timeoutMs: 15_000,
+    });
+    let trappedPid = 0;
+    for (let i = 0; i < 60; i++) {
+      const cur = jm.getJob(trapChild.jobId);
+      const m = /PID=(\d+)/.exec(cur?.output ?? "");
+      if (m) {
+        trappedPid = Number.parseInt(m[1]!, 10);
+        break;
+      }
+      if (cur && cur.status !== "running") {
+        assert.fail(
+          `trapChild exited prematurely (${cur.status}, code=${cur.exitCode}): ${cur.output}`,
+        );
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(trappedPid > 0);
+    jm.cancelJob(trapChild.jobId);
+    assert.equal(jm.getJob(trapChild.jobId)?.status, "failed");
+    assert.match(jm.getJob(trapChild.jobId)?.output ?? "", /\[cancelled\]/);
+    // SIGKILL fires after 2s escalation; poll until OS reaps child
+    let dead = false;
+    for (let i = 0; i < 40; i++) {
+      try {
+        process.kill(trappedPid, 0);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+          dead = true;
+          break;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(dead, true);
+
+    // Populate > 10 finished jobs and verify reaper keeps >= 10 while trimming expired beyond TTL
+    for (let i = 0; i < 12; i++) {
+      const j = jm.startJob({
+        task: `quick-${i}`,
+        label: `Quick ${i}`,
+        executable: process.execPath,
+        args: ["-e", "process.exit(0)"],
+        cwd: platformRoot,
+        timeoutMs: 5000,
+      });
+      for (let w = 0; w < 40; w++) {
+        if (jm.getJob(j.jobId)?.status !== "running") break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    }
+    assert.ok(jm.listJobs().length >= 12);
+    jm.reapStaleJobs(Date.now() + 2 * 60 * 60 * 1000, 60 * 60 * 1000);
+    assert.equal(jm.listJobs().length, 10);
+    jm.shutdown();
+
+    // 4. Child env secret stripping for custom pack hooks & client disconnect abort on test-card/audit
+    const savedNakamaKey = process.env.NAKAMA_SERVER_KEY;
+    const savedLlmKey = process.env.STUDIO_LLM_API_KEY;
+    const savedCustomKey = process.env.TCG_LLM_HOOK_SECRET_W13;
+    process.env.NAKAMA_SERVER_KEY = "leak-nakama-secret-123";
+    process.env.STUDIO_LLM_API_KEY = "leak-llm-secret-456";
+    process.env.TCG_LLM_HOOK_SECRET_W13 = "leak-custom-secret-789";
+    t.after(() => {
+      if (savedNakamaKey === undefined) delete process.env.NAKAMA_SERVER_KEY;
+      else process.env.NAKAMA_SERVER_KEY = savedNakamaKey;
+      if (savedLlmKey === undefined) delete process.env.STUDIO_LLM_API_KEY;
+      else process.env.STUDIO_LLM_API_KEY = savedLlmKey;
+      if (savedCustomKey === undefined)
+        delete process.env.TCG_LLM_HOOK_SECRET_W13;
+      else process.env.TCG_LLM_HOOK_SECRET_W13 = savedCustomKey;
+    });
+
+    const isolatedEnv = buildIsolatedHookEnv(undefined, [
+      "TCG_LLM_HOOK_SECRET_W13",
+    ]);
+    assert.equal(isolatedEnv.NAKAMA_SERVER_KEY, undefined);
+    assert.equal(isolatedEnv.STUDIO_LLM_API_KEY, undefined);
+    assert.equal(isolatedEnv.TCG_LLM_HOOK_SECRET_W13, undefined);
+
+    const isoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tcg-w13-hook-"));
+    t.after(() => fs.rmSync(isoRoot, { recursive: true, force: true }));
+    const hookPackDir = path.join(isoRoot, "packs", "hook-sec");
+    createFixturePack(hookPackDir, { packId: "hook-sec" });
+    fs.writeFileSync(
+      path.join(hookPackDir, "audit-probe.mjs"),
+      "console.log(JSON.stringify({ nakama: Boolean(process.env.NAKAMA_SERVER_KEY), llm: Boolean(process.env.STUDIO_LLM_API_KEY), custom: Boolean(process.env.TCG_LLM_HOOK_SECRET_W13) }));\n",
+    );
+    fs.writeFileSync(
+      path.join(hookPackDir, "sleep-probe.mjs"),
+      "setTimeout(() => console.log('late'), 5000);\n",
+    );
+    fs.writeFileSync(
+      path.join(hookPackDir, "studio.config.json"),
+      JSON.stringify({
+        schema: "tcg-pack-studio-1",
+        packId: "hook-sec",
+        commands: {
+          audit: "node audit-probe.mjs",
+          test: "node sleep-probe.mjs",
+        },
+      }),
+    );
+    const isoApp = createStudioApp({
+      platformRoot: isoRoot,
+      externalPacksRoot: null,
+      settingsFile: path.join(isoRoot, ".studio.local.json"),
+    });
+    const isoStarted = await isoApp.start(0, "127.0.0.1");
+    t.after(() => isoApp.close());
+
+    await fetchJson(isoStarted.url, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        llm: { apiKeyEnv: "TCG_LLM_HOOK_SECRET_W13" },
+      }),
+    });
+    await fetchJson(isoStarted.url, "/api/packs/hook-sec/trust", {
+      method: "POST",
+      body: JSON.stringify({ trusted: true }),
+    });
+    const auditRes = await fetchJson<PackAuditReport>(
+      isoStarted.url,
+      "/api/packs/hook-sec/audit",
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    assert.equal(auditRes.status, 200);
+    assert.deepEqual(auditRes.data.customAudit?.parsed, {
+      nakama: false,
+      llm: false,
+      custom: false,
+    });
+
+    // Abort in-flight test-card HTTP request -> child stops fast
+    const ac = new AbortController();
+    const tAbortStart = Date.now();
+    setTimeout(() => ac.abort(), 80);
+    await assert.rejects(() =>
+      fetch(`${isoStarted.url}/api/packs/hook-sec/authoring/test-card`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cardId: "FX-001" }),
+        signal: ac.signal,
+      }),
+    );
+    assert.ok(Date.now() - tAbortStart < 2000);
+  });
+
+  test("Wave 13 HTTP Security Boundary, Rate Bounds & Corrupt .studio.local.json Recovery", async (t) => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tcg-w13-sec-"));
+    t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+    const secPackDir = path.join(tmpRoot, "packs", "sec-pack");
+    createFixturePack(secPackDir, { packId: "sec-pack" });
+
+    const settingsFile = path.join(tmpRoot, ".studio.local.json");
+    const app = createStudioApp({
+      platformRoot: tmpRoot,
+      externalPacksRoot: null,
+      settingsFile,
+      rateLimit: {
+        windowMs: 10_000,
+        maxRequests: 2,
+        mutatingMaxRequests: 20,
+      },
+    });
+    const started = await app.start(0, "127.0.0.1");
+    t.after(() => app.close());
+
+    // 1. Oversized Content-Length rejected immediately before chunk read
+    const oversizeRes = await new Promise<{ status: number; code: string }>(
+      (resolve, reject) => {
+        const u = new URL(`${started.url}/api/settings`);
+        const req = http.request(
+          {
+            hostname: u.hostname,
+            port: u.port,
+            path: u.pathname,
+            method: "PUT",
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": String(2 * 1024 * 1024),
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => {
+              const body = JSON.parse(
+                Buffer.concat(chunks).toString("utf8"),
+              ) as { error: { code: string } };
+              resolve({ status: res.statusCode ?? 0, code: body.error.code });
+            });
+          },
+        );
+        req.on("error", reject);
+        req.write('{"x":1}');
+        req.end();
+      },
+    );
+    assert.equal(oversizeRes.status, 413);
+    assert.equal(oversizeRes.code, "PAYLOAD_TOO_LARGE");
+
+    // 2. validateCardIdArray (> 2000), agent-batch/import (> 2000 items), /cards query length bounds
+    const tooManyIds = Array.from({ length: 2001 }, (_, i) => `C-${i}`);
+    const batchVerifyCap = await fetchJson<{ error: { code: string } }>(
+      started.url,
+      "/api/packs/sec-pack/drafts/batch-verify",
+      { method: "POST", body: JSON.stringify({ cardIds: tooManyIds }) },
+    );
+    assert.equal(batchVerifyCap.status, 422);
+    assert.equal(batchVerifyCap.data.error.code, "VALIDATION_ERROR");
+
+    const importCap = await fetchJson<{ error: { code: string } }>(
+      started.url,
+      "/api/packs/sec-pack/authoring/agent-batch/import",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          items: Array.from({ length: 2001 }, (_, i) => ({
+            cardId: `C-${i}`,
+          })),
+        }),
+      },
+    );
+    assert.equal(importCap.status, 422);
+    assert.equal(importCap.data.error.code, "VALIDATION_ERROR");
+
+    const longQuery = await fetchJson<{ error: { code: string } }>(
+      started.url,
+      `/api/packs/sec-pack/cards?q=${"a".repeat(257)}`,
+    );
+    assert.equal(longQuery.status, 422);
+    assert.equal(longQuery.data.error.code, "VALIDATION_ERROR");
+
+    // 3. Cross-origin Referer rejected when Origin header is omitted
+    const refererRejected = await fetch(
+      `${started.url}/api/packs/sec-pack/trust`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Referer: "https://evil.example/app",
+        },
+        body: JSON.stringify({ trusted: true }),
+      },
+    );
+    assert.equal(refererRejected.status, 403);
+    const refBody = (await refererRejected.json()) as {
+      error: { code: StudioErrorCode };
+    };
+    assert.equal(refBody.error.code, "CSRF_ORIGIN_REJECTED");
+
+    // 4. Rate limiter (2 reqs allowed, 3rd -> 429 RATE_LIMITED + Retry-After, ignores X-Forwarded-For)
+    for (let i = 0; i < 2; i++) {
+      const r = await fetch(`${started.url}/api/nakama/ops/prune-rooms`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-For": `203.0.113.${i + 10}`,
+        },
+        body: JSON.stringify({ maxDeletes: 0 }), // fails 422 validation after passing rate limit
+      });
+      assert.equal(r.status, 422);
+    }
+    const rateLimited = await fetch(
+      `${started.url}/api/nakama/ops/prune-rooms`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-For": "198.51.100.77",
+        },
+        body: JSON.stringify({}),
+      },
+    );
+    assert.equal(rateLimited.status, 429);
+    assert.ok(Number(rateLimited.headers.get("retry-after")) >= 1);
+    const rlBody = (await rateLimited.json()) as {
+      error: { code: StudioErrorCode };
+    };
+    assert.equal(rlBody.error.code, "RATE_LIMITED");
+
+    // 5. Corrupt .studio.local.json quarantine (<= 3 backups retained, /api/doctor warning) + serialized trust
+    fs.writeFileSync(settingsFile, "{corrupt-1");
+    assert.equal(app.registry.listDiscoveredPacks().length, 1);
+    const docQuarantine = await fetchJson<DoctorReport>(
+      started.url,
+      "/api/doctor",
+    );
+    assert.equal(docQuarantine.status, 200);
+    const recCheck = docQuarantine.data.checks.find(
+      (c) => c.id === "settings-recovery",
+    );
+    assert.ok(recCheck);
+    assert.equal(recCheck.status, "warn");
+    for (let k = 2; k <= 5; k++) {
+      await new Promise((r) => setTimeout(r, 5));
+      fs.writeFileSync(settingsFile, `{corrupt-${k}`);
+      app.registry.getSettings();
+    }
+    const backups = fs
+      .readdirSync(tmpRoot)
+      .filter((f) => f.startsWith(".studio.local.json.corrupt."));
+    assert.ok(backups.length >= 1 && backups.length <= 3);
+    if (process.platform !== "win32") {
+      const mode = fs.statSync(path.join(tmpRoot, backups[0]!)).mode & 0o777;
+      assert.equal(mode, 0o600);
+    }
+  });
+
+  test("Wave 13 Nakama Abort/Cause Separation, OpenAPI 3.1 Sync & Structured Audit Log", async (t) => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tcg-w13-nakama-"));
+    t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+    createFixturePack(path.join(tmpRoot, "packs", "openapi-pack"), {
+      packId: "openapi-pack",
+    });
+
+    let slowDelayMs = 0;
+    let mockMode: "ok" | "forbidden" | "invalid_cursor" | "invalid_limit" =
+      "ok";
+    const nakamaMock = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v2/account/authenticate/device") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ token: "opaque-w13-jwt" }));
+        return;
+      }
+      if (url.pathname === "/v2/rpc/tcg_health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            payload: JSON.stringify({
+              ok: true,
+              value: {
+                service: "nakama-test",
+                caches: {
+                  packCacheCount: 2,
+                  packCacheMax: 64,
+                  packCacheEvictions: 0,
+                  checkpointCacheCount: 1,
+                  checkpointCacheMax: 128,
+                  checkpointCacheHits: 14,
+                  checkpointCacheMisses: 3,
+                  checkpointCacheEvictions: 1,
+                },
+                metrics: {
+                  activeMatches: 1,
+                  syncRateLimited: 0,
+                  matchesInitialized: 10,
+                  matchesCompleted: 9,
+                  matchLoopMaxMs: 12,
+                  waitingTimeoutForfeits: 0,
+                  replaySaveFailures: 0,
+                  seriesReportFailures: 0,
+                  casRetries: 0,
+                  staleLaunchRecoveries: 0,
+                  seriesRestartRecoveries: 0,
+                  packCacheHits: 5,
+                  packCacheMisses: 1,
+                  matchLoopCount: 25,
+                  matchLoopTotalMs: 120,
+                  matchLoopDurationBuckets: {
+                    boundsSec: [0.005, 0.015, 0.05],
+                    cumulativeCounts: [10, 20, 25],
+                    count: 25,
+                    sumSec: 0.12,
+                  },
+                  emptyAbandonedCloses: 2,
+                  watchdogTerminations: 1,
+                  opsRoomsPruned: 4,
+                  opsSeriesPruned: 2,
+                  packHotReloads: 3,
+                  packReloadFailures: 1,
+                  packs: {
+                    "openapi-pack": {
+                      loaded: true,
+                      loadCount: 2,
+                      contentSha256: "a".repeat(64),
+                    },
+                  },
+                },
+              },
+            }),
+          }),
+        );
+        return;
+      }
+      if (url.pathname === "/v2/rpc/tcg_list_packs") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            payload: JSON.stringify({ ok: true, value: { packs: [] } }),
+          }),
+        );
+        return;
+      }
+      if (url.pathname === "/v2/rpc/tcg_ops_prune_replays") {
+        const respond = () => {
+          if (mockMode === "forbidden") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                payload: JSON.stringify({
+                  ok: false,
+                  errorCode: "FORBIDDEN",
+                  error: "FORBIDDEN: operator only",
+                }),
+              }),
+            );
+            return;
+          }
+          if (mockMode === "invalid_cursor") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                payload: JSON.stringify({
+                  ok: false,
+                  errorCode: "INVALID_CURSOR",
+                  error: "INVALID_CURSOR: bad cursor",
+                }),
+              }),
+            );
+            return;
+          }
+          if (mockMode === "invalid_limit") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                payload: JSON.stringify({
+                  ok: false,
+                  errorCode: "INVALID_LIMIT",
+                  error: "INVALID_LIMIT: bad limit",
+                }),
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              payload: JSON.stringify({
+                ok: true,
+                value: {
+                  deletedOrphans: 2,
+                  deletedExpired: 5,
+                  scanned: 9,
+                  cursor: "next-cur-2",
+                },
+              }),
+            }),
+          );
+        };
+        if (slowDelayMs > 0) setTimeout(respond, slowDelayMs);
+        else respond();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) =>
+      nakamaMock.listen(0, "127.0.0.1", resolve),
+    );
+    t.after(() => new Promise<void>((r) => nakamaMock.close(() => r())));
+    const nakamaAddr = nakamaMock.address() as AddressInfo;
+
+    const auditEvents: Array<Record<string, unknown>> = [];
+    const app = createStudioApp({
+      platformRoot: tmpRoot,
+      externalPacksRoot: null,
+      settingsFile: path.join(tmpRoot, ".studio.local.json"),
+      logger: (ev) => auditEvents.push(ev),
+    });
+    const started = await app.start(0, "127.0.0.1");
+    t.after(() => app.close());
+
+    await fetchJson(started.url, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        nakama: {
+          httpUrl: `http://127.0.0.1:${nakamaAddr.port}`,
+          serverKey: "secret-nakama-key-w13",
+        },
+      }),
+    });
+
+    // 1. callNakamaRpc caller AbortSignal -> 408 REQUEST_ABORTED with .cause; HTTP sendError strips .cause
+    const cfg = app.registry.getSettings().nakama;
+    slowDelayMs = 400;
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error("caller-cancelled")), 40);
+    await assert.rejects(
+      () => callNakamaRpc(cfg, "tcg_ops_prune_replays", {}, false, ac.signal),
+      (err: unknown) => {
+        assert.ok(err instanceof StudioError);
+        assert.equal(err.statusCode, 408);
+        assert.equal(err.code, "REQUEST_ABORTED");
+        assert.ok(err.cause !== undefined);
+        return true;
+      },
+    );
+    slowDelayMs = 0;
+
+    // 2. FORBIDDEN & INVALID_CURSOR upstream propagation (zero internal cause leaked over HTTP)
+    mockMode = "forbidden";
+    const forbRes = await fetchJson<{
+      error: { code: StudioErrorCode; cause?: unknown };
+    }>(started.url, "/api/nakama/ops/prune-replays", {
+      method: "POST",
+      body: JSON.stringify({ maxDeletes: 10 }),
+    });
+    assert.equal(forbRes.status, 403);
+    assert.equal(forbRes.data.error.code, "FORBIDDEN");
+    assert.equal("cause" in forbRes.data.error, false);
+
+    mockMode = "invalid_cursor";
+    const badCursorRes = await fetchJson<{ error: { code: StudioErrorCode } }>(
+      started.url,
+      "/api/nakama/ops/prune-replays",
+      { method: "POST", body: JSON.stringify({ maxDeletes: 10 }) },
+    );
+    assert.equal(badCursorRes.status, 400);
+    assert.equal(badCursorRes.data.error.code, "INVALID_CURSOR");
+    mockMode = "ok";
+
+    // Local validation on prune-replays + CSRF GET refusal + success mapping
+    const getPrune = await fetchJson<{ error: { code: StudioErrorCode } }>(
+      started.url,
+      "/api/nakama/ops/prune-replays",
+    );
+    assert.equal(getPrune.status, 404);
+
+    const badMaxDel = await fetchJson<{ error: { code: StudioErrorCode } }>(
+      started.url,
+      "/api/nakama/ops/prune-replays",
+      { method: "POST", body: JSON.stringify({ maxDeletes: 101 }) },
+    );
+    assert.equal(badMaxDel.status, 400);
+    assert.equal(badMaxDel.data.error.code, "INVALID_LIMIT");
+
+    const badMaxAge = await fetchJson<{ error: { code: StudioErrorCode } }>(
+      started.url,
+      "/api/nakama/ops/prune-replays",
+      { method: "POST", body: JSON.stringify({ maxAgeMs: -1 }) },
+    );
+    assert.equal(badMaxAge.status, 400);
+    assert.equal(badMaxAge.data.error.code, "INVALID_MAX_AGE_MS");
+
+    const pruneOk = await fetchJson<NakamaPruneReplaysResult>(
+      started.url,
+      "/api/nakama/ops/prune-replays",
+      {
+        method: "POST",
+        body: JSON.stringify({ maxAgeMs: 60_000, maxDeletes: 25 }),
+      },
+    );
+    assert.equal(pruneOk.status, 200);
+    assert.deepEqual(pruneOk.data, {
+      deletedReplays: 7,
+      orphanDeletes: 2,
+      expiredDeletes: 5,
+      scanned: 9,
+      cursor: "next-cur-2",
+    });
+
+    // 3. GET /api/nakama/status parses Wave 13 caches + metrics fields
+    const nakStatus = await fetchJson<NakamaStatusReport>(
+      started.url,
+      "/api/nakama/status",
+    );
+    assert.equal(nakStatus.status, 200);
+    assert.equal(nakStatus.data.caches?.checkpointCacheHits, 14);
+    assert.equal(nakStatus.data.caches?.checkpointCacheEvictions, 1);
+    assert.equal(nakStatus.data.metrics?.matchLoopCount, 25);
+    assert.deepEqual(nakStatus.data.metrics?.matchLoopDurationBuckets, {
+      boundsSec: [0.005, 0.015, 0.05],
+      cumulativeCounts: [10, 20, 25],
+      count: 25,
+      sumSec: 0.12,
+    });
+    assert.equal(nakStatus.data.metrics?.packHotReloads, 3);
+    assert.equal(nakStatus.data.metrics?.packReloadFailures, 1);
+    assert.equal(
+      nakStatus.data.metrics?.packs["openapi-pack"]?.contentSha256,
+      "a".repeat(64),
+    );
+
+    // 4. GET /api/openapi.json offline OpenAPI 3.1.0 + ETag/304 + zero route drift vs server/index.ts
+    const specFirst = await fetch(`${started.url}/api/openapi.json`);
+    assert.equal(specFirst.status, 200);
+    const etag = specFirst.headers.get("etag");
+    assert.ok(etag);
+    const specJson = (await specFirst.json()) as {
+      openapi: string;
+      paths: Record<string, Record<string, unknown>>;
+    };
+    assert.equal(specJson.openapi, "3.1.0");
+    for (const [m, p] of OPENAPI_ROUTE_SPECS) {
+      assert.ok(
+        specJson.paths[p]?.[m],
+        `OpenAPI missing declared route ${m.toUpperCase()} ${p}`,
+      );
+    }
+    assert.deepEqual(specJson, getOpenApiSpec());
+    const indexSrc = fs.readFileSync(
+      path.resolve(import.meta.dirname, "..", "server", "index.ts"),
+      "utf8",
+    );
+    for (const m of indexSrc.matchAll(/pathname === "(\/api\/[^"]+)"/g)) {
+      const literalRoute = m[1]!;
+      assert.ok(
+        specJson.paths[literalRoute],
+        `server/index.ts literal route ${literalRoute} missing from OpenAPI`,
+      );
+    }
+    for (const [, p] of OPENAPI_ROUTE_SPECS) {
+      const staticSegs = p
+        .split("/")
+        .filter((s) => s !== "" && s !== "api" && !s.startsWith("{"));
+      for (const seg of staticSegs) {
+        assert.ok(
+          indexSrc.includes(seg),
+          `OpenAPI path ${p} missing segment ${seg} in server/index.ts`,
+        );
+      }
+    }
+    const spec304 = await fetch(`${started.url}/api/openapi.json`, {
+      headers: { "If-None-Match": etag },
+    });
+    assert.equal(spec304.status, 304);
+
+    // 5. Structured audit log + validated X-Request-Id + zero secret query leakage
+    auditEvents.length = 0;
+    const echoed = await fetch(
+      `${started.url}/api/health?http_key=never-leak-secret&token=tok123`,
+      { headers: { "X-Request-Id": "trace-w13.42" } },
+    );
+    assert.equal(echoed.status, 200);
+    assert.equal(echoed.headers.get("x-request-id"), "trace-w13.42");
+
+    const invalidReqId = await fetch(`${started.url}/api/health`, {
+      headers: { "X-Request-Id": "bad id/with spaces!" },
+    });
+    assert.equal(invalidReqId.status, 200);
+    const generatedId = invalidReqId.headers.get("x-request-id") ?? "";
+    assert.notEqual(generatedId, "bad id/with spaces!");
+    assert.match(generatedId, /^[a-zA-Z0-9._-]{1,64}$/);
+
+    const loggedHealth = auditEvents.find(
+      (e) => e.requestId === "trace-w13.42",
+    );
+    assert.ok(loggedHealth);
+    assert.equal(loggedHealth.path, "/api/health");
+    assert.equal(
+      JSON.stringify(auditEvents).includes("never-leak-secret"),
+      false,
+    );
+  });
+
+  test("Wave 13 Multi-Pack Caches, evictPackCaches, 3-Way stagedPacks Drift & LLM Prompt-Cache / Partial Batch Resilience", async (t) => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tcg-w13-cache-"));
+    t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+    createFixturePack(path.join(tmpRoot, "packs", "base-pack"), {
+      packId: "base-pack",
+    });
+    const mountedDir = path.join(tmpRoot, "external-mounted");
+    createFixturePack(mountedDir, { packId: "mounted-pack" });
+    const shadowDir = path.join(tmpRoot, "external-shadow");
+    createFixturePack(shadowDir, { packId: "base-pack" });
+
+    // Create dist/ and .local-packs/ with source + staged SHA drift + orphan staged pack
+    const baseDistDir = path.join(tmpRoot, "packs", "base-pack", "dist");
+    const baseStageDir = path.join(tmpRoot, ".local-packs", "base-pack");
+    const orphanStageDir = path.join(tmpRoot, ".local-packs", "orphan-pack");
+    fs.mkdirSync(baseDistDir, { recursive: true });
+    fs.mkdirSync(baseStageDir, { recursive: true });
+    fs.mkdirSync(orphanStageDir, { recursive: true });
+
+    const manifestTxt = fs.readFileSync(
+      path.join(tmpRoot, "packs", "base-pack", "manifest.json"),
+      "utf8",
+    );
+    const boardTxt = fs.readFileSync(
+      path.join(tmpRoot, "packs", "base-pack", "board.json"),
+      "utf8",
+    );
+    fs.writeFileSync(path.join(baseDistDir, "manifest.json"), manifestTxt);
+    fs.writeFileSync(path.join(baseDistDir, "board.json"), boardTxt);
+    fs.writeFileSync(path.join(baseDistDir, "catalog.json"), "[]");
+    fs.writeFileSync(path.join(baseDistDir, "client-pack.json"), "{}");
+    fs.writeFileSync(
+      path.join(baseDistDir, "rules.es5.js"),
+      "exports.pack = { v: 2 };",
+    );
+
+    fs.writeFileSync(path.join(baseStageDir, "manifest.json"), manifestTxt);
+    fs.writeFileSync(path.join(baseStageDir, "board.json"), boardTxt);
+    fs.writeFileSync(path.join(baseStageDir, "catalog.json"), "[]");
+    fs.writeFileSync(path.join(baseStageDir, "client-pack.json"), "{}");
+    fs.writeFileSync(
+      path.join(baseStageDir, "rules.es5.js"),
+      "exports.pack = { v: 1 };",
+    );
+
+    fs.writeFileSync(
+      path.join(orphanStageDir, "manifest.json"),
+      JSON.stringify({ packId: "orphan-pack", packVersion: "0.2.0" }),
+    );
+    fs.writeFileSync(path.join(orphanStageDir, "board.json"), boardTxt);
+    fs.writeFileSync(path.join(orphanStageDir, "catalog.json"), "[]");
+    fs.writeFileSync(path.join(orphanStageDir, "client-pack.json"), "{}");
+    fs.writeFileSync(path.join(orphanStageDir, "rules.es5.js"), "exports={};");
+    fs.writeFileSync(
+      path.join(tmpRoot, ".local-packs", "index.json"),
+      JSON.stringify({
+        schema: "tcg-packs-index-1",
+        packs: [
+          {
+            packId: "base-pack",
+            packVersion: "0.1.0",
+            manifestPath: "packs/base-pack/manifest.json",
+            rulesPath: "packs/base-pack/rules.es5.js",
+            contentSha256: "b".repeat(64),
+          },
+        ],
+      }),
+    );
+
+    clearDoctorToolchainCacheForTests();
+    const app = createStudioApp({
+      platformRoot: tmpRoot,
+      externalPacksRoot: null,
+      settingsFile: path.join(tmpRoot, ".studio.local.json"),
+    });
+    const started = await app.start(0, "127.0.0.1");
+    t.after(() => app.close());
+
+    // 1. Clear pre-existing cache entries, mount external packs, warm caches via /cards & /drafts, unmount -> evicts caches
+    evictPackCaches();
+    await fetchJson(started.url, "/api/packs/mount", {
+      method: "POST",
+      body: JSON.stringify({ path: mountedDir }),
+    });
+    await fetchJson(started.url, "/api/packs/mount", {
+      method: "POST",
+      body: JSON.stringify({ path: shadowDir }),
+    });
+    assert.equal((await fetchJson(started.url, "/api/packs")).status, 200);
+    assert.equal(
+      (await fetchJson(started.url, "/api/packs/mounted-pack/cards")).status,
+      200,
+    );
+    assert.equal(
+      (await fetchJson(started.url, "/api/packs/mounted-pack/drafts")).status,
+      200,
+    );
+
+    const beforeUnmount = await fetchJson<{
+      cacheCounts: {
+        cardFiles: number;
+        catalogIndexes: number;
+        authoringStores: number;
+      };
+    }>(started.url, "/api/health?detail=1");
+    assert.ok(beforeUnmount.data.cacheCounts.catalogIndexes >= 2);
+    assert.ok(beforeUnmount.data.cacheCounts.cardFiles >= 1);
+
+    const unmountRes = await fetchJson<{ removed: boolean }>(
+      started.url,
+      "/api/packs/unmount",
+      { method: "POST", body: JSON.stringify({ path: mountedDir }) },
+    );
+    assert.equal(unmountRes.status, 200);
+    assert.equal(unmountRes.data.removed, true);
+
+    const afterUnmount = await fetchJson<{
+      cacheCounts: {
+        cardFiles: number;
+        catalogIndexes: number;
+        authoringStores: number;
+      };
+    }>(started.url, "/api/health?detail=1");
+    assert.equal(
+      afterUnmount.data.cacheCounts.catalogIndexes,
+      beforeUnmount.data.cacheCounts.catalogIndexes - 1,
+    );
+    assert.ok(
+      afterUnmount.data.cacheCounts.cardFiles <
+        beforeUnmount.data.cacheCounts.cardFiles,
+    );
+
+    // 2. Doctor surfaces duplicate-packs shadowing, 3-way distContentSha256/stagedContentSha256, orphan stagedPacks, container docker short-circuit & 60s memoization
+    const savedPath = process.env.PATH;
+    const savedContainer = process.env.STUDIO_CONTAINER;
+    const fakeBin = path.join(tmpRoot, "fake-bin");
+    fs.mkdirSync(fakeBin, { recursive: true });
+    const dockerHitsFile = path.join(tmpRoot, "docker-hits");
+    const npmHitsFile = path.join(tmpRoot, "npm-hits");
+    const makeFakeBin = (name: string, script: string) => {
+      const p = path.join(fakeBin, name);
+      fs.writeFileSync(p, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+    };
+    makeFakeBin("docker", `echo hit >> "${dockerHitsFile}"\nexit 1`);
+    makeFakeBin("npm", `echo hit >> "${npmHitsFile}"\necho 10.9.0`);
+    process.env.PATH = `${fakeBin}:${savedPath ?? ""}`;
+    process.env.STUDIO_CONTAINER = "1";
+    clearDoctorToolchainCacheForTests();
+    t.after(() => {
+      process.env.PATH = savedPath;
+      if (savedContainer === undefined) delete process.env.STUDIO_CONTAINER;
+      else process.env.STUDIO_CONTAINER = savedContainer;
+      clearDoctorToolchainCacheForTests();
+    });
+
+    const doc1 = await fetchJson<DoctorReport>(started.url, "/api/doctor");
+    const doc2 = await fetchJson<DoctorReport>(started.url, "/api/doctor");
+    assert.equal(doc1.status, 200);
+    assert.equal(doc2.status, 200);
+    // Container mode without /var/run/docker.sock never spawns docker on macOS container sim
+    if (!fs.existsSync("/var/run/docker.sock")) {
+      assert.equal(fs.existsSync(dockerHitsFile), false);
+    }
+    // 60s npm static toolchain memoization spawns fake npm at most once across 2 /api/doctor calls
+    const npmLines = fs.existsSync(npmHitsFile)
+      ? fs.readFileSync(npmHitsFile, "utf8").trim().split("\n")
+      : [];
+    assert.equal(npmLines.length, 1);
+
+    const dupCheck = doc1.data.checks.find((c) => c.id === "duplicate-packs");
+    assert.ok(dupCheck);
+    assert.equal(dupCheck.status, "warn");
+    const baseDocPack = doc1.data.packs.find((p) => p.packId === "base-pack");
+    assert.ok(baseDocPack?.distContentSha256);
+    assert.ok(baseDocPack?.stagedContentSha256);
+    assert.notEqual(
+      baseDocPack.distContentSha256,
+      baseDocPack.stagedContentSha256,
+    );
+    const orphanStaged = doc1.data.stagedPacks.find(
+      (s) => s.packId === "orphan-pack",
+    );
+    assert.ok(orphanStaged);
+    assert.equal(orphanStaged.orphan, true);
+    assert.ok(orphanStaged.stagedContentSha256);
+
+    // 3. Prompt-cache token extraction across OpenAI, Gemini, Anthropic + partial batch resilience
+    resetLlmRuntimeStatsForTests();
+    let llmProviderMode: "openai" | "gemini" | "anthropic" | "batch-partial" =
+      "openai";
+    let batchCardCounter = 0;
+    const llmServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const bodyText = Buffer.concat(chunks).toString("utf8");
+        if (llmProviderMode === "openai") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              model: "gpt-cache-test",
+              usage: {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                total_tokens: 120,
+                prompt_tokens_details: { cached_tokens: 80 },
+              },
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      engineMode: "declarative",
+                      declarativeSpec: { trigger: "onPlay" },
+                      unparsedClauses: [],
+                    }),
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (llmProviderMode === "gemini") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              modelVersion: "gemini-cache-test",
+              usageMetadata: {
+                promptTokenCount: 150,
+                candidatesTokenCount: 30,
+                totalTokenCount: 180,
+                cachedContentTokenCount: 95,
+              },
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          engineMode: "declarative",
+                          declarativeSpec: { trigger: "onPlay" },
+                          unparsedClauses: [],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (llmProviderMode === "anthropic") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              model: "claude-cache-test",
+              usage: {
+                input_tokens: 40,
+                output_tokens: 25,
+                cache_read_input_tokens: 200,
+                cache_creation_input_tokens: 50,
+              },
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    engineMode: "declarative",
+                    declarativeSpec: { trigger: "onPlay" },
+                    unparsedClauses: [],
+                  }),
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        // batch-partial mode: corrupt FX-002 only, succeed FX-001 & FX-003
+        batchCardCounter++;
+        const isBadCard = bodyText.includes("FX-002");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            usage: {
+              prompt_tokens: 50,
+              completion_tokens: 10,
+              prompt_tokens_details: { cached_tokens: 30 },
+            },
+            choices: [
+              {
+                message: {
+                  content: isBadCard
+                    ? "{not-valid-json"
+                    : JSON.stringify({
+                        engineMode: "declarative",
+                        declarativeSpec: { step: batchCardCounter },
+                        unparsedClauses: [],
+                      }),
+                },
+              },
+            ],
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) =>
+      llmServer.listen(0, "127.0.0.1", resolve),
+    );
+    t.after(() => new Promise<void>((r) => llmServer.close(() => r())));
+    const llmAddr = llmServer.address() as AddressInfo;
+    const basePackDir = path.join(tmpRoot, "packs", "base-pack");
+    const cardManifest = JSON.parse(
+      fs.readFileSync(path.join(basePackDir, "cards", "set-a.json"), "utf8"),
+    ) as { schema: string; cards: Array<Record<string, unknown>> };
+    cardManifest.cards.push({
+      ...cardManifest.cards[0]!,
+      cardId: "FX-003",
+      name: { en: "Clockwork Scout" },
+    });
+    fs.writeFileSync(
+      path.join(basePackDir, "cards", "set-a.json"),
+      JSON.stringify(cardManifest, null, 2),
+    );
+    const sampleCard = cardManifest.cards[0]! as Parameters<
+      typeof generateCardRulesWithLlm
+    >[0]["card"];
+    const manifestObj = readPackManifest(
+      app.registry.getDiscoveredPack("base-pack"),
+    );
+    const boardObj = JSON.parse(
+      fs.readFileSync(path.join(basePackDir, "board.json"), "utf8"),
+    );
+
+    const openaiRes = await generateCardRulesWithLlm({
+      config: {
+        provider: "openai-compatible",
+        baseUrl: `http://127.0.0.1:${llmAddr.port}/v1`,
+        model: "m1",
+        apiKey: "k1",
+      },
+      manifest: manifestObj,
+      board: boardObj,
+      card: sampleCard,
+    });
+    assert.equal(openaiRes.tokenUsage?.cachedInputTokens, 80);
+
+    llmProviderMode = "gemini";
+    const geminiRes = await generateCardRulesWithLlm({
+      config: {
+        provider: "gemini",
+        baseUrl: `http://127.0.0.1:${llmAddr.port}/v1beta`,
+        model: "g1",
+        apiKey: "k2",
+      },
+      manifest: manifestObj,
+      board: boardObj,
+      card: sampleCard,
+    });
+    assert.equal(geminiRes.tokenUsage?.cachedInputTokens, 95);
+
+    llmProviderMode = "anthropic";
+    const anthropicRes = await generateCardRulesWithLlm({
+      config: {
+        provider: "anthropic",
+        baseUrl: `http://127.0.0.1:${llmAddr.port}/v1`,
+        model: "a1",
+        apiKey: "k3",
+      },
+      manifest: manifestObj,
+      board: boardObj,
+      card: sampleCard,
+    });
+    assert.equal(anthropicRes.tokenUsage?.cachedInputTokens, 200);
+    assert.equal(anthropicRes.tokenUsage?.cacheWriteTokens, 50);
+
+    // Partial batch resilience across FX-001 (ok), FX-002 (LLM_INVALID_JSON), FX-003 (ok)
+    llmProviderMode = "batch-partial";
+    await fetchJson(started.url, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        llm: {
+          provider: "openai-compatible",
+          baseUrl: `http://127.0.0.1:${llmAddr.port}/v1`,
+          model: "m1",
+          apiKey: "k1",
+        },
+      }),
+    });
+    const batchGen = await fetchJson<LlmGenerateResult>(
+      started.url,
+      "/api/packs/base-pack/authoring/llm-generate",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          cardIds: ["FX-001", "FX-002", "FX-003"],
+          dryRun: false,
+        }),
+      },
+    );
+    assert.equal(batchGen.status, 200);
+    const fx1 = batchGen.data.outcomes.find((o) => o.cardId === "FX-001");
+    const fx2 = batchGen.data.outcomes.find((o) => o.cardId === "FX-002");
+    const fx3 = batchGen.data.outcomes.find((o) => o.cardId === "FX-003");
+    assert.equal(fx1?.action, "updated");
+    assert.equal(fx2?.action, "error");
+    assert.equal(fx2?.errorCode, "LLM_INVALID_JSON");
+    assert.equal(fx3?.action, "updated");
+    assert.equal(batchGen.data.tokenUsage?.cachedInputTokens, 60);
+
+    const llmStats = getLlmRuntimeStats();
+    assert.equal(llmStats.llmInvalidJson, 1);
+    assert.ok(llmStats.llmRequests >= 6);
   });
 });

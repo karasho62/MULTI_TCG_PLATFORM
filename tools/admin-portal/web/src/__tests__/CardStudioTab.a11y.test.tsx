@@ -858,4 +858,52 @@ describe("CardStudioTab Accessibility & Wave 9 UX", () => {
       expect(saveDraftSpy).toHaveBeenCalledTimes(1);
     });
   });
+
+  it("guards catalog search Escape and page-jump Enter during IME composition and localizes zh tooltips", async () => {
+    const summary = makePackSummary({ writable: true });
+    stubStudioApis(summary, [
+      makeCardView("CARD-001"),
+      makeCardView("CARD-002"),
+    ]);
+    const draftsSpy = vi.spyOn(studioApi, "getDrafts");
+
+    render(
+      <I18nProvider initialLocale="zh">
+        <CardStudioTab
+          packId="demo-elements"
+          settings={SAMPLE_SETTINGS}
+          onOpenSettings={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    const searchInput = (await screen.findByLabelText(
+      UI_STRINGS["studio.catalog.search_aria"].zh,
+    )) as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: "flame" } });
+    fireEvent.keyDown(searchInput, { key: "Escape", keyCode: 229 });
+    fireEvent.keyDown(searchInput, { key: "Process" });
+    expect(searchInput.value).toBe("flame");
+
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    expect(searchInput.value).toBe("");
+
+    const compileBtn = screen.getByRole("button", {
+      name: UI_STRINGS["studio.catalog.compile_builtin"].zh.replace(
+        "{count}",
+        "1",
+      ),
+    });
+    expect(compileBtn).toHaveAttribute(
+      "title",
+      UI_STRINGS["studio.catalog.tooltip.uses_builtin_compiler"].zh,
+    );
+
+    const callsBeforeJump = draftsSpy.mock.calls.length;
+    const pageInput = screen.getByLabelText(
+      UI_STRINGS["studio.catalog.page_jump_aria"].zh.replace("{total}", "1"),
+    );
+    fireEvent.keyDown(pageInput, { key: "Enter", keyCode: 229 });
+    expect(draftsSpy).toHaveBeenCalledTimes(callsBeforeJump);
+  });
 });

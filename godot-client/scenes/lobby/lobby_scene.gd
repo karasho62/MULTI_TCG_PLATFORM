@@ -36,6 +36,9 @@ var _col1_lbl: Label
 var _col2_lbl: Label
 var _col3_lbl: Label
 var _inspect_series_btn: Button
+var _join_btn: Button
+var _spec_btn: Button
+var _card_panels: Array[PanelContainer] = []
 var _status_state: String = "disconnected"
 var _status_arg: String = ""
 var _room_info_state: String = ""
@@ -76,8 +79,13 @@ func _init() -> void:
 	_build_ui()
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_EXIT_TREE:
+	if what == NOTIFICATION_ENTER_TREE:
+		if cosmetics != null and not cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
+			cosmetics.cosmetics_changed.connect(_apply_theme_from_cosmetics)
+	elif what == NOTIFICATION_EXIT_TREE:
 		cancel_room_polling()
+		if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
+			cosmetics.cosmetics_changed.disconnect(_apply_theme_from_cosmetics)
 
 func _build_ui() -> void:
 	var pad := MarginContainer.new()
@@ -128,7 +136,7 @@ func _build_ui() -> void:
 	_toggle_key_btn = Button.new()
 	_toggle_key_btn.text = "Show"
 	_toggle_key_btn.toggle_mode = true
-	_toggle_key_btn.custom_minimum_size = Vector2(64, 0)
+	_toggle_key_btn.custom_minimum_size = Vector2(roundi(72.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 	_toggle_key_btn.clip_text = true
 	_toggle_key_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(_toggle_key_btn, false)
@@ -213,15 +221,16 @@ func _build_ui() -> void:
 	join_row.add_child(_room_code_edit)
 	var join_btn := Button.new()
 	join_btn.text = "Join"
-	join_btn.custom_minimum_size = Vector2(76, 0)
+	join_btn.custom_minimum_size = Vector2(roundi(84.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 	join_btn.clip_text = true
 	join_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(join_btn, false)
 	join_btn.pressed.connect(_on_join_room)
 	join_row.add_child(join_btn)
+	_join_btn = join_btn
 	_copy_room_btn = Button.new()
 	_copy_room_btn.text = "Copy Code"
-	_copy_room_btn.custom_minimum_size = Vector2(88, 0)
+	_copy_room_btn.custom_minimum_size = Vector2(roundi(100.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 	_copy_room_btn.clip_text = true
 	_copy_room_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(_copy_room_btn, false)
@@ -243,12 +252,13 @@ func _build_ui() -> void:
 	spec_row.add_child(_spectate_match_edit)
 	var spec_btn := Button.new()
 	spec_btn.text = "Spectate"
-	spec_btn.custom_minimum_size = Vector2(88, 0)
+	spec_btn.custom_minimum_size = Vector2(roundi(96.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 	spec_btn.clip_text = true
 	spec_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(spec_btn, false)
 	spec_btn.pressed.connect(do_spectate)
 	spec_row.add_child(spec_btn)
+	_spec_btn = spec_btn
 	v2.add_child(spec_row)
 
 	_room_info_label = Label.new()
@@ -314,7 +324,7 @@ func _build_ui() -> void:
 	s_row.add_child(_series_code_edit)
 	var s_check_btn := Button.new()
 	s_check_btn.text = "Inspect"
-	s_check_btn.custom_minimum_size = Vector2(76, 0)
+	s_check_btn.custom_minimum_size = Vector2(roundi(88.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 	s_check_btn.clip_text = true
 	s_check_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(s_check_btn, false)
@@ -323,7 +333,7 @@ func _build_ui() -> void:
 	_inspect_series_btn = s_check_btn
 	_copy_series_btn = Button.new()
 	_copy_series_btn.text = "Copy"
-	_copy_series_btn.custom_minimum_size = Vector2(68, 0)
+	_copy_series_btn.custom_minimum_size = Vector2(roundi(76.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 	_copy_series_btn.clip_text = true
 	_copy_series_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(_copy_series_btn, false)
@@ -429,29 +439,43 @@ func _update_status_label() -> void:
 	match _status_state:
 		"authenticated", "connected":
 			var conn_lbl := _tr("lobby.connected", "Connected")
-			_status_label.text = "%s (%s)" % [conn_lbl, _status_arg] if _status_arg != "" else conn_lbl
+			var msg := "%s (%s)" % [conn_lbl, _status_arg] if _status_arg != "" else conn_lbl
+			_status_label.text = msg if msg.begins_with("✓") else "✓ " + msg
 			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
 		"refreshed":
 			var conn_lbl := _tr("lobby.connected", "Connected")
 			var who := _status_arg if _status_arg != "" else _tr("status.refreshed", "Refreshed")
-			_status_label.text = "%s (%s)" % [conn_lbl, who]
+			var msg := "%s (%s)" % [conn_lbl, who]
+			_status_label.text = msg if msg.begins_with("✓") else "✓ " + msg
 			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
 		"reconnecting":
-			_status_label.text = _tr("status.reconnecting", "Reconnecting...")
+			if session != null:
+				var attempt := mini(session.max_reconnect_attempts, session._reconnect_attempts + 1)
+				_status_label.text = _tr("lobby.reconnecting_attempt_fmt", "↻ Reconnecting (%d/%d)...") % [attempt, session.max_reconnect_attempts]
+			else:
+				var raw_rec := _tr("status.reconnecting", "Reconnecting...")
+				_status_label.text = raw_rec if raw_rec.begins_with("↻") else "↻ " + raw_rec
 			_status_label.add_theme_color_override("font_color", Color("#fbbf24"))
+		"exhausted":
+			_status_label.text = _tr("lobby.disconnected_exhausted", "⚠ Disconnected (reconnect exhausted)")
+			_status_label.tooltip_text = ""
+			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK)
 		"connecting":
 			_status_label.text = _tr("lobby.connecting", "Connecting...")
 			_status_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 		"auth_error":
-			_status_label.text = _tr("lobby.auth_error", "Auth error: %s") % _summarize_auth_error(_status_arg)
+			var err_txt := _tr("lobby.auth_error", "Auth error: %s") % _summarize_auth_error(_status_arg)
+			_status_label.text = err_txt if err_txt.begins_with("⚠") else "⚠ " + err_txt
 			_status_label.tooltip_text = _status_arg
 			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK)
 		"no_packs":
-			_status_label.text = _tr("lobby.no_packs", "No packs mounted on server")
+			var np_txt := _tr("lobby.no_packs", "No packs mounted on server")
+			_status_label.text = np_txt if np_txt.begins_with("⚠") else "⚠ " + np_txt
 			_status_label.tooltip_text = ""
 			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LINK)
 		_:
-			_status_label.text = _tr("status.disconnected", "Disconnected")
+			var disc_txt := _tr("status.disconnected", "Disconnected")
+			_status_label.text = ("⚠ " + disc_txt if not disc_txt.begins_with("⚠") else disc_txt) if _status_arg == "dropped" else disc_txt
 			_status_label.tooltip_text = ""
 			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK if _status_arg == "dropped" else TcgThemeFactory.TEXT_MUTED)
 
@@ -589,9 +613,21 @@ func refresh_locale() -> void:
 		if _endpoint_preset_opt != null:
 			_endpoint_preset_opt.tooltip_text = i18n.tr_key("lobby.endpoint_placeholder")
 		if _pack_opt != null:
-			_pack_opt.tooltip_text = i18n.tr_key("lobby.col_server")
+			_pack_opt.tooltip_text = i18n.tr_key("lobby.tooltip_pack")
 		if _format_opt != null:
-			_format_opt.tooltip_text = i18n.tr_key("lobby.col_server")
+			_format_opt.tooltip_text = i18n.tr_key("lobby.tooltip_format")
+		if _room_code_edit != null:
+			_room_code_edit.tooltip_text = i18n.tr_key("lobby.tooltip_room_code")
+		if _spectate_match_edit != null:
+			_spectate_match_edit.tooltip_text = i18n.tr_key("lobby.tooltip_spectate_match")
+		if _series_code_edit != null:
+			_series_code_edit.tooltip_text = i18n.tr_key("lobby.tooltip_series_code")
+		if _series_board_count_opt != null:
+			_series_board_count_opt.tooltip_text = i18n.tr_key("lobby.tooltip_series_board_count")
+		if _series_team_opt != null:
+			_series_team_opt.tooltip_text = i18n.tr_key("lobby.tooltip_series_team")
+		if _series_board_idx_opt != null:
+			_series_board_idx_opt.tooltip_text = i18n.tr_key("lobby.tooltip_series_board_idx")
 		_refresh_series_selectors()
 		_update_status_label()
 		_update_room_info_label()
@@ -608,11 +644,49 @@ func refresh_locale() -> void:
 		if _packs_summary.is_empty() and _pack_opt.disabled and _pack_opt.item_count == 1:
 			_pack_opt.set_item_text(0, i18n.tr_key("lobby.no_packs"))
 		_refresh_dropdown_locales()
+		_apply_theme_from_cosmetics()
+
+func _apply_theme_from_cosmetics() -> void:
+	if cosmetics != null:
+		TcgThemeFactory.apply_cosmetics(cosmetics)
+	var scale_x := maxf(1.0, TcgThemeFactory.ui_scale)
+	if _toggle_key_btn != null:
+		_toggle_key_btn.custom_minimum_size = Vector2(roundi(72.0 * scale_x), 0)
+		TcgThemeFactory.style_button(_toggle_key_btn, false)
+	if _join_btn != null:
+		_join_btn.custom_minimum_size = Vector2(roundi(84.0 * scale_x), 0)
+		TcgThemeFactory.style_button(_join_btn, false)
+	if _copy_room_btn != null:
+		_copy_room_btn.custom_minimum_size = Vector2(roundi(100.0 * scale_x), 0)
+		TcgThemeFactory.style_button(_copy_room_btn, false)
+	if _spec_btn != null:
+		_spec_btn.custom_minimum_size = Vector2(roundi(96.0 * scale_x), 0)
+		TcgThemeFactory.style_button(_spec_btn, false)
+	if _inspect_series_btn != null:
+		_inspect_series_btn.custom_minimum_size = Vector2(roundi(88.0 * scale_x), 0)
+		TcgThemeFactory.style_button(_inspect_series_btn, false)
+	if _copy_series_btn != null:
+		_copy_series_btn.custom_minimum_size = Vector2(roundi(76.0 * scale_x), 0)
+		TcgThemeFactory.style_button(_copy_series_btn, false)
+	for p in _card_panels:
+		if is_instance_valid(p):
+			p.add_theme_stylebox_override(
+				"panel",
+				TcgThemeFactory.make_panel_style(TcgThemeFactory.panel_bg(), TcgThemeFactory.border_subtle(), 10, 1, 14),
+			)
+	for opt in [_endpoint_preset_opt, _pack_opt, _format_opt, _deck_opt, _series_board_count_opt, _series_team_opt, _series_board_idx_opt]:
+		if opt != null and is_instance_valid(opt):
+			TcgThemeFactory.style_option(opt)
+	for inp in [_endpoint_edit, _key_edit, _room_code_edit, _spectate_match_edit, _series_code_edit]:
+		if inp != null and is_instance_valid(inp):
+			TcgThemeFactory.style_input(inp)
+	_update_status_label()
 
 func _make_card_panel(title: String) -> PanelContainer:
 	var p := PanelContainer.new()
 	p.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	p.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_card_panels.append(p)
 	p.add_theme_stylebox_override(
 		"panel",
 		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL, TcgThemeFactory.BORDER_SUBTLE, 10, 1, 12),
@@ -651,6 +725,8 @@ func bind_services(p_session: TcgSession, p_i18n: TcgI18n, p_assets: PackAssetLo
 			session.auth_failed.disconnect(_on_auth_failed)
 		if session.rpc_error.is_connected(_on_session_rpc_error):
 			session.rpc_error.disconnect(_on_session_rpc_error)
+		if session.ws_error.is_connected(_on_session_ws_error):
+			session.ws_error.disconnect(_on_session_ws_error)
 	session = p_session
 	i18n = p_i18n
 	assets = p_assets
@@ -664,10 +740,16 @@ func bind_services(p_session: TcgSession, p_i18n: TcgI18n, p_assets: PackAssetLo
 		session.socket_disconnected.connect(_on_socket_disconnected)
 		session.auth_failed.connect(_on_auth_failed)
 		session.rpc_error.connect(_on_session_rpc_error)
+		session.ws_error.connect(_on_session_ws_error)
 
 func set_cosmetics(p_cosmetics: CosmeticsManager) -> void:
+	if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
+		cosmetics.cosmetics_changed.disconnect(_apply_theme_from_cosmetics)
 	cosmetics = p_cosmetics
+	if cosmetics != null and not cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
+		cosmetics.cosmetics_changed.connect(_apply_theme_from_cosmetics)
 	_sync_connection_from_cosmetics()
+	_apply_theme_from_cosmetics()
 
 func _sync_connection_from_cosmetics() -> void:
 	if cosmetics == null or _endpoint_preset_opt == null:
@@ -776,12 +858,20 @@ func _on_socket_connected() -> void:
 	_status_state = "connected"
 	_status_arg = session.username if session != null else ""
 	_update_status_label()
+	if _packs_summary.is_empty() and session != null and session.has_active_session():
+		refresh_packs()
 	if _waiting_room_code != "" and session != null and session.has_active_session():
 		if is_inside_tree():
 			_room_poll_timer.start()
 		_poll_room()
 	if not _last_series_val.is_empty() and session != null and session.has_active_session():
 		_on_inspect_series()
+
+func _on_session_ws_error(code: int, message: String) -> void:
+	if code == ERR_CANT_CONNECT and message == "Reconnect attempts exhausted":
+		_status_state = "exhausted"
+		_status_arg = "dropped"
+		_update_status_label()
 
 func _on_socket_disconnected() -> void:
 	var reconnecting := session != null and session._can_reconnect()

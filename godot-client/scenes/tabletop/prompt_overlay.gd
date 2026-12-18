@@ -68,6 +68,7 @@ func _init() -> void:
 
 	_submit_btn = Button.new()
 	_submit_btn.text = "Confirm Selection"
+	_submit_btn.tooltip_text = "Submit prompt selection"
 	_submit_btn.visible = false
 	TcgThemeFactory.style_button(_submit_btn, true)
 	_submit_btn.pressed.connect(func() -> void:
@@ -76,6 +77,7 @@ func _init() -> void:
 	)
 	footer.add_child(_submit_btn)
 	_cancel_btn = Button.new()
+	_cancel_btn.tooltip_text = "Cancel prompt"
 	TcgThemeFactory.style_button(_cancel_btn, false)
 	_cancel_btn.pressed.connect(func() -> void:
 		if visible and _cancel_btn.visible:
@@ -88,6 +90,8 @@ func _tr(key: String, fallback: String) -> String:
 
 func refresh_locale() -> void:
 	if _last_i18n != null:
+		_submit_btn.tooltip_text = _last_i18n.tr_key("table.tooltip_prompt_submit")
+		_cancel_btn.tooltip_text = _last_i18n.tr_key("table.tooltip_prompt_cancel")
 		if not visible:
 			_submit_btn.text = _last_i18n.tr_key("prompt.confirm_default")
 			_cancel_btn.text = _last_i18n.tr_key("table.cancel")
@@ -149,6 +153,8 @@ func show_prompt(
 	visible = true
 	_title.text = i18n.resolve_text(prompt.get("label", prompt.get("title", i18n.tr_key("prompt.choose_action"))))
 	_cancel_btn.text = i18n.tr_key("table.cancel")
+	_cancel_btn.tooltip_text = i18n.tr_key("table.tooltip_prompt_cancel")
+	_submit_btn.tooltip_text = i18n.tr_key("table.tooltip_prompt_submit")
 
 	if kind == "choose_option":
 		for opt in TcgUtils.as_array(prompt.get("options", [])):
@@ -427,6 +433,7 @@ func _update_submit_state() -> void:
 	var n := _selected_refs.size()
 	_hint_label.text = _tr("prompt.selected_count", "Selected %d / %d..%d") % [n, _min_n, _max_n]
 	_submit_btn.disabled = n < _min_n or n > _max_n
+	_submit_btn.tooltip_text = _tr("table.tooltip_prompt_submit", "Submit prompt selection")
 	if _min_n == 0 and n == 0:
 		_submit_btn.text = _tr("prompt.confirm_skip", "Confirm (0 — Skip)")
 	else:

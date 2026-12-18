@@ -74,6 +74,7 @@ var _pending_rpc_req_id: int = 0
 var _reconnect_attempts: int = 0
 var _reconnect_countdown: float = 0.0
 var _reconnect_scheduled: bool = false
+var _reconnect_exhausted_emitted: bool = false
 var _intentional_close: bool = false
 var _ws_connecting := false
 var _ws_connect_elapsed: float = 0.0
@@ -516,6 +517,7 @@ func _close_socket(intentional: bool) -> void:
 	if intentional:
 		_pending_ws_connect = false
 		_reconnect_attempts = 0
+		_reconnect_exhausted_emitted = false
 
 func _can_reconnect() -> bool:
 	var has_creds := auth_token != "" or _has_renewal_credentials()
@@ -529,6 +531,12 @@ func _schedule_reconnect() -> void:
 		_reconnect_scheduled = true
 		var base := minf(30.0, pow(2.0, _reconnect_attempts))
 		_reconnect_countdown = clampf(base * randf_range(0.85, 1.15), 0.2, 30.0)
+	else:
+		var has_creds := auth_token != "" or _has_renewal_credentials()
+		if (auto_reconnect and not _intentional_close and has_creds
+			and _reconnect_attempts >= max_reconnect_attempts and not _reconnect_exhausted_emitted):
+			_reconnect_exhausted_emitted = true
+			ws_error.emit(ERR_CANT_CONNECT, "Reconnect attempts exhausted")
 
 func connect_socket() -> void:
 	if _refresh_in_flight or _force_refresh_before_ws or auth_token == "" or is_token_expiring_soon():
@@ -682,6 +690,7 @@ func _process(delta: float) -> void:
 		_ws_connect_elapsed = 0.0
 		_reconnect_attempts = 0
 		_reconnect_scheduled = false
+		_reconnect_exhausted_emitted = false
 		var previous_cid := _cid_counter
 		socket_connected.emit()
 		# A listener may already have joined a match on this socket.

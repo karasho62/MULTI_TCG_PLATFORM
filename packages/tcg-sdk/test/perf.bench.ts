@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
+import { sha256 } from "@tcg/platform-kernel";
 import {
   advanceContinuation,
   advanceContinuationStack,
@@ -11,19 +12,23 @@ import {
   completeRunningTrigger,
   createContinuationFrame,
   createContinuationStack,
+  createRngState,
   createTriggerQueue,
   enqueueTriggerBatch,
   fx,
   getIndexedStatModifier,
   mergeContinuousContributions,
+  nextRngUint,
   pushContinuationFrame,
   resumeContinuation,
   resumeContinuationStack,
   settleTriggerQueue,
+  shuffleDeterministic,
   suggestResourcePayment,
   upsertModifiersBatch,
   validateResourcePayment,
   type ContinuousContribution,
+  type RngStreamState,
   type StatModifier,
 } from "../src/index.js";
 import { buildGamePack } from "../src/pack-builder.js";
@@ -509,6 +514,95 @@ export async function runSdkBenchmarks(): Promise<{
             drainedCount === 200 && mergedAp === 3
               ? null
               : `expected 200 triggers & ap=3, got ${drainedCount} / ${mergedAp}`,
+        },
+        multiplier,
+      ),
+    );
+  }
+
+  if (matchesFilter("B2h")) {
+    const B2H_SHUFFLE_ITERS = 100;
+    const B2H_RNG_ITERS = 2500;
+    const deck52 = Array.from({ length: 52 }, (_, i) => i);
+    const b2hSeeds = Array.from(
+      { length: B2H_SHUFFLE_ITERS },
+      (_, i) => `b2h-seed-${i}`,
+    );
+    let shuffleCount = 0;
+    let rngCount = 0;
+    let lastShuffleTop = -1;
+    let lastRngValue = -1;
+    let lastRngCounter = 0;
+
+    cases.push(
+      await measureBenchCase(
+        {
+          id: "B2h",
+          label:
+            "Deterministic RNG sha256FirstUint32 (52-card shuffle x100 + nextRngUint x2500)",
+          softWarnMs: 25,
+          hardFailMs: 60,
+          run: () => {
+            shuffleCount = 0;
+            rngCount = 0;
+            for (let i = 0; i < B2H_SHUFFLE_ITERS; i++) {
+              const shuffled = shuffleDeterministic(
+                deck52,
+                b2hSeeds[i]!,
+                "b2h-shuffle",
+              );
+              if (shuffled.length !== 52) {
+                throw new Error("B2h shuffle length mismatch");
+              }
+              lastShuffleTop = shuffled[0]!;
+              shuffleCount++;
+            }
+            let rngState: RngStreamState = createRngState(
+              "b2h-rng-seed",
+              "b2h-stream",
+              0,
+            );
+            for (let i = 0; i < B2H_RNG_ITERS; i++) {
+              const pick = nextRngUint(rngState, 1000);
+              lastRngValue = pick.value;
+              rngState = pick.state;
+              rngCount++;
+            }
+            lastRngCounter = rngState.counter;
+          },
+          checkInvariant: () => {
+            if (
+              shuffleCount !== B2H_SHUFFLE_ITERS ||
+              rngCount !== B2H_RNG_ITERS
+            ) {
+              return `expected ${B2H_SHUFFLE_ITERS}/${B2H_RNG_ITERS}, got ${shuffleCount}/${rngCount}`;
+            }
+            const verifyTop = shuffleDeterministic(
+              deck52,
+              b2hSeeds[B2H_SHUFFLE_ITERS - 1]!,
+              "b2h-shuffle",
+            )[0]!;
+            if (lastShuffleTop !== verifyTop) {
+              return `shuffle top mismatch: ${lastShuffleTop} !== ${verifyTop}`;
+            }
+            const replayPick = nextRngUint(
+              createRngState("b2h-rng-seed", "b2h-stream", lastRngCounter - 1),
+              1000,
+            );
+            if (replayPick.value !== lastRngValue) {
+              return `RNG replay mismatch: ${lastRngValue} !== ${replayPick.value}`;
+            }
+            const preimage = `["tcg-sdk-rng-v1","b2h-rng-seed","b2h-stream",${lastRngCounter - 1}]`;
+            const hexExpected =
+              parseInt(sha256(preimage).slice(0, 8), 16) % 1000;
+            if (
+              lastRngCounter === B2H_RNG_ITERS &&
+              lastRngValue !== hexExpected
+            ) {
+              return `sha256 hex parity mismatch: ${lastRngValue} !== ${hexExpected}`;
+            }
+            return null;
+          },
         },
         multiplier,
       ),

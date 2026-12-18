@@ -1,6 +1,8 @@
 import {
   MAX_LEDGER_RECORDS,
+  STANDARD_PROJECTION_KEYS,
   AuthorityOwner,
+  visibleTo,
   type AuthorityCheckpoint,
   type AuthorityConfig,
   type ReplayActionRecord,
@@ -14,14 +16,19 @@ import {
 import {
   hasOwn,
   isFiniteNumber,
+  isIdentifier,
   isPlainObject,
   isSafeNonNegativeInt,
 } from "./json.js";
 import type { GameModule } from "./game-module.js";
 import type {
   BoardTopologySpec,
+  CombatSnapshotView,
+  LegalActionSet,
   MatchEvent,
   RecipientProjection,
+  ZoneOwnerScope,
+  ZoneStateView,
 } from "./topology.js";
 import {
   fail,
@@ -32,12 +39,16 @@ import {
   type MatchSeed,
   type Outcome,
   type SeatSeed,
+  type SeatStatus,
   type SeatViewer,
   type TeamConfig,
+  type TurnOwnership,
 } from "./types.js";
 
+export const MAX_REPLAY_ACTIONS = 10_000;
+
 export type ReplayRecord = {
-  schema: "tcg-replay-1";
+  schema?: "tcg-replay-1";
   replayId: string;
   packId: string;
   packVersion: string;
@@ -114,6 +125,36 @@ export function disposeReplayCheckpoint(
   return CHECKPOINT_STORE.delete(checkpoint);
 }
 
+export type ReplayZoneKey = {
+  zoneId: string;
+  ownerScope: ZoneOwnerScope;
+  ownerSeat?: number;
+  teamId?: string;
+};
+
+export type ReplayFrameDelta = {
+  stepIndex: number;
+  totalSteps: number;
+  action: ReplayActionRecord | null;
+  revision: number;
+  turnNumber: number;
+  phase: string;
+  seatsChanged?: SeatStatus[];
+  teamsChanged?: TeamConfig[];
+  turn: TurnOwnership;
+  /** Zones replaced or added relative to the previous reconstructed frame in the chunk. */
+  changedZones: ZoneStateView[];
+  /** Compound zone keys removed relative to the previous reconstructed frame. */
+  removedZones?: ReplayZoneKey[];
+  combat: CombatSnapshotView | null;
+  trackPositions?: Record<string, Record<string, number>>;
+  recentEvents: MatchEvent[];
+  legalActions: LegalActionSet | null;
+  gameOver: GameOverSummary | null;
+  /** Non-standard custom projection properties carried across deltas. */
+  customFields?: Record<string, unknown>;
+};
+
 export type ReplayTimelineChunk = {
   totalFrames: number;
   startStep: number;
@@ -122,6 +163,7 @@ export type ReplayTimelineChunk = {
   topology?: BoardTopologySpec;
   checkpoint?: ReplayCheckpoint;
   frames: ReplayFrame[];
+  deltaFrames?: ReplayFrameDelta[];
 };
 
 export type BuildReplayTimelineParams<TState, TIntent> = {
@@ -141,9 +183,291 @@ export type BuildReplayTimelineChunkParams<TState, TIntent> =
     maxBuildMs?: number;
     includeLegalActions?: boolean;
     omitFrameTopology?: boolean;
+    deltaEncode?: boolean;
     checkpoint?: ReplayCheckpoint;
     trustedPureModule?: boolean;
   };
+
+function validateReplayRecordEnvelope(
+  replay: ReplayRecord,
+  allowRedactedSeed: boolean,
+): Outcome<true> {
+  if (
+    !isPlainObject(replay) ||
+    !Array.isArray(replay.actions) ||
+    !isPlainObject(replay.seed) ||
+    !Array.isArray(replay.seed.seats) ||
+    replay.seed.seats.length === 0
+  ) {
+    return fail("INVALID_REPLAY_PARAMS", "Malformed replay record");
+  }
+  if (replay.schema !== undefined && replay.schema !== "tcg-replay-1") {
+    return fail(
+      "INVALID_REPLAY_PARAMS",
+      `Unsupported replay schema '${String(replay.schema)}'`,
+    );
+  }
+  if (
+    !isIdentifier(replay.replayId) ||
+    !isSafeNonNegativeInt(replay.recordedAtMs)
+  ) {
+    return fail(
+      "INVALID_REPLAY_PARAMS",
+      "ReplayRecord requires valid replayId and recordedAtMs",
+    );
+  }
+  if (
+    typeof replay.seed.randomSeed !== "string" ||
+    (!allowRedactedSeed && replay.seed.randomSeed === "[REDACTED]")
+  ) {
+    return fail(
+      "INVALID_REPLAY_PARAMS",
+      "Replay seed is missing or redacted and cannot be simulated",
+    );
+  }
+  if (replay.actions.length > MAX_REPLAY_ACTIONS) {
+    return fail(
+      "INVALID_REPLAY_PARAMS",
+      `Replay actions (${replay.actions.length}) exceed MAX_REPLAY_ACTIONS (${MAX_REPLAY_ACTIONS})`,
+    );
+  }
+  for (let i = 0; i < replay.seed.seats.length; i++) {
+    const s = replay.seed.seats[i]!;
+    if (
+      !isPlainObject(s) ||
+      !isSafeNonNegativeInt(s.seatIndex) ||
+      !isIdentifier(s.playerId) ||
+      !isPlainObject(s.deck)
+    ) {
+      return fail("INVALID_REPLAY_PARAMS", `Malformed SeatSeed at index ${i}`);
+    }
+  }
+  return ok(true);
+}
+
+function zoneCompoundKey(z: {
+  zoneId: string;
+  ownerScope: ZoneOwnerScope;
+  ownerSeat?: number;
+  teamId?: string;
+}): string {
+  return `${z.zoneId}\0${z.ownerScope}\0${z.ownerSeat ?? ""}\0${z.teamId ?? ""}`;
+}
+
+function extractZoneKey(z: ZoneStateView): ReplayZoneKey {
+  const key: ReplayZoneKey = {
+    zoneId: z.zoneId,
+    ownerScope: z.ownerScope,
+  };
+  if (z.ownerSeat !== undefined) key.ownerSeat = z.ownerSeat;
+  if (z.teamId !== undefined) key.teamId = z.teamId;
+  return key;
+}
+
+function buildProjectionDelta(
+  prev: RecipientProjection,
+  curr: RecipientProjection,
+  stepIndex: number,
+  totalSteps: number,
+  action: ReplayActionRecord | null,
+): ReplayFrameDelta {
+  const prevMap: Record<string, ZoneStateView> = Object.create(null);
+  const prevKeys: string[] = [];
+  for (let i = 0; i < prev.zones.length; i++) {
+    const z = prev.zones[i]!;
+    const k = zoneCompoundKey(z);
+    prevMap[k] = z;
+    prevKeys.push(k);
+  }
+  const currSeen: Record<string, true> = Object.create(null);
+  const changedZones: ZoneStateView[] = [];
+  for (let i = 0; i < curr.zones.length; i++) {
+    const z = curr.zones[i]!;
+    const k = zoneCompoundKey(z);
+    currSeen[k] = true;
+    const prevZone = prevMap[k];
+    if (!prevZone || canonicalJson(prevZone) !== canonicalJson(z)) {
+      changedZones.push(z);
+    }
+  }
+  const removedZones: ReplayZoneKey[] = [];
+  for (let i = 0; i < prevKeys.length; i++) {
+    const pk = prevKeys[i]!;
+    if (!currSeen[pk]) {
+      removedZones.push(extractZoneKey(prevMap[pk]!));
+    }
+  }
+  const delta: ReplayFrameDelta = {
+    stepIndex,
+    totalSteps,
+    action,
+    revision: curr.revision,
+    turnNumber: curr.turnNumber,
+    phase: curr.phase,
+    turn: curr.turn,
+    changedZones,
+    combat: curr.combat,
+    recentEvents: curr.recentEvents,
+    legalActions: curr.legalActions,
+    gameOver: curr.gameOver,
+  };
+  if (canonicalJson(curr.seats) !== canonicalJson(prev.seats)) {
+    delta.seatsChanged = curr.seats;
+  }
+  if (
+    curr.teams !== undefined &&
+    canonicalJson(curr.teams) !== canonicalJson(prev.teams)
+  ) {
+    delta.teamsChanged = curr.teams;
+  }
+  if (removedZones.length > 0) {
+    delta.removedZones = removedZones;
+  }
+  if (curr.trackPositions !== undefined) {
+    delta.trackPositions = curr.trackPositions;
+  }
+  const currRec = curr as unknown as Record<string, unknown>;
+  let customFields: Record<string, unknown> | null = null;
+  for (const k in currRec) {
+    if (!hasOwn(currRec, k) || hasOwn(STANDARD_PROJECTION_KEYS, k)) continue;
+    if (!customFields) customFields = {};
+    if (k === "__proto__") {
+      Object.defineProperty(customFields, k, {
+        value: currRec[k],
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      customFields[k] = currRec[k];
+    }
+  }
+  if (customFields) {
+    delta.customFields = customFields;
+  }
+  return delta;
+}
+
+/**
+ * Reconstructs full `ReplayFrame[]` from an anchor `ReplayTimelineChunk` and any `deltaFrames`.
+ */
+export function expandReplayTimelineChunk(
+  chunk: ReplayTimelineChunk,
+): ReplayFrame[] {
+  if (!Array.isArray(chunk.frames) || chunk.frames.length === 0) return [];
+  const out: ReplayFrame[] = [];
+  for (let i = 0; i < chunk.frames.length; i++) {
+    const f = chunk.frames[i]!;
+    let proj: RecipientProjection = clone(f.projection);
+    if (!hasOwn(proj, "topology") && chunk.topology !== undefined) {
+      const next: Record<string, unknown> = {
+        ...proj,
+        topology: clone(chunk.topology),
+      };
+      delete next.topologyOmitted;
+      proj = next as unknown as RecipientProjection;
+    }
+    out.push({
+      stepIndex: f.stepIndex,
+      totalSteps: f.totalSteps,
+      action: f.action ? clone(f.action) : null,
+      projection: proj,
+    });
+  }
+  if (!chunk.deltaFrames || chunk.deltaFrames.length === 0) return out;
+  let prevProj = out[out.length - 1]!.projection;
+  for (let i = 0; i < chunk.deltaFrames.length; i++) {
+    const d = chunk.deltaFrames[i]!;
+    const removed: Record<string, true> = Object.create(null);
+    if (d.removedZones) {
+      for (let r = 0; r < d.removedZones.length; r++) {
+        removed[zoneCompoundKey(d.removedZones[r]!)] = true;
+      }
+    }
+    const changedByKey: Record<string, ZoneStateView> = Object.create(null);
+    const changedSeen: Record<string, true> = Object.create(null);
+    for (let c = 0; c < d.changedZones.length; c++) {
+      const z = d.changedZones[c]!;
+      changedByKey[zoneCompoundKey(z)] = clone(z);
+    }
+    const zones: ZoneStateView[] = [];
+    for (let z = 0; z < prevProj.zones.length; z++) {
+      const existing = prevProj.zones[z]!;
+      const k = zoneCompoundKey(existing);
+      if (removed[k]) continue;
+      if (changedByKey[k]) {
+        zones.push(changedByKey[k]!);
+        changedSeen[k] = true;
+      } else {
+        zones.push(clone(existing));
+      }
+    }
+    for (let c = 0; c < d.changedZones.length; c++) {
+      const k = zoneCompoundKey(d.changedZones[c]!);
+      if (!changedSeen[k]) {
+        zones.push(changedByKey[k]!);
+        changedSeen[k] = true;
+      }
+    }
+    const nextProj: RecipientProjection = {
+      protocolVersion: prevProj.protocolVersion,
+      matchId: prevProj.matchId,
+      packId: prevProj.packId,
+      packVersion: prevProj.packVersion,
+      formatId: prevProj.formatId,
+      revision: d.revision,
+      turnNumber: d.turnNumber,
+      phase: d.phase,
+      viewer: clone(prevProj.viewer),
+      seats: d.seatsChanged ? clone(d.seatsChanged) : clone(prevProj.seats),
+      turn: clone(d.turn),
+      topology: hasOwn(prevProj, "topology")
+        ? clone(prevProj.topology)
+        : clone(chunk.topology!),
+      zones,
+      combat: d.combat ? clone(d.combat) : null,
+      recentEvents: clone(d.recentEvents),
+      legalActions: d.legalActions ? clone(d.legalActions) : null,
+      gameOver: d.gameOver ? clone(d.gameOver) : null,
+    };
+    if (prevProj.schema !== undefined) nextProj.schema = prevProj.schema;
+    if (d.teamsChanged !== undefined) {
+      nextProj.teams = clone(d.teamsChanged);
+    } else if (prevProj.teams !== undefined) {
+      nextProj.teams = clone(prevProj.teams);
+    }
+    if (d.trackPositions !== undefined) {
+      nextProj.trackPositions = clone(d.trackPositions);
+    }
+    if (d.customFields) {
+      const target = nextProj as unknown as Record<string, unknown>;
+      for (const k in d.customFields) {
+        if (!hasOwn(d.customFields, k) || hasOwn(STANDARD_PROJECTION_KEYS, k)) {
+          continue;
+        }
+        const v = clone(d.customFields[k]);
+        if (k === "__proto__") {
+          Object.defineProperty(target, k, {
+            value: v,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          target[k] = v;
+        }
+      }
+    }
+    prevProj = nextProj;
+    out.push({
+      stepIndex: d.stepIndex,
+      totalSteps: d.totalSteps,
+      action: d.action ? clone(d.action) : null,
+      projection: nextProj,
+    });
+  }
+  return out;
+}
 
 /**
  * Reconstructs every step of a saved ReplayRecord deterministically so clients
@@ -171,26 +495,14 @@ export function buildReplayTimelineChunk<TState, TIntent>(
   params: BuildReplayTimelineChunkParams<TState, TIntent>,
 ): Outcome<ReplayTimelineChunk> {
   const { replay, module, format, catalog, viewer } = params;
-  if (
-    !isPlainObject(replay) ||
-    !Array.isArray(replay.actions) ||
-    !isPlainObject(replay.seed) ||
-    !Array.isArray(replay.seed.seats)
-  ) {
-    return fail("INVALID_REPLAY_PARAMS", "Malformed replay record");
-  }
+  const envelopeCheck = validateReplayRecordEnvelope(replay, false);
+  if (!envelopeCheck.ok) return envelopeCheck;
   if (
     replay.packId !== module.packId ||
     replay.packVersion !== module.packVersion ||
     replay.formatId !== format.formatId
   )
     return fail("REPLAY_MISMATCH", "Replay pack or format mismatch");
-  if (replay.seed.randomSeed === "[REDACTED]") {
-    return fail(
-      "INVALID_REPLAY_PARAMS",
-      "Replay seed is redacted and cannot be simulated",
-    );
-  }
 
   const startStep = params.startStep ?? 0;
   if (!isSafeNonNegativeInt(startStep)) {
@@ -222,6 +534,7 @@ export function buildReplayTimelineChunk<TState, TIntent>(
   const maxBuildMs = params.maxBuildMs ?? Number.POSITIVE_INFINITY;
   const includeLegalActions = params.includeLegalActions === true;
   const omitFrameTopology = params.omitFrameTopology === true;
+  const deltaEncode = params.deltaEncode === true;
   const redactForViewer = params.redactForViewer !== false;
 
   const totalSteps = replay.actions.length;
@@ -330,6 +643,10 @@ export function buildReplayTimelineChunk<TState, TIntent>(
   const startedAt = Date.now();
   let chunkTopology: BoardTopologySpec | undefined;
   const frames: ReplayFrame[] = [];
+  const deltaFrames: ReplayFrameDelta[] | undefined = deltaEncode
+    ? []
+    : undefined;
+  let lastEmittedProj: RecipientProjection | null = null;
   const skipProjClone = params.trustedPureModule === true;
 
   function makeCheckpoint(
@@ -377,9 +694,40 @@ export function buildReplayTimelineChunk<TState, TIntent>(
       truncated,
       frames,
     };
+    if (deltaEncode && deltaFrames) chunk.deltaFrames = deltaFrames;
     if (omitFrameTopology && chunkTopology) chunk.topology = chunkTopology;
     if (checkpoint) chunk.checkpoint = checkpoint;
     return ok(chunk);
+  }
+
+  function emitYieldedFrame(
+    stepIndex: number,
+    action: ReplayActionRecord | null,
+    projection: RecipientProjection,
+  ): void {
+    if (deltaEncode && frames.length > 0 && deltaFrames && lastEmittedProj) {
+      deltaFrames.push(
+        buildProjectionDelta(
+          lastEmittedProj,
+          projection,
+          stepIndex,
+          totalSteps,
+          action,
+        ),
+      );
+    } else {
+      frames.push({
+        stepIndex,
+        totalSteps,
+        action,
+        projection,
+      });
+    }
+    lastEmittedProj = projection;
+  }
+
+  function yieldedFrameCount(): number {
+    return frames.length + (deltaFrames ? deltaFrames.length : 0);
   }
 
   function projectFrame(): {
@@ -391,22 +739,9 @@ export function buildReplayTimelineChunk<TState, TIntent>(
       skipLegalActions: !includeLegalActions,
       omitTopology: canOmitTopology,
       skipClone: skipProjClone,
+      redactForViewer,
     });
     const seatTeamMap = buildSeatTeamMap(projection);
-    if (redactForViewer && projection.recentEvents.length > 0) {
-      const visible = visibleTo(seatTeamMap, viewer);
-      const rawEvents = projection.recentEvents;
-      let filtered: MatchEvent[] | null = null;
-      for (let i = 0; i < rawEvents.length; i++) {
-        const ev = rawEvents[i]!;
-        if (visible(ev)) {
-          if (filtered) filtered.push(ev);
-        } else if (!filtered) {
-          filtered = rawEvents.slice(0, i);
-        }
-      }
-      if (filtered) projection.recentEvents = filtered;
-    }
     if (omitFrameTopology && chunkTopology === undefined) {
       chunkTopology = projection.topology;
       const omitted: Record<string, unknown> = {};
@@ -430,14 +765,12 @@ export function buildReplayTimelineChunk<TState, TIntent>(
   }
 
   if (startStep === 0) {
-    frames.push({
-      stepIndex: 0,
-      totalSteps,
-      action: null,
-      projection: projectFrame().projection,
-    });
+    emitYieldedFrame(0, null, projectFrame().projection);
     if (totalSteps === 0) return finishChunk(1, false);
-    if (frames.length >= maxFrames || Date.now() - startedAt >= maxBuildMs) {
+    if (
+      yieldedFrameCount() >= maxFrames ||
+      Date.now() - startedAt >= maxBuildMs
+    ) {
       return finishChunk(1, true, makeCheckpoint(0));
     }
   }
@@ -491,20 +824,21 @@ export function buildReplayTimelineChunk<TState, TIntent>(
     const stepIndex = i + 1;
     if (stepIndex >= startStep) {
       const { projection, seatTeamMap } = projectFrame();
-      frames.push({
+      emitYieldedFrame(
         stepIndex,
-        totalSteps,
-        action:
-          params.redactForViewer === false
-            ? clone(act)
-            : redact(act, seatTeamMap, viewer),
+        params.redactForViewer === false
+          ? clone(act)
+          : redact(act, seatTeamMap, viewer),
         projection,
-      });
+      );
       const nextStartStep = stepIndex + 1;
       if (nextStartStep === totalFrames) {
         return finishChunk(nextStartStep, false);
       }
-      if (frames.length >= maxFrames || Date.now() - startedAt >= maxBuildMs) {
+      if (
+        yieldedFrameCount() >= maxFrames ||
+        Date.now() - startedAt >= maxBuildMs
+      ) {
         return finishChunk(nextStartStep, true, makeCheckpoint(i + 1));
       }
     }
@@ -542,6 +876,10 @@ export function redactReplayRecord(
   viewer: SeatViewer = { kind: "spectator" },
   teams?: readonly TeamConfig[],
 ): ReplayRecord {
+  const envelopeCheck = validateReplayRecordEnvelope(replay, true);
+  if (!envelopeCheck.ok) {
+    throw new TypeError(envelopeCheck.errors[0]!.message);
+  }
   const rawSeats = replay.seed.seats;
   const seatTeamMap: Record<number, string | undefined> = Object.create(null);
   for (let i = 0; i < rawSeats.length; i++) {
@@ -580,7 +918,7 @@ export function redactReplayRecord(
     actions[i] = redact(replay.actions[i]!, seatTeamMap, viewer, viewerTeam);
   }
   return {
-    schema: replay.schema,
+    schema: replay.schema ?? "tcg-replay-1",
     replayId: replay.replayId,
     packId: replay.packId,
     packVersion: replay.packVersion,
@@ -640,23 +978,4 @@ function redact(
   if (record.concede !== undefined) out.concede = record.concede;
   if (intent !== undefined) out.intent = intent;
   return out;
-}
-function visibleTo(
-  seatTeamMap: Record<number, string | undefined>,
-  viewer: SeatViewer,
-  resolvedTeam?: string,
-) {
-  const team =
-    resolvedTeam !== undefined
-      ? resolvedTeam
-      : viewer.kind === "seat"
-        ? seatTeamMap[viewer.seatIndex]
-        : undefined;
-  return ({ visibility: v }: MatchEvent) => {
-    if (!v || v.kind === "public") return true;
-    if (viewer.kind !== "seat") return false;
-    return v.kind === "seat"
-      ? v.seatIndex === viewer.seatIndex
-      : v.kind === "team" && team !== undefined && v.teamId === team;
-  };
 }

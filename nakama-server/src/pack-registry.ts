@@ -48,7 +48,10 @@ const packOrder: string[] = [];
 let packCacheEvictions = 0;
 let packCacheHits = 0;
 let packCacheMisses = 0;
+let packHotReloads = 0;
+let packReloadFailures = 0;
 const packLoadCounts: Record<string, number> = Object.create(null);
+const packIndexSha256: Record<string, string | undefined> = Object.create(null);
 
 type PackSummaryList = ReturnType<typeof summarize>[];
 type CachedManifestSummary = {
@@ -83,17 +86,27 @@ export function getPackCacheStats(): {
   evictions: number;
   hits: number;
   misses: number;
-  packs: Record<string, { loaded: boolean; loadCount: number }>;
+  hotReloads: number;
+  reloadFailures: number;
+  packs: Record<
+    string,
+    { loaded: boolean; loadCount: number; contentSha256?: string }
+  >;
 } {
-  const packs: Record<string, { loaded: boolean; loadCount: number }> =
-    Object.create(null);
+  const packs: Record<
+    string,
+    { loaded: boolean; loadCount: number; contentSha256?: string }
+  > = Object.create(null);
   const seenIds = Object.create(null) as Record<string, boolean>;
   for (const pid of Object.keys(packLoadCounts)) seenIds[pid] = true;
   for (const pid of Object.keys(packCache)) seenIds[pid] = true;
+  for (const pid of Object.keys(packIndexSha256)) seenIds[pid] = true;
   for (const pid of Object.keys(seenIds)) {
+    const sha = packCache[pid]?._indexContentSha256 ?? packIndexSha256[pid];
     packs[pid] = {
       loaded: Boolean(packCache[pid]),
       loadCount: packLoadCounts[pid] ?? 0,
+      ...(sha ? { contentSha256: sha } : {}),
     };
   }
   return {
@@ -102,6 +115,8 @@ export function getPackCacheStats(): {
     evictions: packCacheEvictions,
     hits: packCacheHits,
     misses: packCacheMisses,
+    hotReloads: packHotReloads,
+    reloadFailures: packReloadFailures,
     packs,
   };
 }
@@ -110,6 +125,7 @@ export function invalidatePackCache(packId?: string): void {
   summaryCache = null;
   if (packId !== undefined) {
     delete packCache[packId];
+    delete packIndexSha256[packId];
     const mKeys = Object.keys(manifestSummaryCache);
     for (let i = 0; i < mKeys.length; i++) {
       const mk = mKeys[i]!;
@@ -129,10 +145,16 @@ export function invalidatePackCache(packId?: string): void {
   for (let i = 0; i < mKeys.length; i++) {
     delete manifestSummaryCache[mKeys[i]!];
   }
+  const shaKeys = Object.keys(packIndexSha256);
+  for (let i = 0; i < shaKeys.length; i++) {
+    delete packIndexSha256[shaKeys[i]!];
+  }
   packOrder.length = 0;
   packCacheEvictions = 0;
   packCacheHits = 0;
   packCacheMisses = 0;
+  packHotReloads = 0;
+  packReloadFailures = 0;
   const loadKeys = Object.keys(packLoadCounts);
   for (let i = 0; i < loadKeys.length; i++) {
     delete packLoadCounts[loadKeys[i]!];
@@ -281,26 +303,21 @@ function readManifest(
   );
 }
 
-export function loadPack(
-  nk: nkruntime.Nakama,
-  packId: string,
-  expectedVersion?: string,
-): LoadedPack {
-  if (!isSafePackId(packId)) throw new Error(`PACK_NOT_FOUND:${packId}`);
-  const cached = packCache[packId];
-  if (cached) {
-    checkVersion(cached.manifest, expectedVersion);
-    packCacheHits++;
-    const idx = packOrder.indexOf(packId);
-    if (idx >= 0 && idx < packOrder.length - 1) {
-      packOrder.splice(idx, 1);
-      packOrder.push(packId);
-    }
-    return cached;
+function touchPackOrder(packId: string): void {
+  const idx = packOrder.indexOf(packId);
+  if (idx >= 0 && idx < packOrder.length - 1) {
+    packOrder.splice(idx, 1);
+    packOrder.push(packId);
   }
-  packCacheMisses++;
-  const entry = readPackIndex(nk).find((e) => e?.packId === packId);
-  if (!entry) throw new Error(`PACK_NOT_FOUND:${packId}`);
+}
+
+function compilePackEntry(
+  nk: nkruntime.Nakama,
+  entry: PackIndexEntry,
+  expectedVersion?: string,
+  eagerValidateClient = false,
+): CachedPackEntry {
+  const { packId } = entry;
   const manifest = readManifest(nk, entry, expectedVersion);
   const baseDir = `packs/${packId}`;
   const board = parsePackJson<BoardTopologySpec>(
@@ -329,6 +346,24 @@ export function loadPack(
     utf8ByteLength(trimmedClientPackJson) > MAX_CLIENT_PACK_BYTES
   )
     throw new Error(`INVALID_PACK_CLIENT:${packId}`);
+  const validateClientPack = () => {
+    const parsedClientPack = parsePackJson<unknown>(
+      trimmedClientPackJson,
+      `INVALID_PACK_CLIENT:${packId}`,
+    );
+    if (
+      !parsedClientPack ||
+      typeof parsedClientPack !== "object" ||
+      Array.isArray(parsedClientPack)
+    ) {
+      throw new Error(`INVALID_PACK_CLIENT:${packId}`);
+    }
+  };
+  let clientPackValidated = false;
+  if (eagerValidateClient) {
+    validateClientPack();
+    clientPackValidated = true;
+  }
   const rulesSource = nk.fileRead(entry.rulesPath);
 
   const mod: { exports: unknown } = { exports: {} };
@@ -356,8 +391,7 @@ export function loadPack(
     throw new Error(`INVALID_PACK_MODULE:${packId}`);
   }
 
-  let clientPackValidated = false;
-  const loaded: CachedPackEntry = {
+  return {
     manifest,
     board,
     catalog,
@@ -367,17 +401,7 @@ export function loadPack(
     },
     get clientPackRpcResponse(): string {
       if (!clientPackValidated) {
-        const parsedClientPack = parsePackJson<unknown>(
-          trimmedClientPackJson,
-          `INVALID_PACK_CLIENT:${packId}`,
-        );
-        if (
-          !parsedClientPack ||
-          typeof parsedClientPack !== "object" ||
-          Array.isArray(parsedClientPack)
-        ) {
-          throw new Error(`INVALID_PACK_CLIENT:${packId}`);
-        }
+        validateClientPack();
         clientPackValidated = true;
       }
       return `{"ok":true,"value":${trimmedClientPackJson}}`;
@@ -388,8 +412,32 @@ export function loadPack(
     _indexContentSha256:
       typeof entry.contentSha256 === "string" ? entry.contentSha256 : undefined,
   };
+}
+
+export function loadPack(
+  nk: nkruntime.Nakama,
+  packId: string,
+  expectedVersion?: string,
+): LoadedPack {
+  if (!isSafePackId(packId)) throw new Error(`PACK_NOT_FOUND:${packId}`);
+  const cached = packCache[packId];
+  if (cached) {
+    checkVersion(cached.manifest, expectedVersion);
+    packCacheHits++;
+    touchPackOrder(packId);
+    return cached;
+  }
+  packCacheMisses++;
+  const entry = readPackIndex(nk).find((e) => e?.packId === packId);
+  if (!entry) throw new Error(`PACK_NOT_FOUND:${packId}`);
+  const loaded = compilePackEntry(nk, entry, expectedVersion, false);
   packCache[packId] = loaded;
   packLoadCounts[packId] = (packLoadCounts[packId] ?? 0) + 1;
+  if (loaded._indexContentSha256) {
+    packIndexSha256[packId] = loaded._indexContentSha256;
+  } else {
+    delete packIndexSha256[packId];
+  }
   packOrder.push(packId);
   while (packOrder.length > MAX_CACHED_PACKS) {
     const oldest = packOrder.shift()!;
@@ -444,26 +492,31 @@ export function listInstalledPacksReport(
   const seen: Record<string, boolean> = Object.create(null);
   let skippedCount = 0;
   for (const entry of entries) {
+    const hadExistingCached = Boolean(entry?.packId && packCache[entry.packId]);
     try {
       validateCompiledEntryPaths(entry);
+      if (seen[entry.packId]) {
+        skippedCount++;
+        logger?.warn("Skipping duplicate pack %s", entry.packId);
+        continue;
+      }
       const nextContentSha =
         typeof entry.contentSha256 === "string"
           ? entry.contentSha256
           : undefined;
       const existingCached = packCache[entry.packId];
-      if (
+      const changedFromCached = Boolean(
         existingCached &&
         (existingCached.manifest.packVersion !== entry.packVersion ||
           existingCached._indexManifestPath !== entry.manifestPath ||
           existingCached._indexRulesPath !== entry.rulesPath ||
-          existingCached._indexContentSha256 !== nextContentSha)
-      ) {
-        invalidatePackCache(entry.packId);
-      }
+          existingCached._indexContentSha256 !== nextContentSha),
+      );
       const rawManifestJson = nk.fileRead(entry.manifestPath);
       const cachedManifest = manifestSummaryCache[entry.manifestPath];
       let summaryEntry: ReturnType<typeof summarize>;
       if (
+        !changedFromCached &&
         cachedManifest &&
         cachedManifest.nk === nk &&
         cachedManifest.rawManifestJson === rawManifestJson &&
@@ -476,6 +529,14 @@ export function listInstalledPacksReport(
       } else {
         const manifest = parseValidatedManifest(rawManifestJson, entry);
         summaryEntry = summarize(manifest);
+        if (changedFromCached) {
+          const candidate = compilePackEntry(nk, entry, undefined, true);
+          packCache[entry.packId] = candidate;
+          touchPackOrder(entry.packId);
+          packHotReloads++;
+          packLoadCounts[entry.packId] =
+            (packLoadCounts[entry.packId] ?? 0) + 1;
+        }
         manifestSummaryCache[entry.manifestPath] = {
           nk,
           rawManifestJson,
@@ -486,20 +547,28 @@ export function listInstalledPacksReport(
           summary: summaryEntry,
         };
       }
-      if (seen[entry.packId]) {
-        skippedCount++;
-        logger?.warn("Skipping duplicate pack %s", entry.packId);
-        continue;
+      if (nextContentSha) {
+        packIndexSha256[entry.packId] = nextContentSha;
+      } else {
+        delete packIndexSha256[entry.packId];
       }
       seen[entry.packId] = true;
       summaries.push(summaryEntry);
     } catch (error) {
       skippedCount++;
       if (entry?.manifestPath) delete manifestSummaryCache[entry.manifestPath];
-      logStructured(logger, "warn", "pack_summary_skipped", {
-        packId: entry?.packId ?? "unknown",
-        error: String(error),
-      });
+      if (hadExistingCached && entry?.packId && packCache[entry.packId]) {
+        packReloadFailures++;
+        logStructured(logger, "warn", "pack_hot_reload_rollback", {
+          packId: entry.packId,
+          error: String(error),
+        });
+      } else {
+        logStructured(logger, "warn", "pack_summary_skipped", {
+          packId: entry?.packId ?? "unknown",
+          error: String(error),
+        });
+      }
     }
   }
   if (skippedCount === 0) {

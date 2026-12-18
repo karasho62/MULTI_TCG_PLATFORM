@@ -1,11 +1,17 @@
 runtime:
   js_entrypoint: "build/index.js"
+  # Goja JS VM pool sizing (override via Nakama flags or runtime.js_min_count / runtime.js_max_count when scaling concurrency)
+  # js_min_count: 16
+  # js_max_count: 32
 session:
   token_expiry_sec: 3600
   refresh_token_expiry_sec: 86400
 socket:
   max_message_size_bytes: 262144
   outgoing_queue_size: 256
+shutdown_grace_sec: 15
 match:
   input_queue_size: 256
   max_empty_sec: 600
+metrics:
+  prometheus_port: 9100

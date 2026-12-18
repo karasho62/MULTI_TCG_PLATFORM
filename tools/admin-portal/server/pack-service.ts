@@ -515,6 +515,17 @@ export function getPackCacheStats(): {
   };
 }
 
+const packEvictionListeners = new Set<(packDir?: string) => void>();
+
+export function registerPackEvictionListener(
+  listener: (packDir?: string) => void,
+): () => void {
+  packEvictionListeners.add(listener);
+  return () => {
+    packEvictionListeners.delete(listener);
+  };
+}
+
 export function clearDistFreshnessCache(packDir?: string): void {
   if (packDir) {
     const key = packLockKey(packDir);
@@ -528,6 +539,32 @@ export function clearDistFreshnessCache(packDir?: string): void {
     distFreshnessCache.clear();
     distContentSha256Cache.clear();
     distStageSha256Cache.clear();
+  }
+}
+
+export function evictPackCaches(packDir?: string): void {
+  if (packDir) {
+    const key = packLockKey(packDir);
+    const prefix = key.endsWith(path.sep) ? key : `${key}${path.sep}`;
+    catalogIndexCache.delete(key);
+    for (const fileKey of Array.from(cardFileCache.keys())) {
+      const normalized = packLockKey(fileKey);
+      if (normalized === key || normalized.startsWith(prefix)) {
+        cardFileCache.delete(fileKey);
+      }
+    }
+    clearDistFreshnessCache(packDir);
+  } else {
+    catalogIndexCache.clear();
+    cardFileCache.clear();
+    clearDistFreshnessCache();
+  }
+  for (const listener of packEvictionListeners) {
+    try {
+      listener(packDir);
+    } catch {
+      // Cache eviction listeners must not fail caller operations
+    }
   }
 }
 
