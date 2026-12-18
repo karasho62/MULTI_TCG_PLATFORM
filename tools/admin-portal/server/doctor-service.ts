@@ -1,4 +1,5 @@
 import { VALID_PACK_ID_RE } from "./workspace-registry.js";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -26,19 +27,109 @@ import type { WorkspaceRegistry } from "./workspace-registry.js";
 
 const NAKAMA_BUNDLE_BUDGET_BYTES = 1_572_864; // 1.5 MB
 
-function resolveGodotBinaryPath(): string | null {
+function isSupportedGodotVersion(versionText: string): boolean {
+  const version = /^(\d+)\.(\d+)/.exec(versionText);
+  return Number(version?.[1]) === 4 && Number(version?.[2]) === 3;
+}
+
+function getGodotPathCandidates(): string[] {
   const candidates: string[] = [];
   if (process.env.GODOT_BIN && process.env.GODOT_BIN.trim() !== "") {
     candidates.push(process.env.GODOT_BIN.trim());
   }
   candidates.push(path.join(os.homedir(), ".local", "bin", "godot43"));
+  candidates.push(
+    path.join(
+      os.homedir(),
+      "Applications",
+      "Godot.app",
+      "Contents",
+      "MacOS",
+      "Godot",
+    ),
+  );
   candidates.push("/Applications/Godot.app/Contents/MacOS/Godot");
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
+  return candidates;
+}
+
+function resolveGodotBinarySync(): string | null {
+  for (const bin of [...getGodotPathCandidates(), "godot4", "godot"]) {
+    if ((bin.includes("/") || bin.includes("\\")) && !fs.existsSync(bin)) {
+      continue;
+    }
+    const probe = spawnSync(bin, ["--version"], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    const versionText = probe.stdout?.trim().split("\n")[0] || "";
+    if (probe.status === 0 && isSupportedGodotVersion(versionText)) {
+      return bin;
     }
   }
   return null;
+}
+
+type GodotProbeResult =
+  | { kind: "ok"; bin: string; versionText: string }
+  | { kind: "incompatible"; bin: string; versionText: string }
+  | { kind: "missing" };
+
+async function probeGodotBinary(cwd: string): Promise<GodotProbeResult> {
+  const pathCandidates = getGodotPathCandidates();
+  const resolvedBins: string[] = [];
+  const seen = new Set<string>();
+  const pushBin = (bin: string | null | undefined) => {
+    const trimmed = bin?.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    resolvedBins.push(trimmed);
+  };
+
+  for (const candidate of pathCandidates) {
+    if (
+      (candidate.includes("/") || candidate.includes("\\")) &&
+      fs.existsSync(candidate)
+    ) {
+      pushBin(candidate);
+    } else if (!candidate.includes("/") && !candidate.includes("\\")) {
+      const whichEnv = await runSubprocess("which", [candidate], {
+        cwd,
+        timeoutMs: 3000,
+      });
+      if (whichEnv.exitCode === 0) pushBin(whichEnv.stdout.split("\n")[0]);
+    }
+  }
+
+  const [whichGodot4, whichGodot] = await Promise.all([
+    runSubprocess("which", ["godot4"], { cwd, timeoutMs: 3000 }),
+    runSubprocess("which", ["godot"], { cwd, timeoutMs: 3000 }),
+  ]);
+  if (whichGodot4.exitCode === 0) pushBin(whichGodot4.stdout.split("\n")[0]);
+  if (whichGodot.exitCode === 0) pushBin(whichGodot.stdout.split("\n")[0]);
+
+  let fallback: { bin: string; versionText: string } | null = null;
+  for (const godotBin of resolvedBins) {
+    const gVer = await runSubprocess(godotBin, ["--version"], {
+      cwd,
+      timeoutMs: 5000,
+    });
+    const versionText = gVer.stdout.trim().split("\n")[0] || "detected";
+    if (gVer.exitCode === 0 && isSupportedGodotVersion(versionText)) {
+      return { kind: "ok", bin: godotBin, versionText };
+    }
+    if (!fallback && gVer.exitCode === 0) {
+      fallback = { bin: godotBin, versionText };
+    }
+  }
+
+  if (fallback) {
+    return {
+      kind: "incompatible",
+      bin: fallback.bin,
+      versionText: fallback.versionText,
+    };
+  }
+  return { kind: "missing" };
 }
 
 type StagedIndexCache =
@@ -287,41 +378,32 @@ export async function runDoctorReport(
   })();
 
   const godotCheckPromise: Promise<DoctorCheckItem> = (async () => {
-    let godotBin = resolveGodotBinaryPath();
-    if (!godotBin) {
-      const whichRes = await runSubprocess("which", ["godot"], {
-        cwd: registry.platformRoot,
-        timeoutMs: 3000,
-      });
-      if (whichRes.exitCode === 0 && whichRes.stdout.trim()) {
-        godotBin = whichRes.stdout.trim();
-      }
+    const probe = await probeGodotBinary(registry.platformRoot);
+    if (probe.kind === "ok") {
+      return {
+        id: "godot",
+        label: "Godot Desktop Binary",
+        status: "ok",
+        value: probe.versionText,
+        details: probe.bin,
+      };
     }
-    if (!godotBin) {
+    if (probe.kind === "incompatible") {
       return {
         id: "godot",
         label: "Godot Desktop Binary",
         status: "warn",
-        value: "Not detected",
-        details:
-          "Set GODOT_BIN or install Godot 4.3 at ~/.local/bin/godot43 to run headless client tests.",
+        value: probe.versionText,
+        details: "Expected Godot 4.3.x at " + probe.bin,
       };
     }
-    const gVer = await runSubprocess(godotBin, ["--version"], {
-      cwd: registry.platformRoot,
-      timeoutMs: 5000,
-    });
-    const versionText = gVer.stdout.trim().split("\n")[0] || "detected";
-    const version = /^(\d+)\.(\d+)/.exec(versionText);
-    const major = Number(version?.[1]),
-      minor = Number(version?.[2]);
-    const supported = gVer.exitCode === 0 && major === 4 && minor === 3;
     return {
       id: "godot",
       label: "Godot Desktop Binary",
-      status: supported ? "ok" : "warn",
-      value: versionText,
-      details: supported ? godotBin : "Expected Godot 4.3.x at " + godotBin,
+      status: "warn",
+      value: "Not detected",
+      details:
+        "Set GODOT_BIN, install Godot 4.3 at ~/.local/bin/godot43, or add godot4/godot to PATH to run headless client tests.",
     };
   })();
 
@@ -568,7 +650,7 @@ export function runDoctorTask(
     }
 
     if (task === "test:godot") {
-      const godotBin = resolveGodotBinaryPath();
+      const godotBin = resolveGodotBinarySync();
       if (godotBin) {
         env.GODOT_BIN = godotBin;
       }
