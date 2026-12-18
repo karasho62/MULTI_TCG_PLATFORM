@@ -140,12 +140,14 @@ func _build_ui() -> void:
 	_status_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
 	row.add_child(_status_label)
 
-	var sp := Control.new()
-	sp.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	row.add_child(sp)
-
 	_action_label = Label.new()
 	_action_label.text = "Select a replay to inspect"
+	_action_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_action_label.clip_text = true
+	_action_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_action_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_action_label.custom_minimum_size.x = 160
+	_action_label.tooltip_text = _action_label.text
 	_action_label.add_theme_color_override("font_color", Color("#93c5fd"))
 	row.add_child(_action_label)
 
@@ -248,7 +250,8 @@ func refresh_replays() -> void:
 					TcgUtils.as_string(r.get("formatId", "")),
 					TcgUtils.as_int(r.get("actionCount", 0)),
 				]
-				_replay_list.add_item(label)
+				var item_idx := _replay_list.add_item(label)
+				_replay_list.set_item_tooltip(item_idx, label)
 	)
 
 func _on_replay_selected(idx: int) -> void:
@@ -351,6 +354,7 @@ func _clear_replay_view(message: String) -> void:
 	_update_status_label()
 	_update_transport_controls()
 	_action_label.text = message
+	_action_label.tooltip_text = message
 	_surface.clear_board()
 	_inspector.clear_inspection()
 
@@ -483,6 +487,7 @@ func _render_current_frame() -> void:
 			_action_label.text = ("System -> %s" % kind) if seat_idx < 0 else ("P%d -> %s" % [seat_idx + 1, kind])
 	else:
 		_action_label.text = "Initial Match State"
+	_action_label.tooltip_text = _action_label.text
 
 	_surface.render_projection(proj, i18n, assets, cosmetics, [], {})
 	_inspector.update_match_state(proj, false, 0)

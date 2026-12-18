@@ -110,6 +110,7 @@ func _build_visual_tree() -> void:
 	# Card Title
 	_title_label = Label.new()
 	_title_label.clip_text = true
+	_title_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_title_label.add_theme_font_size_override("font_size", 11)
 	_title_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
