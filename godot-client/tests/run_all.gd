@@ -5710,6 +5710,23 @@ func _test_wave14_delta_offline_and_export(assets: PackAssetLoader) -> void:
 	_assert(hdr0.get_theme_font_size("font_size") == TcgThemeFactory.scaled_font(11),
 		"DeckLabScene scales 11px deck headers via TcgThemeFactory.scaled_font(11)")
 	cos.set_ui_scale(1.0)
+	assets.register_client_pack({
+		"manifest": {
+			"packId": "demo-elements",
+			"formats": [{"formatId": "std", "name": {"en": "Std"}, "deckRules": {"sections": [{"sectionId": "main", "minCards": 1, "maxCards": 10}]}}],
+		},
+		"catalog": {"cards": {"DE-01": {"cardId": "DE-01", "cardType": "unit", "name": {"en": "Ember"}}}},
+	})
+	dl.load_pack("demo-elements")
+	dl.add_card_to_deck("DE-01", "main")
+	var pre_pack_tok := dl._pack_load_token
+	ls.pack_selected.emit("demo-elements")
+	_assert(dl._pack_id == "demo-elements" and dl._pack_load_token == pre_pack_tok and dl._sections.get("main", []) == ["DE-01"],
+		"AppShell ignores redundant lobby pack_selected when DeckLabScene already loaded that pack")
+	ls.pack_selected.emit("sample")
+	_assert(dl._pack_id == "sample" and dl._pack_load_token > pre_pack_tok,
+		"AppShell switches DeckLabScene pack cleanly when lobby pack_selected targets a different pack")
+	assets.unregister_pack("demo-elements")
 	dsess.queue_free()
 
 	# 2c. ReplayPlayerScene socket_disconnected recovery, bookmarks, shortcut bypass & JSON export/import

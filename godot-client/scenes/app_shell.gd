@@ -281,7 +281,8 @@ func _wire_signals() -> void:
 	)
 	lobby_scene.series_banner_updated.connect(tabletop_scene.set_series_banner)
 	lobby_scene.pack_selected.connect(func(pack_id: String) -> void:
-		deck_lab_scene.load_pack(pack_id)
+		if deck_lab_scene._pack_id != pack_id or deck_lab_scene._catalog_entries.is_empty():
+			deck_lab_scene.load_pack(pack_id)
 	)
 	lobby_scene.enter_match.connect(func(match_id: String, spectate: bool, hotseat: bool, room_code: String) -> void:
 		lobby_scene.cancel_room_polling()

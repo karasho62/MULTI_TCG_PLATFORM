@@ -295,6 +295,8 @@ func _run_suite() -> void:
 			bot_req["presetId"] = str((presets[0] as Dictionary).get("id", ""))
 		var bot_room_res := await _rpc_await(session, "tcg_room_create", bot_req)
 		_assert(bool(bot_room_res["ok"]) and bot_room_res["value"] is Dictionary, "Created live 1v1 Bot room for '%s'" % pid)
+		if not bool(bot_room_res["ok"]) or not (bot_room_res["value"] is Dictionary):
+			continue
 		var bot_match_id := str((bot_room_res["value"] as Dictionary).get("matchId", ""))
 		_assert(bot_match_id != "", "Bot room '%s' launched matchId=%s" % [pid, bot_match_id])
 
