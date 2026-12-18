@@ -22,6 +22,12 @@ var _status_label: Label
 var _action_label: Label
 var _surface: CardTableSurface
 var _inspector: InspectorPanel
+var _title_lbl: Label
+var _refresh_btn: Button
+var _viewer_lbl: Label
+var _action_state := "select_prompt"
+var _action_arg: Variant = null
+var _viewer_seat_count := 4
 
 const REPLAY_CHUNK_SIZE := 50
 
@@ -64,12 +70,14 @@ func _build_ui() -> void:
 	title.text = "MATCH REPLAYS"
 	title.add_theme_font_size_override("font_size", 12)
 	title.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
+	_title_lbl = title
 	left_v.add_child(title)
 
 	var refresh_btn := Button.new()
 	refresh_btn.text = "Refresh Server Replays"
 	TcgThemeFactory.style_button(refresh_btn, false)
 	refresh_btn.pressed.connect(refresh_replays)
+	_refresh_btn = refresh_btn
 	left_v.add_child(refresh_btn)
 
 	_replay_list = ItemList.new()
@@ -81,6 +89,7 @@ func _build_ui() -> void:
 	viewer_lbl.text = "Perspective"
 	viewer_lbl.add_theme_font_size_override("font_size", 11)
 	viewer_lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
+	_viewer_lbl = viewer_lbl
 	left_v.add_child(viewer_lbl)
 
 	_viewer_opt = OptionButton.new()
@@ -198,15 +207,59 @@ func bind_services(
 	_inspector.configure(i18n, assets, cosmetics)
 	refresh_locale()
 
+func _tr(key: String, fallback: String) -> String:
+	return i18n.tr_key(key) if i18n != null else fallback
+
+func _refresh_action_label() -> void:
+	match _action_state:
+		"select_prompt":
+			_action_label.text = _tr("replay.select_prompt", "Select a replay to inspect")
+		"no_frames":
+			_action_label.text = _tr("replay.no_frames", "No replay frames available")
+		"loading":
+			_action_label.text = _tr("replay.loading", "Loading replay frames...")
+		"error":
+			_action_label.text = _tr("replay.error_fmt", "Replay error: %s") % str(_action_arg)
+		"err_invalid_list":
+			_action_label.text = _tr("replay.error_fmt", "Replay error: %s") % _tr("replay.err_invalid_list", "Invalid replay list")
+		"err_invalid_frames":
+			_action_label.text = _tr("replay.error_fmt", "Replay error: %s") % _tr("replay.err_invalid_frames", "Invalid frames")
+		_:
+			_action_label.text = str(_action_arg) if _action_arg != null else ""
+	_action_label.tooltip_text = _action_label.text
+
+func _rebuild_replay_list() -> void:
+	var prev_sel := _replay_list.get_selected_items()
+	_replay_list.clear()
+	for r in _replays:
+		if r is Dictionary:
+			var label := _tr("replay.list_item", "%s · %s (%d steps)") % [
+				TcgUtils.as_string(r.get("packId", "")),
+				TcgUtils.as_string(r.get("formatId", "")),
+				TcgUtils.as_int(r.get("actionCount", 0)),
+			]
+			var item_idx := _replay_list.add_item(label)
+			_replay_list.set_item_tooltip(item_idx, label)
+	if not prev_sel.is_empty() and prev_sel[0] < _replay_list.item_count:
+		_replay_list.select(prev_sel[0])
+
 func refresh_locale() -> void:
 	if i18n == null:
 		return
+	_title_lbl.text = i18n.tr_key("replay.title")
+	_refresh_btn.text = i18n.tr_key("replay.refresh")
+	_viewer_lbl.text = i18n.tr_key("replay.perspective")
 	_step_back_btn.text = i18n.tr_key("replay.step_back")
 	_step_fwd_btn.text = i18n.tr_key("replay.step_fwd")
 	_play_btn.text = i18n.tr_key("replay.pause") if _playing else i18n.tr_key("replay.play")
+	_rebuild_viewer_options(_viewer_seat_count)
+	_rebuild_replay_list()
 	_inspector.refresh_locale()
 	if _frames.size() > 0:
 		_render_current_frame()
+	else:
+		_update_status_label()
+		_refresh_action_label()
 
 func _on_rpc_error(id: String, msg: String) -> void:
 	if id == "tcg_replay_list":
@@ -216,18 +269,19 @@ func _on_rpc_error(id: String, msg: String) -> void:
 		_replays = []
 		_replay_list.clear()
 		_active_replay_id = ""
-		_clear_replay_view("Replay error: " + msg)
+		_clear_replay_view_state("error", msg)
 	elif id == "tcg_replay_frames":
 		if session != null and session.last_error_req_id > 0 and _expected_frames_req_id != 0 and session.last_error_req_id != _expected_frames_req_id:
 			return
-		_clear_replay_view("Replay error: " + msg)
+		_clear_replay_view_state("error", msg)
 
 func _rebuild_viewer_options(count: int) -> void:
+	_viewer_seat_count = maxi(count, 0)
 	var previous := _viewer_opt.selected
 	_viewer_opt.clear()
-	_viewer_opt.add_item("Spectator (Hidden Hands)", 0)
-	for seat in range(maxi(count, 0)):
-		_viewer_opt.add_item("Seat P%d" % (seat + 1), seat + 1)
+	_viewer_opt.add_item(_tr("replay.spectator", "Spectator (Hidden Hands)"), 0)
+	for seat in range(_viewer_seat_count):
+		_viewer_opt.add_item(_tr("replay.seat_label", "Seat P%d") % (seat + 1), seat + 1)
 	_viewer_opt.select(previous if previous >= 0 and previous < _viewer_opt.item_count else 0)
 
 func refresh_replays() -> void:
@@ -239,19 +293,10 @@ func refresh_replays() -> void:
 		if token != _list_req_token:
 			return
 		if not TcgUtils.as_dict(val).get("replays") is Array:
-			_on_rpc_error("tcg_replay_list", "Invalid replay list")
+			_on_rpc_error("tcg_replay_list", _tr("replay.err_invalid_list", "Invalid replay list"))
 			return
 		_replays = val["replays"].filter(func(r): return r is Dictionary)
-		_replay_list.clear()
-		for r in _replays:
-			if r is Dictionary:
-				var label := "%s · %s (%d steps)" % [
-					TcgUtils.as_string(r.get("packId", "")),
-					TcgUtils.as_string(r.get("formatId", "")),
-					TcgUtils.as_int(r.get("actionCount", 0)),
-				]
-				var item_idx := _replay_list.add_item(label)
-				_replay_list.set_item_tooltip(item_idx, label)
+		_rebuild_replay_list()
 	)
 
 func _on_replay_selected(idx: int) -> void:
@@ -274,7 +319,7 @@ func _fetch_replay_frames(replay_id: String) -> void:
 	if session == null:
 		return
 	var viewer_seat := _viewer_opt.selected - 1 # Index zero is the spectator.
-	_clear_replay_view("Loading replay frames...")
+	_clear_replay_view_state("loading")
 	_chunk_topology = {}
 	_loading_chunks = true
 	var seq := _load_seq
@@ -297,7 +342,7 @@ func _fetch_replay_chunk(replay_id: String, viewer_seat: int, start_step: int, s
 			if seq != _load_seq:
 				return
 			if not (val is Dictionary and val.get("frames") is Array):
-				_clear_replay_view("Replay error: Invalid frames")
+				_clear_replay_view_state("err_invalid_frames")
 				return
 			if start_step == 0:
 				_rebuild_viewer_options(TcgUtils.as_int(val.get("seatCount"), 4))
@@ -320,7 +365,7 @@ func _fetch_replay_chunk(replay_id: String, viewer_seat: int, start_step: int, s
 			_total_frames = maxi(_total_frames, maxi(total_frames, _frames.size()))
 			_loading_chunks = has_more
 			if _frames.is_empty() and not has_more:
-				_clear_replay_view("No replay frames available")
+				_clear_replay_view_state("no_frames")
 				return
 			if not _frames.is_empty():
 				_scrubber.max_value = _frames.size() - 1
@@ -341,7 +386,9 @@ func pause_playback() -> void:
 	if i18n:
 		_play_btn.text = i18n.tr_key("replay.play")
 
-func _clear_replay_view(message: String) -> void:
+func _clear_replay_view_state(state: String, arg: Variant = null) -> void:
+	_action_state = state
+	_action_arg = arg
 	_load_seq += 1
 	_expected_frames_req_id = -1
 	_chunk_topology = {}
@@ -353,13 +400,15 @@ func _clear_replay_view(message: String) -> void:
 	_scrubber.max_value = 0
 	_update_status_label()
 	_update_transport_controls()
-	_action_label.text = message
-	_action_label.tooltip_text = message
+	_refresh_action_label()
 	_surface.clear_board()
 	_inspector.clear_inspection()
 
+func _clear_replay_view(message: String) -> void:
+	_clear_replay_view_state("raw", message)
+
 func load_frames(frames: Array) -> void:
-	_clear_replay_view("No replay frames available")
+	_clear_replay_view_state("no_frames")
 	_frames = frames.filter(func(f): return f is Dictionary and f.get("projection") is Dictionary)
 	if _frames.is_empty():
 		return
@@ -390,11 +439,11 @@ func seek_step(idx: int) -> void:
 
 func _update_status_label() -> void:
 	if _frames.is_empty():
-		_status_label.text = "Step 0 / 0"
+		_status_label.text = _tr("replay.step_empty", "Step 0 / 0")
 	elif _loading_chunks and _total_frames > _frames.size():
-		_status_label.text = "Step %d / %d (loading %d/%d…)" % [_current_index, max(0, _frames.size() - 1), _frames.size(), _total_frames]
+		_status_label.text = _tr("replay.step_loading", "Step %d / %d (loading %d/%d…)") % [_current_index, max(0, _frames.size() - 1), _frames.size(), _total_frames]
 	else:
-		_status_label.text = "Step %d / %d" % [_current_index, max(0, _frames.size() - 1)]
+		_status_label.text = _tr("replay.step_fmt", "Step %d / %d") % [_current_index, max(0, _frames.size() - 1)]
 
 func _update_transport_controls() -> void:
 	var empty := _frames.is_empty()
@@ -479,14 +528,14 @@ func _render_current_frame() -> void:
 		if act.get("terminate") is Dictionary:
 			var term := TcgUtils.as_dict(act.get("terminate"))
 			var reason := TcgUtils.as_nonempty_string(term.get("reason"))
-			_action_label.text = "Match Terminated (%s)" % reason if reason != "" else "Match Terminated"
+			_action_label.text = (_tr("replay.terminated_reason", "Match Terminated (%s)") % reason) if reason != "" else _tr("replay.terminated", "Match Terminated")
 		else:
 			var seat_idx := TcgUtils.as_int(act.get("seatIndex", 0), -1)
 			var intent: Variant = act.get("intent")
 			var kind := "CONCEDE" if TcgUtils.as_bool(act.get("concede", false)) else (TcgUtils.as_string(intent.get("kind", "action")) if intent is Dictionary else "action")
-			_action_label.text = ("System -> %s" % kind) if seat_idx < 0 else ("P%d -> %s" % [seat_idx + 1, kind])
+			_action_label.text = (_tr("replay.system_action", "System -> %s") % kind) if seat_idx < 0 else (_tr("replay.seat_action", "P%d -> %s") % [seat_idx + 1, kind])
 	else:
-		_action_label.text = "Initial Match State"
+		_action_label.text = _tr("replay.initial_state", "Initial Match State")
 	_action_label.tooltip_text = _action_label.text
 
 	_surface.render_projection(proj, i18n, assets, cosmetics, [], {})

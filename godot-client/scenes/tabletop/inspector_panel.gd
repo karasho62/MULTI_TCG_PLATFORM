@@ -36,6 +36,9 @@ var _art_dialog := AcceptDialog.new()
 var _large_art := TextureRect.new()
 var _hud := PanelContainer.new()
 var _inspection := {}
+var _inspection_hidden := false
+var _last_projection := {}
+var _has_clocks := false
 var _viewer := {}
 var _match_id := ""
 var _prompt_id := ""
@@ -242,6 +245,9 @@ func _on_cosmetics_changed() -> void:
 	if _cosmetics != null:
 		_square_toggle.set_pressed_no_signal(_cosmetics.square_cards_mode)
 
+func _tr(key: String, fallback: String) -> String:
+	return _i18n.tr_key(key) if _i18n != null else fallback
+
 func refresh_locale() -> void:
 	if _i18n == null:
 		return
@@ -254,8 +260,19 @@ func refresh_locale() -> void:
 	_concede_btn.text = _i18n.tr_key("table.concede")
 	_square_toggle.text = _i18n.tr_key("table.square_cards")
 	_log_title.text = _i18n.tr_key("table.action_log")
-	if not _inspection.is_empty():
+	if _last_projection.is_empty():
+		_phase_label.text = _i18n.tr_key("table.waiting_match")
+	else:
+		_update_phase_label(_last_projection)
+	if not _has_clocks:
+		_clock_label.text = _i18n.tr_key("table.clocks_empty")
+	if _inspection_hidden:
+		_card_name.text = _i18n.tr_key("common.face_down_card")
+		_card_meta_line.text = _i18n.tr_key("common.hidden")
+	elif not _inspection.is_empty():
 		inspect_card(_inspection.pack_id, _inspection.entity, _inspection.meta)
+	else:
+		_card_name.text = _i18n.tr_key("table.hover_inspect")
 
 func set_read_only(enabled: bool) -> void:
 	_read_only = enabled
@@ -312,21 +329,24 @@ func _enlarge_art() -> void:
 
 func clear_inspection() -> void:
 	_inspection = {}
+	_inspection_hidden = false
 	close_art_dialog()
 	_enlarge.visible = false
 	_art_preview.texture = null
 	_art_status.text = ""
-	_card_name.text = "Hover any card to inspect"
+	_card_name.text = _tr("table.hover_inspect", "Hover any card to inspect")
 	_card_meta_line.text = ""
 	_card_text.text = ""
 
 func reset_match() -> void:
 	_match_id = ""
 	_prompt_id = ""
+	_last_projection = {}
+	_has_clocks = false
 	clear_inspection()
 	update_match_state({}, false, 0)
-	_phase_label.text = "WAITING FOR MATCH"
-	_clock_label.text = "Clocks: --"
+	_phase_label.text = _tr("table.waiting_match", "WAITING FOR MATCH")
+	_clock_label.text = _tr("table.clocks_empty", "Clocks: --")
 	_log_box.clear()
 
 func inspect_card(pack_id: String, entity: Dictionary, meta: Dictionary) -> void:
@@ -334,8 +354,9 @@ func inspect_card(pack_id: String, entity: Dictionary, meta: Dictionary) -> void
 		return
 	if TcgUtils.is_entity_hidden(entity):
 		clear_inspection()
-		_card_name.text = "Face-Down Card"
-		_card_meta_line.text = "Hidden"
+		_inspection_hidden = true
+		_card_name.text = _tr("common.face_down_card", "Face-Down Card")
+		_card_meta_line.text = _tr("common.hidden", "Hidden")
 		return
 	if _i18n == null or _assets == null:
 		return
@@ -355,7 +376,7 @@ func inspect_card(pack_id: String, entity: Dictionary, meta: Dictionary) -> void
 
 	var colors := TcgUtils.as_array(meta.get("colors", []))
 	var traits := TcgUtils.as_array(meta.get("traits", []))
-	_card_meta_line.text = "%s · %s · Lv.%d / Cost %d · [%s]" % [
+	_card_meta_line.text = _tr("table.card_meta_fmt", "%s · %s · Lv.%d / Cost %d · [%s]") % [
 		card_id,
 		TcgUtils.as_string(meta.get("cardType", "")).to_upper(),
 		TcgUtils.as_int(meta.get("level", 0)),
@@ -370,12 +391,12 @@ func inspect_card(pack_id: String, entity: Dictionary, meta: Dictionary) -> void
 	var stat_summary := ""
 	if stats.has("ap") and stats.has("hp"):
 		var dmg := TcgUtils.as_int(TcgUtils.as_dict(entity.get("counters", {})).get("damage", 0))
-		stat_summary = "\n[b]Current Stats:[/b] AP %d / HP %d (Damage: %d)" % [TcgUtils.as_int(stats["ap"]), TcgUtils.as_int(stats["hp"]), dmg]
+		stat_summary = _tr("table.stats_ap_hp_dmg", "\n[b]Current Stats:[/b] AP %d / HP %d (Damage: %d)") % [TcgUtils.as_int(stats["ap"]), TcgUtils.as_int(stats["hp"]), dmg]
 	elif stats.has("hp"):
 		var dmg := TcgUtils.as_int(TcgUtils.as_dict(entity.get("counters", {})).get("damage", 0))
-		stat_summary = "\n[b]Current Stats:[/b] HP %d (Damage: %d)" % [TcgUtils.as_int(stats["hp"]), dmg]
+		stat_summary = _tr("table.stats_hp_dmg", "\n[b]Current Stats:[/b] HP %d (Damage: %d)") % [TcgUtils.as_int(stats["hp"]), dmg]
 	elif stats.has("apBonus") or stats.has("hpBonus"):
-		stat_summary = "\n[b]Bonus Stats:[/b] +%d / +%d" % [TcgUtils.as_int(stats.get("apBonus", 0)), TcgUtils.as_int(stats.get("hpBonus", 0))]
+		stat_summary = _tr("table.stats_bonus", "\n[b]Bonus Stats:[/b] +%d / +%d") % [TcgUtils.as_int(stats.get("apBonus", 0)), TcgUtils.as_int(stats.get("hpBonus", 0))]
 	elif not stats.is_empty():
 		var extra_parts := PackedStringArray()
 		var stat_keys := stats.keys()
@@ -385,17 +406,17 @@ func inspect_card(pack_id: String, entity: Dictionary, meta: Dictionary) -> void
 			if sv is int or sv is float or sv is String:
 				extra_parts.append("%s %s" % [TcgUtils.escape_bbcode(str(sk)), TcgUtils.escape_bbcode(str(sv))])
 		if not extra_parts.is_empty():
-			stat_summary = "\n[b]Stats:[/b] %s" % ", ".join(extra_parts)
+			stat_summary = _tr("table.stats_generic", "\n[b]Stats:[/b] %s") % ", ".join(extra_parts)
 	var atts := TcgUtils.as_array(entity.get("attachments", []))
 	for att in atts:
 		if not att is Dictionary:
 			continue
-		var att_name := "Face-Down Card"
+		var att_name := _tr("common.face_down_card", "Face-Down Card")
 		if not TcgUtils.is_entity_hidden(att):
 			var att_id := TcgUtils.as_string(att.get("cardId"))
 			var att_meta := _assets.get_card_meta(pack_id, att_id)
 			att_name = _i18n.resolve_text(att_meta.get("name", att_id))
-		stat_summary += "\n[color=#fde68a][b]Attached:[/b] %s[/color]" % TcgUtils.escape_bbcode(att_name)
+		stat_summary += _tr("table.attached_fmt", "\n[color=#fde68a][b]Attached:[/b] %s[/color]") % TcgUtils.escape_bbcode(att_name)
 	_card_text.text = TcgUtils.escape_bbcode(body) + stat_summary
 
 func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: int, can_rematch: bool = false) -> void:
@@ -446,6 +467,7 @@ func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: 
 					inspect_card(_inspection.pack_id, next_ent, next_meta)
 				else:
 					clear_inspection()
+	_last_projection = projection
 	_match_id = next_match_id
 	_prompt_id = next_prompt_id
 	_viewer = viewer.duplicate()
@@ -453,14 +475,7 @@ func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: 
 	_spectator = viewer.get("kind") != "seat"
 	_standalone_actions = not projection.has("viewer") and not projection.has("matchId")
 	_game_over = game_over is Dictionary
-	if game_over is Dictionary:
-		_phase_label.text = "MATCH OVER · %s" % TcgUtils.as_string(game_over.get("reason", "")).to_upper()
-	else:
-		_phase_label.text = "Turn %d · %s · Active: %s" % [
-			TcgUtils.as_int(projection.get("turnNumber", 1)),
-			TcgUtils.as_string(projection.get("phase", "")).to_upper(),
-			str(TcgUtils.as_array(TcgUtils.as_dict(projection.get("turn")).get("activeSeats"))),
-		]
+	_update_phase_label(projection)
 
 	# Hotseat Seat Switcher (P1..P4)
 	for c in _hotseat_box.get_children():
@@ -527,6 +542,24 @@ func _on_quick_action(act: Dictionary) -> void:
 		intent["targetSeat"] = TcgUtils.as_int(seats[0])
 	quick_action_triggered.emit(intent)
 
+func _update_phase_label(projection: Dictionary) -> void:
+	var game_over: Variant = projection.get("gameOver")
+	if game_over is Dictionary:
+		_phase_label.text = _tr("table.match_over_fmt", "MATCH OVER · %s") % TcgUtils.as_string(game_over.get("reason", "")).to_upper()
+		return
+	var turn := TcgUtils.as_dict(projection.get("turn"))
+	var active := TcgUtils.as_array(turn.get("activeSeats"))
+	if active.is_empty() and turn.has("activeSeat"):
+		active = [turn.get("activeSeat")]
+	var seat_tags := PackedStringArray()
+	for s in active:
+		seat_tags.append("P%d" % (TcgUtils.as_int(s) + 1))
+	_phase_label.text = _tr("table.turn_phase_fmt", "Turn %d · %s · Active: %s") % [
+		TcgUtils.as_int(projection.get("turnNumber", 1)),
+		TcgUtils.as_string(projection.get("phase", "")).to_upper(),
+		", ".join(seat_tags) if not seat_tags.is_empty() else "-",
+	]
+
 func update_clocks(clocks: Dictionary) -> void:
 	var parts := PackedStringArray()
 	for s in TcgUtils.as_array(clocks.get("seats", [])):
@@ -536,7 +569,8 @@ func update_clocks(clocks: Dictionary) -> void:
 			var dec_s := TcgUtils.as_int(s.get("decisionRemainingMs", 0)) / 1000
 			var conn := "●" if TcgUtils.as_bool(s.get("connected", false)) else "○"
 			parts.append("%sP%d %ds/%ds" % [conn, idx, turn_s, dec_s])
-	_clock_label.text = "  |  ".join(parts)
+	_has_clocks = not parts.is_empty()
+	_clock_label.text = "  |  ".join(parts) if _has_clocks else _tr("table.clocks_empty", "Clocks: --")
 
 func append_log(line: String) -> void:
 	_log_box.append_text(line + "\n")

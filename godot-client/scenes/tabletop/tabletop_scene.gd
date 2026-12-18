@@ -158,16 +158,24 @@ func bind_services(
 		session.session_refreshed.connect(_on_session_refreshed)
 		session.socket_connected.connect(_on_socket_connected)
 		session.socket_disconnected.connect(_on_socket_disconnected)
+		if session.active_match_id != "":
+			if not session.last_projection.is_empty():
+				apply_projection(session.last_projection)
+			if not session.last_clocks.is_empty():
+				_on_clocks_received(session.last_clocks)
+
+func _tr(key: String, fallback: String) -> String:
+	return i18n.tr_key(key) if i18n != null else fallback
 
 func _on_session_refreshed(_uid: String, _uname: String) -> void:
-	_inspector.append_log("Session token refreshed")
+	_inspector.append_log(_tr("table.log_token_refreshed", "Session token refreshed"))
 
 func _on_socket_connected() -> void:
-	_inspector.append_log("Socket connected")
+	_inspector.append_log(_tr("table.log_socket_connected", "Socket connected"))
 
 func _on_socket_disconnected() -> void:
 	var reconnecting := session != null and session.auto_reconnect
-	var msg := "Socket disconnected — reconnecting..." if reconnecting else "Socket disconnected"
+	var msg := _tr("table.log_socket_reconnecting", "Socket disconnected — reconnecting...") if reconnecting else _tr("table.log_socket_disconnected", "Socket disconnected")
 	_inspector.append_log(msg)
 	_fx_bus.show_banner(msg, Color("#fbbf24") if reconnecting else TcgThemeFactory.GLOW_ATTACK)
 
@@ -180,7 +188,7 @@ func _on_hotseat_seat_confirmed(_seat: int) -> void:
 	_update_waiting_banner()
 
 func _on_session_ws_error(code: int, message: String) -> void:
-	var msg := "[WS Error] %d: %s" % [code, message]
+	var msg := _tr("table.log_ws_error", "[WS Error] %d: %s") % [code, message]
 	_inspector.append_log(msg)
 	_fx_bus.show_banner(msg, TcgThemeFactory.GLOW_ATTACK)
 
@@ -188,8 +196,8 @@ func _on_clocks_received(c: Dictionary) -> void:
 	_inspector.update_clocks(c)
 
 func _on_replay_saved(info: Dictionary) -> void:
-	_inspector.append_log("Replay saved: %s" % TcgUtils.as_string(info.get("replayId", "")))
-	_fx_bus.show_banner("MATCH FINISHED — REPLAY SAVED", TcgThemeFactory.GLOW_LINK)
+	_inspector.append_log(_tr("table.log_replay_saved", "Replay saved: %s") % TcgUtils.as_string(info.get("replayId", "")))
+	_fx_bus.show_banner(_tr("table.banner_replay_saved", "MATCH FINISHED — REPLAY SAVED"), TcgThemeFactory.GLOW_LINK)
 
 func set_series_banner(text: String) -> void:
 	_series_label.text = text
@@ -227,11 +235,12 @@ func apply_projection(projection: Dictionary) -> void:
 		reset_for_match()
 		return
 	_set_locked(false)
+	var had_prev := not _last_projection.is_empty()
 	var prev_turn := TcgUtils.as_int(_last_projection.get("turnNumber", 0))
 	_last_projection = projection
 	var next_turn := TcgUtils.as_int(projection.get("turnNumber", 0))
-	if prev_turn > 0 and next_turn > prev_turn:
-		_fx_bus.show_banner("TURN %d" % next_turn, TcgThemeFactory.BORDER_ACCENT)
+	if had_prev and prev_turn >= 0 and next_turn > prev_turn:
+		_fx_bus.show_banner(_tr("table.banner_turn", "TURN %d") % next_turn, TcgThemeFactory.BORDER_ACCENT)
 		_fx_bus.play_tone(640.0, 0.08)
 
 	var legal := TcgUtils.as_dict(projection.get("legalActions"))
@@ -346,11 +355,11 @@ func _on_receipt(receipt: Dictionary) -> void:
 	var result := TcgUtils.as_string(receipt.get("result"))
 	if result == "rejected":
 		var msg := "%s: %s" % [TcgUtils.as_string(receipt.get("code", "")), TcgUtils.as_string(receipt.get("message", ""))]
-		_inspector.append_log("[Rejected] " + msg)
+		_inspector.append_log(_tr("table.log_rejected", "[Rejected] %s") % msg)
 		_fx_bus.show_banner(msg, TcgThemeFactory.GLOW_ATTACK)
 		if receipt.get("code") == "STALE_REVISION" and session != null:
 			session.request_sync()
 	elif result == "accepted":
-		_inspector.append_log("Action accepted (rev %d)" % TcgUtils.as_int(receipt.get("revision", 0)))
+		_inspector.append_log(_tr("table.log_accepted", "Action accepted (rev %d)") % TcgUtils.as_int(receipt.get("revision", 0)))
 	else:
-		_inspector.append_log("[Warning] Unknown receipt result: %s" % result)
+		_inspector.append_log(_tr("table.log_unknown_receipt", "[Warning] Unknown receipt result: %s") % result)

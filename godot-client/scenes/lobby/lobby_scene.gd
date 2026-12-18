@@ -27,6 +27,16 @@ var _series_board_idx_opt := OptionButton.new()
 var _join_series_btn := Button.new()
 var _series_boards_box := VBoxContainer.new()
 var _localized_buttons := {}
+var _col1_lbl: Label
+var _col2_lbl: Label
+var _col3_lbl: Label
+var _inspect_series_btn: Button
+var _status_state: String = "disconnected"
+var _status_arg: String = ""
+var _room_info_state: String = ""
+var _room_info_args: Array = []
+var _last_series_val: Dictionary = {}
+var _series_error_args: Array = []
 
 var _endpoint_edit: LineEdit
 var _key_edit: LineEdit
@@ -66,6 +76,7 @@ func _build_ui() -> void:
 
 	# Column 1: Server & Pack Selection
 	var col1 := _make_card_panel("1. SERVER & GAME PACK")
+	_col1_lbl = col1.get_meta("title_label") as Label
 	cols.add_child(col1)
 	var v1 := col1.get_child(0) as VBoxContainer
 
@@ -105,6 +116,7 @@ func _build_ui() -> void:
 
 	# Column 2: Play Modes (Private Room / Hotseat / Practice Bot / Spectate)
 	var col2 := _make_card_panel("2. PLAY & SELF-TEST")
+	_col2_lbl = col2.get_meta("title_label") as Label
 	cols.add_child(col2)
 	var v2 := col2.get_child(0) as VBoxContainer
 
@@ -167,12 +179,15 @@ func _build_ui() -> void:
 	_leave_room_btn.hide()
 	_leave_room_btn.pressed.connect(func() -> void:
 		cancel_room_polling()
-		_room_info_label.text = "Left waiting room."
+		_room_info_state = "left"
+		_room_info_args = []
+		_update_room_info_label()
 	)
 	v2.add_child(_leave_room_btn)
 
 	# Column 3: Multi-Table Team Series (2on2 / 3on3 Parallel 1v1 Boards)
 	var col3 := _make_card_panel("3. TEAM SERIES (2on2 / 3on3)")
+	_col3_lbl = col3.get_meta("title_label") as Label
 	cols.add_child(col3)
 	var v3 := col3.get_child(0) as VBoxContainer
 
@@ -197,6 +212,7 @@ func _build_ui() -> void:
 	TcgThemeFactory.style_button(s_check_btn, false)
 	s_check_btn.pressed.connect(_on_inspect_series)
 	s_row.add_child(s_check_btn)
+	_inspect_series_btn = s_check_btn
 	v3.add_child(s_row)
 
 	_series_info_label = Label.new()
@@ -221,7 +237,77 @@ func _build_ui() -> void:
 		"connect": _connect_btn, "hotseat": hotseat_btn, "practice_bot": bot_btn,
 		"create_room": create_priv_btn, "join_room": join_btn, "spectate": spec_btn,
 		"team_series": create_s_btn, "leave_room": _leave_room_btn, "join_series": _join_series_btn,
+		"inspect_series": _inspect_series_btn,
 	}
+
+func _tr(key: String, fallback: String) -> String:
+	return i18n.tr_key(key) if i18n != null else fallback
+
+func _update_status_label() -> void:
+	match _status_state:
+		"authenticated", "connected":
+			var conn_lbl := _tr("lobby.connected", "Connected")
+			_status_label.text = "%s (%s)" % [conn_lbl, _status_arg] if _status_arg != "" else conn_lbl
+			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
+		"refreshed":
+			var conn_lbl := _tr("lobby.connected", "Connected")
+			var who := _status_arg if _status_arg != "" else _tr("status.refreshed", "Refreshed")
+			_status_label.text = "%s (%s)" % [conn_lbl, who]
+			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
+		"reconnecting":
+			_status_label.text = _tr("status.reconnecting", "Reconnecting...")
+			_status_label.add_theme_color_override("font_color", Color("#fbbf24"))
+		"connecting":
+			_status_label.text = _tr("lobby.connecting", "Connecting...")
+			_status_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
+		"auth_error":
+			_status_label.text = _tr("lobby.auth_error", "Auth error: %s") % _status_arg
+			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK)
+		_:
+			_status_label.text = _tr("status.disconnected", "Disconnected")
+			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK if _status_arg == "dropped" else TcgThemeFactory.TEXT_MUTED)
+
+func _update_room_info_label() -> void:
+	match _room_info_state:
+		"left":
+			_room_info_label.text = _tr("lobby.left_room", "Left waiting room.")
+		"connect_pack_first":
+			_room_info_label.text = _tr("lobby.connect_pack_first", "Connect & select a pack first.")
+		"matched":
+			_room_info_label.text = _tr("lobby.room_matched", "Room Code: %s\nMatch ID: %s") % _room_info_args
+		"waiting":
+			var wait_lbl := _tr("lobby.waiting", "Waiting for players…")
+			var args := [wait_lbl]
+			args.append_array(_room_info_args)
+			_room_info_label.text = _tr("lobby.room_waiting_fmt", "%s\nRoom Code: %s\nSeats: %d/%d ready") % args
+		"rpc_error":
+			_room_info_label.text = "[%s] %s" % _room_info_args
+		_:
+			_room_info_label.text = ""
+
+func _refresh_series_selectors() -> void:
+	var prev_count := _series_board_count_opt.selected
+	_series_board_count_opt.clear()
+	for count in [2, 3]:
+		_series_board_count_opt.add_item(_tr("lobby.series_board_count", "%don%d (%d Boards)") % [count, count, count])
+		_series_board_count_opt.set_item_metadata(count - 2, count)
+	_series_board_count_opt.select(prev_count if prev_count >= 0 and prev_count < _series_board_count_opt.item_count else 1)
+
+	var prev_team := _series_team_opt.selected
+	_series_team_opt.clear()
+	for team in ["A", "B"]:
+		_series_team_opt.add_item(_tr("lobby.team_label", "Team %s") % team)
+		_series_team_opt.set_item_metadata(_series_team_opt.item_count - 1, team)
+	_series_team_opt.select(prev_team if prev_team >= 0 and prev_team < _series_team_opt.item_count else 0)
+
+	var prev_bidx := _series_board_idx_opt.selected
+	var third_disabled := _series_board_idx_opt.item_count > 2 and _series_board_idx_opt.is_item_disabled(2)
+	_series_board_idx_opt.clear()
+	for idx in range(3):
+		_series_board_idx_opt.add_item(_tr("lobby.board_label", "Board %d") % (idx + 1))
+		_series_board_idx_opt.set_item_metadata(idx, idx)
+	_series_board_idx_opt.set_item_disabled(2, third_disabled)
+	_series_board_idx_opt.select(prev_bidx if prev_bidx >= 0 and prev_bidx < _series_board_idx_opt.item_count else 0)
 
 func _make_dropdown() -> OptionButton:
 	var opt := OptionButton.new()
@@ -268,6 +354,23 @@ func refresh_locale() -> void:
 	if i18n:
 		for key in _localized_buttons:
 			_localized_buttons[key].text = i18n.tr_key("lobby." + key)
+		_col1_lbl.text = i18n.tr_key("lobby.col_server")
+		_col2_lbl.text = i18n.tr_key("lobby.col_play")
+		_col3_lbl.text = i18n.tr_key("lobby.col_series")
+		_endpoint_edit.placeholder_text = i18n.tr_key("lobby.endpoint_placeholder")
+		_key_edit.placeholder_text = i18n.tr_key("lobby.server_key_placeholder")
+		_room_code_edit.placeholder_text = i18n.tr_key("lobby.room_code_placeholder")
+		_spectate_match_edit.placeholder_text = i18n.tr_key("lobby.spectate_placeholder")
+		_series_code_edit.placeholder_text = i18n.tr_key("lobby.series_code_placeholder")
+		_refresh_series_selectors()
+		_update_status_label()
+		_update_room_info_label()
+		if not _last_series_val.is_empty():
+			_render_series_status(_last_series_val)
+		elif not _series_error_args.is_empty():
+			_series_info_label.text = i18n.tr_key("lobby.series_not_member") % _series_error_args
+		else:
+			_series_info_label.text = i18n.tr_key("lobby.series_hint")
 		_refresh_dropdown_locales()
 
 func _make_card_panel(title: String) -> PanelContainer:
@@ -285,6 +388,7 @@ func _make_card_panel(title: String) -> PanelContainer:
 	lbl.add_theme_font_size_override("font_size", 12)
 	lbl.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
 	v.add_child(lbl)
+	p.set_meta("title_label", lbl)
 	p.add_child(v)
 	return p
 
@@ -315,38 +419,45 @@ func bind_services(p_session: TcgSession, p_i18n: TcgI18n, p_assets: PackAssetLo
 		session.rpc_error.connect(_on_session_rpc_error)
 
 func _on_session_authenticated(_uid: String, uname: String) -> void:
-	var conn_lbl := i18n.tr_key("lobby.connected") if i18n != null else "Connected"
-	_status_label.text = "%s (%s)" % [conn_lbl, uname]
-	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
+	_status_state = "authenticated"
+	_status_arg = uname
+	_update_status_label()
 	refresh_packs()
 
 func _on_session_refreshed(_uid: String, uname: String) -> void:
-	var conn_lbl := i18n.tr_key("lobby.connected") if i18n != null else "Connected"
-	_status_label.text = "%s (%s)" % [conn_lbl, uname if uname != "" else "Refreshed"]
-	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
+	_status_state = "refreshed"
+	_status_arg = uname
+	_update_status_label()
 
 func _on_socket_connected() -> void:
-	var conn_lbl := i18n.tr_key("lobby.connected") if i18n != null else "Connected"
-	var tag := session.username if session != null and session.username != "" else ""
-	_status_label.text = "%s (%s)" % [conn_lbl, tag] if tag != "" else conn_lbl
-	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
+	_status_state = "connected"
+	_status_arg = session.username if session != null else ""
+	_update_status_label()
 
 func _on_socket_disconnected() -> void:
 	var reconnecting := session != null and session.auto_reconnect
-	_status_label.text = "Reconnecting..." if reconnecting else "Disconnected"
-	_status_label.add_theme_color_override("font_color", Color("#fbbf24") if reconnecting else TcgThemeFactory.GLOW_ATTACK)
+	_status_state = "reconnecting" if reconnecting else "disconnected"
+	_status_arg = "" if reconnecting else "dropped"
+	_update_status_label()
 
 func _on_auth_failed(reason: String) -> void:
-	_status_label.text = "Auth error: " + reason
-	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK)
+	_status_state = "auth_error"
+	_status_arg = reason
+	_update_status_label()
 
 func _on_session_rpc_error(rpc_id: String, msg: String) -> void:
-	_room_info_label.text = "[%s] %s" % [rpc_id, msg]
+	_room_info_state = "rpc_error"
+	_room_info_args = [rpc_id, msg]
+	_update_room_info_label()
 	if rpc_id == "tcg_series_status":
-		_series_info_label.text = "[%s] %s — Join Team Series first if you are not yet a member." % [rpc_id, msg]
+		_last_series_val = {}
+		_series_error_args = [rpc_id, msg]
+		_series_info_label.text = _tr("lobby.series_not_member", "[%s] %s — Join Team Series first if you are not yet a member.") % _series_error_args
 
 func _on_connect() -> void:
-	_status_label.text = "Connecting..."
+	_status_state = "connecting"
+	_status_arg = ""
+	_update_status_label()
 	session.authenticate_device(_endpoint_edit.text, _key_edit.text)
 
 func refresh_packs() -> void:
@@ -414,14 +525,14 @@ func _rebuild_deck_options(pack_summary: Dictionary) -> void:
 		var ids := TcgUtils.as_array(preset.get("formatIds"))
 		if not ids.is_empty() and not ids.has(_selected_format_id):
 			continue
-		_deck_opt.add_item("[Preset] " + i18n.resolve_text(preset.get("name", preset.get("id", ""))))
+		_deck_opt.add_item(_tr("lobby.preset_prefix", "[Preset] %s") % i18n.resolve_text(preset.get("name", preset.get("id", ""))))
 		_deck_opt.set_item_metadata(_deck_opt.item_count - 1, {"kind": "preset", "id": TcgUtils.as_string(preset.get("id", ""))})
 	for d in _saved_decks:
 		if not d is Dictionary:
 			continue
 		var format_id := TcgUtils.as_nonempty_string(d.get("formatId"))
 		if TcgUtils.as_bool(d.get("legal")) and format_id in ["", _selected_format_id]:
-			_deck_opt.add_item("[My Deck] " + TcgUtils.as_string(d.get("name", "")))
+			_deck_opt.add_item(_tr("lobby.my_deck_prefix", "[My Deck] %s") % TcgUtils.as_string(d.get("name", "")))
 			_deck_opt.set_item_metadata(_deck_opt.item_count - 1, {"kind": "deck", "id": TcgUtils.as_string(d.get("deckId", ""))})
 	_deck_opt.disabled = _deck_opt.item_count == 0
 
@@ -438,7 +549,9 @@ func _selected_deck_payload() -> Dictionary:
 
 func _create_room(mode: String) -> void:
 	if _selected_pack_id == "" or session == null:
-		_room_info_label.text = "Connect & select a pack first."
+		_room_info_state = "connect_pack_first"
+		_room_info_args = []
+		_update_room_info_label()
 		return
 	var req := {"packId": _selected_pack_id, "formatId": _selected_format_id, "roomMode": mode}
 	req.merge(_selected_deck_payload())
@@ -462,7 +575,9 @@ func _request_room(rpc: String, req: Dictionary, mode: String, code: String) -> 
 func cancel_room_polling() -> void:
 	_room_poll_timer.stop()
 	if _waiting_room_code != "":
-		_room_info_label.text = ""
+		_room_info_state = ""
+		_room_info_args = []
+		_update_room_info_label()
 	_room_poll_token += 1
 	_waiting_room_code = ""
 	_waiting_room_mode = ""
@@ -485,7 +600,9 @@ func _handle_room_response(val: Variant, fallback_mode: String, fallback_code: S
 	var mode := TcgUtils.as_string(val.get("roomMode"), fallback_mode)
 	if mid != "":
 		cancel_room_polling()
-		_room_info_label.text = "Room Code: %s\nMatch ID: %s" % [code, mid]
+		_room_info_state = "matched"
+		_room_info_args = [code, mid]
+		_update_room_info_label()
 		series_banner_updated.emit("")
 		enter_match.emit(mid, false, mode == "hotseat", code)
 	elif code != "":
@@ -497,8 +614,9 @@ func _handle_room_response(val: Variant, fallback_mode: String, fallback_code: S
 		for seat in seats:
 			if TcgUtils.as_bool(TcgUtils.as_dict(seat).get("ready")):
 				ready_count += 1
-		var wait_lbl := i18n.tr_key("lobby.waiting") if i18n != null else "Waiting for players…"
-		_room_info_label.text = "%s\nRoom Code: %s\nSeats: %d/%d ready" % [wait_lbl, code, ready_count, seats.size()]
+		_room_info_state = "waiting"
+		_room_info_args = [code, ready_count, seats.size()]
+		_update_room_info_label()
 		_leave_room_btn.show()
 		if is_inside_tree():
 			_room_poll_timer.start()
@@ -558,17 +676,21 @@ func _on_series_response(val: Variant) -> void:
 		_render_series_status(val)
 
 func _render_series_status(val: Dictionary) -> void:
+	_last_series_val = val
+	_series_error_args = []
 	var code := TcgUtils.as_nonempty_string(val.get("seriesCode"))
 	_series_code_edit.text = code
 	var count := TcgUtils.as_int(val.get("boardCount"), 3)
 	_series_board_idx_opt.set_item_disabled(2, count == 2)
 	if count == 2 and _series_board_idx_opt.selected == 2:
 		_series_board_idx_opt.select(0)
-	var banner := "Series %s (%s) · A %d - %d B" % [code, TcgUtils.as_string(val.get("status")),
+	var banner := _tr("lobby.series_banner", "Series %s (%s) · A %d - %d B") % [code, TcgUtils.as_string(val.get("status")),
 		TcgUtils.as_int(val.get("scoreA")), TcgUtils.as_int(val.get("scoreB"))]
 	_series_info_label.text = banner
 	for child in _series_boards_box.get_children():
 		child.free()
+	var taken_lbl := _tr("lobby.slot_taken", "taken")
+	var open_lbl := _tr("lobby.slot_open", "open")
 	for board in TcgUtils.as_array(val.get("boards")):
 		if not board is Dictionary:
 			continue
@@ -578,16 +700,16 @@ func _render_series_status(val: Dictionary) -> void:
 		var row := HBoxContainer.new()
 		_series_boards_box.add_child(row)
 		var label := Label.new()
-		label.text = "Board %d · A: %s · B: %s · Winner: %s" % [number,
-			"taken" if a else "open", "taken" if b else "open", TcgUtils.as_string(board.get("winnerTeam"), "-")]
+		label.text = _tr("lobby.series_board_row", "Board %d · A: %s · B: %s · Winner: %s") % [number,
+			taken_lbl if a else open_lbl, taken_lbl if b else open_lbl, TcgUtils.as_string(board.get("winnerTeam"), "-")]
 		row.add_child(label)
 		var mid := TcgUtils.as_nonempty_string(board.get("matchId"))
 		if mid != "":
 			var spectate := session == null or session.user_id == "" or session.user_id not in [a, b]
 			var btn := Button.new()
-			btn.text = "Spectate" if spectate else "Join"
+			btn.text = _tr("lobby.spectate_short", "Spectate") if spectate else _tr("lobby.join_short", "Join")
 			btn.pressed.connect(func() -> void:
 				enter_match.emit(mid, spectate, false, "")
-				series_banner_updated.emit(banner + " · Board %d" % number)
+				series_banner_updated.emit(_tr("lobby.series_banner_board", "%s · Board %d") % [banner, number])
 			)
 			row.add_child(btn)

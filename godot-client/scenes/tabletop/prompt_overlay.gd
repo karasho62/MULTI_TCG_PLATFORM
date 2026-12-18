@@ -82,9 +82,16 @@ func _init() -> void:
 	)
 	footer.add_child(_cancel_btn)
 
+func _tr(key: String, fallback: String) -> String:
+	return _last_i18n.tr_key(key) if _last_i18n != null else fallback
+
 func refresh_locale() -> void:
-	if visible and _last_i18n != null:
-		show_prompt(_prompt, _last_i18n, _selected_refs, _last_projection, _last_assets, _last_smart_auto_pay)
+	if _last_i18n != null:
+		if not visible:
+			_submit_btn.text = _last_i18n.tr_key("prompt.confirm_default")
+			_cancel_btn.text = _last_i18n.tr_key("table.cancel")
+		else:
+			show_prompt(_prompt, _last_i18n, _selected_refs, _last_projection, _last_assets, _last_smart_auto_pay)
 
 func show_prompt(
 	prompt: Dictionary,
@@ -122,7 +129,7 @@ func show_prompt(
 		return
 
 	visible = true
-	_title.text = i18n.resolve_text(prompt.get("label", prompt.get("title", "Choose an action")))
+	_title.text = i18n.resolve_text(prompt.get("label", prompt.get("title", i18n.tr_key("prompt.choose_action"))))
 	_cancel_btn.text = i18n.tr_key("table.cancel")
 
 	if kind == "choose_option":
@@ -201,7 +208,7 @@ func show_prompt(
 
 			var display_name := cid
 			if hidden:
-				display_name = "Face-Down Card"
+				display_name = i18n.tr_key("common.face_down_card")
 			elif resolved_label != "":
 				display_name = resolved_label
 			elif not card_meta.is_empty() and card_meta.has("name"):
@@ -288,7 +295,7 @@ func _sync_checkboxes() -> void:
 			c.set_pressed_no_signal(pos >= 0)
 			c.text = c.get_meta("base_text")
 			if pos >= 0 and TcgUtils.as_bool(_prompt.get("ordered")):
-				c.text += " [Order #%d]" % (pos + 1)
+				c.text += _tr("prompt.order_tag", " [Order #%d]") % (pos + 1)
 			c.tooltip_text = c.text
 
 func _position(refs: Array, ref: Variant) -> int:
@@ -310,9 +317,9 @@ func _toggle_ref(ref: Dictionary, on: bool, max_n: int) -> void:
 
 func _update_submit_state() -> void:
 	var n := _selected_refs.size()
-	_hint_label.text = "Selected %d / %d..%d" % [n, _min_n, _max_n]
+	_hint_label.text = _tr("prompt.selected_count", "Selected %d / %d..%d") % [n, _min_n, _max_n]
 	_submit_btn.disabled = n < _min_n or n > _max_n
 	if _min_n == 0 and n == 0:
-		_submit_btn.text = "Confirm (0 — Skip)"
+		_submit_btn.text = _tr("prompt.confirm_skip", "Confirm (0 — Skip)")
 	else:
-		_submit_btn.text = "Confirm (%d / %d..%d)" % [n, _min_n, _max_n]
+		_submit_btn.text = _tr("prompt.confirm_count", "Confirm (%d / %d..%d)") % [n, _min_n, _max_n]

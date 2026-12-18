@@ -188,9 +188,11 @@ func _on_reload_art() -> void:
 		_asset_root_edit.text = cosmetics.custom_asset_root
 		cosmetics.save_settings()
 		if cosmetics.last_save_error != OK:
-			_feedback_label.text = "Settings save failed: " + error_string(cosmetics.last_save_error)
+			var err_fmt := i18n.tr_key("cosmetics.save_failed") if i18n != null else "Settings save failed: %s"
+			_feedback_label.text = err_fmt % error_string(cosmetics.last_save_error)
 			return
 		assets.asset_root = cosmetics.custom_asset_root
 		assets.clear_texture_cache()
-		_feedback_label.text = "Cleared texture cache; loading art from: " + assets.asset_root
+		var ok_fmt := i18n.tr_key("cosmetics.reloaded_art") if i18n != null else "Cleared texture cache; loading art from: %s"
+		_feedback_label.text = ok_fmt % assets.asset_root
 		cosmetics_updated.emit()
