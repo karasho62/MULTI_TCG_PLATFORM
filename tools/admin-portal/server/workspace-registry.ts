@@ -295,6 +295,10 @@ export function resolveEffectiveLlmApiKey(
   return null;
 }
 
+function normalizeMountPath(platformRoot: string, rawPath: string): string {
+  return path.resolve(platformRoot, expandHomeDir(rawPath));
+}
+
 export class WorkspaceRegistry {
   readonly platformRoot: string;
   readonly externalPacksRoot: string | null;
@@ -647,7 +651,9 @@ export class WorkspaceRegistry {
     const list = Array.isArray(persisted.mountedPackPaths)
       ? persisted.mountedPackPaths
       : [];
-    const next = list.filter((p) => path.resolve(p) !== resolved);
+    const next = list.filter(
+      (p) => normalizeMountPath(this.platformRoot, p) !== resolved,
+    );
     if (next.length !== list.length) {
       persisted.mountedPackPaths = next;
       this.writePersistedSettings(persisted);
@@ -662,7 +668,7 @@ export class WorkspaceRegistry {
     const seenDirs = new Set<string>();
 
     const tryRegister = (dirPath: string, source: PackSourceKind): void => {
-      const resolved = path.resolve(dirPath);
+      const resolved = normalizeMountPath(this.platformRoot, dirPath);
       if (seenDirs.has(resolved)) return;
       const manifestPath = path.join(resolved, "manifest.json");
       if (!fs.existsSync(manifestPath)) return;

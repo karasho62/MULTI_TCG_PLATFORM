@@ -13,14 +13,36 @@ import type { WorkspaceRegistry } from "./workspace-registry.js";
 
 const STUDIO_DEVICE_ID = "multi-tcg-pack-studio-ops-v1";
 const NAKAMA_TIMEOUT_MS = 8_000;
+const JWT_EXPIRY_SKEW_MS = 15_000;
+const FALLBACK_TOKEN_TTL_MS = 45_000;
 
 type TokenCacheEntry = {
   endpointKey: string;
   token: string;
-  obtainedAtMs: number;
+  expiresAtMs: number;
 };
 
 let cachedAuth: TokenCacheEntry | null = null;
+let inflightAuth: {
+  endpointKey: string;
+  promise: Promise<string>;
+} | null = null;
+
+function computeTokenExpiresAtMs(token: string, nowMs = Date.now()): number {
+  const parts = token.split(".");
+  if (parts.length >= 2 && parts[1]) {
+    try {
+      const payloadJson = Buffer.from(parts[1], "base64url").toString("utf8");
+      const claims = JSON.parse(payloadJson) as { exp?: unknown };
+      if (typeof claims.exp === "number" && Number.isFinite(claims.exp)) {
+        return claims.exp * 1000 - JWT_EXPIRY_SKEW_MS;
+      }
+    } catch {
+      /* Fall back to conservative TTL for opaque or malformed tokens. */
+    }
+  }
+  return nowMs + FALLBACK_TOKEN_TTL_MS;
+}
 
 async function fetchWithNakamaTimeout(
   url: string,
@@ -53,54 +75,71 @@ async function fetchWithNakamaTimeout(
 async function authenticateStudioDevice(
   cfg: NakamaConnectionConfig,
   forceRefresh = false,
+  failedToken?: string,
 ): Promise<string> {
   validateHttpUrl(cfg.httpUrl, "nakama.httpUrl");
   const endpointKey = `${cfg.httpUrl}|${cfg.serverKey}`;
   if (
-    !forceRefresh &&
     cachedAuth &&
     cachedAuth.endpointKey === endpointKey &&
-    Date.now() - cachedAuth.obtainedAtMs < 30 * 60 * 1000
+    Date.now() < cachedAuth.expiresAtMs &&
+    (!forceRefresh ||
+      (failedToken !== undefined && cachedAuth.token !== failedToken))
   ) {
     return cachedAuth.token;
   }
+  if (inflightAuth && inflightAuth.endpointKey === endpointKey) {
+    return inflightAuth.promise;
+  }
 
   const basic = Buffer.from(`${cfg.serverKey}:`).toString("base64");
-  const res = await fetchWithNakamaTimeout(
-    `${cfg.httpUrl}/v2/account/authenticate/device?create=true`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Basic ${basic}`,
-        "Content-Type": "application/json",
+  const authPromise = (async () => {
+    const res = await fetchWithNakamaTimeout(
+      `${cfg.httpUrl}/v2/account/authenticate/device?create=true`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${basic}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ id: STUDIO_DEVICE_ID }),
       },
-      body: JSON.stringify({ id: STUDIO_DEVICE_ID }),
-    },
-  );
-  const raw = await readBoundedResponseText(res, 8 * 1024 * 1024);
-  if (!res.ok) {
-    throw new StudioError(
-      502,
-      "NAKAMA_AUTH_FAILED",
-      `Nakama device auth failed (HTTP ${res.status}): ${raw.slice(0, 300)}`,
     );
+    const raw = await readBoundedResponseText(res, 8 * 1024 * 1024);
+    if (!res.ok) {
+      throw new StudioError(
+        502,
+        "NAKAMA_AUTH_FAILED",
+        `Nakama device auth failed (HTTP ${res.status}): ${raw.slice(0, 300)}`,
+      );
+    }
+    const parsed = parseUpstreamJson(raw, "NAKAMA_RPC_MALFORMED") as {
+      token?: string;
+    };
+    if (!parsed.token) {
+      throw new StudioError(
+        502,
+        "NAKAMA_AUTH_INVALID",
+        "Nakama device auth response omitted token",
+      );
+    }
+    cachedAuth = {
+      endpointKey,
+      token: parsed.token,
+      expiresAtMs: computeTokenExpiresAtMs(parsed.token),
+    };
+    return parsed.token;
+  })();
+
+  const entry = { endpointKey, promise: authPromise };
+  inflightAuth = entry;
+  try {
+    return await authPromise;
+  } finally {
+    if (inflightAuth === entry) {
+      inflightAuth = null;
+    }
   }
-  const parsed = parseUpstreamJson(raw, "NAKAMA_RPC_MALFORMED") as {
-    token?: string;
-  };
-  if (!parsed.token) {
-    throw new StudioError(
-      502,
-      "NAKAMA_AUTH_INVALID",
-      "Nakama device auth response omitted token",
-    );
-  }
-  cachedAuth = {
-    endpointKey,
-    token: parsed.token,
-    obtainedAtMs: Date.now(),
-  };
-  return parsed.token;
 }
 
 type RpcEnvelope<T> = { ok: true; value: T } | { ok: false; error: string };
@@ -129,7 +168,7 @@ export async function callNakamaRpc<T>(
   );
 
   if (res.status === 401 && allowRetry) {
-    await authenticateStudioDevice(cfg, true);
+    await authenticateStudioDevice(cfg, true, token);
     return callNakamaRpc<T>(cfg, rpcId, body, false);
   }
 

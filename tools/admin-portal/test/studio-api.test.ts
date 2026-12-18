@@ -1414,6 +1414,114 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     assert.equal(offlineStatus.data.online, false);
   });
 
+  test("Nakama auth token cache honors JWT exp with 15s skew and 45s fallback for opaque tokens", async () => {
+    let authCalls = 0;
+    const makeJwt = (expSec: number) => {
+      const hdr = Buffer.from(JSON.stringify({ alg: "HS256" })).toString(
+        "base64url",
+      );
+      const pay = Buffer.from(JSON.stringify({ exp: expSec })).toString(
+        "base64url",
+      );
+      return `${hdr}.${pay}.sig`;
+    };
+    const tokens: string[] = [
+      // 1. Long-lived JWT -> cached across two calls
+      makeJwt(Math.floor(Date.now() / 1000) + 3600),
+      // 2. Near-expiry JWT within 15s skew -> refreshes on next call
+      makeJwt(Math.floor(Date.now() / 1000) + 5),
+      // 3. Opaque non-JWT -> falls back to 45s TTL and caches across immediate calls
+      "opaque-fallback-token",
+    ];
+    let activeToken = tokens[0]!;
+    const mockNk = http.createServer((req, res) => {
+      req.resume();
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v2/account/authenticate/device") {
+        authCalls++;
+        activeToken = tokens.shift() ?? "opaque-fallback-token";
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ token: activeToken }));
+        return;
+      }
+      if (url.pathname.startsWith("/v2/rpc/")) {
+        assert.equal(req.headers.authorization, `Bearer ${activeToken}`);
+        const rpcId = url.pathname.slice("/v2/rpc/".length);
+        const value =
+          rpcId === "tcg_health"
+            ? {
+                service: "multi-tcg-platform",
+                protocolVersion: "tcg-platform-v1",
+                packCount: 0,
+                packs: [],
+              }
+            : { packs: [] };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({ payload: JSON.stringify({ ok: true, value }) }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) =>
+      mockNk.listen(0, "127.0.0.1", resolve),
+    );
+    const port = (mockNk.address() as AddressInfo).port;
+    try {
+      await fetchJson(baseUrl, "/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          nakama: {
+            httpUrl: `http://127.0.0.1:${port}`,
+            consoleUrl: "http://127.0.0.1:7351",
+            serverKey: "jwt-test-key",
+          },
+        }),
+      });
+
+      // Call 1 & 2: long-lived JWT -> 1 auth call
+      assert.equal(
+        (await fetchJson<NakamaStatusReport>(baseUrl, "/api/nakama/status"))
+          .data.online,
+        true,
+      );
+      assert.equal(
+        (await fetchJson<NakamaStatusReport>(baseUrl, "/api/nakama/status"))
+          .data.online,
+        true,
+      );
+      assert.equal(authCalls, 1);
+
+      // Switch endpoint key to force second token (exp within 15s skew):
+      // getNakamaStatus runs 2 RPCs (tcg_health + tcg_list_packs); tcg_health
+      // gets token #2 (auth #2) and tcg_list_packs immediately refreshes to
+      // opaque token #3 (auth #3) because token #2 is inside the 15s skew.
+      await fetchJson(baseUrl, "/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          nakama: { serverKey: "jwt-test-key-2" },
+        }),
+      });
+      assert.equal(
+        (await fetchJson<NakamaStatusReport>(baseUrl, "/api/nakama/status"))
+          .data.online,
+        true,
+      );
+      assert.equal(authCalls, 3);
+      // Token #3 is opaque -> 45s fallback caches it on immediate next call
+      assert.equal(
+        (await fetchJson<NakamaStatusReport>(baseUrl, "/api/nakama/status"))
+          .data.online,
+        true,
+      );
+      assert.equal(authCalls, 3);
+    } finally {
+      await new Promise<void>((resolve) => mockNk.close(() => resolve()));
+    }
+  });
+
   test("protects locked non-verified status & engineMode and reconciles destructive compile hooks", async () => {
     // 1. Lock FX-002 with non-verified status 'blocked' and engineMode 'script' (declarativeSpec unlocked)
     const lockRes = await fetchJson<AuthoringCardDraft>(
@@ -2101,5 +2209,311 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     assert.ok(
       listing.data.packs.find((p) => p.packId === "fixture-core")?.cardCount,
     );
+  });
+
+  test("supports studio.config.json packs that omit optional hooks (compile/audit only or no hooks)", async () => {
+    // 1. Pack with commands + hooks.compile only (omits hooks.fetch, hooks.artExtract, inboxDir, authoringDir)
+    const compileOnlyDir = path.join(
+      platformRoot,
+      "packs",
+      "fixture-opt-hooks",
+    );
+    createFixturePack(compileOnlyDir, { packId: "fixture-opt-hooks" });
+    fs.writeFileSync(
+      path.join(compileOnlyDir, "compile-noop.mjs"),
+      'import fs from "node:fs"; fs.writeFileSync("compiled-flag.txt", "ok");\n',
+    );
+    fs.writeFileSync(
+      path.join(compileOnlyDir, "audit-ok.mjs"),
+      'console.log(JSON.stringify({ ok: true, mode: "compile-only" }));\n',
+    );
+    fs.writeFileSync(
+      path.join(compileOnlyDir, "studio.config.json"),
+      JSON.stringify(
+        {
+          schema: "tcg-pack-studio-1",
+          packId: "fixture-opt-hooks",
+          commands: {
+            build: "node -e \"console.log('built')\"",
+            test: "node -e \"console.log('tested')\"",
+            typecheck: "node -e \"console.log('typed')\"",
+            audit: "node audit-ok.mjs",
+          },
+          hooks: {
+            compile: {
+              command: "node compile-noop.mjs",
+            },
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+
+    // 2. Pack with studio.config.json that omits hooks entirely
+    const noHooksDir = path.join(platformRoot, "packs", "fixture-no-hooks");
+    createFixturePack(noHooksDir, { packId: "fixture-no-hooks" });
+    fs.writeFileSync(
+      path.join(noHooksDir, "studio.config.json"),
+      JSON.stringify(
+        {
+          schema: "tcg-pack-studio-1",
+          packId: "fixture-no-hooks",
+          commands: {
+            build: "node -e \"console.log('built')\"",
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+
+    const listing = await fetchJson<{ packs: PackSummary[] }>(
+      baseUrl,
+      "/api/packs",
+    );
+    assert.equal(listing.status, 200);
+    const optSummary = listing.data.packs.find(
+      (p) => p.packId === "fixture-opt-hooks",
+    );
+    const noHooksSummary = listing.data.packs.find(
+      (p) => p.packId === "fixture-no-hooks",
+    );
+    assert.ok(optSummary);
+    assert.equal(optSummary.studioConfigError, undefined);
+    assert.equal(optSummary.studioConfig?.hooks?.fetch, undefined);
+    assert.equal(
+      optSummary.studioConfig?.hooks?.compile?.command,
+      "node compile-noop.mjs",
+    );
+    assert.ok(noHooksSummary);
+    assert.equal(noHooksSummary.studioConfigError, undefined);
+    assert.equal(noHooksSummary.studioConfig?.hooks, undefined);
+
+    // Trust both packs
+    assert.equal(
+      (await request("/api/packs/fixture-opt-hooks/trust", {})).status,
+      200,
+    );
+    assert.equal(
+      (await request("/api/packs/fixture-no-hooks/trust", {})).status,
+      200,
+    );
+
+    // Omitted fetch & artExtract hooks return clean 400 HOOK_UNCONFIGURED
+    const missingFetch = await request(
+      "/api/packs/fixture-opt-hooks/hooks/fetch",
+      {},
+    );
+    assert.equal(missingFetch.status, 400);
+    assert.equal(missingFetch.data.error.code, "HOOK_UNCONFIGURED");
+
+    const missingArt = await request(
+      "/api/packs/fixture-opt-hooks/hooks/art-extract",
+      {},
+    );
+    assert.equal(missingArt.status, 400);
+    assert.equal(missingArt.data.error.code, "HOOK_UNCONFIGURED");
+
+    // Compile hook runs and does NOT create an empty drafts.json when hook doesn't touch drafts.json
+    const compileRes = await request<CompileResult>(
+      "/api/packs/fixture-opt-hooks/authoring/compile",
+      {},
+    );
+    assert.equal(compileRes.status, 200);
+    assert.equal(compileRes.data.mode, "hook");
+    assert.equal(
+      fs.existsSync(path.join(compileOnlyDir, "compiled-flag.txt")),
+      true,
+    );
+    assert.equal(
+      fs.existsSync(path.join(compileOnlyDir, "authoring", "drafts.json")),
+      false,
+    );
+
+    // Custom audit works without fetch hook
+    const auditRes = await request<PackAuditReport>(
+      "/api/packs/fixture-opt-hooks/audit",
+      {},
+    );
+    assert.equal(auditRes.status, 200);
+    assert.equal(auditRes.data.source, "custom_command");
+    assert.equal(auditRes.data.customAudit?.ok, true);
+
+    // Pack without hooks falls back cleanly to deterministic compiler, and pack:audit fails cleanly
+    const fallbackCompile = await request<CompileResult>(
+      "/api/packs/fixture-no-hooks/authoring/compile",
+      {},
+    );
+    assert.equal(fallbackCompile.status, 200);
+    assert.equal(fallbackCompile.data.mode, "fallback");
+    assert.equal(fallbackCompile.data.updatedCount, 2);
+
+    const missingAuditTask = await request("/api/doctor/run", {
+      task: "pack:audit",
+      packId: "fixture-no-hooks",
+    });
+    assert.equal(missingAuditTask.status, 400);
+    assert.equal(
+      missingAuditTask.data.error.code,
+      "AUDIT_COMMAND_UNCONFIGURED",
+    );
+  });
+
+  test("handles 1,350-card catalog pagination, preset validation, validate-deck guards, and relative mount paths", async () => {
+    const bigPackDir = path.join(tmpRoot, "big-synthetic-pack");
+    createFixturePack(bigPackDir, { packId: "fixture-large" });
+
+    const bigCards = Array.from({ length: 1350 }, (_, idx) => {
+      const n = String(idx + 1).padStart(4, "0");
+      return {
+        cardId: `LG-${n}`,
+        setId: idx < 700 ? "SET01" : "SET02",
+        name: { en: `Synthetic Unit ${n}` },
+        cardType: idx % 3 === 0 ? "spell" : "unit",
+        colors: [idx % 2 === 0 ? "amber" : "cobalt"],
+        cost: (idx % 5) + 1,
+        level: (idx % 4) + 1,
+        stats: { ap: 2, hp: 2 },
+        traits: ["Construct"],
+        keywords: idx % 4 === 0 ? ["Guard"] : [],
+        text: { en: `[Main] Synthetic effect ${n}.` },
+      };
+    });
+    fs.writeFileSync(
+      path.join(bigPackDir, "cards", "set-a.json"),
+      JSON.stringify({ cards: bigCards }, null, 2) + "\n",
+    );
+
+    const manifestPath = path.join(bigPackDir, "manifest.json");
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as {
+      formats: Array<Record<string, unknown>>;
+      presets: Array<Record<string, unknown>>;
+    };
+    manifest.formats.push({
+      ...manifest.formats[0]!,
+      formatId: "alt-1v1",
+      name: { en: "Alt 1v1" },
+      overrides: { "LG-0001": { cost: 4 } },
+    });
+    manifest.presets = Array.from({ length: 6 }, (_, i) => ({
+      id: `preset-${i + 1}`,
+      name: { en: `Preset ${i + 1}` },
+      colors: ["amber"],
+      formatIds: ["std-1v1", "alt-1v1"],
+      deck: {
+        sections: {
+          main: ["LG-0001", "LG-0001", "LG-0002", "LG-0002"],
+        },
+      },
+    }));
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+
+    // Mount via relative path from platformRoot
+    const relPath = path.relative(platformRoot, bigPackDir);
+    const mounted = await fetchJson<PackDetail>(baseUrl, "/api/packs/mount", {
+      method: "POST",
+      body: JSON.stringify({ path: relPath }),
+    });
+    assert.equal(mounted.status, 201);
+    assert.equal(mounted.data.summary.cardCount, 1350);
+    assert.equal(mounted.data.presetValidations.length, 12);
+    assert.ok(mounted.data.presetValidations.every((pv) => pv.legal));
+
+    // Paged /cards endpoint
+    const paged = await fetchJson<{
+      total: number;
+      offset: number;
+      limit: number;
+      cards: Array<{ card: { cardId: string; setId: string } }>;
+    }>(
+      baseUrl,
+      "/api/packs/fixture-large/cards?setId=SET02&offset=100&limit=50",
+    );
+    assert.equal(paged.status, 200);
+    assert.equal(paged.data.total, 650);
+    assert.equal(paged.data.offset, 100);
+    assert.equal(paged.data.limit, 50);
+    assert.equal(paged.data.cards.length, 50);
+    assert.equal(paged.data.cards[0]?.card.cardId, "LG-0801");
+
+    // validate-deck rejects missing or non-object deck with 422
+    const badDeck = await request("/api/packs/fixture-large/validate-deck", {
+      formatId: "std-1v1",
+      deck: null,
+    });
+    assert.equal(badDeck.status, 422);
+    assert.equal(badDeck.data.error.code, "VALIDATION_ERROR");
+
+    // Unmount using the same relative path
+    const unmounted = await fetchJson<{ removed: boolean }>(
+      baseUrl,
+      "/api/packs/unmount",
+      {
+        method: "POST",
+        body: JSON.stringify({ path: relPath }),
+      },
+    );
+    assert.equal(unmounted.status, 200);
+    assert.equal(unmounted.data.removed, true);
+  });
+
+  test("coalesces concurrent Nakama device authentications into a single request", async () => {
+    let authCalls = 0;
+    const mockNk = http.createServer((req, res) => {
+      req.resume();
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v2/account/authenticate/device") {
+        authCalls++;
+        setTimeout(() => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ token: "coalesced-opaque-token" }));
+        }, 20);
+        return;
+      }
+      if (url.pathname.startsWith("/v2/rpc/")) {
+        assert.equal(
+          req.headers.authorization,
+          "Bearer coalesced-opaque-token",
+        );
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            payload: JSON.stringify({ ok: true, value: { replays: [] } }),
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) =>
+      mockNk.listen(0, "127.0.0.1", resolve),
+    );
+    const port = (mockNk.address() as AddressInfo).port;
+    try {
+      await request(
+        "/api/settings",
+        {
+          nakama: {
+            httpUrl: `http://127.0.0.1:${port}`,
+            consoleUrl: "http://127.0.0.1:7351",
+            serverKey: "coalesce-key",
+          },
+        },
+        "PUT",
+      );
+
+      const responses = await Promise.all([
+        fetchJson(baseUrl, "/api/nakama/replays"),
+        fetchJson(baseUrl, "/api/nakama/replays"),
+        fetchJson(baseUrl, "/api/nakama/replays"),
+        fetchJson(baseUrl, "/api/nakama/replays"),
+      ]);
+      for (const r of responses) assert.equal(r.status, 200);
+      assert.equal(authCalls, 1);
+    } finally {
+      await new Promise<void>((resolve) => mockNk.close(() => resolve()));
+    }
   });
 });

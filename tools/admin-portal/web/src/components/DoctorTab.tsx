@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { DoctorReport, JobRecord } from "../../../server/studio-types.js";
-import { appendBoundedLog, studioApi, subscribeToJobStream } from "../api.js";
+import {
+  appendBoundedLog,
+  isAbortError,
+  studioApi,
+  subscribeToJobStream,
+} from "../api.js";
 
 type Props = {
   activePackId: string | null;
@@ -44,7 +49,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
         setStreamStatus(jobList.jobs[0].status);
       }
     } catch (err) {
-      if (signal.aborted) return;
+      if (signal.aborted || isAbortError(err)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (!signal.aborted) setLoading(false);
@@ -62,6 +67,8 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
 
   useEffect(() => {
     if (!activeJobId) return;
+    const selected = jobs.find((j) => j.jobId === activeJobId);
+    if (selected && selected.status !== "running") return;
     const unsub = subscribeToJobStream(activeJobId, {
       onSnapshot: (snap) => {
         setStreamOutput(appendBoundedLog("", snap.output));
@@ -108,7 +115,19 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
 
   return (
     <div className="stack">
-      {error && <div className="banner error">{error}</div>}
+      {error && (
+        <div className="banner error row-between" role="alert">
+          <span>{error}</span>
+          <div className="row">
+            <button className="sm" onClick={() => void loadDoctor()}>
+              Retry
+            </button>
+            <button className="sm" onClick={() => setError(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="panel">
         <div className="panel-header">
@@ -128,6 +147,12 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
             </button>
           </div>
         </div>
+
+        {loading && !report && (
+          <div className="muted">
+            Running platform and pack health checks...
+          </div>
+        )}
 
         {report && (
           <div className="grid-4">
@@ -322,6 +347,12 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                     <div className="row">
                       <button
                         className="sm"
+                        disabled={!p.trust.trusted}
+                        title={
+                          p.trust.trusted
+                            ? "Run pack typecheck"
+                            : "Trust pack scripts to run pack gates"
+                        }
                         onClick={() =>
                           void triggerTask("pack:typecheck", p.packId)
                         }
@@ -330,12 +361,24 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                       </button>
                       <button
                         className="sm"
+                        disabled={!p.trust.trusted}
+                        title={
+                          p.trust.trusted
+                            ? "Run pack tests"
+                            : "Trust pack scripts to run pack gates"
+                        }
                         onClick={() => void triggerTask("pack:test", p.packId)}
                       >
                         test
                       </button>
                       <button
                         className="sm"
+                        disabled={!p.trust.trusted}
+                        title={
+                          p.trust.trusted
+                            ? "Build pack"
+                            : "Trust pack scripts to run pack gates"
+                        }
                         onClick={() => void triggerTask("pack:build", p.packId)}
                       >
                         build
@@ -396,6 +439,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
           </div>
           <div className="row">
             <select
+              aria-label="Job History"
               style={{ width: 280 }}
               value={activeJobId ?? ""}
               onChange={(e) => {
@@ -422,7 +466,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
             cwd: {activeJob.cwd}
           </div>
         )}
-        <div className="console" ref={consoleRef}>
+        <div className="console" ref={consoleRef} role="log" aria-live="polite">
           {streamOutput ||
             "Run any check or pack task above to stream live stdout/stderr here."}
         </div>
