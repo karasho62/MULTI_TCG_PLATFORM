@@ -13,6 +13,7 @@ var assets: PackAssetLoader
 var cosmetics: CosmeticsManager
 
 var _surface: CardTableSurface
+var _main_split: BoxContainer
 var _inspector: InspectorPanel
 var _prompt_overlay: PromptOverlay
 var _arrow: TargetingArrow
@@ -38,25 +39,42 @@ func _init() -> void:
 	_build_ui()
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_EXIT_TREE or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree()):
+	if what == NOTIFICATION_RESIZED:
+		_sync_responsive_layout()
+	elif what == NOTIFICATION_EXIT_TREE or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree()):
 		if _arrow != null:
 			_arrow.clear_arrow()
+
+func _sync_responsive_layout() -> void:
+	if _main_split == null or _inspector == null:
+		return
+	var compact := size.x > 0.0 and size.x <= 800.0
+	_main_split.vertical = compact
+	if compact:
+		_inspector.custom_minimum_size = Vector2(0, 240)
+		_inspector.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		_inspector.size_flags_vertical = Control.SIZE_FILL
+	else:
+		_inspector.custom_minimum_size = Vector2(330, 0)
+		_inspector.size_flags_horizontal = Control.SIZE_FILL
+		_inspector.size_flags_vertical = Control.SIZE_EXPAND_FILL
 
 func _input(event: InputEvent) -> void:
 	if _arrow != null and _arrow.active and event is InputEventMouseMotion:
 		_arrow.update_target((event as InputEventMouseMotion).global_position)
 
 func _build_ui() -> void:
-	var hbox := HBoxContainer.new()
-	hbox.set_anchors_preset(Control.PRESET_FULL_RECT)
-	hbox.add_theme_constant_override("separation", 8)
-	add_child(hbox)
+	_main_split = BoxContainer.new()
+	_main_split.vertical = false
+	_main_split.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_main_split.add_theme_constant_override("separation", 8)
+	add_child(_main_split)
 
 	var left_col := VBoxContainer.new()
 	left_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	left_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	left_col.add_theme_constant_override("separation", 6)
-	hbox.add_child(left_col)
+	_main_split.add_child(left_col)
 
 	# Optional Multi-Table Team Series banner (2on2 / 3on3 live score & spectate jump)
 	_series_banner = PanelContainer.new()
@@ -117,7 +135,7 @@ func _build_ui() -> void:
 			_rerender()
 	)
 	_inspector.rematch_pressed.connect(_on_rematch)
-	hbox.add_child(_inspector)
+	_main_split.add_child(_inspector)
 
 	_arrow = TargetingArrow.new()
 	add_child(_arrow)
@@ -200,6 +218,9 @@ func _on_socket_connected() -> void:
 
 func _on_socket_disconnected() -> void:
 	var reconnecting := session != null and session.auto_reconnect
+	if not reconnecting:
+		_rematch_in_flight = false
+		_rematch_seq = 0
 	var msg := _tr("table.log_socket_reconnecting", "Socket disconnected — reconnecting...") if reconnecting else _tr("table.log_socket_disconnected", "Socket disconnected")
 	_inspector.append_log(msg)
 	_fx_bus.show_banner(msg, Color("#fbbf24") if reconnecting else TcgThemeFactory.GLOW_ATTACK)
@@ -221,11 +242,14 @@ func _on_session_ws_error(code: int, message: String) -> void:
 	_inspector.append_log(msg)
 	_fx_bus.show_banner(msg, TcgThemeFactory.GLOW_ATTACK)
 
-func _on_session_rpc_error(method: String, _err: String) -> void:
+func _on_session_rpc_error(method: String, err: String) -> void:
 	var req_id := session.last_error_req_id if session != null else 0
 	if method == "tcg_room_rematch" and _rematch_in_flight and (_rematch_seq <= 0 or req_id <= 0 or req_id == _rematch_seq):
 		_rematch_in_flight = false
 		_rematch_seq = 0
+		if err != "":
+			_inspector.append_log(_tr("table.log_ws_error", "[WS Error] %d: %s") % [0, err])
+			_fx_bus.show_banner(err, TcgThemeFactory.GLOW_ATTACK)
 
 func _on_clocks_received(c: Dictionary) -> void:
 	_inspector.update_clocks(c)

@@ -9,14 +9,18 @@ import type {
 } from "@tcg/platform-kernel";
 import {
   compilePackCards,
+  getDraftCardViewsPaged,
   upsertCardDraft,
 } from "../server/authoring-service.js";
 import {
   computeCardSourceDigest,
+  computeDistFreshness,
   filterPackCardLazyEntries,
   findPackCardMetadata,
   getPackDetail,
   loadPackCardLazyEntries,
+  readPackManifest,
+  updatePackCard,
   validateDeckForPack,
 } from "../server/pack-service.js";
 import type { AuthoringStore, DiscoveredPack } from "../server/studio-types.js";
@@ -434,6 +438,37 @@ async function main() {
       }),
     );
 
+    // B3b warm flag=stale filter across 20k drafts (cached staleCardIds)
+    for (let sIdx = 0; sIdx < 20; sIdx++) {
+      await updatePackCard(stress20k.pack, stress20k.cardIds[sIdx]!, {
+        cost: 9,
+      });
+    }
+    results.push(
+      await measureBenchCase({
+        id: "B3b-stale-filter-20k",
+        description: "20k-draft warm flag=stale filter",
+        softWarnMs: 15,
+        hardFailMs: 40,
+        multiplier: opts.multiplier,
+        strict: opts.strict,
+        warmup: 2,
+        iterations: 10,
+        run: () => {
+          const res = getDraftCardViewsPaged(stress20k.pack, {
+            flag: "stale",
+            offset: 0,
+            limit: 50,
+          });
+          if (res.filteredTotal < 20) {
+            throw new Error(
+              `Expected >= 20 stale cards, got ${res.filteredTotal}`,
+            );
+          }
+        },
+      }),
+    );
+
     // B4c: 2,000-card warm getPackDetail + 100x validateDeckForPack
     const dir2k = path.join(tmpRoot, "pack-2k");
     const stress2k = buildSyntheticStressPack({
@@ -456,6 +491,23 @@ async function main() {
         iterations: 10,
         run: () => {
           getPackDetail(stress2k.pack, registry);
+        },
+      }),
+    );
+
+    const manifest2k = readPackManifest(stress2k.pack);
+    results.push(
+      await measureBenchCase({
+        id: "B4c-dist-freshness-warm",
+        description: "2k-card warm computeDistFreshness",
+        softWarnMs: 2,
+        hardFailMs: 5,
+        multiplier: opts.multiplier,
+        strict: opts.strict,
+        warmup: 3,
+        iterations: 20,
+        run: () => {
+          computeDistFreshness(stress2k.pack, manifest2k);
         },
       }),
     );

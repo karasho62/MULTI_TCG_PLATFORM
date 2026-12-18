@@ -339,3 +339,41 @@ test("stagePacks copies only REQUIRED_FILES and normalizes directory/file modes 
   );
   assert.equal(fs.statSync(path.join(outDir, "perm-pack")).mode & 0o777, 0o755);
 });
+
+test("stagePacks --scan-dir discovers */dist/manifest.json and */manifest.json deterministically while skipping dotfiles and symlinks", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "stage-packs-scan-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const scanRoot = path.join(tmp, "ext");
+  fs.mkdirSync(scanRoot, { recursive: true });
+  makeValidPack(path.join(scanRoot, "z-dist-pack", "dist"), {
+    packId: "pack-z",
+  });
+  makeValidPack(path.join(scanRoot, "a-flat-pack"), {
+    packId: "pack-a",
+  });
+  makeValidPack(path.join(scanRoot, ".hidden-pack", "dist"), {
+    packId: "hidden-pack",
+  });
+  const realTarget = makeValidPack(path.join(tmp, "outside-pack", "dist"), {
+    packId: "outside-pack",
+  });
+  fs.symlinkSync(path.dirname(realTarget), path.join(scanRoot, "symlink-pack"));
+
+  const outDir = path.join(tmp, "out");
+  const res = spawnSync(
+    process.execPath,
+    [STAGE_SCRIPT, "--skip-demo", "--scan-dir", scanRoot, "--out", outDir],
+    { encoding: "utf8" },
+  );
+  assert.equal(res.status, 0, res.stderr);
+  const index = JSON.parse(
+    fs.readFileSync(path.join(outDir, "index.json"), "utf8"),
+  );
+  assert.deepEqual(
+    index.packs.map((p) => p.packId),
+    ["pack-a", "pack-z"],
+  );
+  assert.equal(fs.existsSync(path.join(outDir, "hidden-pack")), false);
+  assert.equal(fs.existsSync(path.join(outDir, "outside-pack")), false);
+});

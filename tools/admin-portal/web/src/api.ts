@@ -238,6 +238,10 @@ export class LogRingBuffer {
     this.cachedRender = this.truncated ? LOG_TRUNCATED_MARKER + body : body;
     return this.cachedRender;
   }
+
+  isTruncated(): boolean {
+    return this.truncated;
+  }
 }
 
 export function appendBoundedLog(

@@ -18,6 +18,7 @@ export function parseStageArgs(argv) {
     help: false,
     skipDemo: false,
     outDir: null,
+    scanDirs: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -33,6 +34,16 @@ export function parseStageArgs(argv) {
       const val = arg.slice(6);
       if (!val) throw new Error("Missing value for --out");
       opts.outDir = val;
+    } else if (arg === "--scan-dir") {
+      const val = argv[++i];
+      if (!val || val.startsWith("-")) {
+        throw new Error("Missing value for --scan-dir");
+      }
+      opts.scanDirs.push(val);
+    } else if (arg.startsWith("--scan-dir=")) {
+      const val = arg.slice(11);
+      if (!val) throw new Error("Missing value for --scan-dir");
+      opts.scanDirs.push(val);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -341,6 +352,61 @@ function assertNoSymlinkInside(rootDir, targetPath) {
   }
 }
 
+export function discoverScanDirPacks(scanDir, root = DEFAULT_ROOT) {
+  const resolvedScan = path.resolve(root, scanDir);
+  assertNoSymlinkInside(root, resolvedScan);
+  const scanStat = fs.lstatSync(resolvedScan, { throwIfNoEntry: false });
+  if (!scanStat) {
+    throw new Error(`Scan directory does not exist: ${resolvedScan}`);
+  }
+  if (scanStat.isSymbolicLink() || !scanStat.isDirectory()) {
+    throw new Error(
+      `Invalid scan directory (must be real dir): ${resolvedScan}`,
+    );
+  }
+  const names = fs
+    .readdirSync(resolvedScan)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const discovered = [];
+  for (const name of names) {
+    if (name.startsWith(".")) continue;
+    const child = path.join(resolvedScan, name);
+    const childStat = fs.lstatSync(child, { throwIfNoEntry: false });
+    if (!childStat || childStat.isSymbolicLink() || !childStat.isDirectory()) {
+      continue;
+    }
+    const distDir = path.join(child, "dist");
+    const distStat = fs.lstatSync(distDir, { throwIfNoEntry: false });
+    const distManifest = path.join(distDir, "manifest.json");
+    const distManifestStat = fs.lstatSync(distManifest, {
+      throwIfNoEntry: false,
+    });
+    if (
+      distStat &&
+      !distStat.isSymbolicLink() &&
+      distStat.isDirectory() &&
+      distManifestStat &&
+      !distManifestStat.isSymbolicLink() &&
+      distManifestStat.isFile()
+    ) {
+      discovered.push(distDir);
+      continue;
+    }
+    const directManifest = path.join(child, "manifest.json");
+    const directManifestStat = fs.lstatSync(directManifest, {
+      throwIfNoEntry: false,
+    });
+    if (
+      directManifestStat &&
+      !directManifestStat.isSymbolicLink() &&
+      directManifestStat.isFile()
+    ) {
+      discovered.push(child);
+    }
+  }
+  return discovered;
+}
+
 export function stagePacks(options = {}) {
   const root = path.resolve(options.root || DEFAULT_ROOT);
   const outDir = path.resolve(root, options.outDir || ".local-packs");
@@ -349,19 +415,43 @@ export function stagePacks(options = {}) {
     options.tcgPacks !== undefined
       ? options.tcgPacks
       : process.env.TCG_PACKS || "";
+  const rawScanDirs = Array.isArray(options.scanDirs)
+    ? options.scanDirs
+    : typeof options.scanDir === "string" && options.scanDir.trim()
+      ? [options.scanDir]
+      : String(process.env.TCG_PACKS_SCAN_DIR || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
 
-  const sources = [];
+  const candidates = [];
   if (!skipDemo) {
     const builtinDemo = path.join(root, "packs", "demo-elements", "dist");
     if (fs.lstatSync(builtinDemo, { throwIfNoEntry: false }))
-      sources.push(builtinDemo);
+      candidates.push(builtinDemo);
   }
   for (const raw of String(rawTcgPacks).split(",")) {
-    if (raw.trim()) sources.push(path.resolve(root, raw.trim()));
+    if (raw.trim()) candidates.push(path.resolve(root, raw.trim()));
+  }
+  for (const scanDir of rawScanDirs) {
+    for (const found of discoverScanDirPacks(scanDir, root)) {
+      candidates.push(found);
+    }
+  }
+
+  const seenRealPaths = new Set();
+  const sources = [];
+  for (const src of candidates) {
+    if (!fs.lstatSync(src, { throwIfNoEntry: false }))
+      throw new Error(`Pack source directory does not exist: ${src}`);
+    const real = fs.realpathSync(src);
+    if (seenRealPaths.has(real)) continue;
+    seenRealPaths.add(real);
+    sources.push(src);
   }
   if (!sources.length)
     throw new Error(
-      "No built packs found to stage. Run 'npm run build:packs' first (or pass TCG_PACKS).",
+      "No built packs found to stage. Run 'npm run build:packs' first (or pass TCG_PACKS / --scan-dir).",
     );
 
   assertNoSymlinkInside(root, outDir);
@@ -448,8 +538,8 @@ if (isMain) {
   }
   if (opts.help) {
     console.log(
-      "Usage: [TCG_PACKS=dir1,dir2] node scripts/stage-packs.mjs [--out <dir>] [--skip-demo] [--help]\n" +
-        "Stages built demo-elements plus optional comma-separated external pack dist/ dirs into .local-packs/ (or --out).",
+      "Usage: [TCG_PACKS=dir1,dir2] node scripts/stage-packs.mjs [--out <dir>] [--scan-dir <dir>] [--skip-demo] [--help]\n" +
+        "Stages built demo-elements plus optional external pack dist/ dirs (via TCG_PACKS or --scan-dir) into .local-packs/ (or --out).",
     );
     process.exit(0);
   }
@@ -457,6 +547,7 @@ if (isMain) {
     const result = stagePacks({
       outDir: opts.outDir,
       skipDemo: opts.skipDemo,
+      scanDirs: opts.scanDirs.length > 0 ? opts.scanDirs : undefined,
     });
     const relOut = path.relative(DEFAULT_ROOT, result.outDir) || result.outDir;
     console.log(

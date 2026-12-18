@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  deriveNakamaHttpUrlFromBindEnv,
   loadEnvFileSafe,
   parseVerifyArgs,
   runVerifyDeploy,
@@ -208,4 +209,117 @@ test("verifyStudioEndpoint and runVerifyDeploy validate Studio UI, health, Nakam
     () => verifyStudioEndpoint(srv.url, 80),
     /timed out after 80ms/,
   );
+});
+
+test("verifyNakamaHealth supports --health-only, --expect-packs, and fail-closed skippedPackCount checks", async (t) => {
+  const parsed = parseVerifyArgs([
+    "--health-only",
+    "--expect-packs",
+    "2",
+    "--expect-zero-skipped",
+  ]);
+  assert.equal(parsed.healthOnly, true);
+  assert.equal(parsed.expectPacks, 2);
+  assert.equal(parsed.expectZeroSkipped, true);
+  assert.throws(
+    () => parseVerifyArgs(["--expect-packs", "0"]),
+    /positive integer/,
+  );
+
+  let healthPayload = {
+    ok: true,
+    value: {
+      service: "multi-tcg-platform",
+      packCount: 2,
+      skippedPackCount: 0,
+      packs: ["demo-elements@1.0.0", "ext-pack@1.0.0"],
+    },
+  };
+  const srv = await startHttpServer((req, res) => {
+    if (req.url?.startsWith("/v2/account/authenticate/device")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ token: "health-jwt" }));
+      return;
+    }
+    if (req.url === "/v2/rpc/tcg_health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ payload: JSON.stringify(healthPayload) }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  t.after(() => srv.close());
+
+  const okReport = await runVerifyDeploy({
+    healthOnly: true,
+    expectPacks: 2,
+    expectZeroSkipped: true,
+    env: {
+      NAKAMA_HTTP_URL: srv.url,
+      NAKAMA_SERVER_KEY: "test-key",
+    },
+  });
+  assert.equal(okReport.ok, true);
+  assert.equal(okReport.nakamaSmoke, null);
+  assert.equal(okReport.nakamaHealth?.packCount, 2);
+  assert.equal(okReport.nakamaHealth?.skippedPackCount, 0);
+
+  await assert.rejects(
+    () =>
+      runVerifyDeploy({
+        healthOnly: true,
+        expectPacks: 3,
+        env: { NAKAMA_HTTP_URL: srv.url, NAKAMA_SERVER_KEY: "test-key" },
+      }),
+    /expected at least 3 pack\(s\), got 2/,
+  );
+
+  healthPayload = {
+    ok: true,
+    value: { packCount: 2, skippedPackCount: 1, packs: [] },
+  };
+  await assert.rejects(
+    () =>
+      runVerifyDeploy({
+        healthOnly: true,
+        expectZeroSkipped: true,
+        env: { NAKAMA_HTTP_URL: srv.url, NAKAMA_SERVER_KEY: "test-key" },
+      }),
+    /reported 1 skipped pack/,
+  );
+
+  // Auto-derive NAKAMA_HTTP_URL from NAKAMA_BIND_HOST + NAKAMA_HTTP_PORT when omitted
+  healthPayload = {
+    ok: true,
+    value: {
+      service: "multi-tcg-platform",
+      packCount: 2,
+      skippedPackCount: 0,
+      packs: ["demo-elements@1.0.0", "ext-pack@1.0.0"],
+    },
+  };
+  const srvUrl = new URL(srv.url);
+  assert.equal(
+    deriveNakamaHttpUrlFromBindEnv({
+      NAKAMA_BIND_HOST: "0.0.0.0",
+      NAKAMA_HTTP_PORT: srvUrl.port,
+    }),
+    `http://127.0.0.1:${srvUrl.port}`,
+  );
+  assert.equal(
+    deriveNakamaHttpUrlFromBindEnv({
+      NAKAMA_HTTP_URL: "https://example.com:7443",
+      NAKAMA_BIND_HOST: "127.0.0.1",
+    }),
+    "https://example.com:7443",
+  );
+  const derivedReport = await runVerifyDeploy({
+    healthOnly: true,
+    env: {
+      NAKAMA_BIND_HOST: srvUrl.hostname,
+      NAKAMA_HTTP_PORT: srvUrl.port,
+      NAKAMA_SERVER_KEY: "test-key",
+    },
+  });
+  assert.equal(derivedReport.nakamaHealth?.httpBase, srv.url);
 });

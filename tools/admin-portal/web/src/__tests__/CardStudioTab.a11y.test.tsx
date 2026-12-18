@@ -499,4 +499,64 @@ describe("CardStudioTab Accessibility & Wave 9 UX", () => {
     expect(zhRadio).toHaveAttribute("aria-checked", "true");
     expect(screen.getByText("CARD-001 炎")).toHaveAttribute("lang", "zh");
   }, 15_000);
+
+  it("guards unsaved card edits with Stay/Discard alertdialog and renders localized zh reviewer labels", async () => {
+    const user = userEvent.setup();
+    const summary = makePackSummary({ writable: true });
+    stubStudioApis(summary, [
+      makeCardView("CARD-001"),
+      makeCardView("CARD-002"),
+    ]);
+
+    render(
+      <I18nProvider initialLocale="zh">
+        <CardStudioTab
+          packId="demo-elements"
+          settings={SAMPLE_SETTINGS}
+          onOpenSettings={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    const nameEnInput = (await screen.findByLabelText(
+      UI_STRINGS["studio.reviewer.name_en"].zh,
+    )) as HTMLInputElement;
+    expect(
+      screen.getByRole("button", {
+        name: UI_STRINGS["studio.reviewer.save_draft"].zh,
+      }),
+    ).toBeInTheDocument();
+
+    fireEvent.change(nameEnInput, { target: { value: "Edited Flame" } });
+    expect(
+      screen.getByText(UI_STRINGS["studio.reviewer.unsaved_badge"].zh),
+    ).toBeInTheDocument();
+
+    // Clicking row 2 while dirty opens inline alertdialog guard without discarding edit
+    await user.click(screen.getByRole("row", { name: /CARD-002/ }));
+    const dirtyDialog = screen.getByRole("alertdialog");
+    expect(dirtyDialog).toHaveTextContent("CARD-001");
+    expect(nameEnInput.value).toBe("Edited Flame");
+
+    // Stay keeps edited value on CARD-001
+    await user.click(
+      within(dirtyDialog).getByRole("button", {
+        name: UI_STRINGS["studio.dirty.stay_btn"].zh,
+      }),
+    );
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(nameEnInput.value).toBe("Edited Flame");
+
+    // Discard & Switch loads CARD-002 cleanly
+    await user.click(screen.getByRole("row", { name: /CARD-002/ }));
+    const secondDialog = screen.getByRole("alertdialog");
+    await user.click(
+      within(secondDialog).getByRole("button", {
+        name: UI_STRINGS["studio.dirty.discard_btn"].zh,
+      }),
+    );
+    await waitFor(() => {
+      expect(nameEnInput.value).toBe("CARD-002 Flame");
+    });
+  });
 });

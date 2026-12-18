@@ -96,12 +96,14 @@ func _build_visual_tree() -> void:
 	_cost_label.clip_text = true
 	_cost_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_cost_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_cost_label.add_theme_font_size_override("font_size", 11)
+	_cost_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 	_cost_label.add_theme_color_override("font_color", Color.WHITE)
 	hbox.add_child(_cost_label)
 
 	_seat_chip = Label.new()
-	_seat_chip.add_theme_font_size_override("font_size", 10)
+	_seat_chip.clip_text = true
+	_seat_chip.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_seat_chip.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(10))
 	_seat_chip.add_theme_color_override("font_color", Color("#fef08a"))
 	hbox.add_child(_seat_chip)
 	_header_bar.add_child(hbox)
@@ -127,7 +129,7 @@ func _build_visual_tree() -> void:
 	_body_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_body_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_body_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	_body_label.add_theme_font_size_override("font_size", 10)
+	_body_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(10))
 	_body_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 	_body_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	art_wrap.add_child(_body_label)
@@ -138,7 +140,7 @@ func _build_visual_tree() -> void:
 	_title_label.clip_text = true
 	_title_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_title_label.add_theme_font_size_override("font_size", 11)
+	_title_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 	_title_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
 	_title_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_face.add_child(_title_label)
@@ -155,12 +157,14 @@ func _build_visual_tree() -> void:
 	foot.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_stats_label = Label.new()
 	_stats_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_stats_label.add_theme_font_size_override("font_size", 12)
+	_stats_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(12))
 	_stats_label.add_theme_color_override("font_color", Color("#e2e8f0"))
 	foot.add_child(_stats_label)
 
 	_damage_badge = Label.new()
-	_damage_badge.add_theme_font_size_override("font_size", 11)
+	_damage_badge.clip_text = true
+	_damage_badge.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_damage_badge.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 	_damage_badge.add_theme_color_override("font_color", Color("#fca5a5"))
 	foot.add_child(_damage_badge)
 	_face.add_child(foot)
@@ -172,7 +176,7 @@ func _build_visual_tree() -> void:
 	_attach_label = Label.new()
 	_attach_label.clip_text = true
 	_attach_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	_attach_label.add_theme_font_size_override("font_size", 10)
+	_attach_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(10))
 	_attach_label.add_theme_color_override("font_color", Color("#fde68a"))
 	_attach_strip.add_child(_attach_label)
 	_face.add_child(_attach_strip)
@@ -307,9 +311,9 @@ func setup(
 		"panel",
 		TcgThemeFactory.make_panel_style(hdr_bg, primary_color, 4, 1, 3),
 	)
-	var hdr_lum := hdr_bg.get_luminance()
-	_cost_label.add_theme_color_override("font_color", Color("#0f172a") if hdr_lum > 0.50 else Color.WHITE)
-	var chip_col := Color("#1e293b") if hdr_lum > 0.50 else (Color.WHITE if hdr_lum > 0.35 else Color("#fef08a"))
+	var hdr_fg := TcgThemeFactory.contrast_text_for_bg(hdr_bg)
+	_cost_label.add_theme_color_override("font_color", hdr_fg)
+	var chip_col := Color("#1e293b") if hdr_fg != Color.WHITE else (Color.WHITE if hdr_bg.get_luminance() > 0.35 else Color("#fef08a"))
 	_seat_chip.add_theme_color_override("font_color", chip_col)
 
 	var lv: Variant = card_meta.get("level")

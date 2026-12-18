@@ -1,5 +1,5 @@
 import { sha256 } from "./facilities.js";
-import { isPlainObject, isSafeNonNegativeInt } from "./json.js";
+import { hasOwn, isPlainObject, isSafeNonNegativeInt } from "./json.js";
 import { isEntityRef, type EntityRef } from "./types.js";
 import type {
   LegalAction,
@@ -136,13 +136,11 @@ export function chooseDefaultBotAction(
   ) {
     return null;
   }
-  if (
-    Array.isArray(projection.seats) &&
-    projection.seats.some(
-      (s) => s.seatIndex === legal.seatIndex && s.eliminated,
-    )
-  ) {
-    return null;
+  if (Array.isArray(projection.seats)) {
+    for (let i = 0; i < projection.seats.length; i++) {
+      const s = projection.seats[i]!;
+      if (s.seatIndex === legal.seatIndex && s.eliminated) return null;
+    }
   }
 
   if (legal.prompt) {
@@ -152,18 +150,22 @@ export function chooseDefaultBotAction(
 
   if (!Array.isArray(legal.actions) || legal.actions.length === 0) return null;
 
-  const usable = legal.actions.filter(isUsableAction);
-  if (usable.length === 0) return null;
-
-  // Prefer proactive plays/attacks over passive pass/end actions.
-  const scored = usable.map((action, idx) => ({
-    action,
-    score: scoreAction(action),
-    idx,
-  }));
-  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
-  const topScore = scored[0]!.score;
-  const tied = scored.filter((s) => s.score === topScore).map((s) => s.action);
+  // Prefer proactive plays/attacks over passive pass/end actions in a single pass.
+  let topScore = -Infinity;
+  const tied: LegalAction[] = [];
+  for (let i = 0; i < legal.actions.length; i++) {
+    const action = legal.actions[i]!;
+    if (!isUsableAction(action)) continue;
+    const score = scoreAction(action);
+    if (score > topScore) {
+      topScore = score;
+      tied.length = 0;
+      tied.push(action);
+    } else if (score === topScore) {
+      tied.push(action);
+    }
+  }
+  if (tied.length === 0) return null;
   const chosen = deterministicPick(tied, `${seed}:a:${legal.revision}`);
 
   if (!chosen) return null;
@@ -191,16 +193,25 @@ function scoreAction(action: LegalAction): number {
   return 50;
 }
 
+function assignPayloadFields(
+  target: Record<string, unknown>,
+  payload: unknown,
+): void {
+  if (!isPlainObject(payload)) return;
+  for (const k in payload) {
+    if (!hasOwn(payload, k) || k === "__proto__") continue;
+    target[k] = payload[k];
+  }
+}
+
 function buildIntentFromAction(
   action: LegalAction,
   targetSeed: string,
 ): Record<string, unknown> {
-  const payload = isPlainObject(action.payload) ? action.payload : {};
-  const intent: Record<string, unknown> = {
-    ...payload,
-    kind: action.intentKind,
-    actionId: action.actionId,
-  };
+  const intent: Record<string, unknown> = {};
+  assignPayloadFields(intent, action.payload);
+  intent.kind = action.intentKind;
+  intent.actionId = action.actionId;
   if (action.kind === "play_or_act") {
     if (isEntityRef(action.sourceRef)) intent.sourceRef = action.sourceRef;
     if (
@@ -256,22 +267,24 @@ function answerPrompt(prompt: PromptSpec, seed: string): BotDecision | null {
     return null;
   }
   if (prompt.kind === "choose_option") {
-    const validOptions: PromptOption[] = Array.isArray(prompt.options)
-      ? prompt.options.filter(
-          (o): o is PromptOption =>
-            isPlainObject(o) && typeof o.id === "string" && o.id.length > 0,
-        )
-      : [];
+    const validOptions: PromptOption[] = [];
+    if (Array.isArray(prompt.options)) {
+      for (let i = 0; i < prompt.options.length; i++) {
+        const o = prompt.options[i];
+        if (isPlainObject(o) && typeof o.id === "string" && o.id.length > 0) {
+          validOptions.push(o as PromptOption);
+        }
+      }
+    }
     const opt = deterministicPick(validOptions, seed);
     if (!opt) return cancelPrompt(prompt, "choose_option");
-    const payload = isPlainObject(opt.payload) ? opt.payload : {};
+    const intent: Record<string, unknown> = {};
+    assignPayloadFields(intent, opt.payload);
+    intent.kind = "prompt_response";
+    intent.promptId = prompt.promptId;
+    intent.optionId = opt.id;
     return {
-      intent: {
-        ...payload,
-        kind: "prompt_response",
-        promptId: prompt.promptId,
-        optionId: opt.id,
-      },
+      intent,
       reason: `prompt:choose_option:${opt.id}`,
     };
   }

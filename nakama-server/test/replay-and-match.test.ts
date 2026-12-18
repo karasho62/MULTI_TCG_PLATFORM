@@ -16,6 +16,7 @@ import {
   rpcGetPack,
   rpcHealth,
   rpcListPacks,
+  rpcReplayDelete,
   rpcReplayFrames,
   rpcReplayGet,
   rpcReplayList,
@@ -29,6 +30,7 @@ import {
   type NakamaErrorCode,
 } from "../src/index.js";
 import {
+  DEFAULT_CLOSING_EMPTY_TICKS,
   DEFAULT_MAX_SPECTATORS,
   MAX_MATCH_MESSAGE_BYTES,
   MAX_PENDING_JOIN_ROLES,
@@ -41,6 +43,7 @@ import {
   OP_REPLAY_READY,
   OP_SYNC,
   PENDING_JOIN_TTL_MS,
+  getMatchRuntimeMetrics,
   matchInit,
   matchJoin,
   matchJoinAttempt,
@@ -48,6 +51,7 @@ import {
   matchLoop,
   matchSignal,
   matchTerminate,
+  resetMatchRuntimeMetricsForTests,
   type NakamaMatchJoinRejectCode,
 } from "../src/match-handler.js";
 import {
@@ -56,8 +60,10 @@ import {
   loadPack,
 } from "../src/pack-registry.js";
 import {
+  MAX_USER_REPLAYS_RETAINED,
   buildMatchReplayFrames,
   clearReplayCheckpointCacheForTests,
+  deleteMatchReplay,
   getMatchReplay,
   getRedactedMatchReplay,
   getReplayCheckpointCacheStats,
@@ -5628,5 +5634,398 @@ describe("bot-first cooldown, reject backoff, and human disconnect pause", () =>
       ),
       true,
     );
+  });
+
+  it("throttles cold-resync OP_SYNC floods, extends closing for series retries, deduplicates duplicate-seat clocks/projections, prunes & filters replays, and wires 2v2 teams redaction", () => {
+    resetMatchRuntimeMetricsForTests();
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const d = createMockDispatcher();
+    const pack = loadPack(h.nk, "demo-elements");
+    const ember = pack.manifest.presets[0]!.deck;
+    const tide = pack.manifest.presets[1]!.deck;
+
+    // 1. Cold-resync OP_SYNC rate limit on uncached session + syncRateLimited metric + duplicate-seat memoization & clock dedup
+    let fakeNow = 9_000_000;
+    const origNow = Date.now;
+    Date.now = () => fakeNow;
+    let seat0ProjectCalls = 0;
+    const origProj = pack.module.projectForSeat.bind(pack.module);
+    pack.module.projectForSeat = (state, viewer, catalog) => {
+      if (viewer.kind === "seat" && viewer.seatIndex === 0) {
+        seat0ProjectCalls++;
+      }
+      return origProj(state, viewer, catalog);
+    };
+
+    const mCtx = createMockContext({ matchId: "w10-sync-dup.test" });
+    const mInit = matchInit(mCtx, logger, h.nk, {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      roomCode: "W10SYN",
+      roomMode: "multiplayer",
+      hostUserId: "p0",
+      randomSeed: "w10-sync-seed",
+      seats: [
+        {
+          seatIndex: 0,
+          userId: "p0",
+          displayName: "P0",
+          isBot: false,
+          deck: ember,
+        },
+        {
+          seatIndex: 1,
+          userId: "p1",
+          displayName: "P1",
+          isBot: false,
+          deck: tide,
+        },
+      ],
+    });
+    const args = [mCtx, logger, h.nk, d] as const;
+    try {
+      const p0a = createMockPresence("p0", { sessionId: "w10-s0a" });
+      const p0b = createMockPresence("p0", { sessionId: "w10-s0b" });
+      const p1 = createMockPresence("p1", { sessionId: "w10-s1" });
+      matchJoin(...args, 1, mInit.state, [p0a, p1]);
+
+      // Duplicate session p0b joins without cacheTopology -> gets 1 OP_CLOCKS (not 2)
+      d.clear();
+      matchJoin(...args, 2, mInit.state, [p0b]);
+      const p0bClocks = d
+        .byOpCode(OP_CLOCKS)
+        .filter(
+          (m) =>
+            m.targetSessionIds === null ||
+            m.targetSessionIds.includes("w10-s0b"),
+        );
+      assert.equal(p0bClocks.length, 1);
+
+      // broadcastProjections via OP_INTENT memoizes seat-0 projection across p0a & p0b (1 call, 2 broadcasts)
+      seat0ProjectCalls = 0;
+      d.clear();
+      matchLoop(...args, 3, mInit.state, [
+        createMatchMessage(p0a, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "w10-sync-dup.test",
+          requestId: "w10-end-turn",
+          expectedRevision: 0,
+          intent: { kind: "end_turn" },
+        }),
+      ]);
+      assert.equal(seat0ProjectCalls, 1);
+      const seat0Projs = d
+        .byOpCode(OP_PROJECTION)
+        .filter(
+          (m) =>
+            m.targetSessionIds?.includes("w10-s0a") ||
+            m.targetSessionIds?.includes("w10-s0b"),
+        );
+      assert.equal(seat0Projs.length, 2);
+
+      // Non-cached p0b flooding OP_SYNC { omitTopology: false } is capped at MAX_SYNC_PER_SEC
+      d.clear();
+      logger.entries.length = 0;
+      const flood = Array.from({ length: MAX_SYNC_PER_SEC + 8 }, () =>
+        createMatchMessage(p0b, OP_SYNC, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "w10-sync-dup.test",
+          omitTopology: false,
+        }),
+      );
+      matchLoop(...args, 4, mInit.state, flood);
+      assert.equal(d.byOpCode(OP_PROJECTION).length, MAX_SYNC_PER_SEC);
+      assert.equal(
+        logger.entries.filter(
+          (e) => e.level === "warn" && e.args[0] === "sync_rate_limited",
+        ).length,
+        1,
+      );
+      assert.equal(getMatchRuntimeMetrics().syncRateLimited, 8);
+    } finally {
+      pack.module.projectForSeat = origProj;
+      Date.now = origNow;
+      matchTerminate(...args, 5, mInit.state, 0);
+    }
+
+    // 2. Empty closing series match holds past DEFAULT_CLOSING_EMPTY_TICKS until 10th retry succeeds
+    const ser = createTeamSeries(h.nk, "sa0", {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      boardCount: 2,
+    });
+    joinTeamSeries(h.nk, "sb0", {
+      seriesCode: ser.seriesCode,
+      team: "B",
+      boardIndex: 0,
+    });
+    joinTeamSeries(h.nk, "sa1", {
+      seriesCode: ser.seriesCode,
+      team: "A",
+      boardIndex: 1,
+    });
+    const serRun = joinTeamSeries(h.nk, "sb1", {
+      seriesCode: ser.seriesCode,
+      team: "B",
+      boardIndex: 1,
+    });
+    const serMatchId = serRun.boards[0]!.matchId!;
+    const sCtx = createMockContext({ matchId: serMatchId });
+    const sInit = matchInit(sCtx, logger, h.nk, {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      roomCode: "W10SER",
+      roomMode: "multiplayer",
+      hostUserId: "sa0",
+      randomSeed: "w10-ser-seed",
+      seriesCode: ser.seriesCode,
+      boardIndex: 0,
+      seats: [
+        {
+          seatIndex: 0,
+          userId: "sa0",
+          displayName: "SA0",
+          isBot: false,
+          deck: ember,
+        },
+        {
+          seatIndex: 1,
+          userId: "sb0",
+          displayName: "SB0",
+          isBot: false,
+          deck: tide,
+        },
+      ],
+    });
+    const sa0 = createMockPresence("sa0", { sessionId: "w10-sa0" });
+    const sb0 = createMockPresence("sb0", { sessionId: "w10-sb0" });
+    matchJoin(sCtx, logger, h.nk, d, 1, sInit.state, [sa0, sb0]);
+
+    const origRead = h.nk.storageRead;
+    let seriesFailuresLeft = MAX_SERIES_REPORT_RETRIES - 1; // 9 failures, 10th succeeds
+    h.nk.storageRead = (keys) => {
+      if (
+        keys.some((k) => k.collection === "tcg_team_series") &&
+        seriesFailuresLeft > 0
+      ) {
+        seriesFailuresLeft--;
+        throw new Error("series db busy");
+      }
+      return origRead(keys);
+    };
+    matchLoop(sCtx, logger, h.nk, d, 2, sInit.state, [
+      createMatchMessage(sb0, OP_INTENT, {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: serMatchId,
+        requestId: "w10-ser-concede",
+        expectedRevision: 0,
+        concede: true,
+      }),
+    ]);
+    matchLeave(sCtx, logger, h.nk, d, 3, sInit.state, [sa0, sb0]);
+    // Run DEFAULT_CLOSING_EMPTY_TICKS + 150 ticks -> holds open while retries continue & succeeds on 10th attempt
+    let loopRes: ReturnType<typeof matchLoop> = { state: sInit.state };
+    for (let t = 4; t <= DEFAULT_CLOSING_EMPTY_TICKS + 150; t++) {
+      loopRes = matchLoop(sCtx, logger, h.nk, d, t, sInit.state, []);
+      if (loopRes === null) break;
+    }
+    h.nk.storageRead = origRead;
+    assert.equal(getTeamSeries(h.nk, ser.seriesCode).scoreA, 1);
+    if (loopRes !== null) {
+      matchTerminate(sCtx, logger, h.nk, d, 999, sInit.state, 0);
+    }
+
+    // 3. Per-user replay pruning (MAX_USER_REPLAYS_RETAINED), rpcReplayDelete, filtered listUserReplaysPage, byte cap & 2v2 teams redaction
+    const fmt1 = getFormatOrThrow(pack, "demo-1v1");
+    for (let i = 0; i < MAX_USER_REPLAYS_RETAINED + 3; i++) {
+      saveMatchReplay(
+        h.nk,
+        {
+          schema: "tcg-replay-1",
+          replayId: `prune-${String(i).padStart(3, "0")}`,
+          packId: i % 2 === 0 ? "demo-elements" : "other-pack",
+          packVersion: "1.0.0",
+          formatId: fmt1.format.formatId,
+          recordedAtMs: 100_000 + i,
+          seed: {
+            matchId: `m-${i}`,
+            packId: i % 2 === 0 ? "demo-elements" : "other-pack",
+            packVersion: "1.0.0",
+            formatId: fmt1.format.formatId,
+            randomSeed: "s",
+            seats: [
+              {
+                seatIndex: 0,
+                playerId: "u-prune",
+                displayName: "U",
+                deck: ember,
+              },
+              { seatIndex: 1, playerId: "p-opp", displayName: "O", deck: tide },
+            ],
+          },
+          actions: [],
+          gameOver: { reason: "ko", winningSeats: [0], losingSeats: [1] },
+        },
+        ["u-prune", "p-opp"],
+        { requireTerminal: true },
+      );
+    }
+    const allPruned = listUserReplays(h.nk, "u-prune", { limit: 100 });
+    assert.equal(allPruned.length, MAX_USER_REPLAYS_RETAINED);
+    assert.equal(getMatchReplay(h.nk, "u-prune", "prune-000"), null);
+
+    // Filtered rpcReplayList (packId)
+    const filteredList = JSON.parse(
+      rpcReplayList(
+        createMockContext({ userId: "u-prune" }),
+        logger,
+        h.nk,
+        JSON.stringify({ packId: "demo-elements", limit: 20 }),
+      ) as string,
+    ) as { ok: boolean; value?: { replays: Array<{ packId: string }> } };
+    assert.equal(filteredList.ok, true);
+    assert.equal(filteredList.value?.replays.length, 20);
+    assert.equal(
+      filteredList.value?.replays.every((r) => r.packId === "demo-elements"),
+      true,
+    );
+
+    // rpcReplayDelete removes replay for caller
+    const delNonMember = JSON.parse(
+      rpcReplayDelete(
+        createMockContext({ userId: "intruder" }),
+        logger,
+        h.nk,
+        JSON.stringify({ replayId: "prune-102" }),
+      ) as string,
+    ) as { ok: boolean; value?: { deleted: boolean } };
+    assert.equal(delNonMember.value?.deleted, false);
+    const delOk = JSON.parse(
+      rpcReplayDelete(
+        createMockContext({ userId: "u-prune" }),
+        logger,
+        h.nk,
+        JSON.stringify({ replayId: "prune-102" }),
+      ) as string,
+    ) as { ok: boolean; value?: { deleted: boolean } };
+    assert.equal(delOk.value?.deleted, true);
+    assert.equal(getMatchReplay(h.nk, "u-prune", "prune-102"), null);
+    assert.equal(
+      deleteMatchReplay(h.nk, "u-prune", "prune-102").deleted,
+      false,
+    );
+
+    // Byte-capped buildMatchReplayFrames & 2v2 format.teams fallback
+    const fmt2v2 = getFormatOrThrow(pack, "demo-2v2");
+    const seed2v2 = {
+      matchId: "rep-2v2-teams",
+      packId: pack.manifest.packId,
+      packVersion: pack.manifest.packVersion,
+      formatId: fmt2v2.format.formatId,
+      randomSeed: "teams-seed",
+      // Omit teamId on SeatSeed intentionally to exercise format.teams fallback
+      seats: [
+        { seatIndex: 0, playerId: "t0", displayName: "T0", deck: ember },
+        { seatIndex: 1, playerId: "t1", displayName: "T1", deck: tide },
+        { seatIndex: 2, playerId: "t2", displayName: "T2", deck: ember },
+        { seatIndex: 3, playerId: "t3", displayName: "T3", deck: tide },
+      ],
+    };
+    const auth2v2 = AuthorityOwner.create({
+      module: pack.module,
+      seed: seed2v2,
+      format: fmt2v2.format,
+      catalog: fmt2v2.effectiveCatalog,
+      catalogAlreadyOverridden: true,
+      membership: [0, 1, 2, 3].map((i) => ({ userId: `t${i}`, seatIndex: i })),
+    });
+    assert.equal(auth2v2.ok, true);
+    if (auth2v2.ok) {
+      const cOut = auth2v2.value.dispatch("t0", {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: "rep-2v2-teams",
+        requestId: "t2v2-concede",
+        expectedRevision: 0,
+        concede: true,
+      });
+      assert.equal(cOut.receipt.result, "accepted");
+      const go2v2 = auth2v2.value.getGameOver();
+      assert.ok(go2v2);
+      saveMatchReplay(
+        h.nk,
+        {
+          schema: "tcg-replay-1",
+          replayId: "rep-2v2-teams",
+          packId: pack.manifest.packId,
+          packVersion: pack.manifest.packVersion,
+          formatId: fmt2v2.format.formatId,
+          recordedAtMs: 200_000,
+          seed: seed2v2,
+          actions: auth2v2.value.getActionLog(),
+          gameOver: go2v2,
+        },
+        ["t0", "t1", "t2", "t3"],
+        { requireTerminal: true },
+      );
+
+      // Seat 0 sees teammate seat 1's deck via format.teams ("alpha": [0, 1]), while opponent seats 2 & 3 remain redacted
+      const t0View = getRedactedMatchReplay(h.nk, "t0", "rep-2v2-teams");
+      assert.ok(t0View);
+      assert.deepEqual(t0View.seed.seats[0]?.deck, ember);
+      assert.deepEqual(t0View.seed.seats[1]?.deck, tide);
+      assert.deepEqual(t0View.seed.seats[2]?.deck, { sections: {} });
+      assert.deepEqual(t0View.seed.seats[3]?.deck, { sections: {} });
+
+      // Byte ceiling truncates cleanly at frame 1 with nextStartStep = 1
+      const cappedFrames = buildMatchReplayFrames(
+        h.nk,
+        "t0",
+        "rep-2v2-teams",
+        { kind: "seat", seatIndex: 0 },
+        { startStep: 0, maxFrames: 50, maxResponseBytes: 1024 },
+      );
+      assert.equal(cappedFrames.truncated, true);
+      assert.equal(cappedFrames.frames.length, 1);
+      assert.equal(cappedFrames.nextStartStep, 1);
+    }
+
+    // 4. rpcListPacks error log includes rpcName; rpcHealth exposes packCacheEvictions & metrics
+    const errLogger = createMockLogger();
+    const origIdxRead = h.nk.fileRead;
+    h.nk.fileRead = () => {
+      throw new Error("boom disk read");
+    };
+    const badListRes = JSON.parse(
+      rpcListPacks(createMockContext(), errLogger, h.nk, "") as string,
+    ) as { ok: boolean; error?: string };
+    h.nk.fileRead = origIdxRead;
+    assert.equal(badListRes.ok, false);
+    assert.equal(
+      errLogger.entries.some(
+        (e) =>
+          e.level === "error" &&
+          String(e.args[0]).includes('"rpcName":"tcg_list_packs"'),
+      ),
+      true,
+    );
+
+    const hRes = JSON.parse(
+      rpcHealth(createMockContext(), logger, h.nk, "") as string,
+    ) as {
+      ok: boolean;
+      value?: {
+        caches?: { packCacheEvictions?: number };
+        metrics?: {
+          activeMatches?: number;
+          syncRateLimited?: number;
+          casRetries?: number;
+        };
+      };
+    };
+    assert.equal(hRes.ok, true);
+    assert.equal(typeof hRes.value?.caches?.packCacheEvictions, "number");
+    assert.equal(typeof hRes.value?.metrics?.syncRateLimited, "number");
+    assert.equal(typeof hRes.value?.metrics?.casRetries, "number");
   });
 });

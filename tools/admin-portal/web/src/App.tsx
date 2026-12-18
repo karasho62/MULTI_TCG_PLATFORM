@@ -258,6 +258,7 @@ export function App() {
   };
 
   const handleSaveSettings = async () => {
+    if (savingSettings) return;
     setSettingsMsg(null);
     setSavingSettings(true);
     try {
@@ -356,7 +357,9 @@ export function App() {
         aria-hidden={modalOpen || undefined}
       >
         <div className="brand">
-          <span className="brand-mark">M</span>
+          <span className="brand-mark" aria-hidden="true">
+            M
+          </span>
           <span>{t("app.brand")}</span>
         </div>
 
@@ -588,17 +591,14 @@ export function App() {
                   {t("common.close")}
                 </button>
               </div>
-              <div className="muted">
-                Enter an absolute path (or path relative to repository root) to
-                any directory containing a valid{" "}
-                <span className="mono">manifest.json</span>. Mounted paths are
-                stored locally in gitignored{" "}
-                <span className="mono">.studio.local.json</span>.
-              </div>
+              <div className="muted">{t("app.mount_modal.desc")}</div>
               {mountError && (
                 <ErrorBanner
                   banner={mountError}
-                  onDismiss={() => setMountError(null)}
+                  onDismiss={() => {
+                    setMountError(null);
+                    mountInputRef.current?.focus();
+                  }}
                 />
               )}
               <div className="field">
@@ -682,7 +682,10 @@ export function App() {
               {settingsMsg && (
                 <ErrorBanner
                   banner={settingsMsg}
-                  onDismiss={() => setSettingsMsg(null)}
+                  onDismiss={() => {
+                    setSettingsMsg(null);
+                    settingsInputRef.current?.focus();
+                  }}
                 />
               )}
 
@@ -721,7 +724,7 @@ export function App() {
               <div className="grid-2">
                 <div className="field">
                   <label htmlFor="settings-nakama-url">
-                    Nakama HTTP Endpoint
+                    {t("app.settings_modal.nakama_url")}
                   </label>
                   <input
                     id="settings-nakama-url"
@@ -732,7 +735,7 @@ export function App() {
                 </div>
                 <div className="field">
                   <label htmlFor="settings-nakama-console">
-                    Nakama Console URL
+                    {t("app.settings_modal.nakama_console")}
                   </label>
                   <input
                     id="settings-nakama-console"
@@ -744,14 +747,16 @@ export function App() {
               </div>
 
               <div className="field">
-                <label htmlFor="settings-nakama-key">Nakama Server Key</label>
+                <label htmlFor="settings-nakama-key">
+                  {t("app.settings_modal.nakama_key")}
+                </label>
                 <input
                   id="settings-nakama-key"
                   type="password"
                   placeholder={
                     settings?.nakama.hasServerKey
-                      ? "•••••••• (saved locally; leave blank to keep)"
-                      : "Enter Nakama server key"
+                      ? t("app.settings_modal.key_saved")
+                      : t("app.settings_modal.key_empty")
                   }
                   disabled={clearServerKey}
                   value={nakamaServerKey}
@@ -763,7 +768,7 @@ export function App() {
                     checked={clearServerKey}
                     onChange={(e) => setClearServerKey(e.target.checked)}
                   />
-                  Clear Nakama Key
+                  {t("app.settings_modal.clear_key")}
                 </label>
               </div>
 
@@ -772,19 +777,21 @@ export function App() {
               />
 
               <div className="row-between">
-                <strong>LLM Rules Authoring Provider</strong>
+                <strong>{t("app.settings_modal.llm_section")}</strong>
                 <span
                   className={`pill ${settings?.llm.hasEffectiveApiKey ? "ok" : "warn"}`}
                 >
                   {settings?.llm.hasEffectiveApiKey
-                    ? "API Key Active"
-                    : "API Key Missing"}
+                    ? t("app.settings_modal.llm_active")
+                    : t("app.settings_modal.llm_missing")}
                 </span>
               </div>
 
               <div className="grid-2">
                 <div className="field">
-                  <label htmlFor="settings-llm-provider">Provider</label>
+                  <label htmlFor="settings-llm-provider">
+                    {t("app.settings_modal.llm_provider")}
+                  </label>
                   <select
                     id="settings-llm-provider"
                     value={llmProvider}
@@ -798,7 +805,9 @@ export function App() {
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="settings-llm-model">Model</label>
+                  <label htmlFor="settings-llm-model">
+                    {t("app.settings_modal.llm_model")}
+                  </label>
                   <input
                     id="settings-llm-model"
                     type="text"
@@ -809,7 +818,9 @@ export function App() {
               </div>
 
               <div className="field">
-                <label htmlFor="settings-llm-base-url">API Base URL</label>
+                <label htmlFor="settings-llm-base-url">
+                  {t("app.settings_modal.llm_base_url")}
+                </label>
                 <input
                   id="settings-llm-base-url"
                   type="text"
@@ -821,7 +832,7 @@ export function App() {
               <div className="grid-2">
                 <div className="field">
                   <label htmlFor="settings-llm-key-env">
-                    API Key Environment Variable
+                    {t("app.settings_modal.llm_key_env")}
                   </label>
                   <input
                     id="settings-llm-key-env"
@@ -837,21 +848,21 @@ export function App() {
                         checked={clearLocalApiKey}
                         onChange={(e) => setClearLocalApiKey(e.target.checked)}
                       />
-                      Clear Saved Local LLM Key
+                      {t("app.settings_modal.clear_llm_key")}
                     </label>
                   )}
                 </div>
                 <div className="field">
                   <label htmlFor="settings-llm-api-key">
-                    Local API Key Override (Optional)
+                    {t("app.settings_modal.llm_api_key")}
                   </label>
                   <input
                     id="settings-llm-api-key"
                     type="password"
                     placeholder={
                       settings?.llm.hasLocalApiKey
-                        ? "•••••••• (saved locally)"
-                        : "Leave blank to use env var"
+                        ? t("app.settings_modal.key_saved")
+                        : t("app.settings_modal.key_empty")
                     }
                     disabled={clearLocalApiKey}
                     value={llmApiKey}

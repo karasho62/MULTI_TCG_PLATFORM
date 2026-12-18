@@ -218,11 +218,17 @@ const UI_STRINGS: Dictionary = {
 	"lobby.hide_key": {"en": "Hide", "ja": "隠す", "zh": "隐藏"},
 	"lobby.err_invalid_url": {"en": "Invalid URL (use http:// or https://)", "ja": "無効な URL です (http:// または https://)", "zh": "无效的 URL（请以 http:// 或 https:// 开头）"},
 	"lobby.no_packs": {"en": "No packs mounted on server", "ja": "サーバーにパックがありません", "zh": "服务器未挂载扩展包"},
+	"lobby.err_rpc_prefix": {"en": "Server error [%s]: %s", "ja": "サーバーエラー [%s]: %s", "zh": "服务器错误 [%s]: %s"},
 	"deck.saving": {"en": "Saving deck...", "ja": "デッキを保存中…", "zh": "正在保存卡组…"},
 	"deck.loading_pack": {"en": "Loading pack catalog...", "ja": "パックカタログを読込中…", "zh": "正在加载扩展包目录…"},
 	"deck.retry_decks": {"en": "Failed to load saved decks (%s)", "ja": "保存デッキ読込失敗 (%s)", "zh": "加载已保存卡组失败 (%s)"},
+	"deck.confirm_delete_title": {"en": "Delete Saved Deck?", "ja": "保存済みデッキを削除しますか？", "zh": "确认删除已保存卡组？"},
+	"deck.confirm_delete_body": {"en": "Delete \"%s\" permanently? This cannot be undone.", "ja": "「%s」を完全に削除しますか？この操作は取り消せません。", "zh": "确定永久删除「%s」吗？此操作无法撤销。"},
+	"deck.confirm_delete_ok": {"en": "Delete", "ja": "削除", "zh": "确认删除"},
 	"replay.loading_list": {"en": "Loading replay list...", "ja": "リプレイ一覧を読込中…", "zh": "正在加载回放列表…"},
 	"replay.retry_chunks": {"en": "Retry Missing Frames", "ja": "未読込フレームを再試行", "zh": "重试加载剩余帧"},
+	"replay.speed_tooltip": {"en": "Cycle replay speed (1.0x / 2.0x)", "ja": "再生速度を切替 (1.0x / 2.0x)", "zh": "切换回放速度 (1.0x / 2.0x)"},
+	"table.inspector_toggle": {"en": "Toggle Inspector Panel", "ja": "詳細パネルを表示/非表示", "zh": "显示/隐藏详情面板"},
 }
 
 func set_locale(locale: String) -> void:

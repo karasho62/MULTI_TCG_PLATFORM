@@ -83,6 +83,7 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 	await _test_wave7_ux_focus_and_lifecycle(assets)
 	await _test_wave8_a11y_topology_and_motion(assets)
 	await _test_wave9_remote_ux_and_a11y(assets)
+	await _test_wave10_polish_and_resilience(assets)
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -1153,6 +1154,9 @@ func _test_deck_lab(assets: PackAssetLoader) -> void:
 	lab._saved_decks = [{"deckId": "remove", "formatId": "demo-2v2", "deck": {"sections": {}}}]
 	lab._on_saved_deck_selected(0)
 	lab._delete_btn.pressed.emit()
+	_assert(lab._delete_dialog.visible, "Delete button opens ConfirmationDialog")
+	lab._delete_dialog.hide()
+	lab._delete_dialog.confirmed.emit()
 	service.reply(-1, {"deleted": true})
 	_assert(lab._deck_id == "" and lab._delete_btn.disabled and service.requests.back().id == "tcg_deck_list", "Successful deletion clears identity and refreshes list")
 	_assert(lab.import_deck_json(exported) and lab._format_id == "demo-1v1", "Import restores matching format")
@@ -4089,5 +4093,221 @@ func _test_wave9_remote_ux_and_a11y(assets: PackAssetLoader) -> void:
 	vp.queue_free()
 	await process_frame
 	for path in [w9_settings, w9_profile]:
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+func _test_wave10_polish_and_resilience(assets: PackAssetLoader) -> void:
+	var cid: String = assets.list_cards("demo-elements")[0].cardId
+	var i18n := TcgI18n.new()
+	var nonce := "%d_%d" % [OS.get_process_id(), Time.get_ticks_usec()]
+	var w10_settings := "user://w10_settings_%s.cfg" % nonce
+	var w10_profile := "user://w10_profile_%s.cfg" % nonce
+	var cos := CosmeticsManager.new()
+	cos.settings_path = w10_settings
+
+	# 1. TcgSession: transient refresh gating + WS unrecoverable match reset
+	var ts := _session()
+	ts.profile_path = w10_profile
+	ts.base_http_url = "http://127.0.0.1:7350"
+	ts.server_key = "defaultkey"
+	ts.device_id = "w10-dev"
+	ts.user_id = "u10"
+	ts.refresh_token = "ref-tok-10"
+	var http_urls: Array[String] = []
+	ts._request_executor = func(url: String, _hdrs: PackedStringArray, _m: int, _b: String, cb: Callable) -> void:
+		http_urls.append(url)
+		cb.call(HTTPRequest.RESULT_SUCCESS, 429, PackedStringArray(), "rate limited".to_utf8_buffer())
+	ts.refresh_session()
+	_assert(http_urls.size() == 1 and http_urls[0].find("/session/refresh") != -1 and ts.refresh_token == "ref-tok-10" and not ts._refresh_in_flight,
+		"TcgSession._refresh_via_token preserves refresh_token and skips device fallback on transient 429")
+	ts.active_match_id = "gone-m10"
+	var match_changes: Array[String] = []
+	ts.match_changed.connect(func(mid: String, _s: bool, _h: bool) -> void: match_changes.append(mid))
+	ts._handle_ws_frame(JSON.stringify({"error": {"code": 5, "message": "Match not found"}}))
+	_assert(ts.active_match_id == "" and match_changes == [""],
+		"TcgSession._handle_ws_frame resets active match on unrecoverable Match not found error")
+	ts.queue_free()
+
+	# 2. PackAssetLoader byte-LRU & pack registration LRU
+	var w10_art := "user://w10_art_%s" % nonce
+	var w10_pack_dir := w10_art.path_join("demo-elements")
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(w10_pack_dir))
+	var cards := assets.list_cards("demo-elements")
+	var cid2: String = str(cards[1].get("cardId", cid))
+	for id_i in [cid, cid2]:
+		var im := Image.create(64, 64, false, Image.FORMAT_RGBA8)
+		im.save_png(ProjectSettings.globalize_path(w10_pack_dir.path_join(id_i + ".png")))
+	var loader := PackAssetLoader.new()
+	loader.asset_root = w10_art
+	loader.max_registered_packs = 2
+	loader.max_texture_cache_bytes = 20000 # 64*64*4 = 16384 B, fits 1 texture at a time
+	loader.register_client_pack(assets.get_pack("demo-elements"))
+	loader.register_client_pack({"manifest": {"packId": "p-a"}, "catalog": {"cards": {}}})
+	loader.register_client_pack({"manifest": {"packId": "p-b"}, "catalog": {"cards": {}}})
+	_assert(loader.get_pack("demo-elements").is_empty() and not loader.get_pack("p-b").is_empty(),
+		"PackAssetLoader enforces max_registered_packs LRU eviction")
+	loader.register_client_pack(assets.get_pack("demo-elements"))
+	loader.get_card_texture("demo-elements", cid)
+	loader.get_card_texture("demo-elements", cid2)
+	_assert(loader._texture_cache.size() == 1 and loader.get_texture_cache_bytes() == 16384,
+		"PackAssetLoader enforces max_texture_cache_bytes LRU eviction")
+	loader.unregister_pack("demo-elements")
+	_assert(loader.get_pack("demo-elements").is_empty(), "PackAssetLoader.unregister_pack removes pack entry")
+	for id_i in [cid, cid2]:
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(w10_pack_dir.path_join(id_i + ".png")))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(w10_pack_dir))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(w10_art))
+
+	# 3. Theme contrast & font scaling
+	_assert(TcgThemeFactory.contrast_text_for_bg(Color("#e2e8f0")) == Color("#0f1726") and TcgThemeFactory.contrast_text_for_bg(Color("#0f1726")) == Color.WHITE,
+		"TcgThemeFactory.contrast_text_for_bg selects dark foreground on light backgrounds")
+	_assert(TcgThemeFactory.scaled_font(10) >= 10, "TcgThemeFactory.scaled_font preserves readable >=10px minimum")
+
+	# 4. Lobby focus_exited persistence, single-flight room guard, DeckLab confirm dialog, and exit-tree disconnects
+	var vp := _make_vp(640, 800)
+	var shell := AppShell.new()
+	shell.settings_path_override = w10_settings
+	shell.profile_path_override = w10_profile
+	vp.add_child(shell)
+	await process_frame
+	var s10 := _session()
+	s10.auth_token = "t10"
+	var orig_s := shell.session
+	shell.session = s10
+	shell.deck_lab_scene.bind_services(s10, i18n, assets, cos)
+	shell.deck_lab_scene.launch_deck_match.emit("demo-elements", "constructed", "", "bot", {"sections": {}})
+	_assert(shell._launch_session == s10, "AppShell tracks _launch_session while launch is active")
+	orig_s.rpc_error.emit("tcg_room_create", "err")
+	_assert(not shell._launch_in_flight and shell._launch_session == null,
+		"AppShell clears _launch_session alongside _launch_in_flight on rpc_error")
+	shell.session = orig_s
+	s10.queue_free()
+
+	var lob := LobbyScene.new()
+	var ls := _session()
+	ls.auth_token = "t"
+	vp.add_child(lob)
+	lob.bind_services(ls, i18n, assets, cos)
+	await process_frame
+	lob._select_preset_id("remote")
+	lob._endpoint_edit.text = "https://example.com:7443/"
+	lob._on_endpoint_focus_exited()
+	_assert(cos.connection_preset == "remote" and cos.remote_url == "https://example.com:7443",
+		"LobbyScene persists valid remote_url cleanly on endpoint focus exit")
+	lob._packs_summary = [{"packId": "demo-elements", "formats": [{"formatId": "demo-1v1"}]}]
+	lob._selected_pack_id = "demo-elements"
+	lob._selected_format_id = "demo-1v1"
+	var l_reqs := ls.requests.size()
+	lob._create_room("bot")
+	lob._create_room("bot")
+	_assert(ls.requests.size() == l_reqs + 1 and lob._room_req_in_flight,
+		"LobbyScene deduplicates rapid room creation requests")
+	ls.rpc_error.emit("tcg_room_create", "busy")
+	_assert(not lob._room_req_in_flight and lob._room_info_label.text.find("busy") != -1,
+		"LobbyScene clears _room_req_in_flight and localizes RPC error prefix")
+	vp.remove_child(lob); lob.queue_free(); ls.queue_free()
+
+	var dl := DeckLabScene.new()
+	var dls := _session()
+	dls.auth_token = "t"
+	vp.add_child(dl)
+	dl.bind_services(dls, i18n, assets, cos)
+	await process_frame
+	dl.load_pack("demo-elements")
+	dl._deck_id = "d10"
+	dl._deck_name_edit.text = "Confirm Deck"
+	dl._update_delete_btn()
+	var reqs_before_del := dls.requests.size()
+	dl._delete_btn.pressed.emit()
+	_assert(dl._delete_dialog.visible and dl._delete_dialog.dialog_text.find("Confirm Deck") != -1,
+		"DeckLabScene delete button opens localized ConfirmationDialog naming the deck")
+	dl._delete_dialog.hide()
+	_assert(dl._deck_id == "d10" and dls.requests.size() == reqs_before_del, "Canceling delete confirmation leaves deck intact")
+	vp.remove_child(dl)
+	_assert(not dls.rpc_error.is_connected(dl._on_rpc_error) and not assets.textures_cleared.is_connected(dl.refresh_locale),
+		"DeckLabScene disconnects session and asset signals on NOTIFICATION_EXIT_TREE")
+	dl.queue_free(); dls.queue_free()
+
+	var rp := ReplayPlayerScene.new()
+	var rps := _session()
+	vp.add_child(rp)
+	rp.bind_services(rps, i18n, assets, cos)
+	vp.remove_child(rp)
+	_assert(not rps.rpc_error.is_connected(rp._on_rpc_error) and not assets.textures_cleared.is_connected(rp.refresh_locale),
+		"ReplayPlayerScene disconnects session and asset signals on NOTIFICATION_EXIT_TREE")
+	rp.queue_free(); rps.queue_free()
+
+	var cs := CosmeticsScene.new()
+	vp.add_child(cs)
+	cs.bind_services(cos, assets, i18n)
+	vp.remove_child(cs)
+	_assert(not cos.cosmetics_changed.is_connected(cs._sync_from_state),
+		"CosmeticsScene disconnects CosmeticsManager.cosmetics_changed on NOTIFICATION_EXIT_TREE")
+	cs.queue_free()
+
+	# 5. Tabletop portrait responsive split, contrast, prompt diffing, focus neighbors, SFX pool, banner dedupe
+	var tbl := TabletopScene.new()
+	var ts2 := _session()
+	tbl.custom_minimum_size = Vector2(640, 800)
+	tbl.size = Vector2(640, 800)
+	vp.add_child(tbl)
+	tbl.bind_services(ts2, i18n, assets, cos)
+	await process_frame
+	tbl._sync_responsive_layout()
+	_assert(tbl._main_split.vertical, "TabletopScene stacks surface and inspector vertically on narrow <=800px viewports")
+	var white_pack := assets.get_pack("demo-elements").duplicate(true)
+	white_pack["manifest"] = white_pack["manifest"].duplicate(true)
+	white_pack["manifest"]["packId"] = "w10-light"
+	white_pack["catalog"] = {"cards": {"LIGHT-1": {"cardId": "LIGHT-1", "name": {"en": "Light Card"}, "colors": ["white"], "cost": 1, "cardType": "unit"}}}
+	assets.register_client_pack(white_pack)
+	var light_cv := CardView.new()
+	light_cv.setup("w10-light", {"ref": {"entityId": "l1", "seatIndex": 0}, "cardId": "LIGHT-1", "zoneId": "hand", "ownerSeat": 0}, i18n, assets, cos)
+	_assert(light_cv._cost_label.get_theme_color("font_color") == Color("#0f1726"),
+		"CardView uses dark cost label text over light white faction headers for WCAG AA contrast")
+	light_cv.queue_free()
+	assets.unregister_pack("w10-light")
+
+	var proj := _make_sample_projection("1v1", "demo-elements", cid)
+	proj["revision"] = 2
+	proj["zones"][2]["entities"] = [{"ref": {"entityId": "u-0", "generation": 1}, "cardId": cid, "ownerSeat": 0, "orientation": "active", "stats": {"ap": 3, "hp": 3}, "counters": {}, "attachments": []}]
+	proj["legalActions"] = {
+		"prompt": {
+			"promptId": "diff-p10",
+			"kind": "select_entities",
+			"min": 0,
+			"max": 2,
+			"candidateRefs": [{"entityId": "u-0", "generation": 1}],
+			"candidateMeta": {"u-0": {"label": "Unit 0"}},
+		},
+		"actions": [],
+	}
+	tbl.apply_projection(proj)
+	await process_frame
+	var before_cv := tbl._surface.get_card_view("u-0#1")
+	var before_rc := tbl._surface.render_count
+	tbl._prompt_overlay.toggle_board_candidate({"entityId": "u-0", "generation": 1})
+	_assert(tbl._surface.render_count == before_rc and tbl._surface.get_card_view("u-0#1") == before_cv and before_cv != null and before_cv.is_selected,
+		"CardTableSurface updates prompt candidate selection in-place without destroying CardView nodes")
+	var has_extra_neighbor := false
+	for extra in tbl._surface._surface_focus_controls:
+		if extra != null and is_instance_valid(extra) and extra.is_visible_in_tree() and extra.focus_neighbor_right != NodePath(""):
+			has_extra_neighbor = true
+			break
+	_assert(has_extra_neighbor, "CardTableSurface wires focus_neighbor_right across non-CardView interactive controls")
+
+	tbl._fx_bus.hide(); tbl._fx_bus.show()
+	tbl._fx_bus.show_banner("Dup Toast")
+	tbl._fx_bus.show_banner("Dup Toast")
+	_assert(tbl._fx_bus._sfx_pool.size() == AnimationAudioBus.MAX_SFX_PLAYERS and tbl._fx_bus._banner_queue.is_empty(),
+		"AnimationAudioBus initializes 3-player SFX pool and deduplicates identical active banners")
+	vp.remove_child(tbl)
+	_assert(not cos.cosmetics_changed.is_connected(tbl._inspector._on_cosmetics_changed),
+		"InspectorPanel disconnects CosmeticsManager.cosmetics_changed on NOTIFICATION_EXIT_TREE")
+	tbl.queue_free(); ts2.queue_free()
+
+	vp.remove_child(shell); shell.queue_free()
+	vp.queue_free()
+	await process_frame
+	for path in [w10_settings, w10_profile]:
 		if FileAccess.file_exists(path):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))

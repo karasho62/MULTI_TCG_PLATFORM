@@ -66,6 +66,7 @@ const REQUIRED_STUDIO_ERROR_CODES: StudioErrorCode[] = [
   "LLM_INVALID_JSON",
   "LLM_NETWORK_ERROR",
   "LLM_NOT_CONFIGURED",
+  "LLM_RATE_LIMITED",
   "LLM_TIMEOUT",
   "LLM_UPSTREAM_ERROR",
   "MANIFEST_NOT_FOUND",
@@ -89,6 +90,7 @@ const REQUIRED_STUDIO_ERROR_CODES: StudioErrorCode[] = [
   "REQUEST_ABORTED",
   "REVISION_CONFLICT",
   "SHUTDOWN",
+  "SSE_CLIENT_LIMIT",
   "UNKNOWN_FORMAT",
   "UNKNOWN_TASK",
   "UNSAFE_COMMAND",
@@ -123,7 +125,7 @@ describe("i18n", () => {
     }
   });
 
-  it("covers all 80 StudioErrorCode and 6 web error codes across en/ja/zh", () => {
+  it("covers all 82 StudioErrorCode and 6 web error codes across en/ja/zh", () => {
     const expectedCodes = new Set<string>([
       ...REQUIRED_STUDIO_ERROR_CODES,
       ...WEB_ONLY_ERROR_CODES,

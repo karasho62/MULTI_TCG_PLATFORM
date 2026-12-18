@@ -158,6 +158,37 @@ export function validateResourcePayment(
 }
 
 /**
+ * Atomically validates and consumes selected payment resources in place:
+ * rests non-consumable resources and removes spent consumable resources.
+ */
+export function consumeResourcePayment(
+  resources: ResourceUnit[],
+  chosenRefs: readonly EntityRef[],
+  cost?: number,
+): boolean {
+  const expectedCost = cost !== undefined ? cost : chosenRefs.length;
+  if (!validateResourcePayment(resources, chosenRefs, expectedCost)) {
+    return false;
+  }
+  if (expectedCost === 0) return true;
+  for (let i = 0; i < expectedCost; i++) {
+    const target = chosenRefs[i]!;
+    for (let j = 0; j < resources.length; j++) {
+      const unit = resources[j]!;
+      if (unit.active && sameEntityRef(unit.ref, target)) {
+        if (unit.consumable) {
+          resources.splice(j, 1);
+        } else {
+          unit.active = false;
+        }
+        break;
+      }
+    }
+  }
+  return true;
+}
+
+/**
  * Interleaves cards 1-by-1 from each teammate's deck into a shared team shield/life stack,
  * consuming the dealt prefix from each member deck in a single splice per deck.
  */

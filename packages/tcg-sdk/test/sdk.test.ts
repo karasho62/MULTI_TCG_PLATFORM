@@ -31,6 +31,7 @@ import {
   chooseTriggerOrder,
   compareSemver,
   completeRunningTrigger,
+  consumeResourcePayment,
   createContinuationFrame,
   createRngState,
   createRuntimeSdk,
@@ -2649,4 +2650,170 @@ test("Wave 9: RNG ASCII fast path, ResourceShieldKit cost<=2 & NUL delimiter, St
   assert.equal(done.done, true);
   assert.equal(frame.remaining.length, 0);
   assert.deepEqual(ops, ["ping:2", "after:0"]);
+});
+
+test("Wave 10: RegExp flags AST guard, 0o755/0o644 pack outputs, consumeResourcePayment, fx.seq, and scheduler pendingOrder equality", async () => {
+  const parseAndValidate = (code: string) => {
+    const ast = acorn.parse(code, {
+      ecmaVersion: 5,
+      sourceType: "script",
+      locations: true,
+    });
+    validateEs5RuntimeStdlib(ast);
+  };
+
+  for (const snippet of [
+    "var r1 = new RegExp('a', 'u');",
+    "var r2 = RegExp('a', 'y');",
+    "var r3 = new RegExp('a', 'gs');",
+    "if (typeof window !== 'undefined') new window.RegExp('a', 'd');",
+  ]) {
+    assert.throws(
+      () => parseAndValidate(snippet),
+      /non-ES5 RegExp flags/,
+      `Expected RegExp flag rejection for: ${snippet}`,
+    );
+  }
+  for (const snippet of [
+    "var r1 = new RegExp('a', 'gim');",
+    "var r2 = RegExp('a', 'i');",
+    "function shadowed(RegExp) { return new RegExp('a', 'u'); }",
+  ]) {
+    assert.doesNotThrow(
+      () => parseAndValidate(snippet),
+      `Expected RegExp allow for: ${snippet}`,
+    );
+  }
+
+  // SemVer zero-prefixed prerelease check remains rejected cleanly
+  assert.equal(isValidSemver("1.0.0-alpha.01"), false);
+  assert.equal(isValidSemver("1.0.0-alpha.1"), true);
+
+  // buildGamePack normalizes outDir (0o755) + 5 files (0o644) and preserves outDir inode on rebuild
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-w10-perms-"));
+  try {
+    const packDir = path.join(root, "pack");
+    const outDir = path.join(root, "dist");
+    generateSyntheticStressPack({
+      packDir,
+      packId: "w10-perm-pack",
+      cardCount: 2,
+      shardCount: 1,
+      overrideCount: 0,
+      banlistCount: 0,
+      writeRules: true,
+    });
+    await buildGamePack({ packDir, outDir });
+    const firstInode = fs.statSync(outDir).ino;
+    await buildGamePack({ packDir, outDir });
+    const secondStat = fs.statSync(outDir);
+    assert.equal(secondStat.ino, firstInode);
+    assert.equal(secondStat.mode & 0o777, 0o755);
+    for (const fileName of [
+      "manifest.json",
+      "board.json",
+      "catalog.json",
+      "rules.es5.js",
+      "client-pack.json",
+    ]) {
+      assert.equal(
+        fs.statSync(path.join(outDir, fileName)).mode & 0o777,
+        0o644,
+        `Expected 0o644 on ${fileName}`,
+      );
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+
+  // consumeResourcePayment validates atomically and mutates normal vs consumable units
+  const resPool = [
+    { ref: { entityId: "m1", generation: 1 }, active: true, consumable: false },
+    { ref: { entityId: "ex1", generation: 1 }, active: true, consumable: true },
+    { ref: { entityId: "m2", generation: 1 }, active: true, consumable: false },
+  ];
+  assert.equal(
+    consumeResourcePayment(
+      resPool,
+      [{ entityId: "missing", generation: 1 }],
+      1,
+    ),
+    false,
+  );
+  assert.equal(resPool.length, 3);
+  assert.equal(resPool[0]!.active, true);
+  assert.equal(
+    consumeResourcePayment(
+      resPool,
+      [
+        { entityId: "m1", generation: 1 },
+        { entityId: "ex1", generation: 1 },
+      ],
+      2,
+    ),
+    true,
+  );
+  assert.equal(resPool.length, 2);
+  assert.equal(resPool[0]!.active, false);
+  assert.equal(resPool[1]!.ref.entityId, "m2");
+  assert.equal(consumeResourcePayment(resPool, [], 0), true);
+
+  // fx.seq composes flat & nested steps skipping falsy entries cleanly
+  const seqSteps = fx.seq(fx.op("a", {}, "ba"), false, null, [
+    fx.op("b", {}, "bb"),
+    fx.op("c", {}, "bc"),
+  ]);
+  assert.equal(seqSteps.length, 3);
+  const fSeq = createContinuationFrame({
+    frameId: "f-seq",
+    sourceRef: { entityId: "s", generation: 1 },
+    controllerSeat: 0,
+    cardId: "C1",
+    abilityId: "ab",
+    steps: seqSteps,
+  });
+  const ran: string[] = [];
+  const seqRes = advanceContinuation(fSeq, {
+    state: {},
+    allocatePromptId: () => "p0",
+    executeOp: (_st, op) => {
+      ran.push(op);
+      return op;
+    },
+  });
+  assert.equal(seqRes.done, true);
+  assert.deepEqual(ran, ["a", "b", "c"]);
+
+  // TriggerScheduler settleTriggerQueue preserves identical pendingOrder and regenerates after cancel
+  const q = createTriggerQueue();
+  enqueueTriggerBatch(q, "b1", [
+    {
+      dedupKey: "k1",
+      tier: "ordinary",
+      controllerSeat: 0,
+      sourceRef: { entityId: "u1", generation: 1 },
+      cardId: "C1",
+      abilityId: "a1",
+    },
+    {
+      dedupKey: "k2",
+      tier: "ordinary",
+      controllerSeat: 0,
+      sourceRef: { entityId: "u2", generation: 1 },
+      cardId: "C2",
+      abilityId: "a2",
+    },
+  ]);
+  const ring = [
+    { seatIndex: 0, playerId: "p0", eliminated: false },
+    { seatIndex: 1, playerId: "p1", eliminated: false },
+  ];
+  assert.equal(settleTriggerQueue(q, ring, 0), null);
+  const firstPromptId = q.pendingOrder?.promptId;
+  assert.ok(firstPromptId);
+  assert.equal(settleTriggerQueue(q, ring, 0), null);
+  assert.equal(q.pendingOrder?.promptId, firstPromptId);
+  assert.equal(cancelTrigger(q, q.items[0]!.id), true);
+  const nextRunning = settleTriggerQueue(q, ring, 0);
+  assert.equal(nextRunning?.id, q.items[1]!.id);
 });

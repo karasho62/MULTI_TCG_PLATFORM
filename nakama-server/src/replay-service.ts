@@ -1,6 +1,7 @@
 import {
   buildReplayTimelineChunk,
   disposeReplayCheckpoint,
+  isIdentifier,
   isPlainObject,
   isSafeNonNegativeInt,
   redactReplayRecord,
@@ -10,6 +11,7 @@ import {
   type ReplayFrame,
   type ReplayRecord,
   type SeatViewer,
+  type TeamConfig,
 } from "@tcg/platform-kernel";
 import { isFiniteNumber } from "./log-utils.js";
 import { getFormatOrThrow, loadPack } from "./pack-registry.js";
@@ -17,8 +19,11 @@ import { getFormatOrThrow, loadPack } from "./pack-registry.js";
 export const MAX_REPLAY_BYTES = 1024 * 1024;
 export const MAX_REPLAY_ACTIONS = 2048;
 export const MAX_REPLAY_FRAMES_PER_CHUNK = 200;
+export const MAX_REPLAY_FRAME_RESPONSE_BYTES = 2 * 1024 * 1024;
+export const MAX_USER_REPLAYS_RETAINED = 100;
 export const DEFAULT_REPLAY_BUILD_BUDGET_MS = 4500;
 const REPLAY_COLLECTION = "tcg_replays";
+const USER_REPLAYS_COLLECTION = "tcg_user_replays";
 const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000000";
 const MAX_CHECKPOINT_CACHE = 16;
 
@@ -156,6 +161,7 @@ export function saveMatchReplay(
       permissionWrite: 0,
     },
   ];
+  const uniqueUsers: string[] = [];
   const seenUsers: Record<string, boolean> = Object.create(null);
   for (let i = 0; i < participantUserIds.length; i++) {
     const uid = participantUserIds[i];
@@ -167,8 +173,9 @@ export function saveMatchReplay(
     )
       continue;
     seenUsers[uid] = true;
+    uniqueUsers.push(uid);
     writes.push({
-      collection: "tcg_user_replays",
+      collection: USER_REPLAYS_COLLECTION,
       key: `${revTs}__${replay.replayId}`,
       userId: uid,
       value: summary,
@@ -177,10 +184,170 @@ export function saveMatchReplay(
     });
   }
   nk.storageWrite(writes);
+  for (let i = 0; i < uniqueUsers.length; i++) {
+    try {
+      pruneUserReplays(nk, uniqueUsers[i]!);
+    } catch {
+      /* Retention pruning is best-effort after durable replay persistence. */
+    }
+  }
   return summary;
 }
 
-type ReplayOptions = { limit?: number; cursor?: string };
+function detachParticipantFromReplay(
+  nk: nkruntime.Nakama,
+  userId: string,
+  replayId: string,
+): void {
+  const rows = nk.storageRead([
+    { collection: REPLAY_COLLECTION, key: replayId, userId: SYSTEM_USER_ID },
+  ]);
+  const obj = rows[0];
+  const stored = obj?.value as
+    { summary?: ReplaySummary; replay?: ReplayRecord } | undefined;
+  if (!obj || !isPlainObject(stored) || !isPlainObject(stored.summary)) return;
+  const participants = Array.isArray(stored.summary.participants)
+    ? stored.summary.participants
+    : [];
+  const remaining: string[] = [];
+  for (let i = 0; i < participants.length; i++) {
+    const p = participants[i]!;
+    if (p !== userId) remaining.push(p);
+  }
+  if (remaining.length === participants.length) return;
+  const hasHumanRemaining = remaining.some(
+    (p) => p && p.indexOf("hotseat-seat-") !== 0 && p.indexOf("bot-") !== 0,
+  );
+  if (!hasHumanRemaining) {
+    nk.storageDelete([
+      {
+        collection: REPLAY_COLLECTION,
+        key: replayId,
+        userId: SYSTEM_USER_ID,
+        version: obj.version,
+      },
+    ]);
+    return;
+  }
+  stored.summary.participants = remaining;
+  nk.storageWrite([
+    {
+      collection: REPLAY_COLLECTION,
+      key: replayId,
+      userId: SYSTEM_USER_ID,
+      value: stored,
+      version: obj.version,
+      permissionRead: 0,
+      permissionWrite: 0,
+    },
+  ]);
+}
+
+function pruneUserReplays(nk: nkruntime.Nakama, userId: string): void {
+  let seen = 0;
+  let cursor: string | undefined;
+  const overflow: Array<{ key: string; replayId?: string }> = [];
+  for (let page = 0; page < 10; page++) {
+    const prev = cursor;
+    const list = nk.storageList(userId, USER_REPLAYS_COLLECTION, 100, cursor);
+    const objs = list.objects ?? [];
+    for (let i = 0; i < objs.length; i++) {
+      seen++;
+      if (seen > MAX_USER_REPLAYS_RETAINED) {
+        const item = objs[i]!;
+        const sum = isPlainObject(item.value)
+          ? (item.value as { replayId?: unknown }).replayId
+          : undefined;
+        overflow.push({
+          key: item.key,
+          ...(typeof sum === "string" ? { replayId: sum } : {}),
+        });
+      }
+    }
+    cursor = list.cursor;
+    if (!cursor || cursor === prev) break;
+  }
+  if (!overflow.length) return;
+  nk.storageDelete(
+    overflow.map((o) => ({
+      collection: USER_REPLAYS_COLLECTION,
+      key: o.key,
+      userId,
+    })),
+  );
+  for (let i = 0; i < overflow.length; i++) {
+    const rid = overflow[i]!.replayId;
+    if (!rid) continue;
+    try {
+      detachParticipantFromReplay(nk, userId, rid);
+    } catch {
+      /* Ignore concurrent detach failures on pruned rows. */
+    }
+  }
+}
+
+export function deleteMatchReplay(
+  nk: nkruntime.Nakama,
+  userId: string,
+  replayId: string,
+): { deleted: boolean } {
+  if (!userId || !isIdentifier(replayId, 160)) {
+    throw new Error("INVALID_REPLAY_ID");
+  }
+  const rows = nk.storageRead([
+    { collection: REPLAY_COLLECTION, key: replayId, userId: SYSTEM_USER_ID },
+  ]);
+  const obj = rows[0];
+  const stored = obj?.value as
+    { summary?: ReplaySummary; replay?: ReplayRecord } | undefined;
+  if (!obj || !isPlainObject(stored) || !isPlainObject(stored.summary)) {
+    return { deleted: false };
+  }
+  const participants = Array.isArray(stored.summary.participants)
+    ? stored.summary.participants
+    : [];
+  if (participants.indexOf(userId) < 0) {
+    return { deleted: false };
+  }
+  const max = 9999999999999;
+  const safeRecordedAtMs = isFiniteNumber(stored.summary.recordedAtMs)
+    ? Math.min(max, Math.max(0, Math.floor(stored.summary.recordedAtMs)))
+    : 0;
+  const revTs = ("0000000000000" + (max - safeRecordedAtMs)).slice(-13);
+  const directKey = `${revTs}__${replayId}`;
+  const deletes: nkruntime.StorageDeleteRequest[] = [
+    { collection: USER_REPLAYS_COLLECTION, key: directKey, userId },
+  ];
+  let cursor: string | undefined;
+  for (let page = 0; page < 10; page++) {
+    const prev = cursor;
+    const list = nk.storageList(userId, USER_REPLAYS_COLLECTION, 100, cursor);
+    for (const r of list.objects ?? []) {
+      const sumId = isPlainObject(r?.value)
+        ? (r.value as { replayId?: unknown }).replayId
+        : undefined;
+      if (sumId === replayId && r.key !== directKey) {
+        deletes.push({
+          collection: USER_REPLAYS_COLLECTION,
+          key: r.key,
+          userId,
+        });
+      }
+    }
+    cursor = list.cursor;
+    if (!cursor || cursor === prev) break;
+  }
+  nk.storageDelete(deletes);
+  detachParticipantFromReplay(nk, userId, replayId);
+  return { deleted: true };
+}
+
+type ReplayOptions = {
+  limit?: number;
+  cursor?: string;
+  packId?: string;
+  formatId?: string;
+};
 
 export function listUserReplays(
   nk: nkruntime.Nakama,
@@ -193,27 +360,45 @@ export function listUserReplays(
 export function listUserReplaysPage(
   nk: nkruntime.Nakama,
   userId: string,
-  { limit = 50, cursor }: ReplayOptions = {},
+  { limit = 50, cursor, packId, formatId }: ReplayOptions = {},
 ): { replays: ReplaySummary[]; cursor?: string } {
-  const rows = nk.storageList(
-    userId,
-    "tcg_user_replays",
-    Math.max(1, Math.min(100, Math.floor(limit))) || 50,
-    cursor,
-  );
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(limit))) || 50;
+  const hasFilter = packId !== undefined || formatId !== undefined;
   const out: ReplaySummary[] = [];
-  for (const r of rows.objects ?? []) {
-    if (
-      isPlainObject(r?.value) &&
-      typeof r.value.replayId === "string" &&
-      r.value.replayId.length > 0
-    ) {
-      out.push(r.value as ReplaySummary);
+  let cur = cursor;
+  let nextCursor: string | undefined;
+  const maxScans = hasFilter ? 20 : 1;
+  for (let scan = 0; scan < maxScans && out.length < safeLimit; scan++) {
+    const prevCur = cur;
+    const batchSize = Math.min(100, safeLimit - out.length);
+    const rows = nk.storageList(
+      userId,
+      USER_REPLAYS_COLLECTION,
+      batchSize,
+      cur,
+    );
+    const objs = rows.objects ?? [];
+    for (let i = 0; i < objs.length; i++) {
+      const r = objs[i];
+      if (
+        !isPlainObject(r?.value) ||
+        typeof r.value.replayId !== "string" ||
+        r.value.replayId.length === 0
+      ) {
+        continue;
+      }
+      const sum = r.value as ReplaySummary;
+      if (packId !== undefined && sum.packId !== packId) continue;
+      if (formatId !== undefined && sum.formatId !== formatId) continue;
+      out.push(sum);
     }
+    const rawNext =
+      rows.cursor && rows.cursor !== prevCur ? rows.cursor : undefined;
+    nextCursor = rawNext;
+    if (!rawNext || !hasFilter) break;
+    cur = rawNext;
   }
   out.sort((a, b) => (b.recordedAtMs || 0) - (a.recordedAtMs || 0));
-  const nextCursor =
-    rows.cursor && rows.cursor !== cursor ? rows.cursor : undefined;
   return { replays: out, ...(nextCursor ? { cursor: nextCursor } : {}) };
 }
 
@@ -250,8 +435,9 @@ export function getMatchReplay(
 export function redactReplayForClient(
   replay: ReplayRecord,
   viewer: SeatViewer = { kind: "spectator" },
+  teams?: readonly TeamConfig[],
 ): ReplayRecord {
-  return redactReplayRecord(replay, viewer);
+  return redactReplayRecord(replay, viewer, teams);
 }
 
 export function getRedactedMatchReplay(
@@ -285,13 +471,21 @@ export function getRedactedMatchReplay(
         ? { kind: "seat", seatIndex: ownedSeats[0]!.seatIndex }
         : { kind: "spectator" };
   }
-  return redactReplayForClient(replay, viewer);
+  let teams: readonly TeamConfig[] | undefined;
+  try {
+    const pack = loadPack(nk, replay.packId);
+    teams = getFormatOrThrow(pack, replay.formatId).format.teams;
+  } catch {
+    /* Archived replays remain readable even if the pack was unmounted. */
+  }
+  return redactReplayForClient(replay, viewer, teams);
 }
 
 export type BuildMatchReplayFramesOptions = {
   startStep?: number;
   maxFrames?: number;
   maxBuildMs?: number;
+  maxResponseBytes?: number;
   includeLegalActions?: boolean;
   compactTopology?: boolean;
 };
@@ -392,6 +586,28 @@ export function buildMatchReplayFrames(
   }
   const chunk = timeline.value;
   storeCachedCheckpoint(replay, chunk.checkpoint);
+  const capBytes =
+    options.maxResponseBytes !== undefined &&
+    isSafeNonNegativeInt(options.maxResponseBytes) &&
+    options.maxResponseBytes >= 1024
+      ? Math.min(options.maxResponseBytes, MAX_REPLAY_FRAME_RESPONSE_BYTES)
+      : MAX_REPLAY_FRAME_RESPONSE_BYTES;
+  let usedBytes = chunk.topology
+    ? utf8ByteLength(JSON.stringify(chunk.topology))
+    : 0;
+  let frames = chunk.frames;
+  let truncated = chunk.truncated;
+  let nextStartStep = chunk.nextStartStep;
+  for (let i = 0; i < chunk.frames.length; i++) {
+    const frameBytes = utf8ByteLength(JSON.stringify(chunk.frames[i]));
+    if (i > 0 && usedBytes + frameBytes > capBytes) {
+      frames = chunk.frames.slice(0, i);
+      truncated = true;
+      nextStartStep = chunk.startStep + i;
+      break;
+    }
+    usedBytes += frameBytes;
+  }
   return {
     replayId: replay.replayId,
     packId: replay.packId,
@@ -399,9 +615,9 @@ export function buildMatchReplayFrames(
     seatCount: replay.seed.seats.length,
     totalFrames: chunk.totalFrames,
     startStep: chunk.startStep,
-    nextStartStep: chunk.nextStartStep,
-    truncated: chunk.truncated,
+    nextStartStep,
+    truncated,
     ...(chunk.topology ? { topology: chunk.topology } : {}),
-    frames: chunk.frames,
+    frames,
   };
 }

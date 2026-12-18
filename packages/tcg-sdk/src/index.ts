@@ -36,8 +36,13 @@ function parseSemver(version: string): RegExpExecArray | null {
   if (!match) return null;
   const pre = match[4];
   // Pack versions also exclude a standalone hyphen prerelease.
-  if (pre === "-" || pre?.split(".").some((id) => /^0\d+$/.test(id)))
-    return null;
+  if (pre === "-") return null;
+  if (pre) {
+    const parts = pre.split(".");
+    for (let i = 0; i < parts.length; i++) {
+      if (/^0\d+$/.test(parts[i]!)) return null;
+    }
+  }
   return match;
 }
 export function isValidSemver(version: string): boolean {

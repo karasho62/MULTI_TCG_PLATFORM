@@ -8,6 +8,7 @@ import {
   type PackManifest,
 } from "@tcg/platform-kernel";
 import { checkEngineCompat, SDK_API_VERSION } from "@tcg/sdk";
+import { getAuthoringCacheStats } from "./authoring-service.js";
 import {
   isDirWritable,
   isPathWritableOrCreatable,
@@ -17,7 +18,11 @@ import {
   parseCommandString,
   runSubprocess,
 } from "./command-utils.js";
-import { computeDistFreshness, readPackManifest } from "./pack-service.js";
+import {
+  computeDistFreshness,
+  getPackCacheStats,
+  readPackManifest,
+} from "./pack-service.js";
 import type {
   DoctorCheckItem,
   DoctorPackCheck,
@@ -284,8 +289,14 @@ function inspectPackStaging(
   }
 }
 
+export type DoctorRuntimeContext = {
+  getActiveSseStreams?: () => number;
+  getJobStats?: () => { activeJobs: number; historyJobs: number };
+};
+
 export async function runDoctorReport(
   registry: WorkspaceRegistry,
+  runtimeContext?: DoctorRuntimeContext,
 ): Promise<DoctorReport> {
   const checks: DoctorCheckItem[] = [];
 
@@ -347,14 +358,23 @@ export async function runDoctorReport(
       timeoutMs: 5000,
     });
     if (dockerVer.exitCode !== 0) {
-      return {
-        id: "docker",
-        label: "Docker & Nakama Stack",
-        status: "warn",
-        value: "Docker CLI not found",
-        details:
-          "Install Docker Desktop/Engine to run local Nakama + PostgreSQL.",
-      };
+      return isContainer
+        ? {
+            id: "docker",
+            label: "Docker & Nakama Stack",
+            status: "ok",
+            value: "Skipped (container mode)",
+            details:
+              "Docker runs on the host outside the Pack Studio container; inspect live Nakama via Nakama Ops.",
+          }
+        : {
+            id: "docker",
+            label: "Docker & Nakama Stack",
+            status: "warn",
+            value: "Docker CLI not found",
+            details:
+              "Install Docker Desktop/Engine to run local Nakama + PostgreSQL.",
+          };
     }
     const psRes = await runSubprocess(
       "docker",
@@ -426,14 +446,23 @@ export async function runDoctorReport(
         details: "Expected Godot 4.3.x at " + probe.bin,
       };
     }
-    return {
-      id: "godot",
-      label: "Godot Desktop Binary",
-      status: "warn",
-      value: "Not detected",
-      details:
-        "Set GODOT_BIN, install Godot 4.3 at ~/.local/bin/godot43, or add godot4/godot to PATH to run headless client tests.",
-    };
+    return isContainer
+      ? {
+          id: "godot",
+          label: "Godot Desktop Binary",
+          status: "ok",
+          value: "Skipped (container mode)",
+          details:
+            "Godot desktop binary is omitted inside the headless container; headless Godot tests run on the host or CI.",
+        }
+      : {
+          id: "godot",
+          label: "Godot Desktop Binary",
+          status: "warn",
+          value: "Not detected",
+          details:
+            "Set GODOT_BIN, install Godot 4.3 at ~/.local/bin/godot43, or add godot4/godot to PATH to run headless client tests.",
+        };
   })();
 
   const [npmCheck, dockerCheck, godotCheck] = await Promise.all([
@@ -606,6 +635,12 @@ export async function runDoctorReport(
   const nonLoopbackBind =
     bindHost !== "" &&
     !new Set(["127.0.0.1", "localhost", "::1", "[::1]"]).has(bindHost);
+  const packCaches = getPackCacheStats();
+  const authoringCaches = getAuthoringCacheStats();
+  const jobStats = runtimeContext?.getJobStats?.() ?? {
+    activeJobs: 0,
+    historyJobs: 0,
+  };
   const runtime = {
     mode: isContainer ? ("container" as const) : ("workspace" as const),
     hasNpm: npmCheck.status === "ok",
@@ -616,6 +651,19 @@ export async function runDoctorReport(
     writableSettings,
     writablePacksCount,
     readOnlyPacksCount,
+    uptimeSec: Math.max(0, Math.floor(process.uptime())),
+    rssBytes: Math.max(0, process.memoryUsage().rss),
+    activeSseStreams: Math.max(
+      0,
+      Math.trunc(runtimeContext?.getActiveSseStreams?.() ?? 0),
+    ),
+    activeJobs: Math.max(0, Math.trunc(jobStats.activeJobs)),
+    historyJobs: Math.max(0, Math.trunc(jobStats.historyJobs)),
+    cacheCounts: {
+      cardFiles: packCaches.cardFiles,
+      catalogIndexes: packCaches.catalogIndexes,
+      authoringStores: authoringCaches.authoringStores,
+    },
   };
   checks.push({
     id: "studio-runtime",

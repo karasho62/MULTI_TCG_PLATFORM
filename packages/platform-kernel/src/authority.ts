@@ -418,15 +418,20 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
 
   getClockFacts(): ClockFacts {
     const facts = clone(this.module.extractClockFacts(this.state));
-    return this.gameOver
-      ? {
-          ...facts,
-          terminal: true,
-          turnClockRunning: false,
-          decisionClockRunning: false,
-          decisionSeats: [],
-        }
-      : facts;
+    if (!this.gameOver) return facts;
+    const out: ClockFacts = {
+      terminal: true,
+      turnNumber: facts.turnNumber,
+      turnOwnerSeats: facts.turnOwnerSeats,
+      decisionSeats: [],
+      turnClockRunning: false,
+      decisionClockRunning: false,
+    };
+    if (facts.decisionId !== undefined) out.decisionId = facts.decisionId;
+    if (facts.eliminatedSeats !== undefined) {
+      out.eliminatedSeats = facts.eliminatedSeats;
+    }
+    return out;
   }
 
   private hasSeat(seatIndex: unknown): seatIndex is number {
@@ -476,13 +481,32 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       if (!proj.gameOver) proj.phase = "terminal";
       proj.gameOver = this.getGameOver();
       proj.legalActions = null;
-      if (proj.turn) proj.turn = { ...proj.turn, prioritySeats: [] };
+      if (proj.turn) {
+        const nextTurn: RecipientProjection["turn"] = {
+          activeSeats: proj.turn.activeSeats,
+          turnDirection: proj.turn.turnDirection,
+          prioritySeats: [],
+        };
+        if (proj.turn.activeTeamId !== undefined) {
+          nextTurn.activeTeamId = proj.turn.activeTeamId;
+        }
+        proj.turn = nextTurn;
+      }
     } else if (skipLegalActions) {
       proj.legalActions = null;
     } else if (proj.legalActions) {
-      proj.legalActions = skipClone
-        ? { ...proj.legalActions, revision: this.revision }
-        : ((proj.legalActions.revision = this.revision), proj.legalActions);
+      if (skipClone) {
+        const la = proj.legalActions;
+        proj.legalActions = {
+          seatIndex: la.seatIndex,
+          revision: this.revision,
+          actions: la.actions,
+          prompt: la.prompt,
+          canConcede: la.canConcede,
+        };
+      } else {
+        proj.legalActions.revision = this.revision;
+      }
     }
     proj.protocolVersion = PLATFORM_PROTOCOL_VERSION;
     proj.matchId = this.matchId;

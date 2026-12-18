@@ -72,9 +72,12 @@ services:
         condition: service_healthy
     environment:
       STUDIO_BIND_HOST: 0.0.0.0
+      # Keep internal STUDIO_PORT pinned to 4173; if host STUDIO_PORT != 4173,
+      # add `127.0.0.1:<STUDIO_PORT>` (or your access host:port) to STUDIO_ALLOWED_HOSTS.
       STUDIO_PORT: "4173"
       STUDIO_SETTINGS_FILE: /data/studio.local.json
       STUDIO_NAKAMA_FROM_ENV: "1"
+      STUDIO_EXTERNAL_PACKS_ROOT: "none"
       STUDIO_ALLOWED_HOSTS: ${STUDIO_ALLOWED_HOSTS:-}
       STUDIO_ALLOWED_ORIGINS: ${STUDIO_ALLOWED_ORIGINS:-}
       NAKAMA_HTTP_URL: "http://nakama:${NAKAMA_INTERNAL_HTTP_PORT:-7350}"

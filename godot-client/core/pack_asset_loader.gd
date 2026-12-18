@@ -14,9 +14,14 @@ const MAX_PACK_FILE_BYTES := 33554432
 const TEXT_RENDER_PREFIX := "MultiTCG.local-render"
 
 var max_texture_cache_entries: int = 256
+var max_texture_cache_bytes: int = 268435456
 var max_miss_cache_entries: int = 256
+var max_registered_packs: int = 16
 var _packs: Dictionary = {} # packId -> clientPack dict
+var _pack_lru: Array[String] = []
 var _texture_cache: Dictionary = {} # cacheKey -> Texture2D (insertion-ordered LRU)
+var _texture_byte_sizes: Dictionary = {} # cacheKey -> estimated RGBA8 byte size
+var _texture_cache_bytes: int = 0
 var _miss_cache: Dictionary = {} # cacheKey -> true (isolated negative cache)
 var asset_root: String = "user://asset-packs"
 
@@ -32,7 +37,19 @@ func register_client_pack(client_pack: Dictionary) -> bool:
 		if (catalog as Dictionary).has("cards") and not ((catalog as Dictionary).get("cards") is Dictionary):
 			return false
 	_packs[pack_id] = client_pack
+	_pack_lru.erase(pack_id)
+	_pack_lru.append(pack_id)
+	while _pack_lru.size() > maxi(1, max_registered_packs):
+		var old_pid: String = _pack_lru.pop_front()
+		_packs.erase(old_pid)
 	return true
+
+func unregister_pack(pack_id: String) -> void:
+	_packs.erase(pack_id)
+	_pack_lru.erase(pack_id)
+
+func get_texture_cache_bytes() -> int:
+	return _texture_cache_bytes
 
 func load_client_pack_file(file_path: String) -> Dictionary:
 	if not FileAccess.file_exists(file_path):
@@ -124,10 +141,15 @@ func get_card_texture(pack_id: String, card_id: String, alt_art_override: String
 		return null
 	var loaded := _load_texture(root_abs, ns, art_key)
 	if loaded != null:
+		var tex_bytes := maxi(1, loaded.get_width() * loaded.get_height() * 4)
 		_texture_cache[cache_key] = loaded
-		while _texture_cache.size() > maxi(1, max_texture_cache_entries):
+		_texture_byte_sizes[cache_key] = tex_bytes
+		_texture_cache_bytes += tex_bytes
+		while _texture_cache.size() > maxi(1, max_texture_cache_entries) or (max_texture_cache_bytes > 0 and _texture_cache.size() > 1 and _texture_cache_bytes > max_texture_cache_bytes):
 			var oldest_key: Variant = _texture_cache.keys()[0]
 			_texture_cache.erase(oldest_key)
+			_texture_cache_bytes = maxi(0, _texture_cache_bytes - TcgUtils.as_int(_texture_byte_sizes.get(oldest_key, 0)))
+			_texture_byte_sizes.erase(oldest_key)
 		return loaded
 	_miss_cache[cache_key] = true
 	while _miss_cache.size() > maxi(1, max_miss_cache_entries):
@@ -297,5 +319,7 @@ func _has_text_render_comment(path: String) -> bool:
 
 func clear_texture_cache() -> void:
 	_texture_cache.clear()
+	_texture_byte_sizes.clear()
+	_texture_cache_bytes = 0
 	_miss_cache.clear()
 	textures_cleared.emit()

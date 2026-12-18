@@ -104,10 +104,17 @@ func _build_ui() -> void:
 	_clock_label.text = "Clocks: --"
 	hud_v.add_child(_clock_label)
 
+	var hs_scroll := ScrollContainer.new()
+	hs_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	hs_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	hs_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	hs_scroll.follow_focus = true
+	hs_scroll.custom_minimum_size = Vector2(0, 32)
 	_hotseat_box = HBoxContainer.new()
-	_hotseat_box.visible = false
 	_hotseat_box.add_theme_constant_override("separation", 4)
-	hud_v.add_child(_hotseat_box)
+	hs_scroll.add_child(_hotseat_box)
+	hs_scroll.visible = false
+	hud_v.add_child(hs_scroll)
 	_hud.add_child(hud_v)
 	vbox.add_child(_hud)
 
@@ -338,7 +345,13 @@ func set_read_only(enabled: bool) -> void:
 	_update_controls()
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree():
+	if what == NOTIFICATION_ENTER_TREE:
+		if _cosmetics != null and not _cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+			_cosmetics.cosmetics_changed.connect(_on_cosmetics_changed)
+	elif what == NOTIFICATION_EXIT_TREE:
+		if _cosmetics != null and _cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+			_cosmetics.cosmetics_changed.disconnect(_on_cosmetics_changed)
+	elif what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree():
 		close_art_dialog()
 
 func close_art_dialog() -> void:
@@ -364,7 +377,10 @@ func _update_controls() -> void:
 	_concede_btn.disabled = blocked or _game_over or not _can_concede
 	_rematch_btn.visible = _game_over and _can_rematch and not _read_only and not _spectator
 	_rematch_btn.disabled = blocked or not _game_over or not _can_rematch
-	_hotseat_box.visible = _show_hotseat and not _read_only and not _spectator
+	if _hotseat_box != null and _hotseat_box.get_parent() is ScrollContainer:
+		(_hotseat_box.get_parent() as Control).visible = _show_hotseat
+	elif _hotseat_box != null:
+		_hotseat_box.visible = _show_hotseat and not _read_only and not _spectator
 	_quick_actions_box.get_parent().visible = not _read_only and not _interaction_locked
 	for button in _quick_actions_box.get_children():
 		button.disabled = _actions_blocked()

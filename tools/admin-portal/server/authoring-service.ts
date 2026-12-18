@@ -24,9 +24,11 @@ import {
 import { generateCardRulesWithLlm } from "./llm-client.js";
 import {
   buildCardCatalog,
+  clearDistFreshnessCache,
   computeCardSourceDigest,
   filterPackCardLazyEntries,
   findPackCardMetadata,
+  getPackCatalogSignature,
   loadPackCardLazyEntries,
   loadPackCardMetadataEntries,
   loadPackCardRecords,
@@ -290,10 +292,16 @@ type CachedAuthoringStore = {
   store: AuthoringStore;
   draftCount?: number;
   buckets?: DraftBucketCache[];
+  staleCatalogSig?: string;
+  staleCardIds?: Set<string>;
 };
 
 const MAX_AUTHORING_STORE_CACHE = 32;
 const authoringStoreCache = new Map<string, CachedAuthoringStore>();
+
+export function getAuthoringCacheStats(): { authoringStores: number } {
+  return { authoringStores: authoringStoreCache.size };
+}
 
 function cloneAuthoringDraft(draft: AuthoringCardDraft): AuthoringCardDraft {
   return {
@@ -579,6 +587,7 @@ function persistSingleCardDraft(
   store: AuthoringStore,
   cardId: string,
   draft: AuthoringCardDraft,
+  currentCardDigest?: string,
 ): AuthoringStore {
   const filePath = resolveInsideDirForWrite(
     getAuthoringDir(pack),
@@ -620,6 +629,18 @@ function persistSingleCardDraft(
     store.updatedAt = updatedAt;
     cached.buckets[b] = { draftById: nextMap, json: bucketJson };
     cached.draftCount = nextCount;
+    if (cached.staleCardIds) {
+      if (currentCardDigest !== undefined) {
+        if (draft.sourceDigest !== currentCardDigest) {
+          cached.staleCardIds.add(cardId);
+        } else {
+          cached.staleCardIds.delete(cardId);
+        }
+      } else {
+        delete cached.staleCatalogSig;
+        delete cached.staleCardIds;
+      }
+    }
     try {
       const st = fs.statSync(filePath);
       cached.dev = st.dev;
@@ -663,6 +684,40 @@ export type DraftCardFlagFilter =
   | "unparsed"
   | "unparsedClauses"
   | "locked";
+
+function resolveStaleCardIdSet(
+  pack: DiscoveredPack,
+  store: AuthoringStore,
+  lazyEntries?: ReturnType<typeof loadPackCardLazyEntries>,
+): Set<string> {
+  if (Object.keys(store.drafts).length === 0) {
+    return new Set();
+  }
+  const draftsPath = getDraftsFilePath(pack);
+  const catalogSig = getPackCatalogSignature(pack);
+  const cached = authoringStoreCache.get(draftsPath);
+  if (
+    cached &&
+    cached.store === store &&
+    cached.staleCardIds &&
+    cached.staleCatalogSig === catalogSig
+  ) {
+    return cached.staleCardIds;
+  }
+  const entries = lazyEntries ?? loadPackCardLazyEntries(pack);
+  const staleIds = new Set<string>();
+  for (const entry of entries) {
+    const draft = store.drafts[entry.card.cardId];
+    if (draft && draft.sourceDigest !== entry.getSourceDigest()) {
+      staleIds.add(entry.card.cardId);
+    }
+  }
+  if (cached && cached.store === store) {
+    cached.staleCatalogSig = catalogSig;
+    cached.staleCardIds = staleIds;
+  }
+  return staleIds;
+}
 
 export function getDraftCardViewsPaged(
   pack: DiscoveredPack,
@@ -732,6 +787,14 @@ export function getDraftCardViewsPaged(
     : lazyEntries.length;
 
   const hasDraftFilters = statusFilter !== undefined || flag !== undefined;
+  const staleIds =
+    flag === "stale" || flag === "staleDigest"
+      ? resolveStaleCardIdSet(
+          pack,
+          store,
+          hasCardFilters ? undefined : lazyEntries,
+        )
+      : null;
   const matched = hasDraftFilters
     ? lazyEntries.filter((entry) => {
         const draft = store.drafts[entry.card.cardId] ?? null;
@@ -739,8 +802,8 @@ export function getDraftCardViewsPaged(
           const effStatus: ReviewStatus = draft?.status ?? "unparsed";
           if (effStatus !== statusFilter) return false;
         }
-        if (flag === "stale" || flag === "staleDigest") {
-          if (!draft || draft.sourceDigest === entry.getSourceDigest()) {
+        if (staleIds !== null) {
+          if (!staleIds.has(entry.card.cardId)) {
             return false;
           }
         } else if (flag === "pending" || flag === "pendingProposals") {
@@ -970,7 +1033,13 @@ export async function upsertCardDraft(
       draft.lastGeneratedAt = now;
     }
 
-    const saved = persistSingleCardDraft(pack, store, cardId, draft);
+    const saved = persistSingleCardDraft(
+      pack,
+      store,
+      cardId,
+      draft,
+      cardDigest,
+    );
     return {
       ...draft,
       revision: saved.revision ?? 0,
@@ -1757,6 +1826,9 @@ export async function generatePackCardsWithLlm(
   }
 
   const outcomes: LlmCardGenerationOutcome[] = [];
+  let totalAttempts = 0;
+  let totalRetriedRequests = 0;
+  let totalRetryDelayMs = 0;
 
   for (const cardId of uniqueCardIds) {
     const rec = recordMap.get(cardId);
@@ -1780,6 +1852,11 @@ export async function generatePackCardsWithLlm(
         : {}),
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
     });
+    if (generated.retryStats) {
+      totalAttempts += generated.retryStats.attempts;
+      totalRetriedRequests += generated.retryStats.retriedRequests;
+      totalRetryDelayMs += generated.retryStats.totalRetryDelayMs;
+    }
 
     const proposal: AuthoringProposal = {
       source: "llm",
@@ -1832,6 +1909,11 @@ export async function generatePackCardsWithLlm(
     model: settings.llm.model,
     dryRun,
     outcomes,
+    retryStats: {
+      attempts: totalAttempts,
+      retriedRequests: totalRetriedRequests,
+      totalRetryDelayMs,
+    },
   };
 }
 
@@ -2483,6 +2565,7 @@ export async function emitPackCode(
       fs.mkdirSync(authoringDir, { recursive: true });
       atomicWriteFileSync(outputPath, content);
     });
+    clearDistFreshnessCache(pack.packDir);
 
     return {
       packId: manifest.packId,

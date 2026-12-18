@@ -143,15 +143,19 @@ export function sha256(text: string): string {
   while (position !== 56) append(0);
   const hi = Math.floor(bitLength / 0x100000000);
   const lo = bitLength >>> 0;
-  for (const w of [hi, lo]) {
-    append((w >>> 24) & 255);
-    append((w >>> 16) & 255);
-    append((w >>> 8) & 255);
-    append(w & 255);
+  append((hi >>> 24) & 255);
+  append((hi >>> 16) & 255);
+  append((hi >>> 8) & 255);
+  append(hi & 255);
+  append((lo >>> 24) & 255);
+  append((lo >>> 16) & 255);
+  append((lo >>> 8) & 255);
+  append(lo & 255);
+  let out = "";
+  for (let i = 0; i < 8; i++) {
+    out += ("00000000" + (state[i]! >>> 0).toString(16)).slice(-8);
   }
-  return state
-    .map((w) => ("00000000" + (w >>> 0).toString(16)).slice(-8))
-    .join("");
+  return out;
 }
 
 const hasOwnProp = Object.prototype.hasOwnProperty;

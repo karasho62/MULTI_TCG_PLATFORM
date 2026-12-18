@@ -38,6 +38,8 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
   const replayRowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
 
   const [packId, setPackId] = useState("");
+  const packIdRef = useRef(packId);
+  packIdRef.current = packId;
   const [formatId, setFormatId] = useState("");
   const [presetId, setPresetId] = useState("");
   const [roomMode, setRoomMode] = useState<"hotseat" | "bot" | "multiplayer">(
@@ -90,6 +92,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
     }
     const signal = parentSignal ?? localController!.signal;
     if (fromAction) {
+      actionAbortRef.current?.abort();
       setErrorBanner(null);
       setErrorRetry(null);
       setActionBusy(true);
@@ -138,7 +141,9 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
         t("nakama.announced.refreshed", { count: s.packCount }),
       );
       if (s.online && s.packs.length > 0) {
-        const chosen = s.packs.find((p) => p.packId === packId) ?? s.packs[0]!;
+        const currentPackId = packIdRef.current;
+        const chosen =
+          s.packs.find((p) => p.packId === currentPackId) ?? s.packs[0]!;
         setPackId(chosen.packId);
         const fmt = chosen.formats?.[0]?.formatId ?? "";
         setFormatId((prev) =>
@@ -195,6 +200,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
   };
 
   const runAction = async (fn: (signal: AbortSignal) => Promise<void>) => {
+    replaysAbortRef.current?.abort();
     actionAbortRef.current?.abort();
     const controller = new AbortController();
     actionAbortRef.current = controller;
@@ -306,6 +312,10 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
     }
   };
 
+  useEffect(() => {
+    replayRowRefs.current.length = replays.length;
+  }, [replays.length]);
+
   const selectedReplayId =
     typeof selectedReplay?.replayId === "string"
       ? selectedReplay.replayId
@@ -344,7 +354,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       <div className="panel">
         <div className="panel-header">
           <div className="row">
-            <h2 className="panel-title">Live Nakama Authoritative Server</h2>
+            <h2 className="panel-title">{t("nakama.title")}</h2>
             <span className={`pill ${status?.online ? "ok" : "error"}`}>
               <span className="dot" />
               {status?.online ? t("common.online") : t("common.offline")}
@@ -418,23 +428,27 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
         {status?.online && (
           <div className="grid-4">
             <div className="stat-card">
-              <div className="stat-label">HTTP API</div>
+              <div className="stat-label">{t("nakama.stats.http_api")}</div>
               <div className="stat-value mono">{status.httpUrl}</div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">Protocol</div>
+              <div className="stat-label">{t("nakama.stats.protocol")}</div>
               <div className="stat-value mono">
                 {status.protocolVersion ?? "tcg-platform-v1"}
               </div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">Mounted Packs</div>
+              <div className="stat-label">
+                {t("nakama.stats.mounted_packs")}
+              </div>
               <div className="stat-value">{status.packCount}</div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">Pack Versions</div>
+              <div className="stat-label">
+                {t("nakama.stats.pack_versions")}
+              </div>
               <div className="stat-value mono">
-                {status.packRefs.join(", ") || "none"}
+                {status.packRefs.join(", ") || t("common.none")}
               </div>
             </div>
           </div>
@@ -444,12 +458,14 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       <div className="grid-2">
         <div className="panel stack">
           <div className="panel-header" style={{ marginBottom: 0 }}>
-            <h3 className="panel-title">One-Click Room Launcher</h3>
-            <span className="muted">Hotseat / Practice Bot / Multiplayer</span>
+            <h3 className="panel-title">{t("nakama.launcher.title")}</h3>
+            <span className="muted">{t("nakama.launcher.subtitle")}</span>
           </div>
           <div className="grid-2">
             <div className="field">
-              <label htmlFor="nakama-pack-select">Mounted Pack</label>
+              <label htmlFor="nakama-pack-select">
+                {t("nakama.launcher.pack")}
+              </label>
               <select
                 id="nakama-pack-select"
                 value={packId}
@@ -457,7 +473,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                 disabled={!status?.online}
               >
                 {status?.online && status.packs.length === 0 && (
-                  <option value="">No packs mounted on Nakama</option>
+                  <option value="">{t("nakama.launcher.no_packs")}</option>
                 )}
                 {(status?.packs ?? []).map((p) => (
                   <option key={p.packId} value={p.packId}>
@@ -467,7 +483,9 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
               </select>
             </div>
             <div className="field">
-              <label htmlFor="nakama-format-select">Format</label>
+              <label htmlFor="nakama-format-select">
+                {t("nakama.launcher.format")}
+              </label>
               <select
                 id="nakama-format-select"
                 value={formatId}
@@ -476,7 +494,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
               >
                 {status?.online &&
                   (selectedPack?.formats ?? []).length === 0 && (
-                    <option value="">No formats available</option>
+                    <option value="">{t("nakama.launcher.no_formats")}</option>
                   )}
                 {(selectedPack?.formats ?? []).map((f) => (
                   <option key={f.formatId} value={f.formatId}>
@@ -486,7 +504,9 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
               </select>
             </div>
             <div className="field">
-              <label htmlFor="nakama-mode-select">Room Mode</label>
+              <label htmlFor="nakama-mode-select">
+                {t("nakama.launcher.mode")}
+              </label>
               <select
                 id="nakama-mode-select"
                 value={roomMode}
@@ -497,20 +517,26 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                 }
                 disabled={!status?.online}
               >
-                <option value="hotseat">Hotseat (Local All-Seats)</option>
-                <option value="bot">Practice Bot</option>
-                <option value="multiplayer">Multiplayer Room Code</option>
+                <option value="hotseat">
+                  {t("nakama.launcher.mode_hotseat")}
+                </option>
+                <option value="bot">{t("nakama.launcher.mode_bot")}</option>
+                <option value="multiplayer">
+                  {t("nakama.launcher.mode_multiplayer")}
+                </option>
               </select>
             </div>
             <div className="field">
-              <label htmlFor="nakama-preset-select">Host Preset Deck</label>
+              <label htmlFor="nakama-preset-select">
+                {t("nakama.launcher.preset")}
+              </label>
               <select
                 id="nakama-preset-select"
                 value={presetId}
                 onChange={(e) => setPresetId(e.target.value)}
                 disabled={!status?.online}
               >
-                <option value="">Default Preset</option>
+                <option value="">{t("nakama.launcher.default_preset")}</option>
                 {(selectedPack?.presets ?? []).map((pre) => (
                   <option key={pre.id} value={pre.id}>
                     {pre.id}
@@ -527,8 +553,10 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
             onClick={() => void handleCreateRoom()}
           >
             {actionBusy
-              ? "Working..."
-              : `Launch ${roomMode.toUpperCase()} Room`}
+              ? t("common.working")
+              : t("nakama.launcher.launch_btn", {
+                  mode: roomMode.toUpperCase(),
+                })}
           </button>
 
           {createdRoom && (
@@ -582,12 +610,12 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
         </div>
 
         <div className="panel stack">
-          <h3 className="panel-title">Room &amp; Team Series Inspector</h3>
+          <h3 className="panel-title">{t("nakama.inspector.title")}</h3>
           <div className="row">
             <input
               type="text"
-              aria-label="Room Code"
-              placeholder="Room Code (e.g. ABC123)"
+              aria-label={t("nakama.inspector.room_aria")}
+              placeholder={t("nakama.inspector.room_placeholder")}
               value={lookupRoomCode}
               onChange={(e) => setLookupRoomCode(e.target.value)}
               onKeyDown={(e) => {
@@ -613,7 +641,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                 }
               }}
             >
-              Inspect Room
+              {t("nakama.inspector.inspect_room")}
             </button>
           </div>
           <JsonPreviewPanel data={roomResult} label="Room Inspection JSON" />
@@ -621,8 +649,8 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
           <div className="row">
             <input
               type="text"
-              aria-label="Team Series Code"
-              placeholder="Team Series Code"
+              aria-label={t("nakama.inspector.series_aria")}
+              placeholder={t("nakama.inspector.series_placeholder")}
               value={lookupSeriesCode}
               onChange={(e) => setLookupSeriesCode(e.target.value)}
               onKeyDown={(e) => {
@@ -648,7 +676,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                 }
               }}
             >
-              Inspect Series
+              {t("nakama.inspector.inspect_series")}
             </button>
           </div>
           <JsonPreviewPanel
@@ -662,15 +690,16 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
         <div className="panel-header" style={{ marginBottom: 0 }}>
           <div>
             <h3 className="panel-title">
-              Mounted Pack Inspector (<span className="mono">tcg_get_pack</span>
-              )
+              {t("nakama.mounted.title")} (
+              <span className="mono">tcg_get_pack</span>)
             </h3>
-            <div className="muted">
-              Inspect the live client-pack JSON served by Nakama for any mounted
-              pack.
-            </div>
+            <div className="muted">{t("nakama.mounted.subtitle")}</div>
           </div>
-          <div className="row" role="group" aria-label="Mounted Nakama Packs">
+          <div
+            className="row"
+            role="group"
+            aria-label={t("nakama.mounted.group_aria")}
+          >
             {(status?.packs ?? []).length === 0 ? (
               <span className="muted">{t("nakama.no_packs")}</span>
             ) : (
@@ -680,7 +709,9 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                   type="button"
                   className={`sm ${inspectedPackId === p.packId ? "primary" : ""}`}
                   aria-pressed={inspectedPackId === p.packId}
-                  aria-label={`Inspect pack ${p.packId}`}
+                  aria-label={t("nakama.mounted.inspect_btn", {
+                    packId: p.packId,
+                  })}
                   aria-disabled={actionBusy || loading || !status?.online}
                   onClick={() => {
                     if (!actionBusy && !loading && status?.online) {
@@ -688,7 +719,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                     }
                   }}
                 >
-                  Inspect {p.packId}
+                  {t("nakama.mounted.inspect_btn", { packId: p.packId })}
                 </button>
               ))
             )}
@@ -700,7 +731,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       <div className="panel stack">
         <div className="panel-header" style={{ marginBottom: 0 }}>
           <h3 className="panel-title">
-            Studio Device Replays ({replays.length})
+            {t("nakama.replays.title", { count: replays.length })}
           </h3>
           <button
             type="button"
@@ -712,20 +743,22 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
               }
             }}
           >
-            Reload Replays
+            {t("nakama.replays.reload")}
           </button>
         </div>
 
         <div className="grid-2">
           <div className="table-wrap">
-            <table aria-label="Studio Device Replays">
+            <table aria-label={t("nakama.replays.table_aria")}>
               <thead>
                 <tr>
-                  <th scope="col">Replay ID</th>
-                  <th scope="col">Pack / Format</th>
-                  <th scope="col">Actions</th>
+                  <th scope="col">{t("nakama.replays.th_id")}</th>
+                  <th scope="col">{t("nakama.replays.th_pack_format")}</th>
+                  <th scope="col">{t("nakama.replays.th_actions")}</th>
                   <th scope="col">
-                    <span className="sr-only">Inspect</span>
+                    <span className="sr-only">
+                      {t("nakama.replays.inspect_sr")}
+                    </span>
                   </th>
                 </tr>
               </thead>
@@ -773,7 +806,9 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                             replays[nextIdx]!.replayId ?? "",
                           );
                           setFocusedReplayId(nextId);
-                          replayRowRefs.current[nextIdx]?.focus();
+                          const nextRow = replayRowRefs.current[nextIdx];
+                          nextRow?.focus();
+                          nextRow?.scrollIntoView?.({ block: "nearest" });
                         }
                       }}
                     >
@@ -787,14 +822,14 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                         <button
                           type="button"
                           className="sm"
-                          aria-label={`Inspect replay ${id}`}
+                          aria-label={`${t("nakama.replays.inspect_btn")} ${id}`}
                           disabled={actionBusy}
                           onClick={(e) => {
                             e.stopPropagation();
                             void handleInspectReplay(id);
                           }}
                         >
-                          Inspect JSON
+                          {t("nakama.replays.inspect_btn")}
                         </button>
                       </td>
                     </tr>
@@ -804,8 +839,8 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                   <tr>
                     <td colSpan={4} className="muted">
                       {status?.online
-                        ? "No replays recorded for the studio device yet."
-                        : "Connect to Nakama to load studio device replays."}
+                        ? t("nakama.replays.empty_online")
+                        : t("nakama.replays.empty_offline")}
                     </td>
                   </tr>
                 )}
@@ -814,8 +849,8 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
           </div>
           <JsonPreviewPanel
             data={selectedReplay}
-            label="Selected Replay JSON"
-            emptyText="Select a replay to inspect its deterministic seed and action stream."
+            label={t("nakama.replays.json_aria")}
+            emptyText={t("nakama.replays.empty_json")}
           />
         </div>
       </div>

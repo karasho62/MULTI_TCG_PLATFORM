@@ -29,6 +29,7 @@ export type PrivateRoomRecord = {
   formatId: string;
   allowSpectators?: boolean;
   launchState?: "idle" | "launching" | "launched";
+  launchingAtMs?: number;
   roomMode: RoomMode;
   hostUserId: string;
   seats: RoomSeatSlot[];
@@ -57,6 +58,7 @@ export type TeamSeriesRecord = {
   boards: TeamSeriesBoard[];
   allowSpectators?: boolean;
   status: "launching" | "recruiting" | "running" | "finished";
+  launchingAtMs?: number;
   scoreA: number;
   scoreB: number;
   winnerTeam: "A" | "B" | "draw" | null;
@@ -76,16 +78,75 @@ function generateRoomCode(nk: nkruntime.Nakama): string {
 
 const MAX_CAS_RETRIES = 6;
 const SERIES_CAS_RETRIES = 8;
+export const STALE_LAUNCH_TTL_MS = 15_000;
+
+let casRetryCount = 0;
+
+export function getRoomServiceMetrics(): { casRetries: number } {
+  return { casRetries: casRetryCount };
+}
+
+export function resetRoomServiceMetricsForTests(): void {
+  casRetryCount = 0;
+}
+
 function isVersionConflictError(err: unknown) {
   return /version check failed|VERSION_CONFLICT/i.test(String(err));
 }
+
+function isLaunchStale(
+  record: { launchingAtMs?: number; createdAtMs: number },
+  nowMs = Date.now(),
+): boolean {
+  const startedAt =
+    typeof record.launchingAtMs === "number"
+      ? record.launchingAtMs
+      : record.createdAtMs;
+  return nowMs - startedAt >= STALE_LAUNCH_TTL_MS;
+}
+
+function isMatchAlive(nk: nkruntime.Nakama, matchId: string): boolean {
+  if (typeof nk.matchSignal !== "function") return true;
+  let signal: string;
+  try {
+    signal = nk.matchSignal(matchId, "");
+  } catch {
+    return false;
+  }
+  if (!signal) return true;
+  try {
+    const parsed = JSON.parse(signal) as { gameOver?: unknown } | null;
+    if (parsed && typeof parsed === "object" && parsed.gameOver !== undefined) {
+      return parsed.gameOver === null;
+    }
+  } catch {
+    /* Ignore malformed signals. */
+  }
+  return true;
+}
+
 // Retry only storage transitions. Match creation must never run inside this callback.
-function retryCas<T>(attempt: () => T, limit = MAX_CAS_RETRIES): T {
+function retryCas<T>(
+  attempt: () => T,
+  limit = MAX_CAS_RETRIES,
+  logger?: nkruntime.Logger,
+  opName?: string,
+): T {
+  let warnedContention = false;
   for (let i = 1; ; i++) {
     try {
       return attempt();
     } catch (error) {
       if (i >= limit || !isVersionConflictError(error)) throw error;
+      casRetryCount++;
+      if (!warnedContention && i >= Math.ceil(limit / 2)) {
+        warnedContention = true;
+        logStructured(logger, "warn", "cas_contention", {
+          op: opName ?? "room_cas",
+          attempt: i,
+          limit,
+        });
+      }
     }
   }
 }
@@ -187,6 +248,7 @@ function finishLaunch(
     matchId = launchMatchFromRoom(nk, room);
   } catch (error) {
     room.launchState = "idle";
+    delete room.launchingAtMs;
     try {
       writeRoom(nk, room, version);
     } catch {
@@ -205,6 +267,7 @@ function finishLaunch(
         throw new Error("ROOM_LAUNCH_CHANGED");
       entry.value.matchId = matchId;
       entry.value.launchState = "launched";
+      delete entry.value.launchingAtMs;
       writeRoom(nk, entry.value, entry.version);
       return entry.value;
     });
@@ -225,6 +288,7 @@ function finishLaunch(
           entry.value.matchId === room.matchId
         ) {
           entry.value.launchState = "idle";
+          delete entry.value.launchingAtMs;
           writeRoom(nk, entry.value, entry.version);
         }
       } catch {
@@ -373,6 +437,16 @@ export function joinPrivateRoom(
     const entry = readRoomEntry(nk, input.roomCode);
     if (!entry) throw new Error("ROOM_NOT_FOUND");
     const room = entry.value;
+    const nowMs = Date.now();
+    if (
+      room.matchId === null &&
+      room.launchState === "launching" &&
+      isRoomMember(room, userId) &&
+      isLaunchStale(room, nowMs)
+    ) {
+      room.launchState = "idle";
+      delete room.launchingAtMs;
+    }
     if (room.matchId !== null || room.launchState === "launching") {
       if (!isRoomMember(room, userId)) throw new Error("ROOM_ALREADY_STARTED");
       return { room };
@@ -409,7 +483,10 @@ export function joinPrivateRoom(
       slot.ready = true;
     }
 
-    if (ready(room)) room.launchState = "launching";
+    if (ready(room)) {
+      room.launchState = "launching";
+      room.launchingAtMs = nowMs;
+    }
     const version = writeRoom(nk, room, entry.version);
     return { room, version };
   });
@@ -439,8 +516,9 @@ export function rematchPrivateRoom(
     const room = entry.value;
     if (!isRoomMember(room, userId)) throw new Error("NOT_ROOM_MEMBER");
     if (!ready(room)) throw new Error("ROOM_NOT_READY");
+    const nowMs = Date.now();
     if (
-      room.launchState === "launching" ||
+      (room.launchState === "launching" && !isLaunchStale(room, nowMs)) ||
       (previous !== undefined && previous !== room.matchId)
     )
       throw new Error("REMATCH_IN_PROGRESS");
@@ -479,6 +557,7 @@ export function rematchPrivateRoom(
         throw new Error("INVALID_DECK");
     }
     room.launchState = "launching";
+    room.launchingAtMs = nowMs;
     return { room, version: writeRoom(nk, room, entry.version) };
   });
   return finishLaunch(nk, room, version);
@@ -590,12 +669,41 @@ export function joinTeamSeries(
     presetId?: string;
     deckId?: string;
     deck?: DeckSubmission;
+    recover?: boolean;
   },
 ): TeamSeriesRecord {
   const result = retryCas(() => {
     const entry = readSeriesEntry(nk, input.seriesCode);
     if (!entry) throw new Error("SERIES_NOT_FOUND");
     const series = entry.value;
+    const nowMs = Date.now();
+    if (series.status === "launching") {
+      if (!isSeriesMember(series, userId))
+        throw new Error("SERIES_ALREADY_STARTED");
+      if (!isLaunchStale(series, nowMs)) return { series, launch: false };
+      series.status = "recruiting";
+      delete series.launchingAtMs;
+    }
+    if (series.status === "running") {
+      if (!isSeriesMember(series, userId))
+        throw new Error("SERIES_ALREADY_STARTED");
+      if (!input.recover) return { series, launch: false };
+      let needsRestartRecovery = false;
+      for (const b of series.boards) {
+        if (
+          b.winnerTeam === null &&
+          (b.matchId === null || !isMatchAlive(nk, b.matchId))
+        ) {
+          b.matchId = null;
+          needsRestartRecovery = true;
+        }
+      }
+      if (!needsRestartRecovery) return { series, launch: false };
+      series.status = "launching";
+      series.launchingAtMs = nowMs;
+      writeSeries(nk, series, entry.version);
+      return { series, launch: true };
+    }
     if (series.status !== "recruiting") {
       if (!isSeriesMember(series, userId))
         throw new Error("SERIES_ALREADY_STARTED");
@@ -647,7 +755,10 @@ export function joinTeamSeries(
     const readyToLaunch = series.boards.every(
       (b) => b.teamAUserId && b.teamBUserId && b.teamADeck && b.teamBDeck,
     );
-    if (readyToLaunch) series.status = "launching";
+    if (readyToLaunch) {
+      series.status = "launching";
+      series.launchingAtMs = nowMs;
+    }
     writeSeries(nk, series, entry.version);
     return { series, launch: readyToLaunch };
   });
@@ -656,32 +767,6 @@ export function joinTeamSeries(
   const participants: string[] = [];
   for (const b of series.boards)
     participants.push(b.teamAUserId!, b.teamBUserId!);
-  function isSeriesBoardMatchAlive(
-    nk: nkruntime.Nakama,
-    matchId: string,
-  ): boolean {
-    if (typeof nk.matchSignal !== "function") return true;
-    let signal: string;
-    try {
-      signal = nk.matchSignal(matchId, "");
-    } catch {
-      return false;
-    }
-    if (!signal) return true;
-    try {
-      const parsed = JSON.parse(signal) as { gameOver?: unknown } | null;
-      if (
-        parsed &&
-        typeof parsed === "object" &&
-        parsed.gameOver !== undefined
-      ) {
-        return parsed.gameOver === null;
-      }
-    } catch {
-      /* Ignore malformed signals. */
-    }
-    return true;
-  }
 
   function abortOrphanMatch(nk: nkruntime.Nakama, matchId: string): void {
     if (typeof nk.matchSignal !== "function") return;
@@ -694,8 +779,9 @@ export function joinTeamSeries(
 
   try {
     for (const b of series.boards) {
+      if (b.winnerTeam !== null) continue;
       if (b.matchId) {
-        if (isSeriesBoardMatchAlive(nk, b.matchId)) continue;
+        if (isMatchAlive(nk, b.matchId)) continue;
         updateSeries(nk, series.seriesCode, (current) => {
           current.boards[b.boardIndex]!.matchId = null;
         });
@@ -744,11 +830,13 @@ export function joinTeamSeries(
     }
     return updateSeries(nk, series.seriesCode, (current) => {
       if (current.status === "launching") current.status = "running";
+      delete current.launchingAtMs;
     });
   } catch (error) {
     try {
       updateSeries(nk, series.seriesCode, (current) => {
         if (current.status === "launching") current.status = "recruiting";
+        delete current.launchingAtMs;
       });
     } catch {
       /* Preserve the original launch failure. */
@@ -756,19 +844,37 @@ export function joinTeamSeries(
     throw error;
   }
 }
+export function recoverTeamSeries(
+  nk: nkruntime.Nakama,
+  userId: string,
+  seriesCode: string,
+): TeamSeriesRecord {
+  return joinTeamSeries(nk, userId, {
+    seriesCode,
+    team: "A",
+    boardIndex: 0,
+    recover: true,
+  });
+}
+
 // Board results may arrive while later boards are being created.
 function updateSeries(
   nk: nkruntime.Nakama,
   code: string,
   update: (series: TeamSeriesRecord) => void,
 ) {
-  return retryCas(() => {
-    const entry = readSeriesEntry(nk, code);
-    if (!entry) throw new Error("SERIES_NOT_FOUND");
-    update(entry.value);
-    writeSeries(nk, entry.value, entry.version);
-    return entry.value;
-  }, SERIES_CAS_RETRIES);
+  return retryCas(
+    () => {
+      const entry = readSeriesEntry(nk, code);
+      if (!entry) throw new Error("SERIES_NOT_FOUND");
+      update(entry.value);
+      writeSeries(nk, entry.value, entry.version);
+      return entry.value;
+    },
+    SERIES_CAS_RETRIES,
+    undefined,
+    "series_update",
+  );
 }
 
 export function getTeamSeries(
@@ -795,44 +901,53 @@ export function reportTeamSeriesBoardResult(
   )
     return;
   try {
-    retryCas(() => {
-      const entry = readSeriesEntry(nk, seriesCode);
-      if (!entry) return;
-      const series = entry.value;
-      const board = series.boards[boardIndex];
-      if (!board || board.winnerTeam !== null) return;
-      if (series.status === "recruiting" && !board.matchId) return;
+    retryCas(
+      () => {
+        const entry = readSeriesEntry(nk, seriesCode);
+        if (!entry) return;
+        const series = entry.value;
+        const board = series.boards[boardIndex];
+        if (!board || board.winnerTeam !== null) return;
+        if (series.status === "recruiting" && !board.matchId) return;
 
-      if (expectedMatchId !== undefined && board.matchId !== expectedMatchId)
-        return;
-      const aWon = gameOver.winningSeats.indexOf(0) >= 0;
-      const bWon = gameOver.winningSeats.indexOf(1) >= 0;
-      if (aWon && !bWon) board.winnerTeam = "A";
-      else if (bWon && !aWon) board.winnerTeam = "B";
-      else board.winnerTeam = "draw";
+        if (expectedMatchId !== undefined && board.matchId !== expectedMatchId)
+          return;
+        const aWon = gameOver.winningSeats.indexOf(0) >= 0;
+        const bWon = gameOver.winningSeats.indexOf(1) >= 0;
+        if (aWon && !bWon) board.winnerTeam = "A";
+        else if (bWon && !aWon) board.winnerTeam = "B";
+        else board.winnerTeam = "draw";
 
-      series.scoreA = series.boards.filter((b) => b.winnerTeam === "A").length;
-      series.scoreB = series.boards.filter((b) => b.winnerTeam === "B").length;
-      const majority = Math.floor(series.boardCount / 2) + 1;
-      const allDone = series.boards.every((b) => b.winnerTeam !== null);
+        series.scoreA = series.boards.filter(
+          (b) => b.winnerTeam === "A",
+        ).length;
+        series.scoreB = series.boards.filter(
+          (b) => b.winnerTeam === "B",
+        ).length;
+        const majority = Math.floor(series.boardCount / 2) + 1;
+        const allDone = series.boards.every((b) => b.winnerTeam !== null);
 
-      if (series.scoreA >= majority) {
-        series.status = "finished";
-        series.winnerTeam = "A";
-      } else if (series.scoreB >= majority) {
-        series.status = "finished";
-        series.winnerTeam = "B";
-      } else if (allDone) {
-        series.status = "finished";
-        series.winnerTeam =
-          series.scoreA > series.scoreB
-            ? "A"
-            : series.scoreB > series.scoreA
-              ? "B"
-              : "draw";
-      }
-      writeSeries(nk, series, entry.version);
-    }, SERIES_CAS_RETRIES);
+        if (series.scoreA >= majority) {
+          series.status = "finished";
+          series.winnerTeam = "A";
+        } else if (series.scoreB >= majority) {
+          series.status = "finished";
+          series.winnerTeam = "B";
+        } else if (allDone) {
+          series.status = "finished";
+          series.winnerTeam =
+            series.scoreA > series.scoreB
+              ? "A"
+              : series.scoreB > series.scoreA
+                ? "B"
+                : "draw";
+        }
+        writeSeries(nk, series, entry.version);
+      },
+      SERIES_CAS_RETRIES,
+      logger,
+      "series_board_report",
+    );
   } catch (error) {
     logStructured(logger, "error", "series_board_report_failed", {
       seriesCode,

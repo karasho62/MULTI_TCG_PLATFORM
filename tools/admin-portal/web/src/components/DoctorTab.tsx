@@ -8,6 +8,7 @@ import { isAbortError, studioApi } from "../api.js";
 import { useI18n } from "../i18n.js";
 import { useJobStream } from "../useJobStream.js";
 import { ErrorBanner, type BannerState } from "./ErrorBanner.js";
+import { StreamConsoleHeader } from "./StreamConsoleHeader.js";
 
 type Props = {
   activePackId: string | null;
@@ -38,10 +39,10 @@ const PackMatrixRow = memo(function PackMatrixRow({
   const packReadOnly = p.writable === false;
   const gateTooltip = (task: string) => {
     if (!canRunWorkspaceTasks) return t("doctor.container_gate_disabled");
-    if (!p.trust.trusted) return "Trust pack scripts to run pack gates";
+    if (!p.trust.trusted) return t("doctor.matrix.trust_tooltip");
     if (task === "pack:build" && packReadOnly) return t("packs.readonly_hint");
-    if (taskBusy) return "Wait for the active job to finish";
-    return `Run ${task}`;
+    if (taskBusy) return t("doctor.matrix.busy_tooltip");
+    return t("doctor.matrix.run_tooltip", { task });
   };
 
   return (
@@ -233,6 +234,7 @@ type LiveJobConsoleProps = {
     exitCode: number;
   }) => void;
   onStreamError: (err: Error) => void;
+  onClipboardError: (msg: string) => void;
 };
 
 const LiveJobConsole = memo(function LiveJobConsole({
@@ -243,6 +245,7 @@ const LiveJobConsole = memo(function LiveJobConsole({
   onCancelJob,
   onJobDone,
   onStreamError,
+  onClipboardError,
 }: LiveJobConsoleProps) {
   const activeJob = useMemo(
     () => jobs.find((j) => j.jobId === activeJobId) ?? null,
@@ -254,6 +257,7 @@ const LiveJobConsole = memo(function LiveJobConsole({
     reconnectingAttempt,
     streamError,
     isAtBottom,
+    isTruncated,
     announcement,
     scrollRef,
     handleScroll,
@@ -266,6 +270,7 @@ const LiveJobConsole = memo(function LiveJobConsole({
   });
 
   const { t } = useI18n();
+  const [copyAnnouncement, setCopyAnnouncement] = useState("");
   const displayStatus = status ?? activeJob?.status ?? null;
 
   return (
@@ -273,44 +278,22 @@ const LiveJobConsole = memo(function LiveJobConsole({
       <div className="panel-header">
         <div className="row">
           <h3 className="panel-title">{t("doctor.live_console")}</h3>
-          {activeJobId && displayStatus === "running" && (
-            <button
-              type="button"
-              className="sm danger"
-              aria-disabled={cancelingJob}
-              onClick={() => {
-                if (cancelingJob) return;
-                onCancelJob();
-                scrollRef.current?.focus();
-              }}
-            >
-              {cancelingJob ? t("common.canceling") : t("common.cancel_job")}
-            </button>
-          )}
-          {reconnectingAttempt > 0 && (
-            <span className="pill warn">
-              {t("common.stream.reconnecting", {
-                attempt: reconnectingAttempt,
-              })}
-            </span>
-          )}
-          {streamError && (
-            <button type="button" className="sm" onClick={reconnect}>
-              {t("common.stream.reconnect")}
-            </button>
-          )}
-          {!isAtBottom && output && (
-            <button
-              type="button"
-              className="sm ghost"
-              onClick={() => {
-                jumpToLatest();
-                scrollRef.current?.focus();
-              }}
-            >
-              {t("common.stream.jump_latest")}
-            </button>
-          )}
+          <StreamConsoleHeader
+            displayStatus={displayStatus}
+            cancelingJob={cancelingJob}
+            canCancel={Boolean(activeJobId)}
+            reconnectingAttempt={reconnectingAttempt}
+            streamError={streamError}
+            isAtBottom={isAtBottom}
+            isTruncated={isTruncated}
+            output={output}
+            scrollRef={scrollRef}
+            onCancelJob={onCancelJob}
+            onReconnect={reconnect}
+            onJumpToLatest={jumpToLatest}
+            onClipboardError={onClipboardError}
+            onAnnounce={setCopyAnnouncement}
+          />
           {displayStatus && (
             <span
               className={`pill ${
@@ -347,7 +330,7 @@ const LiveJobConsole = memo(function LiveJobConsole({
         aria-live="polite"
         aria-atomic="true"
       >
-        {announcement}
+        {copyAnnouncement || announcement}
       </div>
       {activeJob && (
         <div className="muted mono" style={{ marginBottom: 8 }}>
@@ -384,6 +367,8 @@ export function DoctorTab({
   const [cancelingJob, setCancelingJob] = useState(false);
   const [trustingPackId, setTrustingPackId] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<BannerState | null>(null);
+  const [errorRetry, setErrorRetry] = useState<(() => void) | null>(null);
+  const [retryPackId, setRetryPackId] = useState<string | null>(null);
   const [statusAnnouncement, setStatusAnnouncement] = useState("");
 
   const mountedRef = useRef(false);
@@ -405,6 +390,8 @@ export function DoctorTab({
       !mountedRef.current || signal.aborted || gen !== loadGenRef.current;
     setLoading(true);
     setErrorBanner(null);
+    setErrorRetry(null);
+    setRetryPackId(null);
     try {
       const [doc, jobList] = await Promise.all([
         studioApi.getDoctor(signal),
@@ -427,6 +414,8 @@ export function DoctorTab({
       }
     } catch (err) {
       if (stale() || isAbortError(err)) return;
+      setErrorRetry(() => () => void loadDoctor());
+      setRetryPackId(null);
       setErrorBanner({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
@@ -463,6 +452,8 @@ export function DoctorTab({
       loadRef.current?.abort();
       setLoading(false);
       setErrorBanner(null);
+      setErrorRetry(null);
+      setRetryPackId(null);
       setStartingTask(true);
       try {
         const job = await studioApi.runDoctorTask(task, packId);
@@ -471,6 +462,8 @@ export function DoctorTab({
         setActiveJobId(job.jobId);
       } catch (err) {
         if (!mountedRef.current) return;
+        setErrorRetry(() => () => void triggerTask(task, packId));
+        setRetryPackId(packId ?? null);
         setErrorBanner({
           kind: "error",
           text: err instanceof Error ? err.message : String(err),
@@ -521,6 +514,10 @@ export function DoctorTab({
         }
       } catch (err) {
         if (mountedRef.current) {
+          setErrorRetry(
+            () => () => void handleToggleTrust(targetPackId, trusted),
+          );
+          setRetryPackId(targetPackId);
           setErrorBanner({
             kind: "error",
             text: err instanceof Error ? err.message : String(err),
@@ -574,8 +571,19 @@ export function DoctorTab({
       {errorBanner && (
         <ErrorBanner
           banner={errorBanner}
-          onDismiss={() => setErrorBanner(null)}
-          onRetry={!report ? () => void loadDoctor() : undefined}
+          onDismiss={() => {
+            setErrorBanner(null);
+            setErrorRetry(null);
+            setRetryPackId(null);
+          }}
+          onRetry={
+            errorRetry ?? (!report ? () => void loadDoctor() : undefined)
+          }
+          onTrustPack={
+            retryPackId
+              ? () => void handleToggleTrust(retryPackId, true)
+              : undefined
+          }
           onOpenSettings={onOpenSettings}
         />
       )}
@@ -606,32 +614,89 @@ export function DoctorTab({
         )}
 
         {report && (
-          <div className="grid-4">
-            {report.checks.map((chk) => (
-              <div key={chk.id} className="stat-card">
-                <div className="row-between">
-                  <span className="stat-label">{chk.label}</span>
-                  <span className={`pill ${chk.status}`}>
-                    <span className="dot" />
-                    {chk.status.toUpperCase()}
-                  </span>
-                </div>
-                <div className="stat-value">{chk.value}</div>
-                {chk.details && (
-                  <div
-                    className="muted"
-                    style={{
-                      fontSize: 11.5,
-                      marginTop: 4,
-                      wordBreak: "break-word",
-                    }}
-                  >
-                    {chk.details}
+          <>
+            <div className="grid-4">
+              {report.checks.map((chk) => (
+                <div key={chk.id} className="stat-card">
+                  <div className="row-between">
+                    <span className="stat-label">{chk.label}</span>
+                    <span className={`pill ${chk.status}`}>
+                      <span className="dot" />
+                      {chk.status.toUpperCase()}
+                    </span>
                   </div>
-                )}
-              </div>
-            ))}
-          </div>
+                  <div className="stat-value">{chk.value}</div>
+                  {chk.details && (
+                    <div
+                      className="muted"
+                      style={{
+                        fontSize: 11.5,
+                        marginTop: 4,
+                        wordBreak: "break-word",
+                      }}
+                    >
+                      {chk.details}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+            {report.runtime &&
+              (report.runtime.uptimeSec !== undefined ||
+                report.runtime.rssBytes !== undefined ||
+                report.runtime.activeSseStreams !== undefined ||
+                report.runtime.activeJobs !== undefined ||
+                report.runtime.historyJobs !== undefined ||
+                report.runtime.cacheCounts !== undefined) && (
+                <div
+                  className="studio-runtime-metrics"
+                  aria-label={t("doctor.runtime.title")}
+                >
+                  <span className="pill info">
+                    {t("doctor.runtime.mode", { mode: report.runtime.mode })}
+                  </span>
+                  {report.runtime.uptimeSec !== undefined && (
+                    <span className="pill">
+                      {t("doctor.runtime.uptime", {
+                        seconds: report.runtime.uptimeSec,
+                      })}
+                    </span>
+                  )}
+                  {report.runtime.rssBytes !== undefined && (
+                    <span className="pill">
+                      {t("doctor.runtime.memory_mb", {
+                        mb: Math.round(report.runtime.rssBytes / (1024 * 1024)),
+                      })}
+                    </span>
+                  )}
+                  {report.runtime.activeSseStreams !== undefined && (
+                    <span className="pill">
+                      {t("doctor.runtime.sse_streams", {
+                        count: report.runtime.activeSseStreams,
+                      })}
+                    </span>
+                  )}
+                  {(report.runtime.activeJobs !== undefined ||
+                    report.runtime.historyJobs !== undefined) && (
+                    <span className="pill">
+                      {t("doctor.runtime.jobs", {
+                        active: report.runtime.activeJobs ?? 0,
+                        history: report.runtime.historyJobs ?? 0,
+                      })}
+                    </span>
+                  )}
+                  {report.runtime.cacheCounts && (
+                    <span className="pill">
+                      {t("doctor.runtime.caches", {
+                        files: report.runtime.cacheCounts.cardFiles,
+                        indexes: report.runtime.cacheCounts.catalogIndexes,
+                        stores: report.runtime.cacheCounts.authoringStores,
+                      })}
+                    </span>
+                  )}
+                </div>
+              )}
+          </>
         )}
       </div>
 
@@ -821,6 +886,11 @@ export function DoctorTab({
         onCancelJob={() => void handleCancelActiveJob()}
         onJobDone={handleJobDone}
         onStreamError={handleStreamError}
+        onClipboardError={(msg) => {
+          setErrorRetry(null);
+          setRetryPackId(null);
+          setErrorBanner({ kind: "error", text: msg });
+        }}
       />
     </div>
   );

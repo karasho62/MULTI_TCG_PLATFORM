@@ -24,8 +24,9 @@ npm run format:check
 npm run check:hygiene
 npm run ci:fast
 
-# (Optional) Stage one or more local external packs alongside demo-elements (comma-separated):
+# (Optional) Stage external packs manually or via directory auto-discovery:
 TCG_PACKS=../external-packs/<pack-a>/dist,../external-packs/<pack-b>/dist npm run stage:packs -- --out .local-packs
+node scripts/stage-packs.mjs --scan-dir ../external-packs --out .local-packs
 
 # (Optional) Validate script unit tests & performance benchmark gates
 node --check scripts/*.mjs scripts/test/*.mjs && npm run test:scripts
@@ -38,8 +39,9 @@ docker compose up -d --wait
 npm run test:nakama-smoke
 
 # 5. Open godot-client/ in Godot 4.3 (or run headless / live E2E suites)
+# Optional Lobby prefill & E2E timing env: NAKAMA_HTTP_URL, NAKAMA_SERVER_KEY, E2E_TIMEOUT_SCALE
 GODOT_BIN=~/.local/bin/godot43 npm run test:godot
-GODOT_BIN=~/.local/bin/godot43 npm run test:godot-live
+GODOT_BIN=~/.local/bin/godot43 E2E_TIMEOUT_SCALE=1.0 npm run test:godot-live
 
 # 6. Launch Pack Studio & Ops Dashboard (http://127.0.0.1:4173)
 npm run studio
@@ -52,25 +54,31 @@ cp .env.nas.example .env.nas && chmod 600 .env.nas   # replace all placeholders
 # Optional multi-pack staging: set TCG_EXTERNAL_PACKS_MOUNT & TCG_PACKS=/packs-in/<pack>/dist,... in .env.nas
 docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml --profile stage run --rm pack-stager
 docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml up -d --wait
-# Optional loopback-bound Pack Studio UI: add `--profile studio`
-NAKAMA_HTTP_URL="https://example.com:7350" NAKAMA_SERVER_KEY="<runtime-key>" node scripts/verify-deploy.mjs --env-file .env.nas
+# Optional loopback-bound Pack Studio UI: add `--profile studio` (if STUDIO_PORT != 4173, include 127.0.0.1:<STUDIO_PORT> in STUDIO_ALLOWED_HOSTS)
+# Optional TLS/WSS proxy (port 7443): add `-f docker-compose.tls.yml --profile tls` (requires NAKAMA_TLS_CERT_DIR with cert.pem + key.pem)
+# When NAKAMA_BIND_HOST is non-loopback in .env.nas, verify-deploy.mjs auto-derives http://<NAKAMA_BIND_HOST>:<NAKAMA_HTTP_PORT> unless NAKAMA_HTTP_URL is set explicitly (e.g. for TLS).
+NAKAMA_HTTP_URL="https://example.com:7443" NAKAMA_SERVER_KEY="<runtime-key>" node scripts/verify-deploy.mjs --env-file .env.nas --health-only --expect-packs 1 --expect-zero-skipped
+node scripts/nas-backup.mjs backup --env-file .env.nas
+node scripts/nas-backup.mjs restore --file backups/<archive>.dump --env-file .env.nas --expect-packs 1
 ```
 
 ## Ports & Environment
 
-| Service / Endpoint | Default Port | Key Environment Variables |
-| --- | --- | --- |
-| Nakama gRPC | `7349` | `NAKAMA_BIND_HOST` (`127.0.0.1` in NAS overlay), `NAKAMA_GRPC_PORT` |
-| Nakama HTTP / WebSocket | `7350` | `NAKAMA_BIND_HOST`, `NAKAMA_HTTP_PORT`, `NAKAMA_HTTP_URL`, `NAKAMA_SERVER_KEY`, `NAKAMA_HTTP_TIMEOUT_MS`, `NAKAMA_WS_TIMEOUT_MS` |
-| Nakama Console | `7351` | `NAKAMA_BIND_HOST` (`127.0.0.1` in NAS overlay), `NAKAMA_CONSOLE_PORT`, `NAKAMA_CONSOLE_URL`, `NAKAMA_CONSOLE_USER`, `NAKAMA_CONSOLE_PASSWORD` |
-| Pack Studio Server & Web UI | `4173` | `STUDIO_PORT`, `STUDIO_BIND_HOST`, `STUDIO_ALLOWED_HOSTS`, `STUDIO_ALLOWED_ORIGINS`, `STUDIO_SETTINGS_FILE`, `STUDIO_NAKAMA_FROM_ENV`, `STUDIO_PLATFORM_ROOT`, `STUDIO_EXTERNAL_PACKS_ROOT`, `STUDIO_GODOT_ASSET_DIR`, `STUDIO_LLM_PROVIDER`, `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_MODEL`, `STUDIO_LLM_API_KEY`, `GODOT_BIN` |
+| Service / Endpoint                                | Default Port | Key Environment Variables                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Nakama gRPC                                       | `7349`       | `NAKAMA_BIND_HOST` (`127.0.0.1` in NAS overlay), `NAKAMA_GRPC_PORT`                                                                                                                                                                                                                                                        |
+| Nakama HTTP / WebSocket                           | `7350`       | `NAKAMA_BIND_HOST`, `NAKAMA_HTTP_PORT`, `NAKAMA_HTTP_URL`, `NAKAMA_SERVER_KEY`, `NAKAMA_HTTP_TIMEOUT_MS`, `NAKAMA_WS_TIMEOUT_MS`, `E2E_TIMEOUT_SCALE` (also prefills Godot `LobbyScene` `[connection]` presets)                                                                                                            |
+| Nakama TLS / WSS Proxy (`docker-compose.tls.yml`) | `7443`       | `NAKAMA_TLS_BIND_HOST`, `NAKAMA_HTTPS_PORT`, `NAKAMA_TLS_CERT_DIR` (`cert.pem`, `key.pem`)                                                                                                                                                                                                                                 |
+| Nakama Console                                    | `7351`       | `NAKAMA_BIND_HOST` (`127.0.0.1` in NAS overlay), `NAKAMA_CONSOLE_PORT`, `NAKAMA_CONSOLE_URL`, `NAKAMA_CONSOLE_USER`, `NAKAMA_CONSOLE_PASSWORD`                                                                                                                                                                             |
+| Pack Studio Server & Web UI                       | `4173`       | `STUDIO_PORT`, `STUDIO_BIND_HOST`, `STUDIO_ALLOWED_HOSTS`, `STUDIO_ALLOWED_ORIGINS`, `STUDIO_SETTINGS_FILE`, `STUDIO_NAKAMA_FROM_ENV`, `STUDIO_PLATFORM_ROOT`, `STUDIO_EXTERNAL_PACKS_ROOT`, `STUDIO_GODOT_ASSET_DIR`, `STUDIO_LLM_PROVIDER`, `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_MODEL`, `STUDIO_LLM_API_KEY`, `GODOT_BIN` |
 
 ## CI Pipeline
 
 `.github/workflows/ci.yml` executes a 3-job DAG on pull requests and `main` pushes:
-1. **`fast-checks`**: formatting (`npm run format:check`), IP hygiene & link/commit/API-compat gates (`scripts/check-ip-hygiene.mjs`), workspace typecheck/tests/builds (`npm run ci:fast`), staged pack schema validation (`--check-stage-schema .local-packs`), `< 1.5 MB` Nakama ES5 bundle check, script unit tests (`npm run test:scripts`), base + NAS Docker Compose validation (`docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile stage --profile studio config --quiet`), and performance benchmark gates (`scripts/run-perf-bench.mjs --require-all`).
+
+1. **`fast-checks`**: formatting (`npm run format:check`), IP hygiene & link/commit/API-compat/private-IP gates (`scripts/check-ip-hygiene.mjs`), workspace typecheck/tests/builds (`npm run ci:fast`), staged pack schema validation (`--check-stage-schema .local-packs`), `< 1.5 MB` Nakama ES5 bundle check, script unit tests (`npm run test:scripts`), base + NAS + TLS Docker Compose validation (`docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile stage --profile studio --profile tls config --quiet`), and performance benchmark gates (`scripts/run-perf-bench.mjs --require-all`).
 2. **`godot-headless`** (downloads built runtime artifact from `fast-checks`): headless Godot 4.3 unit, i18n, and presentation suite (`npm run test:godot`).
-3. **`live-docker-e2e`** (runs after `fast-checks` and `godot-headless`): isolated Postgres + Nakama 3.34 container stack with ephemeral host port resolution, `npm run test:nakama-smoke`, `npm run test:godot-live`, and containerized NAS Studio verification (`scripts/verify-deploy.mjs --skip-nakama-smoke`).
+3. **`live-docker-e2e`** (runs after `fast-checks` and `godot-headless`): isolated Postgres + Nakama 3.34 container stack with ephemeral host port resolution, `npm run test:nakama-smoke`, `npm run test:godot-live`, containerized NAS Studio verification (`scripts/verify-deploy.mjs --skip-nakama-smoke` + `--health-only --expect-packs 1 --expect-zero-skipped`), and TLS proxy (`7443`) + `scripts/nas-backup.mjs` backup/restore smoke.
 
 ## Documentation
 
@@ -80,3 +88,4 @@ NAKAMA_HTTP_URL="https://example.com:7350" NAKAMA_SERVER_KEY="<runtime-key>" nod
 - [ADR-0002: Bounded Replay Chunking, Delta Projections, and Payload Budgets](docs/adr/0002-bounded-replay-chunking-and-payload-budgets.md)
 - [ADR-0003: Room Lifecycle CAS Launch and Clock State Machine](docs/adr/0003-room-lifecycle-cas-and-clock-state-machine.md)
 - [ADR-0004: NAS Compose Overlay, Containerized Pack Studio, and Multi-Pack Deployment](docs/adr/0004-nas-compose-overlay-and-multi-pack-deployment.md)
+- [ADR-0005: Optional NAS TLS Reverse-Proxy, Automated Backups, and Zero-Config Pack Hygiene](docs/adr/0005-nas-tls-and-backup-ops.md)

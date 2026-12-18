@@ -255,6 +255,35 @@ function copyStats(
   return out;
 }
 
+function copySeats(seats: readonly SeatStatus[]): SeatStatus[] {
+  const out: SeatStatus[] = new Array(seats.length);
+  for (let i = 0; i < seats.length; i++) {
+    const s = seats[i]!;
+    const next: SeatStatus = {
+      seatIndex: s.seatIndex,
+      playerId: s.playerId,
+      eliminated: s.eliminated,
+    };
+    if (s.displayName !== undefined) next.displayName = s.displayName;
+    if (s.teamId !== undefined) next.teamId = s.teamId;
+    out[i] = next;
+  }
+  return out;
+}
+
+function copyTeams(teams: readonly TeamConfig[]): TeamConfig[] {
+  const out: TeamConfig[] = new Array(teams.length);
+  for (let i = 0; i < teams.length; i++) {
+    const t = teams[i]!;
+    out[i] = {
+      teamId: t.teamId,
+      seats: t.seats.slice(),
+      leaderSeat: t.leaderSeat,
+    };
+  }
+  return out;
+}
+
 function findSeat(
   seats: readonly SeatStatus[],
   seatIndex: number,
@@ -2158,8 +2187,8 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
       turnNumber: state.turnNumber,
       phase: state.phase,
       viewer,
-      seats: clone(state.seats),
-      teams: clone(state.teams),
+      seats: copySeats(state.seats),
+      teams: copyTeams(state.teams),
       turn: {
         activeSeats: state.activeSeats.slice(),
         activeTeamId: state.activeTeamId,

@@ -170,4 +170,73 @@ describe("NakamaOpsTab", () => {
       (screen.getByLabelText("Host Preset Deck") as HTMLSelectElement).value,
     ).toBe("vanguard-beta");
   });
+
+  it("renders Japanese labels, scrolls replay rows on keyboard navigation, and preserves latest pack selection across errorRetry", async () => {
+    const user = userEvent.setup();
+    const online = makeOnlineStatus();
+    const getStatusSpy = vi
+      .spyOn(studioApi, "getNakamaStatus")
+      .mockResolvedValueOnce(online)
+      .mockRejectedValueOnce(
+        new StudioApiError({
+          status: 503,
+          code: "NAKAMA_UNREACHABLE",
+          message: "Temporary glitch",
+        }),
+      )
+      .mockResolvedValueOnce(online);
+    vi.spyOn(studioApi, "listNakamaReplays").mockResolvedValue({
+      replays: [
+        {
+          replayId: "rep-1",
+          packId: "demo-elements",
+          formatId: "standard",
+          actionCount: 4,
+        },
+        {
+          replayId: "rep-2",
+          packId: "demo-tactics",
+          formatId: "blitz",
+          actionCount: 7,
+        },
+      ],
+    });
+
+    render(
+      <I18nProvider initialLocale="ja">
+        <NakamaOpsTab onStatusUpdated={vi.fn()} />
+      </I18nProvider>,
+    );
+
+    expect(
+      await screen.findByText(UI_STRINGS["nakama.title"].ja),
+    ).toBeInTheDocument();
+    const jaPackSelect = screen.getByLabelText(
+      UI_STRINGS["nakama.launcher.pack"].ja,
+    ) as HTMLSelectElement;
+    await user.selectOptions(jaPackSelect, "demo-tactics");
+    expect(jaPackSelect.value).toBe("demo-tactics");
+
+    // ArrowDown on replay row calls scrollIntoView
+    const repRow1 = await screen.findByRole("row", { name: /rep-1/ });
+    repRow1.focus();
+    const scrollSpy = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    repRow1.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+    );
+    expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+
+    // Failed refresh exposes Retry via ErrorBanner, and retry retains demo-tactics
+    await user.click(
+      screen.getByRole("button", { name: UI_STRINGS["common.refresh"].ja }),
+    );
+    const alert = await screen.findByRole("alert");
+    await user.click(
+      within(alert).getByRole("button", {
+        name: UI_STRINGS["common.retry"].ja,
+      }),
+    );
+    await waitFor(() => expect(getStatusSpy).toHaveBeenCalledTimes(3));
+    expect(jaPackSelect.value).toBe("demo-tactics");
+  });
 });

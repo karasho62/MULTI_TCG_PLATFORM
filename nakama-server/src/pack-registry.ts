@@ -1,5 +1,8 @@
 import {
   applyFormatOverrides,
+  isPlainObject,
+  isSafeNonNegativeInt,
+  utf8ByteLength,
   type BoardTopologySpec,
   type CardCatalog,
   type FormatPolicy,
@@ -31,12 +34,26 @@ export function getClientPackRpcResponse(pack: LoadedPack): string {
 }
 
 export const MAX_CACHED_PACKS = 8;
+export const MAX_CLIENT_PACK_BYTES = 16 * 1024 * 1024;
 
-const packCache: Record<string, LoadedPack> = Object.create(null);
+type CachedPackEntry = LoadedPack & {
+  _indexManifestPath?: string;
+  _indexRulesPath?: string;
+};
+
+const packCache: Record<string, CachedPackEntry> = Object.create(null);
 const packOrder: string[] = [];
 let packCacheEvictions = 0;
 
 type PackSummaryList = ReturnType<typeof summarize>[];
+type CachedManifestSummary = {
+  nk: nkruntime.Nakama;
+  rawManifestJson: string;
+  packId: string;
+  packVersion: string;
+  rulesPath: string;
+  summary: ReturnType<typeof summarize>;
+};
 type CachedSummaryEntry = {
   nk: nkruntime.Nakama;
   rawIndexJson: string;
@@ -45,6 +62,8 @@ type CachedSummaryEntry = {
   skippedCount: number;
 };
 let summaryCache: CachedSummaryEntry | null = null;
+const manifestSummaryCache: Record<string, CachedManifestSummary> =
+  Object.create(null);
 
 const runtimeSdk = Object.freeze(createRuntimeSdk());
 
@@ -68,6 +87,13 @@ export function invalidatePackCache(packId?: string): void {
   summaryCache = null;
   if (packId !== undefined) {
     delete packCache[packId];
+    const mKeys = Object.keys(manifestSummaryCache);
+    for (let i = 0; i < mKeys.length; i++) {
+      const mk = mKeys[i]!;
+      if (manifestSummaryCache[mk]?.packId === packId) {
+        delete manifestSummaryCache[mk];
+      }
+    }
     const idx = packOrder.indexOf(packId);
     if (idx >= 0) packOrder.splice(idx, 1);
     return;
@@ -75,6 +101,10 @@ export function invalidatePackCache(packId?: string): void {
   const keys = Object.keys(packCache);
   for (let i = 0; i < keys.length; i++) {
     delete packCache[keys[i]!];
+  }
+  const mKeys = Object.keys(manifestSummaryCache);
+  for (let i = 0; i < mKeys.length; i++) {
+    delete manifestSummaryCache[mKeys[i]!];
   }
   packOrder.length = 0;
   packCacheEvictions = 0;
@@ -130,41 +160,96 @@ function checkVersion(manifest: PackManifest, expected?: string) {
     );
 }
 
-function readManifest(
-  nk: nkruntime.Nakama,
+function validateManifestStructure(
+  manifest: PackManifest,
   entry: PackIndexEntry,
-  expected?: string,
-) {
-  if (!entry || typeof entry !== "object")
-    throw new Error("INVALID_PACK_PATH:unknown");
-  const { packId } = entry;
-  if (
-    !isSafePackId(packId) ||
-    !isSafePackRelPath(packId, entry.manifestPath) ||
-    !isSafePackRelPath(packId, entry.rulesPath)
-  )
-    throw new Error(`INVALID_PACK_PATH:${packId}`);
-  const manifest = parsePackJson<PackManifest>(
-    nk.fileRead(entry.manifestPath),
-    `INVALID_PACK_MANIFEST:${packId}`,
-  );
+): void {
   if (
     !manifest ||
     typeof manifest !== "object" ||
     Array.isArray(manifest) ||
-    manifest.packId !== packId ||
+    manifest.packId !== entry.packId ||
     typeof manifest.packVersion !== "string" ||
     !manifest.packVersion ||
     manifest.packVersion !== entry.packVersion ||
     !Array.isArray(manifest.formats) ||
     !Array.isArray(manifest.presets)
-  )
-    throw new Error(`INVALID_PACK_MANIFEST:${packId}`);
+  ) {
+    throw new Error(`INVALID_PACK_MANIFEST:${entry.packId}`);
+  }
+  for (let i = 0; i < manifest.formats.length; i++) {
+    const fmt = manifest.formats[i];
+    if (
+      !isPlainObject(fmt) ||
+      typeof fmt.formatId !== "string" ||
+      !fmt.formatId ||
+      !isSafeNonNegativeInt(fmt.seatCount) ||
+      fmt.seatCount < 1 ||
+      !isPlainObject(fmt.deckRules)
+    ) {
+      throw new Error(`INVALID_PACK_MANIFEST:${entry.packId}`);
+    }
+  }
+  for (let i = 0; i < manifest.presets.length; i++) {
+    const preset = manifest.presets[i];
+    if (
+      !isPlainObject(preset) ||
+      typeof preset.id !== "string" ||
+      !preset.id ||
+      !isPlainObject(preset.deck)
+    ) {
+      throw new Error(`INVALID_PACK_MANIFEST:${entry.packId}`);
+    }
+  }
+}
+
+function validateCompiledEntryPaths(entry: PackIndexEntry): void {
+  if (!entry || typeof entry !== "object")
+    throw new Error("INVALID_PACK_PATH:unknown");
+  const { packId } = entry;
+  const baseDir = `packs/${packId}`;
+  if (
+    !isSafePackId(packId) ||
+    !isSafePackRelPath(packId, entry.manifestPath) ||
+    !isSafePackRelPath(packId, entry.rulesPath) ||
+    !isSafePackRelPath(packId, `${baseDir}/board.json`) ||
+    !isSafePackRelPath(packId, `${baseDir}/catalog.json`) ||
+    !isSafePackRelPath(packId, `${baseDir}/client-pack.json`)
+  ) {
+    throw new Error(`INVALID_PACK_PATH:${packId}`);
+  }
+}
+
+function parseValidatedManifest(
+  rawManifest: string,
+  entry: PackIndexEntry,
+  expected?: string,
+): PackManifest {
+  const manifest = parsePackJson<PackManifest>(
+    rawManifest,
+    `INVALID_PACK_MANIFEST:${entry.packId}`,
+  );
+  validateManifestStructure(manifest, entry);
   checkVersion(manifest, expected);
   const compat = runtimeSdk.checkEngineCompat(manifest.engineCompat);
   if (!compat.ok)
-    throw new Error(`INCOMPATIBLE_PACK:${packId}:${compat.errors.join("; ")}`);
+    throw new Error(
+      `INCOMPATIBLE_PACK:${entry.packId}:${compat.errors.join("; ")}`,
+    );
   return manifest;
+}
+
+function readManifest(
+  nk: nkruntime.Nakama,
+  entry: PackIndexEntry,
+  expected?: string,
+) {
+  validateCompiledEntryPaths(entry);
+  return parseValidatedManifest(
+    nk.fileRead(entry.manifestPath),
+    entry,
+    expected,
+  );
 }
 
 export function loadPack(
@@ -209,7 +294,8 @@ export function loadPack(
     .trim();
   if (
     !trimmedClientPackJson.startsWith("{") ||
-    !trimmedClientPackJson.endsWith("}")
+    !trimmedClientPackJson.endsWith("}") ||
+    utf8ByteLength(trimmedClientPackJson) > MAX_CLIENT_PACK_BYTES
   )
     throw new Error(`INVALID_PACK_CLIENT:${packId}`);
   const rulesSource = nk.fileRead(entry.rulesPath);
@@ -240,7 +326,7 @@ export function loadPack(
   }
 
   let clientPackValidated = false;
-  const loaded: LoadedPack = {
+  const loaded: CachedPackEntry = {
     manifest,
     board,
     catalog,
@@ -266,6 +352,8 @@ export function loadPack(
       return `{"ok":true,"value":${trimmedClientPackJson}}`;
     },
     effectiveCatalogsByFormat: Object.create(null),
+    _indexManifestPath: entry.manifestPath,
+    _indexRulesPath: entry.rulesPath,
   };
   packCache[packId] = loaded;
   packOrder.push(packId);
@@ -323,16 +411,50 @@ export function listInstalledPacksReport(
   let skippedCount = 0;
   for (const entry of entries) {
     try {
-      const manifest = readManifest(nk, entry);
-      if (seen[manifest.packId]) {
+      validateCompiledEntryPaths(entry);
+      const existingCached = packCache[entry.packId];
+      if (
+        existingCached &&
+        (existingCached.manifest.packVersion !== entry.packVersion ||
+          existingCached._indexManifestPath !== entry.manifestPath ||
+          existingCached._indexRulesPath !== entry.rulesPath)
+      ) {
+        invalidatePackCache(entry.packId);
+      }
+      const rawManifestJson = nk.fileRead(entry.manifestPath);
+      const cachedManifest = manifestSummaryCache[entry.manifestPath];
+      let summaryEntry: ReturnType<typeof summarize>;
+      if (
+        cachedManifest &&
+        cachedManifest.nk === nk &&
+        cachedManifest.rawManifestJson === rawManifestJson &&
+        cachedManifest.packId === entry.packId &&
+        cachedManifest.packVersion === entry.packVersion &&
+        cachedManifest.rulesPath === entry.rulesPath
+      ) {
+        summaryEntry = cachedManifest.summary;
+      } else {
+        const manifest = parseValidatedManifest(rawManifestJson, entry);
+        summaryEntry = summarize(manifest);
+        manifestSummaryCache[entry.manifestPath] = {
+          nk,
+          rawManifestJson,
+          packId: entry.packId,
+          packVersion: entry.packVersion,
+          rulesPath: entry.rulesPath,
+          summary: summaryEntry,
+        };
+      }
+      if (seen[entry.packId]) {
         skippedCount++;
-        logger?.warn("Skipping duplicate pack %s", manifest.packId);
+        logger?.warn("Skipping duplicate pack %s", entry.packId);
         continue;
       }
-      seen[manifest.packId] = true;
-      summaries.push(summarize(manifest));
+      seen[entry.packId] = true;
+      summaries.push(summaryEntry);
     } catch (error) {
       skippedCount++;
+      if (entry?.manifestPath) delete manifestSummaryCache[entry.manifestPath];
       logStructured(logger, "warn", "pack_summary_skipped", {
         packId: entry?.packId ?? "unknown",
         error: String(error),

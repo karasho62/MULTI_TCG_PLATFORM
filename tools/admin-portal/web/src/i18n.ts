@@ -148,6 +148,11 @@ const UI_STRINGS = {
     ja: "外部ゲームパックをマウント",
     zh: "挂载外部游戏卡包",
   },
+  "app.mount_modal.desc": {
+    en: "Enter an absolute path (or path relative to repository root) to any directory containing a valid manifest.json. Mounted paths are saved locally in gitignored .studio.local.json.",
+    ja: "有効な manifest.json を含むディレクトリの絶対パス（またはリポジトリルートからの相対パス）を入力してください。マウント設定は .studio.local.json に保存されます。",
+    zh: "请输入包含有效 manifest.json 的目录绝对路径（或相对于仓库根目录的路径）。挂载路径会本地保存在 .studio.local.json 中。",
+  },
   "app.mount_modal.path_label": {
     en: "External Pack Directory Path",
     ja: "外部パックディレクトリパス",
@@ -248,6 +253,26 @@ const UI_STRINGS = {
     ja: "環境変数を使用する場合は空欄",
     zh: "留空则使用环境变量",
   },
+  "app.settings_modal.llm_section": {
+    en: "LLM Rules Authoring Provider",
+    ja: "LLM ルール生成プロバイダー",
+    zh: "LLM 规则编写提供商",
+  },
+  "app.settings_modal.llm_active": {
+    en: "API Key Active",
+    ja: "API キー有効",
+    zh: "API 密钥已就绪",
+  },
+  "app.settings_modal.llm_missing": {
+    en: "API Key Missing",
+    ja: "API キー未設定",
+    zh: "缺少 API 密钥",
+  },
+  "common.clipboard_unavailable": {
+    en: "Clipboard unavailable — copy text directly from the view.",
+    ja: "クリップボードを利用できません。画面から直接コピーしてください。",
+    zh: "剪贴板不可用，请直接从视图中复制。",
+  },
   "common.save": { en: "Save", ja: "保存", zh: "保存" },
   "common.close": { en: "Close", ja: "閉じる", zh: "关闭" },
   "common.cancel": { en: "Cancel", ja: "キャンセル", zh: "取消" },
@@ -300,6 +325,46 @@ const UI_STRINGS = {
     en: "Reconnecting ({attempt}/4)...",
     ja: "再接続中 ({attempt}/4)...",
     zh: "重连中 ({attempt}/4)...",
+  },
+  "common.stream.started": {
+    en: "{label} started.",
+    ja: "{label} を開始しました。",
+    zh: "{label} 已开始。",
+  },
+  "common.stream.reconnecting_announce": {
+    en: "{label} stream disconnected; reconnecting (attempt {attempt}/4).",
+    ja: "{label} ストリームが切断されました。再接続中です (試行 {attempt}/4)。",
+    zh: "{label} 日志流已断开，正在重连（第 {attempt}/4 次）。",
+  },
+  "common.stream.error_announce": {
+    en: "{label} stream error: {message}",
+    ja: "{label} ストリームエラー: {message}",
+    zh: "{label} 日志流错误: {message}",
+  },
+  "common.stream.done_announce": {
+    en: "{label} {status} (exit {code}).",
+    ja: "{label} が {status} になりました (終了コード {code})。",
+    zh: "{label} 已完成 ({status}，退出码 {code})。",
+  },
+  "common.stream.manual_announce": {
+    en: "{label} {status}.",
+    ja: "{label} が {status} になりました。",
+    zh: "{label} 状态更新为 {status}。",
+  },
+  "common.stream.copy_log": {
+    en: "Copy Log",
+    ja: "ログをコピー",
+    zh: "复制日志",
+  },
+  "common.stream.copied_log": {
+    en: "Log copied.",
+    ja: "ログをコピーしました。",
+    zh: "已复制日志。",
+  },
+  "common.stream.copied_log_truncated": {
+    en: "Copied retained log tail (older lines truncated beyond 250 KB / 2,000 lines).",
+    ja: "保持されているログ末尾をコピーしました（250 KB / 2,000行超の古い行は省略）。",
+    zh: "已复制保留的日志尾部（超出 250 KB / 2,000 行的早期内容已截断）。",
   },
   "common.json.show_more": {
     en: "+16 KB",
@@ -464,6 +529,81 @@ const UI_STRINGS = {
     en: "Run any check or pack task above to stream live stdout/stderr here.",
     ja: "上の検査またはパックタスクを実行すると、ここに標準出力/エラーがリアルタイム表示されます。",
     zh: "运行上方的检查或卡包任务即可在此实时查看输出日志。",
+  },
+  "doctor.matrix.trust_tooltip": {
+    en: "Trust pack scripts to run pack gates",
+    ja: "パック検証を実行するにはスクリプトを信頼してください",
+    zh: "请先信任卡包脚本再运行卡包校验",
+  },
+  "doctor.matrix.busy_tooltip": {
+    en: "Wait for the active job to finish",
+    ja: "実行中のジョブの完了をお待ちください",
+    zh: "请等待当前任务完成",
+  },
+  "doctor.matrix.run_tooltip": {
+    en: "Run {task}",
+    ja: "{task} を実行",
+    zh: "运行 {task}",
+  },
+  "doctor.runtime.title": {
+    en: "Studio Runtime Telemetry",
+    ja: "Studio ランタイム情報",
+    zh: "工坊运行时遥测",
+  },
+  "doctor.runtime.mode": {
+    en: "Mode: {mode}",
+    ja: "モード: {mode}",
+    zh: "模式: {mode}",
+  },
+  "doctor.runtime.uptime": {
+    en: "Uptime: {seconds}s",
+    ja: "稼働時間: {seconds}秒",
+    zh: "运行时长: {seconds} 秒",
+  },
+  "doctor.runtime.memory_mb": {
+    en: "RSS: {mb} MB",
+    ja: "RSS: {mb} MB",
+    zh: "内存 RSS: {mb} MB",
+  },
+  "doctor.runtime.sse_streams": {
+    en: "SSE Streams: {count}",
+    ja: "SSE ストリーム: {count}",
+    zh: "SSE 连接: {count}",
+  },
+  "doctor.runtime.jobs": {
+    en: "Jobs: {active} active / {history} history",
+    ja: "ジョブ: 実行中 {active} / 履歴 {history}",
+    zh: "任务: 运行中 {active} / 历史 {history}",
+  },
+  "doctor.runtime.caches": {
+    en: "Caches: {files} files · {indexes} indexes · {stores} stores",
+    ja: "キャッシュ: ファイル {files} · インデックス {indexes} · ストア {stores}",
+    zh: "缓存: 文件 {files} · 索引 {indexes} · 存储 {stores}",
+  },
+  "packs.job_output_aria": {
+    en: "Pack Job Output",
+    ja: "パックジョブ出力",
+    zh: "卡包任务输出",
+  },
+  "packs.announced.saved_format": {
+    en: "Saved format {formatId}.",
+    ja: "フォーマット {formatId} を保存しました。",
+    zh: "已保存赛制 {formatId}。",
+  },
+  "packs.announced.validated_presets": {
+    en: "Validated presets ({legal}/{total} legal).",
+    ja: "プリセットを検証しました ({legal}/{total} 件適合)。",
+    zh: "已完成预设校验（{legal}/{total} 合法）。",
+  },
+  "packs.announced.saved_board": {
+    en: "Saved board topology.",
+    ja: "盤面トポロジーを保存しました。",
+    zh: "已保存棋盘拓扑。",
+  },
+  "packs.announced.unmounted": {
+    en: "Unmounted pack {packId}.",
+    ja: "パック {packId} をマウント解除しました。",
+    zh: "已卸载卡包 {packId}。",
   },
   "packs.mounted_title": {
     en: "Mounted Packs ({count})",
@@ -811,6 +951,211 @@ const UI_STRINGS = {
     en: "Clipboard unavailable — copy the value directly from the banner.",
     ja: "クリップボードを利用できません。バナーから直接コピーしてください。",
     zh: "剪贴板不可用，请直接从横幅复制内容。",
+  },
+  "nakama.title": {
+    en: "Live Nakama Authoritative Server",
+    ja: "Nakama 権威サーバー稼働状況",
+    zh: "Nakama 权威服务器状态",
+  },
+  "nakama.stats.http_api": {
+    en: "HTTP API",
+    ja: "HTTP API",
+    zh: "HTTP 接口",
+  },
+  "nakama.stats.protocol": {
+    en: "Protocol",
+    ja: "プロトコル",
+    zh: "协议版本",
+  },
+  "nakama.stats.mounted_packs": {
+    en: "Mounted Packs",
+    ja: "マウント済みパック",
+    zh: "已挂载卡包",
+  },
+  "nakama.stats.pack_versions": {
+    en: "Pack Versions",
+    ja: "パックバージョン",
+    zh: "卡包版本",
+  },
+  "nakama.launcher.title": {
+    en: "One-Click Room Launcher",
+    ja: "ワンクリック・ルーム作成",
+    zh: "一键创建房间",
+  },
+  "nakama.launcher.subtitle": {
+    en: "Hotseat / Practice Bot / Multiplayer",
+    ja: "ホットシート / ボット対戦 / マルチプレイ",
+    zh: "本地热座 / 人机练习 / 多人联机",
+  },
+  "nakama.launcher.pack": {
+    en: "Mounted Pack",
+    ja: "対象パック",
+    zh: "已挂载卡包",
+  },
+  "nakama.launcher.no_packs": {
+    en: "No packs mounted on Nakama",
+    ja: "Nakama にマウント済みパックがありません",
+    zh: "Nakama 未挂载任何卡包",
+  },
+  "nakama.launcher.format": {
+    en: "Format",
+    ja: "フォーマット",
+    zh: "赛制",
+  },
+  "nakama.launcher.no_formats": {
+    en: "No formats available",
+    ja: "利用可能なフォーマットがありません",
+    zh: "无可用赛制",
+  },
+  "nakama.launcher.mode": {
+    en: "Room Mode",
+    ja: "ルームモード",
+    zh: "房间模式",
+  },
+  "nakama.launcher.mode_hotseat": {
+    en: "Hotseat (Local All-Seats)",
+    ja: "ホットシート (ローカル全席操作)",
+    zh: "本地热座（控制全部席位）",
+  },
+  "nakama.launcher.mode_bot": {
+    en: "Practice Bot",
+    ja: "プラクティスボット",
+    zh: "人机练习",
+  },
+  "nakama.launcher.mode_multiplayer": {
+    en: "Multiplayer Room Code",
+    ja: "マルチプレイ用ルームコード",
+    zh: "多人联机房间码",
+  },
+  "nakama.launcher.preset": {
+    en: "Host Preset Deck",
+    ja: "ホスト用プリセットデッキ",
+    zh: "房主预设卡组",
+  },
+  "nakama.launcher.default_preset": {
+    en: "Default Preset",
+    ja: "デフォルトプリセット",
+    zh: "默认预设",
+  },
+  "nakama.launcher.launch_btn": {
+    en: "Launch {mode} Room",
+    ja: "{mode} ルームを起動",
+    zh: "启动 {mode} 房间",
+  },
+  "nakama.inspector.title": {
+    en: "Room & Team Series Inspector",
+    ja: "ルーム・チームシリーズ調査",
+    zh: "房间与团队系列赛检查器",
+  },
+  "nakama.inspector.room_aria": {
+    en: "Room Code",
+    ja: "ルームコード",
+    zh: "房间码",
+  },
+  "nakama.inspector.room_placeholder": {
+    en: "Room Code (e.g. ABC123)",
+    ja: "ルームコード (例: ABC123)",
+    zh: "房间码（例如 ABC123）",
+  },
+  "nakama.inspector.inspect_room": {
+    en: "Inspect Room",
+    ja: "ルームを調査",
+    zh: "查看房间",
+  },
+  "nakama.inspector.series_aria": {
+    en: "Team Series Code",
+    ja: "チームシリーズコード",
+    zh: "团队系列赛代码",
+  },
+  "nakama.inspector.series_placeholder": {
+    en: "Team Series Code",
+    ja: "チームシリーズコード",
+    zh: "团队系列赛代码",
+  },
+  "nakama.inspector.inspect_series": {
+    en: "Inspect Series",
+    ja: "シリーズを調査",
+    zh: "查看系列赛",
+  },
+  "nakama.mounted.title": {
+    en: "Mounted Pack Inspector",
+    ja: "マウント済みパック検査",
+    zh: "已挂载卡包检查器",
+  },
+  "nakama.mounted.subtitle": {
+    en: "Inspect the live client-pack JSON served by Nakama for any mounted pack.",
+    ja: "Nakama が配信中の client-pack JSON を確認できます。",
+    zh: "检查 Nakama 当前提供服务的 client-pack JSON 数据。",
+  },
+  "nakama.mounted.group_aria": {
+    en: "Mounted Nakama Packs",
+    ja: "Nakama マウント済みパック",
+    zh: "Nakama 已挂载卡包",
+  },
+  "nakama.mounted.inspect_btn": {
+    en: "Inspect {packId}",
+    ja: "{packId} を確認",
+    zh: "检查 {packId}",
+  },
+  "nakama.replays.title": {
+    en: "Studio Device Replays ({count})",
+    ja: "スタジオ端末リプレイ ({count})",
+    zh: "工坊设备录像 ({count})",
+  },
+  "nakama.replays.reload": {
+    en: "Reload Replays",
+    ja: "リプレイ再読込",
+    zh: "刷新录像",
+  },
+  "nakama.replays.table_aria": {
+    en: "Studio Device Replays",
+    ja: "スタジオ端末リプレイ一覧",
+    zh: "工坊设备录像列表",
+  },
+  "nakama.replays.th_id": {
+    en: "Replay ID",
+    ja: "リプレイ ID",
+    zh: "录像 ID",
+  },
+  "nakama.replays.th_pack_format": {
+    en: "Pack / Format",
+    ja: "パック / フォーマット",
+    zh: "卡包 / 赛制",
+  },
+  "nakama.replays.th_actions": {
+    en: "Actions",
+    ja: "アクション数",
+    zh: "操作数",
+  },
+  "nakama.replays.inspect_sr": {
+    en: "Inspect",
+    ja: "詳細",
+    zh: "查看",
+  },
+  "nakama.replays.inspect_btn": {
+    en: "Inspect JSON",
+    ja: "JSON を表示",
+    zh: "查看 JSON",
+  },
+  "nakama.replays.empty_online": {
+    en: "No replays recorded for the studio device yet.",
+    ja: "このスタジオ端末のリプレイはまだ記録されていません。",
+    zh: "此工坊设备尚无录像记录。",
+  },
+  "nakama.replays.empty_offline": {
+    en: "Connect to Nakama to load studio device replays.",
+    ja: "Nakama に接続するとリプレイを読み込みます。",
+    zh: "请连接 Nakama 以加载工坊设备录像。",
+  },
+  "nakama.replays.json_aria": {
+    en: "Selected Replay JSON",
+    ja: "選択されたリプレイ JSON",
+    zh: "已选录像 JSON",
+  },
+  "nakama.replays.empty_json": {
+    en: "Select a replay to inspect its deterministic seed and action stream.",
+    ja: "リプレイを選択してシードとアクション列を確認できます。",
+    zh: "选择一条录像以查看其随机种子与操作序列。",
   },
   "studio.attention_filters": {
     en: "Quick Attention Filters",
@@ -1267,6 +1612,316 @@ const UI_STRINGS = {
     ja: "設定を開く",
     zh: "打开设置",
   },
+  "err.rate_limit_hint": {
+    en: "Rate limited; retry after {seconds}s.",
+    ja: "レート制限中です。{seconds}秒後に再試行してください。",
+    zh: "触发限流，请在 {seconds} 秒后重试。",
+  },
+  "err.rate_limit_generic": {
+    en: "Rate limited by upstream provider; wait a moment and retry.",
+    ja: "上流プロバイダーでレート制限中です。しばらくしてから再試行してください。",
+    zh: "上游提供商触发限流，请稍后再试。",
+  },
+  "studio.inbox.title": {
+    en: "Card Inbox ({count})",
+    ja: "カード受信箱 ({count})",
+    zh: "卡牌收件箱 ({count})",
+  },
+  "studio.inbox.scan": {
+    en: "Scan",
+    ja: "スキャン",
+    zh: "扫描",
+  },
+  "studio.inbox.uploading": {
+    en: "Uploading file(s) to pack inbox...",
+    ja: "受信箱へアップロード中...",
+    zh: "正在上传文件到收件箱...",
+  },
+  "studio.inbox.drop_hint": {
+    en: "Drop JSON / PDF / image files into pack inbox",
+    ja: "JSON / PDF / 画像ファイルを受信箱へドロップ",
+    zh: "将 JSON / PDF / 图片文件拖入卡包收件箱",
+  },
+  "studio.inbox.upload_aria": {
+    en: "Upload files to pack inbox",
+    ja: "パック受信箱へファイルをアップロード",
+    zh: "上传文件到卡包收件箱",
+  },
+  "studio.inbox.empty": {
+    en: "Inbox folder is empty.",
+    ja: "受信箱フォルダは空です。",
+    zh: "收件箱文件夹为空。",
+  },
+  "studio.hooks.title": {
+    en: "Plugin Fetch & Art Hooks",
+    ja: "プラグイン取得・画像抽出フック",
+    zh: "插件拉取与卡图钩子",
+  },
+  "studio.hooks.no_config": {
+    en: "No studio.config.json",
+    ja: "studio.config.json なし",
+    zh: "无 studio.config.json",
+  },
+  "studio.hooks.both": {
+    en: "Fetch & Art Hooks",
+    ja: "取得・画像フック対応",
+    zh: "支持拉取与卡图钩子",
+  },
+  "studio.hooks.fetch_only": {
+    en: "Fetch Hook Only",
+    ja: "取得フックのみ",
+    zh: "仅拉取钩子",
+  },
+  "studio.hooks.art_only": {
+    en: "Art Extract Only",
+    ja: "画像抽出フックのみ",
+    zh: "仅卡图提取钩子",
+  },
+  "studio.hooks.none": {
+    en: "Optional Hooks Omitted",
+    ja: "任意フック未設定",
+    zh: "未配置可选钩子",
+  },
+  "studio.hooks.all_sets": {
+    en: "All sets",
+    ja: "すべてのセット",
+    zh: "全部系列",
+  },
+  "studio.hooks.sets_aria": {
+    en: "Fetch Set Filter",
+    ja: "取得セット絞り込み",
+    zh: "拉取系列筛选",
+  },
+  "studio.hooks.sets_input_aria": {
+    en: "Sets to Fetch",
+    ja: "取得対象セット",
+    zh: "要拉取的系列",
+  },
+  "studio.hooks.sets_placeholder": {
+    en: "Sets (comma-separated)",
+    ja: "セット名（カンマ区切り）",
+    zh: "系列代码（逗号分隔）",
+  },
+  "studio.hooks.fetch_set": {
+    en: "Fetch Set",
+    ja: "セット取得",
+    zh: "拉取系列",
+  },
+  "studio.hooks.check_updates": {
+    en: "Check Updates",
+    ja: "更新確認",
+    zh: "检查更新",
+  },
+  "studio.hooks.extract_art": {
+    en: "Extract PDF Art",
+    ja: "PDF画像抽出",
+    zh: "提取 PDF 卡图",
+  },
+  "studio.audit.title": {
+    en: "Pack Audit Summary",
+    ja: "パック監査サマリー",
+    zh: "卡包审计摘要",
+  },
+  "studio.audit.run_btn": {
+    en: "Run Audit",
+    ja: "監査を実行",
+    zh: "运行审计",
+  },
+  "studio.audit.inspect_json": {
+    en: "Inspect Custom Audit JSON",
+    ja: "カスタム監査 JSON を確認",
+    zh: "查看自定义审计 JSON",
+  },
+  "studio.audit.cards": {
+    en: "Cards: {count}",
+    ja: "カード数: {count}",
+    zh: "卡牌数: {count}",
+  },
+  "studio.audit.verified": {
+    en: "Verified: {count}",
+    ja: "検証済み: {count}",
+    zh: "已验证: {count}",
+  },
+  "studio.audit.review": {
+    en: "Review: {count}",
+    ja: "要レビュー: {count}",
+    zh: "待审核: {count}",
+  },
+  "studio.audit.draft": {
+    en: "Draft: {count}",
+    ja: "下書き: {count}",
+    zh: "草稿: {count}",
+  },
+  "studio.audit.unparsed": {
+    en: "Unparsed: {count}",
+    ja: "未解析: {count}",
+    zh: "未解析: {count}",
+  },
+  "studio.audit.illegal_presets": {
+    en: "Illegal Presets: {count}",
+    ja: "不正プリセット: {count}",
+    zh: "不合法预设: {count}",
+  },
+  "studio.audit.missing_loc": {
+    en: "Missing JA/ZH: {ja}/{zh}",
+    ja: "JA/ZH 未翻訳: {ja}/{zh}",
+    zh: "缺少 JA/ZH: {ja}/{zh}",
+  },
+  "studio.audit.loading": {
+    en: "Loading audit...",
+    ja: "監査を読み込み中...",
+    zh: "正在加载审计...",
+  },
+  "studio.reviewer.run_test": {
+    en: "Run Card Test",
+    ja: "カードテスト実行",
+    zh: "运行单卡测试",
+  },
+  "studio.reviewer.loc_title": {
+    en: "EN / JA / ZH Localization",
+    ja: "EN / JA / ZH ローカライズ",
+    zh: "EN / JA / ZH 多语言本地化",
+  },
+  "studio.reviewer.save_text": {
+    en: "Save Card Text",
+    ja: "カードテキスト保存",
+    zh: "保存卡牌文本",
+  },
+  "studio.reviewer.name_en": {
+    en: "Name (EN)",
+    ja: "カード名 (EN)",
+    zh: "名称 (EN)",
+  },
+  "studio.reviewer.name_ja": {
+    en: "Name (JA)",
+    ja: "カード名 (JA)",
+    zh: "名称 (JA)",
+  },
+  "studio.reviewer.name_zh": {
+    en: "Name (ZH)",
+    ja: "カード名 (ZH)",
+    zh: "名称 (ZH)",
+  },
+  "studio.reviewer.text_en": {
+    en: "Printed Text (EN)",
+    ja: "効果テキスト (EN)",
+    zh: "效果文本 (EN)",
+  },
+  "studio.reviewer.text_ja": {
+    en: "Text (JA)",
+    ja: "テキスト (JA)",
+    zh: "文本 (JA)",
+  },
+  "studio.reviewer.text_zh": {
+    en: "Text (ZH)",
+    ja: "テキスト (ZH)",
+    zh: "文本 (ZH)",
+  },
+  "studio.reviewer.pending_title": {
+    en: "Pending Proposals ({count}) — Protected by manualOverrides",
+    ja: "保留中の提案 ({count}) — manualOverrides で保護中",
+    zh: "待处理提案 ({count}) — 受 manualOverrides 保护",
+  },
+  "studio.reviewer.accept": {
+    en: "Accept Proposal",
+    ja: "提案を承認",
+    zh: "接受提案",
+  },
+  "studio.reviewer.dismiss": {
+    en: "Dismiss",
+    ja: "却下",
+    zh: "忽略",
+  },
+  "studio.reviewer.hybrid_title": {
+    en: "Hybrid Rules Authoring",
+    ja: "ハイブリッドルール編集",
+    zh: "混合规则编写",
+  },
+  "studio.reviewer.ack_source": {
+    en: "Acknowledge Source Change",
+    ja: "元データの変更を承認",
+    zh: "确认源数据变更",
+  },
+  "studio.reviewer.compile_card": {
+    en: "Compile Card",
+    ja: "カードをコンパイル",
+    zh: "编译卡牌",
+  },
+  "studio.reviewer.llm_draft_card": {
+    en: "LLM Draft Card",
+    ja: "LLM 下書き生成",
+    zh: "LLM 生成草稿",
+  },
+  "studio.reviewer.save_draft": {
+    en: "Save Draft",
+    ja: "下書きを保存",
+    zh: "保存草稿",
+  },
+  "studio.reviewer.review_status": {
+    en: "Review Status",
+    ja: "レビューステータス",
+    zh: "审核状态",
+  },
+  "studio.reviewer.engine_mode": {
+    en: "Engine Mode",
+    ja: "エンジンモード",
+    zh: "引擎模式",
+  },
+  "studio.reviewer.spec_json": {
+    en: "Declarative Spec (JSON)",
+    ja: "宣言的スペック (JSON)",
+    zh: "声明式规范 (JSON)",
+  },
+  "studio.reviewer.script_hatch": {
+    en: "TypeScript Script Escape Hatch",
+    ja: "TypeScript スクリプトエスケープハッチ",
+    zh: "TypeScript 脚本逃生舱",
+  },
+  "studio.reviewer.script_placeholder": {
+    en: "// Optional custom TypeScript handler snippet when declarativeSpec is insufficient",
+    ja: "// declarativeSpec で不足する場合の任意 TypeScript ハンドラ",
+    zh: "// 当 declarativeSpec 不足时的可选自定义 TypeScript 处理器",
+  },
+  "studio.reviewer.review_notes": {
+    en: "Review Notes",
+    ja: "レビューメモ",
+    zh: "审核备注",
+  },
+  "studio.reviewer.review_notes_placeholder": {
+    en: "Edge-case timing notes, QA status, etc.",
+    ja: "タイミングの注意点や QA ステータスなど",
+    zh: "边界时机说明、QA 状态等",
+  },
+  "studio.reviewer.llm_preview_title": {
+    en: "LLM Dry-Run Preview",
+    ja: "LLM ドライランプレビュー",
+    zh: "LLM 试运行预览",
+  },
+  "studio.reviewer.unsaved_badge": {
+    en: "Unsaved",
+    ja: "未保存",
+    zh: "未保存",
+  },
+  "studio.dirty.banner": {
+    en: "You have unsaved edits on {cardId}. Discard them and switch, or stay to keep editing?",
+    ja: "{cardId} に未保存の変更があります。破棄して切り替えますか？",
+    zh: "{cardId} 有未保存的修改。是否放弃修改并切换，或留在此卡继续编辑？",
+  },
+  "studio.dirty.stay_btn": {
+    en: "Stay & Keep Edits",
+    ja: "編集を続ける",
+    zh: "保留修改",
+  },
+  "studio.dirty.discard_btn": {
+    en: "Discard & Switch",
+    ja: "破棄して切替",
+    zh: "放弃并切换",
+  },
+  "studio.import_modal.partial_page_hint": {
+    en: "Preview checks the current catalog page only; full manualOverrides lock protection is enforced on server import.",
+    ja: "プレビューは現在のページのみ検査します。全体のロック保護はサーバー側インポート時に検証されます。",
+    zh: "预览仅检查当前列表页；完整的锁定字段保护会在服务端导入时严格校验。",
+  },
 } as const satisfies Record<string, Record<LocaleCode, string>>;
 
 export type UiMessageKey = keyof typeof UI_STRINGS;
@@ -1517,6 +2172,11 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     ja: "LLM プロバイダーの認証情報が未設定です。",
     zh: "尚未配置 LLM 提供商凭据。",
   },
+  LLM_RATE_LIMITED: {
+    en: "LLM provider rate-limited this request. Wait briefly and retry.",
+    ja: "LLM プロバイダーでレート制限が発生しました。少し待ってから再試行してください。",
+    zh: "LLM 提供商触发限流，请稍等后重试。",
+  },
   LLM_TIMEOUT: {
     en: "LLM provider request timed out.",
     ja: "LLM プロバイダーへのリクエストがタイムアウトしました。",
@@ -1646,6 +2306,11 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     en: "Job stream disconnected after reconnect attempts.",
     ja: "再接続試行後もジョブストリームが切断されたままです。",
     zh: "重连尝试后任务日志流仍然断开。",
+  },
+  SSE_CLIENT_LIMIT: {
+    en: "Maximum active job stream connections reached. Close another tab and reconnect.",
+    ja: "同時ライブストリーム接続数の上限に達しました。他のタブを閉じて再接続してください。",
+    zh: "已达到并发日志流连接上限，请关闭其他标签页后重连。",
   },
   UNKNOWN_FORMAT: {
     en: "Referenced format ID is unknown.",

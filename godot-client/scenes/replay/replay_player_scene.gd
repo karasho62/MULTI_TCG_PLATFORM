@@ -57,10 +57,19 @@ func _init() -> void:
 	_build_ui()
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_EXIT_TREE:
+	if what == NOTIFICATION_ENTER_TREE:
+		if session != null and not session.rpc_error.is_connected(_on_rpc_error):
+			session.rpc_error.connect(_on_rpc_error)
+		if assets != null and not assets.textures_cleared.is_connected(refresh_locale):
+			assets.textures_cleared.connect(refresh_locale)
+	elif what == NOTIFICATION_EXIT_TREE:
 		_load_seq += 1
 		_pending_scrub_render = false
 		pause_playback()
+		if session != null and session.rpc_error.is_connected(_on_rpc_error):
+			session.rpc_error.disconnect(_on_rpc_error)
+		if assets != null and assets.textures_cleared.is_connected(refresh_locale):
+			assets.textures_cleared.disconnect(refresh_locale)
 
 func _build_ui() -> void:
 	var root := HBoxContainer.new()
@@ -317,6 +326,8 @@ func refresh_locale() -> void:
 	_step_back_btn.text = i18n.tr_key("replay.step_back")
 	_step_fwd_btn.text = i18n.tr_key("replay.step_fwd")
 	_play_btn.text = i18n.tr_key("replay.pause") if _playing else i18n.tr_key("replay.play")
+	if _speed_btn != null:
+		_speed_btn.tooltip_text = i18n.tr_key("replay.speed_tooltip")
 	_rebuild_viewer_options(_viewer_seat_count)
 	_rebuild_replay_list()
 	_inspector.refresh_locale()
@@ -672,6 +683,7 @@ func toggle_play() -> void:
 func _toggle_speed() -> void:
 	_playback_speed = 2.0 if _playback_speed < 1.5 else 1.0
 	_speed_btn.text = "%.1fx" % _playback_speed
+	_speed_btn.tooltip_text = _tr("replay.speed_tooltip", "Cycle replay speed (1.0x / 2.0x)")
 
 func _process(delta: float) -> void:
 	if not is_visible_in_tree():

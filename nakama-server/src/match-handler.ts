@@ -7,6 +7,7 @@ import {
   chooseDefaultBotAction,
   PLATFORM_PROTOCOL_VERSION,
   type AuthorityErrorCode,
+  type ClockFacts,
   type DeckSubmission,
   type MatchSeed,
   type ReplayRecord,
@@ -75,7 +76,15 @@ type MatchRuntimeClosure = {
   spectatorSessionIds: Record<string, boolean>;
   cacheTopologySessions: Record<string, boolean>;
   topologyDeliveredSessions: Record<string, boolean>;
-  syncBuckets: Record<string, { windowStartMs: number; count: number }>;
+  syncBuckets: Record<
+    string,
+    { windowStartMs: number; count: number; warnedWindow?: boolean }
+  >;
+  lastClockFacts: {
+    revision: number;
+    terminal: boolean;
+    facts: ClockFacts;
+  } | null;
   maxSpectators: number;
   seatByIndex: Record<number, MatchSeed["seats"][number]>;
   hotseatViewSeat: number;
@@ -111,21 +120,50 @@ type MatchRuntimeClosure = {
 // mutable owner cleanly in a closure map keyed by ctx.matchId so Go<->JS state
 // exchange stays tiny.
 const closures = Object.create(null) as Record<string, MatchRuntimeClosure>;
+let syncRateLimitedCount = 0;
+
+export function getMatchRuntimeMetrics(): {
+  activeMatches: number;
+  syncRateLimited: number;
+} {
+  return {
+    activeMatches: Object.keys(closures).length,
+    syncRateLimited: syncRateLimitedCount,
+  };
+}
+
+export function resetMatchRuntimeMetricsForTests(): void {
+  syncRateLimitedCount = 0;
+}
 
 function matchIdOf(ctx: nkruntime.Context): string {
   if (!ctx.matchId) throw new Error("MISSING_MATCH_ID");
   return ctx.matchId;
 }
 
+function getCachedClockFacts(closure: MatchRuntimeClosure): ClockFacts {
+  const revision = closure.authority.getRevision();
+  const terminal = closure.authority.getGameOver() !== null;
+  const cached = closure.lastClockFacts;
+  if (cached && cached.revision === revision && cached.terminal === terminal) {
+    return cached.facts;
+  }
+  const facts = closure.authority.getClockFacts();
+  closure.lastClockFacts = { revision, terminal, facts };
+  return facts;
+}
+
 function buildClockJson(
   closure: MatchRuntimeClosure,
   nowMs: number,
   logger: nkruntime.Logger,
+  useCachedFacts = false,
 ): string | null {
   try {
-    return JSON.stringify(
-      closure.clocks.snapshot(closure.authority.getClockFacts(), nowMs),
-    );
+    const facts = useCachedFacts
+      ? getCachedClockFacts(closure)
+      : closure.authority.getClockFacts();
+    return JSON.stringify(closure.clocks.snapshot(facts, nowMs));
   } catch (error) {
     logger.error("Clock snapshot failed: %s", String(error));
     return null;
@@ -221,17 +259,45 @@ function broadcastProjections(
   const clockJson = buildClockJson(closure, nowMs, logger);
   let spectatorFullJson: string | undefined;
   let spectatorOmitJson: string | undefined;
+  const seatJsonCache: Record<string, string> = Object.create(null);
   for (const sid of sids) {
     const p = closure.presences[sid]!;
+    const shouldOmit = Boolean(
+      closure.cacheTopologySessions[sid] &&
+      closure.topologyDeliveredSessions[sid],
+    );
     if (!closure.spectatorSessionIds[sid]) {
-      sendProjectionTo(closure, dispatcher, p, nowMs, logger, clockJson);
+      const viewer = resolveViewerForPresence(closure, p);
+      if (viewer.kind === "seat") {
+        const cacheKey = `${viewer.seatIndex}:${shouldOmit ? 1 : 0}`;
+        let json = seatJsonCache[cacheKey];
+        try {
+          if (json === undefined) {
+            const proj = closure.authority.project(
+              viewer,
+              shouldOmit
+                ? { skipClone: true, omitTopology: true }
+                : { skipClone: true },
+            );
+            json = JSON.stringify(proj);
+            seatJsonCache[cacheKey] = json;
+          }
+          dispatcher.broadcastMessage(OP_PROJECTION, json, [p], null, true);
+          if (!shouldOmit && closure.cacheTopologySessions[sid]) {
+            closure.topologyDeliveredSessions[sid] = true;
+          }
+          if (clockJson !== null) {
+            dispatcher.broadcastMessage(OP_CLOCKS, clockJson, [p], null, true);
+          }
+        } catch (error) {
+          logger.error("Projection failed: %s", String(error));
+        }
+      } else {
+        sendProjectionTo(closure, dispatcher, p, nowMs, logger, clockJson);
+      }
       continue;
     }
     try {
-      const shouldOmit = Boolean(
-        closure.cacheTopologySessions[sid] &&
-        closure.topologyDeliveredSessions[sid],
-      );
       let json = shouldOmit ? spectatorOmitJson : spectatorFullJson;
       if (json === undefined) {
         const proj = closure.authority.project(
@@ -587,6 +653,7 @@ export const matchInit: nkruntime.MatchInitFunction = (
     cacheTopologySessions: Object.create(null),
     topologyDeliveredSessions: Object.create(null),
     syncBuckets: Object.create(null),
+    lastClockFacts: null,
     maxSpectators: positive(safeParams.maxSpectators, DEFAULT_MAX_SPECTATORS),
     seatByIndex,
     hotseatViewSeat: seatParams[0]?.seatIndex ?? 0,
@@ -765,7 +832,7 @@ export const matchJoin: nkruntime.MatchJoinFunction = (
     } else {
       const clockJson = buildClockJson(closure, nowMs, logger);
       for (const p of presences)
-        sendProjectionTo(closure, dispatcher, p, nowMs, logger, clockJson);
+        sendProjectionTo(closure, dispatcher, p, nowMs, logger, null);
       if (clockJson !== null)
         dispatcher.broadcastMessage(OP_CLOCKS, clockJson, null, null, true);
     }
@@ -1051,10 +1118,11 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
       ) {
         sendClocks(closure, dispatcher, nowMs, logger, [sender]);
       } else {
-        const isColdResync =
+        const isFirstCachedColdResync =
+          Boolean(closure.cacheTopologySessions[sender.sessionId]) &&
           omitTopology === false &&
           !closure.topologyDeliveredSessions[sender.sessionId];
-        let allowed = seatViewChanged || isColdResync;
+        let allowed = seatViewChanged || isFirstCachedColdResync;
         if (!allowed) {
           let bucket = closure.syncBuckets[sender.sessionId];
           if (!bucket || nowMs - bucket.windowStartMs >= 1000) {
@@ -1064,6 +1132,16 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
           } else if (bucket.count < MAX_SYNC_PER_SEC) {
             bucket.count++;
             allowed = true;
+          } else {
+            syncRateLimitedCount++;
+            if (!bucket.warnedWindow) {
+              bucket.warnedWindow = true;
+              logStructured(logger, "warn", "sync_rate_limited", {
+                matchId: closure.matchId,
+                sessionId: sender.sessionId,
+                maxPerSec: MAX_SYNC_PER_SEC,
+              });
+            }
           }
         }
         if (allowed) {
@@ -1216,14 +1294,26 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
     broadcastProjections(closure, dispatcher, nowMs, logger);
     closure.lastClockBroadcastMs = nowMs;
   } else if (nowMs - closure.lastClockBroadcastMs >= 2000) {
-    sendClocks(closure, dispatcher, nowMs, logger, null);
+    const useCached =
+      closure.authority.getGameOver() !== null ||
+      closure.clocks.getPhase() !== "playing";
+    const clockJson = buildClockJson(closure, nowMs, logger, useCached);
+    if (clockJson !== null) {
+      dispatcher.broadcastMessage(OP_CLOCKS, clockJson, null, null, true);
+    }
     closure.lastClockBroadcastMs = nowMs;
   }
   finalizeMatchIfTerminal(closure, nk, dispatcher, nowMs, logger);
   if (closure.clocks.getPhase() === "closing") {
     closure.closingTicks++;
+    const pendingSeriesRetries =
+      Boolean(closure.seriesCode) &&
+      closure.boardIndex >= 0 &&
+      !closure.seriesReported &&
+      closure.seriesReportAttempts < MAX_SERIES_REPORT_RETRIES;
     if (
-      (closure.closingTicks > DEFAULT_CLOSING_EMPTY_TICKS &&
+      (!pendingSeriesRetries &&
+        closure.closingTicks > DEFAULT_CLOSING_EMPTY_TICKS &&
         !Object.keys(closure.presences).length) ||
       closure.closingTicks > closure.closingMaxTicks
     )

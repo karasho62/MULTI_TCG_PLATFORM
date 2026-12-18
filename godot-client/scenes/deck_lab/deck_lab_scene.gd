@@ -64,6 +64,8 @@ var _curve_label: Label
 var _status_label: Label
 var _json_dialog: AcceptDialog
 var _json_edit: TextEdit
+var _delete_dialog: ConfirmationDialog
+var _delete_opener: Control = null
 var _inspector: InspectorPanel
 
 func _init() -> void:
@@ -72,8 +74,18 @@ func _init() -> void:
 	_build_ui()
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_EXIT_TREE and _search_timer != null:
-		_search_timer.stop()
+	if what == NOTIFICATION_ENTER_TREE:
+		if session != null and not session.rpc_error.is_connected(_on_rpc_error):
+			session.rpc_error.connect(_on_rpc_error)
+		if assets != null and not assets.textures_cleared.is_connected(refresh_locale):
+			assets.textures_cleared.connect(refresh_locale)
+	elif what == NOTIFICATION_EXIT_TREE:
+		if _search_timer != null:
+			_search_timer.stop()
+		if session != null and session.rpc_error.is_connected(_on_rpc_error):
+			session.rpc_error.disconnect(_on_rpc_error)
+		if assets != null and assets.textures_cleared.is_connected(refresh_locale):
+			assets.textures_cleared.disconnect(refresh_locale)
 
 func _build_ui() -> void:
 	var root := HBoxContainer.new()
@@ -247,7 +259,7 @@ func _build_ui() -> void:
 	_delete_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_delete_btn.disabled = true
 	TcgThemeFactory.style_button(_delete_btn, false)
-	_delete_btn.pressed.connect(delete_current_deck)
+	_delete_btn.pressed.connect(_open_delete_dialog)
 	save_row.add_child(_delete_btn)
 	dv.add_child(save_row)
 
@@ -331,6 +343,19 @@ func _build_ui() -> void:
 	_json_dialog.confirmed.connect(_on_json_dialog_confirmed)
 	_json_dialog.canceled.connect(_restore_json_opener_focus)
 	add_child(_json_dialog)
+
+	_delete_dialog = ConfirmationDialog.new()
+	_delete_dialog.title = "Delete Saved Deck?"
+	TcgThemeFactory.style_dialog(_delete_dialog)
+	var cancel_btn := _delete_dialog.get_cancel_button()
+	if cancel_btn != null:
+		TcgThemeFactory.style_button(cancel_btn, false)
+	_delete_dialog.confirmed.connect(func() -> void:
+		delete_current_deck()
+		_restore_delete_opener_focus()
+	)
+	_delete_dialog.canceled.connect(_restore_delete_opener_focus)
+	add_child(_delete_dialog)
 
 func bind_services(
 	p_session: TcgSession,
@@ -459,6 +484,9 @@ func _refresh_status_label() -> void:
 		"retry_decks":
 			_status_label.text = _tr("deck.retry_decks", "Failed to load saved decks (%s)") % (_status_args[0] if not _status_args.is_empty() else "")
 			_status_label.add_theme_color_override("font_color", Color("#fca5a5"))
+		"card_err":
+			if _status_args.size() >= 3 and _status_args[0] is Dictionary:
+				_status_label.text = _card_error(_status_args[0], str(_status_args[1]), int(_status_args[2]))
 
 func _on_rpc_error(rpc_id: String, msg: String) -> void:
 	if rpc_id == "tcg_deck_save":
@@ -498,8 +526,16 @@ func refresh_locale() -> void:
 	for i in range(min(_section_opt.item_count, rules.size())):
 		var rule: Dictionary = rules[i]
 		var sid := TcgUtils.as_string(rule.get("sectionId"), "main")
-		_section_opt.set_item_text(i, i18n.tr_key("deck.section_option") % [sid, TcgUtils.as_int(rule.get("minCards")), TcgUtils.as_int(rule.get("maxCards"), 99)])
+		var sec_label := i18n.resolve_text(rule.get("label", sid)) if rule.has("label") else sid
+		if sec_label == "":
+			sec_label = sid
+		_section_opt.set_item_text(i, i18n.tr_key("deck.section_option") % [sec_label, TcgUtils.as_int(rule.get("minCards")), TcgUtils.as_int(rule.get("maxCards"), 99)])
 	_refresh_status_label()
+	if _delete_dialog != null:
+		_delete_dialog.title = i18n.tr_key("deck.confirm_delete_title")
+		var ok_btn := _delete_dialog.get_ok_button()
+		if ok_btn != null:
+			ok_btn.text = i18n.tr_key("deck.confirm_delete_ok")
 	if _json_mode == "export":
 		_json_dialog.title = i18n.tr_key("deck.export_title")
 	elif _json_mode == "import":
@@ -521,7 +557,10 @@ func _on_format_changed(idx: int) -> void:
 	_active_section_id = "main"
 	for rule in _rules():
 		var sid := TcgUtils.as_string(rule.get("sectionId"), "main")
-		_section_opt.add_item(_tr("deck.section_option", "Section: %s (%d-%d)") % [sid, TcgUtils.as_int(rule.get("minCards")), TcgUtils.as_int(rule.get("maxCards"), 99)])
+		var sec_label := i18n.resolve_text(rule.get("label", sid)) if (i18n != null and rule.has("label")) else sid
+		if sec_label == "":
+			sec_label = sid
+		_section_opt.add_item(_tr("deck.section_option", "Section: %s (%d-%d)") % [sec_label, TcgUtils.as_int(rule.get("minCards")), TcgUtils.as_int(rule.get("maxCards"), 99)])
 		_section_opt.set_item_metadata(_section_opt.item_count - 1, sid)
 		if _section_opt.item_count == 1:
 			_active_section_id = sid
@@ -719,8 +758,9 @@ func add_card_to_deck(card_id: String, section_id: String = "") -> void:
 			return
 		var reason := _card_error(rule, card_id, arr.count(card_id) + 1)
 		if reason != "":
-			_status_state = "custom"
-			_status_label.text = reason
+			_status_state = "card_err"
+			_status_args = [rule.duplicate(true), card_id, arr.count(card_id) + 1]
+			_refresh_status_label()
 			return
 	arr.append(card_id)
 	_sections[sec] = arr
@@ -957,6 +997,40 @@ func _on_saved_deck_selected(idx: int) -> void:
 
 func _update_delete_btn() -> void:
 	_delete_btn.disabled = _delete_in_flight or _deck_id == ""
+
+func _open_delete_dialog() -> void:
+	if _delete_in_flight or _deck_id == "":
+		return
+	var vp := get_viewport()
+	var owner := vp.gui_get_focus_owner() if vp != null else null
+	_delete_opener = owner if (owner != null and is_instance_valid(owner)) else _delete_btn
+	var dname := _deck_name_edit.text.strip_edges()
+	if dname == "":
+		dname = _deck_id
+	_delete_dialog.title = _tr("deck.confirm_delete_title", "Delete Saved Deck?")
+	_delete_dialog.dialog_text = _tr("deck.confirm_delete_body", "Delete \"%s\" permanently? This cannot be undone.") % dname
+	var ok_btn := _delete_dialog.get_ok_button()
+	if ok_btn != null:
+		ok_btn.text = _tr("deck.confirm_delete_ok", "Delete")
+	_delete_dialog.popup_centered()
+	call_deferred("_focus_delete_cancel")
+
+func _focus_delete_cancel() -> void:
+	if _delete_dialog == null or not _delete_dialog.visible or not _delete_dialog.is_inside_tree():
+		return
+	var cancel_btn := _delete_dialog.get_cancel_button()
+	if cancel_btn != null and cancel_btn.is_visible_in_tree():
+		cancel_btn.grab_focus()
+
+func _restore_delete_opener_focus() -> void:
+	var target: Control = _delete_opener
+	_delete_opener = null
+	if target != null and is_instance_valid(target) and target.is_visible_in_tree() and not (target is BaseButton and (target as BaseButton).disabled):
+		target.grab_focus()
+	elif _saved_list != null and _saved_list.is_visible_in_tree():
+		_saved_list.grab_focus()
+	elif _save_btn != null and _save_btn.is_visible_in_tree():
+		_save_btn.grab_focus()
 
 func delete_current_deck() -> void:
 	if not session or _deck_id == "" or _delete_in_flight:

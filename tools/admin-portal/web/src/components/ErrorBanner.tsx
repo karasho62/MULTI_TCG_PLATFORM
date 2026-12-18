@@ -46,11 +46,22 @@ export function ErrorBanner({
         info.code !== "READ_ONLY_PACK" &&
         info.code !== "CSRF_ORIGIN_REJECTED"));
   const isLlmConfig = info !== null && info.code === "LLM_NOT_CONFIGURED";
+  const isRateLimited =
+    info !== null && (info.code === "LLM_RATE_LIMITED" || info.status === 429);
   const isServiceSettingsError =
     info !== null &&
+    !isRateLimited &&
     (info.code.startsWith("NAKAMA_") || info.code.startsWith("LLM_"));
   const isUpstreamOrRetryable =
     info !== null && (info.retryable || isServiceSettingsError);
+  const retryAfterDetail = isRateLimited
+    ? info?.details?.find(
+        (d) => d.code === "RETRY_AFTER" || d.field === "retryAfterSec",
+      )
+    : undefined;
+  const retryAfterSeconds = retryAfterDetail
+    ? Number.parseInt(retryAfterDetail.message, 10)
+    : Number.NaN;
 
   const displayText =
     info?.code && info.code !== "CLIENT_ERROR" && info.code !== "HTTP_ERROR"
@@ -64,7 +75,16 @@ export function ErrorBanner({
       role={banner.kind === "error" ? "alert" : "status"}
     >
       <div className="row-between">
-        <span>{displayText}</span>
+        <div>
+          <span>{displayText}</span>
+          {isRateLimited && (
+            <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+              {Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+                ? t("err.rate_limit_hint", { seconds: retryAfterSeconds })
+                : t("err.rate_limit_generic")}
+            </div>
+          )}
+        </div>
         <div className="row">
           {isConflict && onReloadDrafts && (
             <button type="button" className="sm" onClick={onReloadDrafts}>

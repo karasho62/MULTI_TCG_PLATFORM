@@ -213,3 +213,41 @@ test("runHygieneCheck permits internal Compose nakama ports only and rejects ext
     3,
   );
 });
+
+test("runHygieneCheck flags RFC1918 and CGNAT private IPv4 literals in Compose, docs, and env-example files", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hygiene-private-ip-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const git = initTempGitRepo(tmp);
+  fs.writeFileSync(
+    path.join(tmp, "docker-compose.nas.yml"),
+    "ports: ['127.0.0.1:7350:7350']\n",
+  );
+  fs.writeFileSync(
+    path.join(tmp, ".env.nas.example"),
+    "NAKAMA_BIND_HOST=127.0.0.1\n",
+  );
+  fs.writeFileSync(path.join(tmp, "README.md"), "# Loopback 127.0.0.1\n");
+  git(["add", "."]);
+  git(["commit", "-m", "chore: clean baseline"]);
+
+  assert.equal(runHygieneCheck({ root: tmp }).ok, true);
+
+  fs.writeFileSync(
+    path.join(tmp, "docker-compose.nas.yml"),
+    "host: " + "192.168." + "1.50\n",
+  );
+  fs.writeFileSync(
+    path.join(tmp, ".env.nas.example"),
+    "NAKAMA_BIND_HOST=" + "100.64." + "12.34\n",
+  );
+  fs.writeFileSync(
+    path.join(tmp, "README.md"),
+    "Do not hardcode " + "10.0." + "0.5 or " + "172.16." + "5.9.\n",
+  );
+
+  const dirty = runHygieneCheck({ root: tmp });
+  assert.equal(dirty.ok, false);
+  const ipViolations = dirty.violations.filter((v) => v.check === "private-ip");
+  assert.equal(ipViolations.length, 4);
+});

@@ -3888,3 +3888,170 @@ test("Wave 9: seeded buildReplayTimelineChunk checkpoint/digest fuzz and nested 
   assert.ok(afterIntentMut.ok);
   assert.equal(creates, 2);
 });
+
+test("Wave 10: redactReplayRecord teams fallback, getClockFacts terminal field preservation, and PracticeBot score-tie determinism", () => {
+  const d0 = { sections: { main: ["A-1"] } };
+  const d1 = { sections: { main: ["B-1"] } };
+  const d2 = { sections: { main: ["A-2"] } };
+  const d3 = { sections: { main: ["B-2"] } };
+  const teams: TeamConfig[] = [
+    { teamId: "alpha", seats: [0, 2], leaderSeat: 0 },
+    { teamId: "beta", seats: [1, 3], leaderSeat: 1 },
+  ];
+  const replay: ReplayRecord = {
+    schema: "tcg-replay-1",
+    replayId: "rep-wave10-teams",
+    packId: "mini-pack",
+    packVersion: "1.0.0",
+    formatId: "2v2",
+    recordedAtMs: 555,
+    seed: {
+      matchId: "m-w10",
+      packId: "mini-pack",
+      packVersion: "1.0.0",
+      formatId: "2v2",
+      randomSeed: "secret-rng",
+      seats: [
+        { seatIndex: 0, playerId: "p0", deck: d0 },
+        { seatIndex: 1, playerId: "p1", deck: d1 },
+        { seatIndex: 2, playerId: "p2", deck: d2 },
+        { seatIndex: 3, playerId: "p3", deck: d3 },
+      ],
+    },
+    actions: [
+      {
+        revision: 1,
+        seatIndex: 0,
+        intent: { kind: "deploy", cardId: "A-1" },
+        events: [
+          { seq: 1, kind: "pub", visibility: { kind: "public" }, payload: {} },
+          {
+            seq: 2,
+            kind: "p_seat0",
+            visibility: { kind: "seat", seatIndex: 0 },
+            payload: {},
+          },
+          {
+            seq: 3,
+            kind: "p_alpha",
+            visibility: { kind: "team", teamId: "alpha" },
+            payload: {},
+          },
+          {
+            seq: 4,
+            kind: "p_beta",
+            visibility: { kind: "team", teamId: "beta" },
+            payload: {},
+          },
+        ],
+        timestampMs: 100,
+      },
+    ],
+    gameOver: null,
+  };
+
+  // Without teams arg, omitted SeatSeed.teamId treats seat 2 as non-teammate
+  const noTeams = redactReplayRecord(replay, { kind: "seat", seatIndex: 2 });
+  assert.deepEqual(noTeams.seed.seats[0]!.deck, { sections: {} });
+  assert.deepEqual(noTeams.actions[0]!.intent, { kind: "deploy" });
+  assert.deepEqual(
+    noTeams.actions[0]!.events.map((e) => e.kind),
+    ["pub"],
+  );
+
+  // With optional teams fallback, teammate seat 2 sees seat 0 deck, intent, and alpha events without mutating SeatSeed
+  const withTeams = redactReplayRecord(
+    replay,
+    { kind: "seat", seatIndex: 2 },
+    teams,
+  );
+  assert.equal(withTeams.seed.seats[0]!.teamId, undefined);
+  assert.deepEqual(withTeams.seed.seats[0]!.deck, d0);
+  assert.deepEqual(withTeams.seed.seats[1]!.deck, { sections: {} });
+  assert.deepEqual(withTeams.actions[0]!.intent, {
+    kind: "deploy",
+    cardId: "A-1",
+  });
+  assert.deepEqual(
+    withTeams.actions[0]!.events.map((e) => e.kind),
+    ["pub", "p_alpha"],
+  );
+
+  // Non-existent seat viewer isolates all private decks/intents/events even when teams provided
+  const unknownSeat = redactReplayRecord(
+    replay,
+    { kind: "seat", seatIndex: 99 },
+    teams,
+  );
+  assert.deepEqual(
+    unknownSeat.seed.seats.map((s) => s.deck),
+    [{ sections: {} }, { sections: {} }, { sections: {} }, { sections: {} }],
+  );
+  assert.deepEqual(unknownSeat.actions[0]!.intent, { kind: "deploy" });
+  assert.deepEqual(
+    unknownSeat.actions[0]!.events.map((e) => e.kind),
+    ["pub"],
+  );
+
+  // AuthorityOwner.getClockFacts preserves optional decisionId & eliminatedSeats after forceTerminal
+  const baseCfg = scenario();
+  const clockMod: typeof baseCfg.module = {
+    ...baseCfg.module,
+    extractClockFacts: () => ({
+      terminal: false,
+      turnNumber: 3,
+      turnOwnerSeats: [0],
+      decisionSeats: [0],
+      turnClockRunning: false,
+      decisionClockRunning: true,
+      decisionId: "dec-9",
+      eliminatedSeats: [1],
+    }),
+  };
+  const auth = start({ ...baseCfg, module: clockMod });
+  const liveProj = auth.project({ kind: "seat", seatIndex: 0 });
+  auth.forceTerminal({
+    reason: "concede",
+    winningSeats: [0],
+    losingSeats: [1],
+  });
+  const terminalFacts = auth.getClockFacts();
+  assert.equal(terminalFacts.terminal, true);
+  assert.deepEqual(terminalFacts.decisionSeats, []);
+  assert.equal(terminalFacts.turnClockRunning, false);
+  assert.equal(terminalFacts.decisionClockRunning, false);
+  assert.equal(terminalFacts.decisionId, "dec-9");
+  assert.deepEqual(terminalFacts.eliminatedSeats, [1]);
+
+  // PracticeBot deterministic tie-breaking across equal-score actions after single-pass rewrite
+  const tieLegal = {
+    seatIndex: 0,
+    revision: 1,
+    actions: [
+      {
+        kind: "pass_or_advance" as const,
+        actionId: "pass-1",
+        intentKind: "end_turn",
+        label: { en: "Pass" },
+      },
+      {
+        kind: "play_or_act" as const,
+        actionId: "dep-a",
+        intentKind: "deploy",
+        label: { en: "Deploy A" },
+      },
+      {
+        kind: "play_or_act" as const,
+        actionId: "dep-b",
+        intentKind: "deploy",
+        label: { en: "Deploy B" },
+      },
+    ],
+    prompt: null,
+    canConcede: true,
+  };
+  const pick1 = chooseDefaultBotAction(liveProj, tieLegal, "tie-seed");
+  const pick2 = chooseDefaultBotAction(liveProj, tieLegal, "tie-seed");
+  assert.deepEqual(pick1, pick2);
+  assert.equal(pick1?.intent.kind, "deploy");
+});

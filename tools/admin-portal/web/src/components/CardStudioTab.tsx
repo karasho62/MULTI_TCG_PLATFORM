@@ -156,9 +156,14 @@ export function CardStudioTab({
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<BannerState | null>(null);
   const [statusAnnouncement, setStatusAnnouncement] = useState("");
+  const [pendingCardSwitchId, setPendingCardSwitchId] = useState<string | null>(
+    null,
+  );
   const [dismissedConfigErrorPackId, setDismissedConfigErrorPackId] = useState<
     string | null
   >(null);
+  const selectAllAbortRef = useRef<AbortController | null>(null);
+  const filterGenRef = useRef(0);
   const emitDialogRef = useRef<HTMLDivElement | null>(null);
   const emitCloseRef = useRef<HTMLButtonElement | null>(null);
   const emitTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -213,6 +218,20 @@ export function CardStudioTab({
     statusFilter,
     flagFilter,
   ]);
+  const filterScopeKey = JSON.stringify([
+    debouncedQuery.trim(),
+    setFilter,
+    typeFilter,
+    colorFilter,
+    statusFilter,
+    flagFilter,
+  ]);
+  const filterScopeRef = useRef(filterScopeKey);
+  if (filterScopeRef.current !== filterScopeKey) {
+    filterScopeRef.current = filterScopeKey;
+    filterGenRef.current++;
+    selectAllAbortRef.current?.abort();
+  }
 
   const isCurrentPack = useCallback(
     (targetPackId: string | null) =>
@@ -316,8 +335,10 @@ export function CardStudioTab({
     const cleanup = () => {
       loadAbortRef.current?.abort();
       pageAbortRef.current?.abort();
+      selectAllAbortRef.current?.abort();
       loadGenRef.current++;
       pageGenRef.current++;
+      filterGenRef.current++;
     };
     cleanup();
     syncedKeyRef.current = null;
@@ -356,6 +377,7 @@ export function CardStudioTab({
     setCancelingHook(false);
     setBanner(null);
     setStatusAnnouncement("");
+    setPendingCardSwitchId(null);
     setDismissedConfigErrorPackId(null);
     setLocDirty(false);
     setLocNameError(null);
@@ -1282,19 +1304,36 @@ export function CardStudioTab({
       setSelectedIds(new Set(cards.map((c) => c.card.cardId)));
       return;
     }
+    selectAllAbortRef.current?.abort();
+    const controller = new AbortController();
+    selectAllAbortRef.current = controller;
+    const expectedFilterGen = filterGenRef.current;
     void perform(async (targetPackId) => {
       const ids = new Set<string>();
       const chunkLimit = 500;
       for (let offset = 0; offset < filteredTotalCount; offset += chunkLimit) {
-        if (!isCurrentPack(targetPackId)) return;
+        if (
+          !isCurrentPack(targetPackId) ||
+          controller.signal.aborted ||
+          filterGenRef.current !== expectedFilterGen
+        ) {
+          return;
+        }
         const pageRes = await studioApi.getDrafts(
           targetPackId,
           buildFilterParams(offset, chunkLimit),
+          controller.signal,
         );
         for (const c of pageRes.cards) ids.add(c.card.cardId);
         if (pageRes.cards.length < chunkLimit) break;
       }
-      if (isCurrentPack(targetPackId)) setSelectedIds(ids);
+      if (
+        isCurrentPack(targetPackId) &&
+        !controller.signal.aborted &&
+        filterGenRef.current === expectedFilterGen
+      ) {
+        setSelectedIds(ids);
+      }
     });
   }, [filteredTotalCount, cards, perform, isCurrentPack, buildFilterParams]);
 
@@ -1391,17 +1430,32 @@ export function CardStudioTab({
   }
 
   const trusted = detail?.summary.trust.trusted ?? false;
+  const hasUnsavedChanges = locDirty || draftDirtyFields.size > 0 || locksDirty;
+
+  const handleRequestSelectCard = useCallback(
+    (nextId: string) => {
+      if (nextId === activeCardId) return;
+      if (hasUnsavedChanges && activeCardView) {
+        setPendingCardSwitchId(nextId);
+        return;
+      }
+      setPendingCardSwitchId(null);
+      setActiveCardId(nextId);
+    },
+    [activeCardId, hasUnsavedChanges, activeCardView],
+  );
+
   const fetchHook = detail?.summary.studioConfig?.hooks?.fetch;
   const artExtractHook = detail?.summary.studioConfig?.hooks?.artExtract;
   const hooksBadgeText = !detail?.summary.studioConfig
-    ? "No studio.config.json"
+    ? t("studio.hooks.no_config")
     : fetchHook && artExtractHook
-      ? "Fetch & Art Hooks"
+      ? t("studio.hooks.both")
       : fetchHook
-        ? "Fetch Hook Only"
+        ? t("studio.hooks.fetch_only")
         : artExtractHook
-          ? "Art Extract Only"
-          : "Optional Hooks Omitted";
+          ? t("studio.hooks.art_only")
+          : t("studio.hooks.none");
   const batchCount = selectedIds.size || (activeCardId ? 1 : cards.length);
 
   const emitModalNode = emitResult ? (
@@ -1513,7 +1567,7 @@ export function CardStudioTab({
         <div className="panel stack" style={{ gap: 8 }}>
           <div className="row-between">
             <h3 className="panel-title">
-              Card Inbox ({inbox?.files.length ?? 0})
+              {t("studio.inbox.title", { count: inbox?.files.length ?? 0 })}
             </h3>
             <button
               type="button"
@@ -1526,7 +1580,7 @@ export function CardStudioTab({
                 })
               }
             >
-              Scan
+              {t("studio.inbox.scan")}
             </button>
           </div>
           <div
@@ -1540,14 +1594,14 @@ export function CardStudioTab({
           >
             <div style={{ marginBottom: 6 }}>
               {uploadingInbox
-                ? "Uploading file(s) to pack inbox..."
+                ? t("studio.inbox.uploading")
                 : !packWritable
                   ? t("packs.readonly_hint")
-                  : "Drop JSON / PDF / image files into pack inbox"}
+                  : t("studio.inbox.drop_hint")}
             </div>
             <input
               type="file"
-              aria-label="Upload files to pack inbox"
+              aria-label={t("studio.inbox.upload_aria")}
               multiple
               disabled={busy || uploadingInbox || !packWritable}
               onChange={(e) => {
@@ -1570,14 +1624,14 @@ export function CardStudioTab({
               </div>
             ))}
             {inbox && inbox.files.length === 0 && (
-              <div className="muted">Inbox folder is empty.</div>
+              <div className="muted">{t("studio.inbox.empty")}</div>
             )}
           </div>
         </div>
 
         <div className="panel stack" style={{ gap: 8 }}>
           <div className="row-between">
-            <h3 className="panel-title">Plugin Fetch &amp; Art Hooks</h3>
+            <h3 className="panel-title">{t("studio.hooks.title")}</h3>
             <span className={`pill ${fetchHook || artExtractHook ? "ok" : ""}`}>
               {hooksBadgeText}
             </span>
@@ -1585,12 +1639,12 @@ export function CardStudioTab({
           <div className="row">
             {fetchHook?.supportedSets && fetchHook.supportedSets.length > 0 ? (
               <select
-                aria-label="Fetch Set Filter"
+                aria-label={t("studio.hooks.sets_aria")}
                 style={{ flex: 1 }}
                 value={fetchSetsInput}
                 onChange={(e) => setFetchSetsInput(e.target.value)}
               >
-                <option value="">All sets</option>
+                <option value="">{t("studio.hooks.all_sets")}</option>
                 {fetchHook.supportedSets.map((s) => (
                   <option key={s} value={s}>
                     {s}
@@ -1600,8 +1654,8 @@ export function CardStudioTab({
             ) : (
               <input
                 type="text"
-                aria-label="Sets to Fetch"
-                placeholder="Sets (comma-separated)"
+                aria-label={t("studio.hooks.sets_input_aria")}
+                placeholder={t("studio.hooks.sets_placeholder")}
                 value={fetchSetsInput}
                 onChange={(e) => setFetchSetsInput(e.target.value)}
                 disabled={!fetchHook}
@@ -1640,7 +1694,7 @@ export function CardStudioTab({
                 }
               }}
             >
-              Fetch Set
+              {t("studio.hooks.fetch_set")}
             </button>
             <button
               type="button"
@@ -1675,7 +1729,7 @@ export function CardStudioTab({
                 }
               }}
             >
-              Check Updates
+              {t("studio.hooks.check_updates")}
             </button>
             <button
               type="button"
@@ -1698,7 +1752,7 @@ export function CardStudioTab({
                 }
               }}
             >
-              Extract PDF Art
+              {t("studio.hooks.extract_art")}
             </button>
           </div>
           {hookJob && (
@@ -1714,7 +1768,7 @@ export function CardStudioTab({
 
         <div className="panel stack" style={{ gap: 8 }}>
           <div className="row-between">
-            <h3 className="panel-title">Pack Audit Summary</h3>
+            <h3 className="panel-title">{t("studio.audit.title")}</h3>
             <button
               type="button"
               className="sm"
@@ -1733,7 +1787,7 @@ export function CardStudioTab({
                 })
               }
             >
-              Run Audit
+              {t("studio.audit.run_btn")}
             </button>
           </div>
           {audit?.customAudit ? (
@@ -1750,7 +1804,7 @@ export function CardStudioTab({
               {audit.customAudit.parsed !== undefined && (
                 <details style={{ marginTop: 6 }}>
                   <summary style={{ cursor: "pointer", fontSize: 12 }}>
-                    Inspect Custom Audit JSON
+                    {t("studio.audit.inspect_json")}
                   </summary>
                   <div
                     className="console"
@@ -1774,16 +1828,26 @@ export function CardStudioTab({
           )}
           {audit ? (
             <div className="row" style={{ gap: 6 }}>
-              <span className="pill info">Cards: {audit.totalCards}</span>
+              <span className="pill info">
+                {t("studio.audit.cards", { count: audit.totalCards })}
+              </span>
               <span className="pill ok">
-                Verified: {audit.draftCounts.verified}
+                {t("studio.audit.verified", {
+                  count: audit.draftCounts.verified,
+                })}
               </span>
               <span className="pill warn">
-                Review: {audit.draftCounts.needs_review}
+                {t("studio.audit.review", {
+                  count: audit.draftCounts.needs_review,
+                })}
               </span>
-              <span className="pill">Draft: {audit.draftCounts.draft}</span>
               <span className="pill">
-                Unparsed: {audit.draftCounts.unparsed}
+                {t("studio.audit.draft", { count: audit.draftCounts.draft })}
+              </span>
+              <span className="pill">
+                {t("studio.audit.unparsed", {
+                  count: audit.draftCounts.unparsed,
+                })}
               </span>
               {(audit.staleDigestCards.length > 0 ||
                 audit.pendingProposalCards.length > 0) && (
@@ -1840,20 +1904,62 @@ export function CardStudioTab({
               <span
                 className={`pill ${audit.illegalPresets.length > 0 ? "error" : "ok"}`}
               >
-                Illegal Presets: {audit.illegalPresets.length}
+                {t("studio.audit.illegal_presets", {
+                  count: audit.illegalPresets.length,
+                })}
               </span>
               <span className="pill">
-                Missing JA/ZH: {audit.missingLocalization.ja}/
-                {audit.missingLocalization.zh}
+                {t("studio.audit.missing_loc", {
+                  ja: audit.missingLocalization.ja,
+                  zh: audit.missingLocalization.zh,
+                })}
               </span>
             </div>
           ) : (
             <div className="muted" role="status" aria-live="polite">
-              Loading audit...
+              {t("studio.audit.loading")}
             </div>
           )}
         </div>
       </div>
+
+      {pendingCardSwitchId && activeCardView && (
+        <div
+          className="banner warn row-between"
+          role="alertdialog"
+          aria-label={t("studio.reviewer.unsaved_badge")}
+        >
+          <span>
+            {t("studio.dirty.banner", { cardId: activeCardView.card.cardId })}
+          </span>
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="sm"
+              onClick={() => {
+                setPendingCardSwitchId(null);
+                document.getElementById("card-loc-name-en")?.focus();
+              }}
+            >
+              {t("studio.dirty.stay_btn")}
+            </button>
+            <button
+              type="button"
+              className="sm danger"
+              onClick={() => {
+                const target = pendingCardSwitchId;
+                setPendingCardSwitchId(null);
+                setLocDirty(false);
+                setDraftDirtyFields(new Set());
+                setLocksDirty(false);
+                setActiveCardId(target);
+              }}
+            >
+              {t("studio.dirty.discard_btn")}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Split Workspace */}
       <div className="studio-split">
@@ -1914,7 +2020,7 @@ export function CardStudioTab({
             setPageSize(nextSize);
             setPage(0);
           }}
-          onSelectCard={setActiveCardId}
+          onSelectCard={handleRequestSelectCard}
           onToggleSelectCard={handleToggleSelectCard}
           onToggleSelectPage={handleToggleSelectPage}
           onSelectPage={handleSelectPage}
@@ -1938,6 +2044,7 @@ export function CardStudioTab({
           hasAnyCards={totalCardsCount > 0}
           trusted={trusted}
           writable={packWritable}
+          hasUnsavedChanges={hasUnsavedChanges}
           busy={busy}
           previewLocale={previewLocale}
           onPreviewLocaleChange={(next) => {

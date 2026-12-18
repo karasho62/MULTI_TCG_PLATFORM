@@ -1652,6 +1652,16 @@ test("Wave 9: compiled ES5 bundle runs under ES5-only VM without ES6+ globals ac
   ).size;
   assert.ok(Buffer.byteLength(code, "utf8") < 48 * 1024, "rules.es5.js budget");
   assert.ok(clientPackBytes < 20 * 1024, "client-pack.json budget");
+  assert.doesNotMatch(code, /__assign|__spreadArray/);
+
+  const projF = fixture("2v2");
+  const projOwner = projF.owner();
+  const projBefore = projOwner.project({ kind: "seat", seatIndex: 0 });
+  projBefore.seats[0]!.eliminated = true;
+  projBefore.teams![0]!.seats.push(99);
+  const projAfter = projOwner.project({ kind: "seat", seatIndex: 0 });
+  assert.equal(projAfter.seats[0]!.eliminated, false);
+  assert.deepEqual(projAfter.teams![0]!.seats, [0, 1]);
 
   const vmMod = { exports: {} as { default: typeof rules } };
   // Evaluate directly in VM context with ES6+ runtime globals blanked out

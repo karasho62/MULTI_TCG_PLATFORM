@@ -11,12 +11,14 @@ export class StudioError extends Error {
   readonly statusCode: number;
   readonly code: StudioErrorCode;
   readonly details?: Array<{ field?: string; message: string; code?: string }>;
+  readonly headers?: Record<string, string>;
 
   constructor(
     statusCode: number,
     code: StudioErrorCode,
     message: string,
     details?: Array<{ field?: string; message: string; code?: string }>,
+    headers?: Record<string, string>,
   ) {
     super(message);
     this.name = "StudioError";
@@ -24,6 +26,9 @@ export class StudioError extends Error {
     this.code = code;
     if (details !== undefined) {
       this.details = details;
+    }
+    if (headers !== undefined) {
+      this.headers = headers;
     }
   }
 }
@@ -238,8 +243,12 @@ export function sanitizeErrorText(
   clean = clean
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*/gi, "$1 [REDACTED]")
     .replace(
-      /\b(api[_-]?key|x-api-key|x-goog-api-key|authorization)\s*[:=]\s*[^\s,;]+/gi,
-      "$1=[REDACTED]",
+      /([?&](?:http_key|key|api_key|apiKey|token|access_token)=)[^&\s]+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /("?)(api[_-]?key|apiKey|x-api-key|x-goog-api-key|authorization|token|refresh_token|serverKey|secret|password)\1\s*[:=]\s*("?)[^"\s,;}\]]+\3/gi,
+      "$1$2$1=[REDACTED]",
     );
   return clean;
 }
@@ -265,6 +274,18 @@ export function validateHttpUrl(raw: string, field: string) {
 }
 
 export async function readBoundedResponseText(res: Response, maxBytes: number) {
+  const contentLenHeader = res.headers?.get?.("content-length");
+  if (contentLenHeader && /^\d+$/.test(contentLenHeader.trim())) {
+    const declared = Number.parseInt(contentLenHeader.trim(), 10);
+    if (declared > maxBytes) {
+      void res.body?.cancel?.().catch(() => {});
+      throw new StudioError(
+        502,
+        "UPSTREAM_TOO_LARGE",
+        "Upstream response exceeds size limit",
+      );
+    }
+  }
   const reader = res.body?.getReader();
   if (!reader) return "";
   const chunks: Uint8Array[] = [];
@@ -619,6 +640,13 @@ export class JobManager {
 
   getJob(jobId: string): JobRecord | null {
     return this.jobs.get(jobId) ?? null;
+  }
+
+  getRuntimeStats(): { activeJobs: number; historyJobs: number } {
+    return {
+      activeJobs: this.children.size,
+      historyJobs: this.jobs.size,
+    };
   }
 
   subscribe(jobId: string, listener: JobListener): () => void {

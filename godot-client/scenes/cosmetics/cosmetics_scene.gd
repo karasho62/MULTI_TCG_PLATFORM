@@ -35,6 +35,14 @@ func _init() -> void:
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_build_ui()
 
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_ENTER_TREE:
+		if cosmetics != null and not cosmetics.cosmetics_changed.is_connected(_sync_from_state):
+			cosmetics.cosmetics_changed.connect(_sync_from_state)
+	elif what == NOTIFICATION_EXIT_TREE:
+		if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_sync_from_state):
+			cosmetics.cosmetics_changed.disconnect(_sync_from_state)
+
 func _build_ui() -> void:
 	var scroll := ScrollContainer.new()
 	scroll.set_anchors_preset(Control.PRESET_FULL_RECT)

@@ -978,6 +978,24 @@ export function validateEs5RuntimeStdlib(ast: acorn.Program): void {
         } else {
           visitExpr(call.callee, scope, guards, false);
         }
+        if (call.arguments.length >= 2) {
+          const flagsArg = call.arguments[1]!;
+          if (
+            flagsArg.type === "Literal" &&
+            typeof (flagsArg as acorn.Literal).value === "string"
+          ) {
+            const aliases = getStaticAliases(call.callee, scope);
+            if (aliases.indexOf("RegExp") >= 0) {
+              const flags = (flagsArg as acorn.Literal).value as string;
+              if (/[^gim]/.test(flags)) {
+                throw formatAstError(
+                  `uses non-ES5 RegExp flags '${flags}'`,
+                  call,
+                );
+              }
+            }
+          }
+        }
         for (const arg of call.arguments) {
           visitExpr(arg, scope, guards, false);
         }
@@ -1865,25 +1883,30 @@ export async function buildGamePack(
   validateEs5RuntimeStdlib(ast);
 
   checkExports(finalRules, manifest.packId);
-  // Resolve existing symlink aliases & ancestor symlinks before recursively replacing output.
+  // Resolve existing symlink aliases & ancestor symlinks before replacing output.
   validateOutputPath(rawPackDir, packDir, outDir);
-  fs.rmSync(outDir, { recursive: true, force: true });
-  fs.mkdirSync(outDir, { recursive: true });
+  const existingOutStat = fs.lstatSync(outDir, { throwIfNoEntry: false });
+  if (existingOutStat && existingOutStat.isDirectory()) {
+    for (const entry of fs.readdirSync(outDir)) {
+      fs.rmSync(path.join(outDir, entry), { recursive: true, force: true });
+    }
+  } else {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.mkdirSync(outDir, { recursive: true, mode: 0o755 });
+  }
+  fs.chmodSync(outDir, 0o755);
+
+  const writeOutFile = (fileName: string, content: string) => {
+    const filePath = path.join(outDir, fileName);
+    fs.writeFileSync(filePath, content, { mode: 0o644 });
+    fs.chmodSync(filePath, 0o644);
+  };
 
   // Emit server-mounted pack files
-  fs.writeFileSync(
-    path.join(outDir, "manifest.json"),
-    JSON.stringify(manifest, null, 2) + "\n",
-  );
-  fs.writeFileSync(
-    path.join(outDir, "board.json"),
-    JSON.stringify(board, null, 2) + "\n",
-  );
-  fs.writeFileSync(
-    path.join(outDir, "catalog.json"),
-    JSON.stringify(catalog, null, 2) + "\n",
-  );
-  fs.writeFileSync(path.join(outDir, "rules.es5.js"), finalRules);
+  writeOutFile("manifest.json", JSON.stringify(manifest, null, 2) + "\n");
+  writeOutFile("board.json", JSON.stringify(board, null, 2) + "\n");
+  writeOutFile("catalog.json", JSON.stringify(catalog, null, 2) + "\n");
+  writeOutFile("rules.es5.js", finalRules);
 
   // Emit script-free client presentation bundle for Godot
   const clientPack = {
@@ -1906,7 +1929,7 @@ export async function buildGamePack(
     catalog,
   };
   const clientPackJson = JSON.stringify(clientPack) + "\n";
-  fs.writeFileSync(path.join(outDir, "client-pack.json"), clientPackJson);
+  writeOutFile("client-pack.json", clientPackJson);
 
   return {
     packId: manifest.packId,

@@ -7,10 +7,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  authDevice,
   closeActiveSockets,
   main as runNakamaSmoke,
   normalizeNakamaHttpUrl,
   resolvePositiveTimeoutMs,
+  resolveSmokeConfig,
+  rpc,
+  withStartupRetry,
 } from "./nakama-smoke.mjs";
 
 const DEFAULT_ROOT = path.resolve(
@@ -51,6 +55,9 @@ export function parseVerifyArgs(argv) {
     envFile: null,
     requireNonDefaultEnv: false,
     skipNakamaSmoke: false,
+    healthOnly: false,
+    expectPacks: null,
+    expectZeroSkipped: false,
     skipStudio: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -60,7 +67,19 @@ export function parseVerifyArgs(argv) {
     else if (arg === "--require-non-default-env")
       opts.requireNonDefaultEnv = true;
     else if (arg === "--skip-nakama-smoke") opts.skipNakamaSmoke = true;
-    else if (arg === "--skip-studio") opts.skipStudio = true;
+    else if (arg === "--health-only") opts.healthOnly = true;
+    else if (arg === "--expect-zero-skipped") opts.expectZeroSkipped = true;
+    else if (arg === "--expect-packs") {
+      const val = argv[++i];
+      if (!val || val.startsWith("-")) {
+        throw new Error("Missing value for --expect-packs");
+      }
+      opts.expectPacks = Number(val);
+    } else if (arg.startsWith("--expect-packs=")) {
+      const val = arg.slice(15);
+      if (!val) throw new Error("Missing value for --expect-packs");
+      opts.expectPacks = Number(val);
+    } else if (arg === "--skip-studio") opts.skipStudio = true;
     else if (arg === "--env-file") {
       const val = argv[++i];
       if (!val || val.startsWith("-")) {
@@ -74,6 +93,12 @@ export function parseVerifyArgs(argv) {
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
+  }
+  if (
+    opts.expectPacks !== null &&
+    (!Number.isSafeInteger(opts.expectPacks) || opts.expectPacks < 1)
+  ) {
+    throw new Error("--expect-packs must be a positive integer >= 1");
   }
   return opts;
 }
@@ -223,23 +248,128 @@ export async function verifyStudioEndpoint(studioUrl, timeoutMs = 10_000) {
   };
 }
 
+export async function verifyNakamaHealth(env = process.env, options = {}) {
+  const config = resolveSmokeConfig(env);
+  const expectPacks = options.expectPacks ?? null;
+  const expectZeroSkipped = options.expectZeroSkipped === true;
+
+  const token = await withStartupRetry(
+    () => authDevice("verify-deploy-health-probe", config),
+    "authDevice(health-probe)",
+  );
+  const health = await withStartupRetry(
+    () => rpc(token, "tcg_health", {}, config),
+    "tcg_health",
+  );
+  if (!health || health.ok !== true || !health.value) {
+    throw new Error(
+      `Nakama tcg_health returned non-ok payload at ${config.httpBase}`,
+    );
+  }
+  const packCount = health.value.packCount;
+  const minPacks = expectPacks ?? 1;
+  if (typeof packCount !== "number" || packCount < minPacks) {
+    throw new Error(
+      `Nakama tcg_health expected at least ${minPacks} pack(s), got ${String(packCount)}`,
+    );
+  }
+  const skipped = health.value.skippedPackCount;
+  if (typeof skipped === "number") {
+    if (skipped !== 0) {
+      throw new Error(
+        `Nakama tcg_health reported ${skipped} skipped pack(s); expected 0`,
+      );
+    }
+  } else if (expectZeroSkipped) {
+    throw new Error(
+      "Nakama tcg_health omitted numeric skippedPackCount while --expect-zero-skipped was requested",
+    );
+  }
+
+  return {
+    ok: true,
+    httpBase: config.httpBase,
+    packCount,
+    skippedPackCount: typeof skipped === "number" ? skipped : null,
+    packs: Array.isArray(health.value.packs) ? health.value.packs : [],
+  };
+}
+
+export function deriveNakamaHttpUrlFromBindEnv(env = {}) {
+  const explicit =
+    typeof env.NAKAMA_HTTP_URL === "string" ? env.NAKAMA_HTTP_URL.trim() : "";
+  if (explicit) return explicit;
+  const rawHost =
+    typeof env.NAKAMA_BIND_HOST === "string" ? env.NAKAMA_BIND_HOST.trim() : "";
+  if (!rawHost) return undefined;
+  let host = rawHost;
+  if (host === "0.0.0.0" || host === "::" || host === "[::]") {
+    host = "127.0.0.1";
+  } else if (host.includes(":") && !host.startsWith("[")) {
+    host = `[${host}]`;
+  }
+  const rawPort =
+    typeof env.NAKAMA_HTTP_PORT === "string" && env.NAKAMA_HTTP_PORT.trim()
+      ? env.NAKAMA_HTTP_PORT.trim()
+      : "7350";
+  const port = Number(rawPort);
+  if (
+    !/^\d+$/.test(rawPort) ||
+    !Number.isSafeInteger(port) ||
+    port < 1 ||
+    port > 65535
+  ) {
+    throw new Error(
+      `Invalid NAKAMA_HTTP_PORT "${rawPort}": expected integer port 1..65535`,
+    );
+  }
+  return `http://${host}:${port}`;
+}
+
 export async function runVerifyDeploy(options = {}) {
   const root = path.resolve(options.root || DEFAULT_ROOT);
   const baseEnv = options.env || process.env;
   const fileEnv = options.envFile ? loadEnvFileSafe(options.envFile, root) : {};
   const mergedEnv = { ...fileEnv, ...baseEnv };
+  if (
+    typeof mergedEnv.NAKAMA_HTTP_URL !== "string" ||
+    !mergedEnv.NAKAMA_HTTP_URL.trim()
+  ) {
+    const derivedHttpUrl = deriveNakamaHttpUrlFromBindEnv(mergedEnv);
+    if (derivedHttpUrl) {
+      mergedEnv.NAKAMA_HTTP_URL = derivedHttpUrl;
+    }
+  }
 
   const shouldCheckEnv =
     Boolean(options.envFile) || options.requireNonDefaultEnv === true;
   const envResult = shouldCheckEnv ? validateNasEnv(mergedEnv) : null;
 
   let nakamaSmoke = null;
+  let nakamaHealth = null;
   if (!options.skipNakamaSmoke) {
-    try {
-      await runNakamaSmoke(mergedEnv);
-      nakamaSmoke = { ok: true };
-    } finally {
-      closeActiveSockets();
+    if (options.healthOnly) {
+      nakamaHealth = await verifyNakamaHealth(mergedEnv, {
+        expectPacks: options.expectPacks ?? null,
+        expectZeroSkipped: options.expectZeroSkipped === true,
+      });
+    } else {
+      try {
+        await runNakamaSmoke(mergedEnv);
+        nakamaSmoke = { ok: true };
+      } finally {
+        closeActiveSockets();
+      }
+      if (options.expectPacks !== null && options.expectPacks !== undefined) {
+        nakamaHealth = await verifyNakamaHealth(mergedEnv, {
+          expectPacks: options.expectPacks,
+          expectZeroSkipped: options.expectZeroSkipped === true,
+        });
+      } else if (options.expectZeroSkipped === true) {
+        nakamaHealth = await verifyNakamaHealth(mergedEnv, {
+          expectZeroSkipped: true,
+        });
+      }
     }
   }
 
@@ -255,9 +385,9 @@ export async function runVerifyDeploy(options = {}) {
     studio = await verifyStudioEndpoint(rawStudioUrl, studioTimeoutMs);
   }
 
-  if (!envResult && !nakamaSmoke && !studio) {
+  if (!envResult && !nakamaSmoke && !nakamaHealth && !studio) {
     throw new Error(
-      "Nothing selected to verify: enable Nakama smoke, set STUDIO_URL, or pass --env-file / --require-non-default-env",
+      "Nothing selected to verify: enable Nakama smoke/health, set STUDIO_URL, or pass --env-file / --require-non-default-env",
     );
   }
 
@@ -265,6 +395,7 @@ export async function runVerifyDeploy(options = {}) {
     ok: true,
     envChecked: envResult,
     nakamaSmoke,
+    nakamaHealth,
     studio,
   };
 }
@@ -283,8 +414,8 @@ if (isMain) {
   }
   if (opts.help) {
     console.log(
-      "Usage: node scripts/verify-deploy.mjs [--env-file <path>] [--require-non-default-env] [--skip-nakama-smoke] [--skip-studio] [--json] [--help]\n" +
-        "Validates non-default NAS secrets, runs scripts/nakama-smoke.mjs against NAKAMA_HTTP_URL, and probes STUDIO_URL when set.",
+      "Usage: node scripts/verify-deploy.mjs [--env-file <path>] [--require-non-default-env] [--health-only] [--expect-packs <n>] [--expect-zero-skipped] [--skip-nakama-smoke] [--skip-studio] [--json] [--help]\n" +
+        "Validates non-default NAS secrets, checks Nakama health/pack counts or runs scripts/nakama-smoke.mjs, and probes STUDIO_URL when set.",
     );
     process.exit(0);
   }
@@ -300,6 +431,11 @@ if (isMain) {
       }
       if (report.nakamaSmoke) {
         console.log("✔ Live Nakama smoke suite passed");
+      }
+      if (report.nakamaHealth) {
+        console.log(
+          `✔ Nakama tcg_health verified (packs=${report.nakamaHealth.packCount}, skipped=${report.nakamaHealth.skippedPackCount ?? "n/a"})`,
+        );
       }
       if (report.studio) {
         console.log(

@@ -1,0 +1,257 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type {
+  DoctorReport,
+  JobRecord,
+  StudioRuntimeInfo,
+} from "../../../server/studio-types.js";
+import { StudioApiError, studioApi } from "../api.js";
+import { DoctorTab } from "../components/DoctorTab.js";
+import { I18nProvider, UI_STRINGS } from "../i18n.js";
+import {
+  MockEventSource,
+  installMockEventSource,
+} from "./mock-event-source.js";
+
+function makeRuntime(
+  overrides: Partial<StudioRuntimeInfo> = {},
+): StudioRuntimeInfo {
+  return {
+    mode: "container",
+    hasNpm: false,
+    hasPackageJson: false,
+    nonLoopbackBind: false,
+    hasAllowedHosts: false,
+    hasAllowedOrigins: false,
+    writableSettings: true,
+    writablePacksCount: 0,
+    readOnlyPacksCount: 1,
+    uptimeSec: 125,
+    rssBytes: 64 * 1024 * 1024,
+    activeSseStreams: 2,
+    activeJobs: 1,
+    historyJobs: 4,
+    cacheCounts: {
+      cardFiles: 12,
+      catalogIndexes: 2,
+      authoringStores: 1,
+    },
+    ...overrides,
+  };
+}
+
+function makeDoctorReport(overrides: Partial<DoctorReport> = {}): DoctorReport {
+  return {
+    generatedAt: "2026-01-01T00:00:00Z",
+    platformRoot: "/workspace",
+    protocolVersion: "1.0.0",
+    sdkApiVersion: "0.1.0",
+    runtime: makeRuntime(),
+    checks: [{ id: "node", label: "Node.js", status: "ok", value: "v22" }],
+    stagedPacks: [],
+    packs: [
+      {
+        packId: "demo-elements",
+        packVersion: "1.0.0",
+        packDir: "/workspace/packs/demo-elements",
+        source: "builtin",
+        compat: {
+          ok: true,
+          protocolVersion: "1.0.0",
+          sdkApiVersion: "0.1.0",
+          errors: [],
+          warnings: [],
+        },
+        trust: { trusted: false, configDigest: "abc" },
+        hasDist: true,
+        distFreshness: "fresh",
+        stagingStatus: "fresh",
+        writable: false,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+describe("DoctorTab Wave 10 telemetry, guards, errorRetry & stream focus", () => {
+  let restoreEventSource: () => void;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    restoreEventSource = installMockEventSource();
+  });
+
+  afterEach(() => {
+    restoreEventSource();
+    vi.restoreAllMocks();
+  });
+
+  it("renders container telemetry, enforces aria-disabled guards on read-only/container tasks, and exposes Copy Log", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    vi.spyOn(studioApi, "getDoctor").mockResolvedValue(makeDoctorReport());
+    vi.spyOn(studioApi, "listJobs").mockResolvedValue({
+      jobs: [
+        {
+          jobId: "job-prev",
+          task: "test",
+          label: "Doctor Smoke",
+          command: "npm test",
+          cwd: "/workspace",
+          status: "succeeded",
+          exitCode: 0,
+          startedAt: "2026-01-01T00:00:00Z",
+          output: "all checks green\n",
+        },
+      ],
+    });
+    const runTaskSpy = vi.spyOn(studioApi, "runDoctorTask");
+
+    render(
+      <I18nProvider initialLocale="en">
+        <DoctorTab activePackId="demo-elements" onPacksChanged={vi.fn()} />
+      </I18nProvider>,
+    );
+
+    expect(
+      await screen.findByText(UI_STRINGS["doctor.container_banner"].en),
+    ).toBeInTheDocument();
+
+    const telemetryRegion = screen.getByLabelText(
+      UI_STRINGS["doctor.runtime.title"].en,
+    );
+    expect(telemetryRegion).toHaveTextContent("Mode: container");
+    expect(telemetryRegion).toHaveTextContent("Uptime: 125s");
+    expect(telemetryRegion).toHaveTextContent("RSS: 64 MB");
+    expect(telemetryRegion).toHaveTextContent("SSE Streams: 2");
+    expect(telemetryRegion).toHaveTextContent("Jobs: 1 active / 4 history");
+    expect(telemetryRegion).toHaveTextContent(
+      "Caches: 12 files · 2 indexes · 1 stores",
+    );
+
+    // Quick platform gate disabled in container mode
+    const ciGate = screen.getByRole("button", { name: "Run ci:fast" });
+    expect(ciGate).toHaveAttribute("aria-disabled", "true");
+    await user.click(ciGate);
+    expect(runTaskSpy).not.toHaveBeenCalled();
+
+    // Read-only badge & disabled matrix gates
+    expect(
+      screen.getByText(UI_STRINGS["common.read_only"].en),
+    ).toBeInTheDocument();
+    const packTestBtn = screen.getByRole("button", {
+      name: "Run test for demo-elements",
+    });
+    expect(packTestBtn).toHaveAttribute("aria-disabled", "true");
+
+    // Copy Log button copies rendered output cleanly
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["common.stream.copy_log"].en,
+      }),
+    );
+    expect(writeText).toHaveBeenCalledWith("all checks green\n");
+  });
+
+  it("supports post-load errorRetry and moves focus to log console on stream Reconnect", async () => {
+    vi.useFakeTimers();
+    const runTaskSpy = vi
+      .spyOn(studioApi, "runDoctorTask")
+      .mockRejectedValueOnce(
+        new StudioApiError({
+          status: 500,
+          code: "INTERNAL_ERROR",
+          message: "Temporary failure",
+        }),
+      )
+      .mockResolvedValueOnce({
+        jobId: "job-live",
+        task: "typecheck",
+        label: "Typecheck",
+        command: "npm run typecheck",
+        cwd: "/workspace",
+        status: "running",
+        exitCode: null,
+        startedAt: "2026-01-01T00:00:00Z",
+        output: "",
+      } satisfies JobRecord);
+
+    vi.spyOn(studioApi, "getDoctor").mockResolvedValue(
+      makeDoctorReport({
+        runtime: makeRuntime({
+          mode: "workspace",
+          hasNpm: true,
+          hasPackageJson: true,
+          writablePacksCount: 1,
+          readOnlyPacksCount: 0,
+        }),
+      }),
+    );
+    vi.spyOn(studioApi, "listJobs").mockResolvedValue({ jobs: [] });
+    vi.spyOn(studioApi, "getJob").mockImplementation(async () => ({
+      jobId: "job-live",
+      task: "typecheck",
+      label: "Typecheck",
+      command: "npm run typecheck",
+      cwd: "/workspace",
+      status: "running",
+      exitCode: null,
+      startedAt: "2026-01-01T00:00:00Z",
+      output: "",
+    }));
+
+    render(
+      <I18nProvider initialLocale="en">
+        <DoctorTab activePackId="demo-elements" onPacksChanged={vi.fn()} />
+      </I18nProvider>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const gateBtn = screen.getByRole("button", { name: "Run ci:fast" });
+    expect(gateBtn).toHaveAttribute("aria-disabled", "false");
+
+    await act(async () => {
+      fireEvent.click(gateBtn);
+      await Promise.resolve();
+    });
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("[INTERNAL_ERROR]");
+
+    await act(async () => {
+      fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+      await Promise.resolve();
+    });
+    expect(runTaskSpy).toHaveBeenCalledTimes(2);
+    expect(MockEventSource.instances).toHaveLength(1);
+
+    // Exhaust 4 SSE reconnect attempts, then verify Reconnect moves focus to role="log"
+    for (const delay of [500, 1500, 3000, 5000]) {
+      await act(async () => {
+        MockEventSource.instances.at(-1)!.triggerError();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(delay);
+      });
+    }
+    await act(async () => {
+      MockEventSource.instances.at(-1)!.triggerError();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const reconnectBtn = screen.getByRole("button", {
+      name: UI_STRINGS["common.stream.reconnect"].en,
+    });
+    reconnectBtn.focus();
+    fireEvent.click(reconnectBtn);
+    expect(screen.getByRole("log")).toHaveFocus();
+  });
+});

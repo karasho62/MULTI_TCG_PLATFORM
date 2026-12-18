@@ -46,6 +46,7 @@ var _pending_drop_actions: bool = false
 var _targeting_active: bool = false
 var _rebuild_deferred_during_drag: bool = false
 var _inspector_focus_target: Control = null
+var _surface_focus_controls: Array[Control] = []
 
 func _init() -> void:
 	size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -68,6 +69,7 @@ func clear_board() -> void:
 	_last_selected_refs.clear()
 	_last_highlight_ids.clear()
 	_card_views_by_key.clear()
+	_surface_focus_controls.clear()
 	_last_rendered_revision = -1
 	_last_rendered_match_id = ""
 	_last_rendered_viewer_key = ""
@@ -243,6 +245,19 @@ func render_projection(
 		and mid == _last_rendered_match_id
 		and viewer_key == _last_rendered_viewer_key
 	)
+	var want_hand_h := 112.0 if (cosmetics != null and cosmetics.square_cards_mode) else 184.0
+	var same_prompt_selection_sync := (
+		prompt_active
+		and _prompt_active
+		and rev >= 0
+		and rev == _last_rendered_revision
+		and mid == _last_rendered_match_id
+		and viewer_key == _last_rendered_viewer_key
+		and not _card_views_by_key.is_empty()
+		and not _has_active_drag()
+		and _hand_scroll != null
+		and is_equal_approx(_hand_scroll.custom_minimum_size.y, want_hand_h)
+	)
 	_last_rendered_revision = rev
 	_last_rendered_match_id = mid
 	_last_rendered_viewer_key = viewer_key
@@ -254,7 +269,7 @@ func render_projection(
 	_last_selected_refs = selected_refs.duplicate()
 	_last_highlight_ids = highlight_candidate_ids.duplicate()
 	_index_legal_actions(projection)
-	if not same_rev_sync:
+	if not same_rev_sync and not same_prompt_selection_sync:
 		_clear_pending_selections()
 	elif not _pending_targeted_action.is_empty():
 		var src_key := TcgUtils.ref_key(_pending_targeted_action.get("sourceRef"))
@@ -267,11 +282,34 @@ func render_projection(
 				break
 		if not still_legal:
 			_clear_pending_selections()
+	if same_prompt_selection_sync:
+		_update_card_selection_states(selected_refs, highlight_candidate_ids)
+		return
 	if same_rev_sync and _has_active_drag():
 		_rebuild_deferred_during_drag = true
 		return
 	_rebuild_deferred_during_drag = false
 	_rebuild_board_ui()
+
+func _update_card_selection_states(selected_refs: Array, highlight_candidate_ids: Dictionary) -> void:
+	var selected_ids := {}
+	for r in selected_refs:
+		var rk := TcgUtils.ref_key(r)
+		if rk != "":
+			selected_ids[rk] = true
+	var pack_id := TcgUtils.as_string(_current_projection.get("packId", ""))
+	for key in _card_views_by_key.keys():
+		var cv := _card_views_by_key[key] as CardView
+		if cv == null or not is_instance_valid(cv):
+			continue
+		var hid := TcgUtils.is_entity_hidden(cv.entity)
+		var is_hand := cv._face.visible and cv.custom_minimum_size == CardView.SIZE_HAND
+		var acts: Array = [] if _prompt_active else _current_legal_by_source.get(key, [])
+		var can_act := not hid and (acts.size() > 0 or _is_highlighted(cv.entity.get("ref"), highlight_candidate_ids))
+		var sel := not hid and selected_ids.has(key)
+		var show_chip := cv._seat_chip.text != ""
+		cv.setup(pack_id, cv.entity, _i18n, _assets, _cosmetics, can_act, sel, acts, is_hand, cv.is_compact_resource, show_chip)
+	_apply_inspector_focus_target()
 
 func _has_active_drag() -> bool:
 	var vp := get_viewport()
@@ -305,14 +343,24 @@ func set_inspector_focus_target(target: Control) -> void:
 func _apply_inspector_focus_target() -> void:
 	var np := NodePath("")
 	var target := _inspector_focus_target
+	var all_ctrls: Array[Control] = []
 	for cv_v in _card_views_by_key.values():
-		var cv := cv_v as CardView
-		if cv == null or not is_instance_valid(cv):
+		if cv_v is Control:
+			all_ctrls.append(cv_v)
+	for extra in _surface_focus_controls:
+		if extra is Control:
+			all_ctrls.append(extra)
+	if _action_bar != null:
+		for child in _action_bar.get_children():
+			if child is Button:
+				all_ctrls.append(child)
+	for ctrl in all_ctrls:
+		if ctrl == null or not is_instance_valid(ctrl):
 			continue
-		if target != null and is_instance_valid(target) and cv.is_inside_tree() and target.is_inside_tree():
-			cv.focus_neighbor_right = cv.get_path_to(target)
+		if target != null and is_instance_valid(target) and ctrl.is_inside_tree() and target.is_inside_tree():
+			ctrl.focus_neighbor_right = ctrl.get_path_to(target)
 		else:
-			cv.focus_neighbor_right = np
+			ctrl.focus_neighbor_right = np
 
 func _rebuild_board_ui() -> void:
 	if _current_projection.is_empty() or _cosmetics == null or _i18n == null or _assets == null:
@@ -326,6 +374,7 @@ func _rebuild_board_ui() -> void:
 		focus_ref_key = TcgUtils.ref_key((cur_focus as CardView).entity.get("ref"))
 	render_count += 1
 	_card_views_by_key.clear()
+	_surface_focus_controls.clear()
 	if _hand_scroll != null:
 		_hand_scroll.custom_minimum_size.y = 112 if _cosmetics.square_cards_mode else 184
 	var projection := _current_projection
@@ -603,7 +652,14 @@ func _build_team_header(
 	name_lbl.add_theme_font_size_override("font_size", 12)
 	name_lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
 	name_lbl.focus_mode = Control.FOCUS_ALL
-	name_lbl.focus_entered.connect(func() -> void: _on_surface_ctrl_focused(name_lbl))
+	name_lbl.focus_entered.connect(func() -> void:
+		name_lbl.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
+		_on_surface_ctrl_focused(name_lbl)
+	)
+	name_lbl.focus_exited.connect(func() -> void:
+		name_lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
+	)
+	_surface_focus_controls.append(name_lbl)
 
 	var header := HBoxContainer.new()
 	header.add_theme_constant_override("separation", 10)
@@ -626,6 +682,7 @@ func _build_team_header(
 			if _targeting_active:
 				targeting_moved.emit(target_btn.get_global_rect().get_center())
 		)
+		_surface_focus_controls.append(target_btn)
 		header.add_child(target_btn)
 	return {"header": header, "show_shields": show_shields, "show_base": show_base}
 
@@ -687,7 +744,14 @@ func _build_seat_trays(projection: Dictionary, team_seats: Array, field_specs: D
 		tray_lbl.add_theme_font_size_override("font_size", 11)
 		tray_lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 		tray_lbl.focus_mode = Control.FOCUS_ALL
-		tray_lbl.focus_entered.connect(func() -> void: _on_surface_ctrl_focused(tray_lbl))
+		tray_lbl.focus_entered.connect(func() -> void:
+			tray_lbl.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
+			_on_surface_ctrl_focused(tray_lbl)
+		)
+		tray_lbl.focus_exited.connect(func() -> void:
+			tray_lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
+		)
+		_surface_focus_controls.append(tray_lbl)
 		trays.add_child(tray_lbl)
 	return trays
 
@@ -772,6 +836,7 @@ func _build_field_row_group(
 		empty_btn.tooltip_text = ("%s: %s" % [row.label, empty_txt]) if row.label != "" else empty_txt
 		TcgThemeFactory.style_button(empty_btn, false)
 		empty_btn.focus_entered.connect(func() -> void: _on_surface_ctrl_focused(empty_btn))
+		_surface_focus_controls.append(empty_btn)
 		strip.add_child(empty_btn)
 	group.add_child(_scroll_row(strip))
 	return group
@@ -946,6 +1011,8 @@ func _add_action_button(label: String, callback: Callable, primary: bool = true)
 			targeting_moved.emit(button.get_global_rect().get_center())
 	)
 	_action_bar.add_child(button)
+	if _inspector_focus_target != null and is_instance_valid(_inspector_focus_target) and is_inside_tree() and _inspector_focus_target.is_inside_tree():
+		button.focus_neighbor_right = button.get_path_to(_inspector_focus_target)
 
 func _focus_first_action_button() -> void:
 	if _action_bar == null or not _action_bar.visible or not _action_bar.is_visible_in_tree():

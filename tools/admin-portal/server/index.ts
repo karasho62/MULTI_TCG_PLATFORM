@@ -1,8 +1,12 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import zlib from "node:zlib";
 import type { DeckSubmission } from "@tcg/platform-kernel";
 import {
   VALID_REVIEW_STATUSES,
@@ -43,6 +47,7 @@ import {
 } from "./nakama-ops-service.js";
 import {
   filterPackCardLazyEntries,
+  getPackCatalogSignature,
   getPackDetail,
   listPackSummaries,
   resolveCardArtFile,
@@ -63,6 +68,16 @@ import {
 
 const MAX_JSON_BODY_BYTES = 25 * 1024 * 1024; // 25 MB to support inbox file drops
 const MAX_DEFAULT_JSON_BODY_BYTES = 1024 * 1024; // 1 MB default for general JSON mutations
+const GZIP_MIN_BYTES = 4096;
+const MAX_SSE_CLIENTS = 32;
+const MAX_SSE_BUFFER_BYTES = 512 * 1024;
+const COMPRESSIBLE_STATIC_MIME_PREFIXES = [
+  "text/",
+  "application/javascript",
+  "application/json",
+  "image/svg+xml",
+];
+const gzipAsync = promisify(zlib.gzip);
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 type AllowedHostRule = {
   hostname: string;
@@ -96,16 +111,20 @@ function parseHostHeaderLike(raw: string): {
   if (!raw || /[\s\r\n\0/?#@*]/.test(raw) || raw.includes("://")) {
     return null;
   }
-  const hostPortMatch = /^(\[[^\]]+\]|[^:\[\]]+)(?::(\d+))?$/.exec(raw);
+  const normalizedRaw = net.isIPv6(raw) ? `[${raw}]` : raw;
+  const hostPortMatch = /^(\[[^\]]+\]|[^:\[\]]+)(?::(\d+))?$/.exec(
+    normalizedRaw,
+  );
   if (!hostPortMatch) return null;
   let explicitPort: number | null = null;
   if (hostPortMatch[2] !== undefined) {
+    if (!/^[1-9]\d{0,4}$/.test(hostPortMatch[2])) return null;
     const p = Number(hostPortMatch[2]);
     if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
     explicitPort = p;
   }
   try {
-    const parsed = new URL("http://" + raw);
+    const parsed = new URL("http://" + normalizedRaw);
     if (
       !parsed.hostname ||
       parsed.username ||
@@ -243,6 +262,39 @@ function validateCardIdArray(val: unknown): string[] {
   return val;
 }
 
+function stripWeakEtagPrefix(tag: string): string {
+  const trimmed = tag.trim();
+  return trimmed.startsWith("W/") || trimmed.startsWith("w/")
+    ? trimmed.slice(2).trim()
+    : trimmed;
+}
+
+function matchesIfNoneMatch(
+  headerValue: string | string[] | undefined,
+  ...candidates: string[]
+): boolean {
+  if (!headerValue || candidates.length === 0) return false;
+  const raw = Array.isArray(headerValue) ? headerValue.join(",") : headerValue;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed === "*") return true;
+  const normalizedCandidates = new Set(candidates.map(stripWeakEtagPrefix));
+  for (const part of trimmed.split(",")) {
+    const cleaned = stripWeakEtagPrefix(part);
+    if (cleaned === "*" || (cleaned && normalizedCandidates.has(cleaned))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function acceptsGzip(req: http.IncomingMessage): boolean {
+  const raw = req.headers["accept-encoding"];
+  if (!raw) return false;
+  const joined = Array.isArray(raw) ? raw.join(",") : raw;
+  return /\bgzip\b/i.test(joined);
+}
+
 function sendJson(
   res: http.ServerResponse,
   statusCode: number,
@@ -258,6 +310,62 @@ function sendJson(
   res.end(payload);
 }
 
+async function sendApiJson(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  statusCode: number,
+  body: unknown,
+  headers?: Record<string, string>,
+  options?: { etag?: string },
+): Promise<void> {
+  const etag = options?.etag;
+  if (etag && matchesIfNoneMatch(req.headers["if-none-match"], etag)) {
+    res.writeHead(304, {
+      "Cache-Control": headers?.["Cache-Control"] ?? "private, no-cache",
+      ETag: etag,
+      Vary: "Accept-Encoding",
+    });
+    res.end();
+    return;
+  }
+
+  const rawBuf = Buffer.from(JSON.stringify(body), "utf8");
+  const baseHeaders: Record<string, string> = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    Vary: "Accept-Encoding",
+    ...(etag ? { ETag: etag } : {}),
+    ...(headers ?? {}),
+  };
+
+  if (
+    (req.method ?? "GET").toUpperCase() !== "HEAD" &&
+    rawBuf.byteLength >= GZIP_MIN_BYTES &&
+    acceptsGzip(req)
+  ) {
+    try {
+      const gz = await gzipAsync(rawBuf);
+      if (gz.byteLength < rawBuf.byteLength) {
+        res.writeHead(statusCode, {
+          ...baseHeaders,
+          "Content-Encoding": "gzip",
+          "Content-Length": String(gz.byteLength),
+        });
+        res.end(gz);
+        return;
+      }
+    } catch {
+      // Fall back to uncompressed JSON response
+    }
+  }
+
+  res.writeHead(statusCode, {
+    ...baseHeaders,
+    "Content-Length": String(rawBuf.byteLength),
+  });
+  res.end(rawBuf);
+}
+
 function sendError(res: http.ServerResponse, err: unknown): void {
   if (err instanceof StudioError) {
     const body: ApiErrorBody = {
@@ -267,7 +375,7 @@ function sendError(res: http.ServerResponse, err: unknown): void {
         ...(err.details !== undefined ? { details: err.details } : {}),
       },
     };
-    sendJson(res, err.statusCode, body);
+    sendJson(res, err.statusCode, body, err.headers);
     return;
   }
   const body: ApiErrorBody = {
@@ -286,6 +394,13 @@ function assertLocalhostMutationSafety(
 ): void {
   if (!MUTATING_METHODS.has(method)) return;
 
+  if ((req.headersDistinct.origin?.length ?? 0) > 1) {
+    throw new StudioError(
+      403,
+      "CSRF_ORIGIN_REJECTED",
+      "Multiple Origin headers are not permitted",
+    );
+  }
   const originHeader = req.headers.origin;
   if (originHeader !== undefined) {
     let parsedOrigin: URL;
@@ -409,6 +524,7 @@ function streamFileResponse(
 }
 
 function serveStaticFile(
+  req: http.IncomingMessage,
   res: http.ServerResponse,
   webDistDir: string,
   pathname: string,
@@ -441,15 +557,65 @@ function serveStaticFile(
 
   const ext = path.extname(fileToServe).toLowerCase();
   const mime = STATIC_MIME_TYPES[ext] ?? "application/octet-stream";
-  const etag = `"${Math.trunc(st.mtimeMs).toString(36)}-${st.size.toString(36)}"`;
+  const rawEtag = `"${Math.trunc(st.mtimeMs).toString(36)}-${st.size.toString(36)}"`;
+  const cacheControl = ext === ".html" ? "no-cache" : "public, max-age=3600";
+  const wantsGzip =
+    (req.method ?? "GET").toUpperCase() !== "HEAD" &&
+    st.size >= GZIP_MIN_BYTES &&
+    acceptsGzip(req) &&
+    COMPRESSIBLE_STATIC_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix));
+  const etag = wantsGzip ? rawEtag.replace(/"$/, '-gz"') : rawEtag;
+
+  if (
+    matchesIfNoneMatch(
+      req.headers["if-none-match"],
+      rawEtag,
+      `${rawEtag.slice(0, -1)}-gz"`,
+    )
+  ) {
+    res.writeHead(304, {
+      ETag: etag,
+      "Cache-Control": cacheControl,
+      Vary: "Accept-Encoding",
+    });
+    res.end();
+    return true;
+  }
+
+  if (wantsGzip) {
+    res.writeHead(200, {
+      "Content-Type": mime,
+      "Content-Encoding": "gzip",
+      Vary: "Accept-Encoding",
+      ETag: etag,
+      "Cache-Control": cacheControl,
+    });
+    const fileStream = fs.createReadStream(fileToServe);
+    const gzipStream = zlib.createGzip();
+    const failStream = () => {
+      if (!fileStream.destroyed) fileStream.destroy();
+      if (!gzipStream.destroyed) gzipStream.destroy();
+      if (!res.destroyed) res.destroy();
+    };
+    fileStream.on("error", failStream);
+    gzipStream.on("error", failStream);
+    res.once("close", () => {
+      if (!fileStream.destroyed) fileStream.destroy();
+      if (!gzipStream.destroyed) gzipStream.destroy();
+    });
+    fileStream.pipe(gzipStream).pipe(res);
+    return true;
+  }
+
   streamFileResponse(
     res,
     fileToServe,
     {
       "Content-Type": mime,
       "Content-Length": String(st.size),
-      ETag: etag,
-      "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=3600",
+      ETag: rawEtag,
+      Vary: "Accept-Encoding",
+      "Cache-Control": cacheControl,
     },
     "Static read error",
   );
@@ -506,6 +672,10 @@ export function createStudioApp(
   };
   let boundPort: number | null = null;
   const streams = new Set<http.ServerResponse>();
+  const streamCleanups = new Map<
+    http.ServerResponse,
+    (shutdownReason?: string) => void
+  >();
   const webDistDir = path.resolve(
     options?.webDistDir ?? path.join(registry.portalRoot, "dist", "web"),
   );
@@ -517,13 +687,19 @@ export function createStudioApp(
   ): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
     assertLocalhostMutationSafety(req, method, allowedOrigins);
+    const replyJson = (
+      statusCode: number,
+      body: unknown,
+      headers?: Record<string, string>,
+      jsonOptions?: { etag?: string },
+    ) => sendApiJson(req, res, statusCode, body, headers, jsonOptions);
 
     const pathname = url.pathname;
     const segments = pathname.split("/").filter(Boolean); // ["api", ...]
 
     // --- Health & Settings ---
     if (method === "GET" && pathname === "/api/health") {
-      sendJson(res, 200, {
+      await replyJson(200, {
         ok: true,
         service: "multi-tcg-pack-studio",
         timestamp: new Date().toISOString(),
@@ -532,7 +708,7 @@ export function createStudioApp(
     }
 
     if (method === "GET" && pathname === "/api/settings") {
-      sendJson(res, 200, registry.getPublicSettings());
+      await replyJson(200, registry.getPublicSettings());
       return;
     }
 
@@ -541,14 +717,17 @@ export function createStudioApp(
       const updated = registry.updateSettings(
         body as Parameters<WorkspaceRegistry["updateSettings"]>[0],
       );
-      sendJson(res, 200, updated);
+      await replyJson(200, updated);
       return;
     }
 
     // --- Module 1: Platform Upgrade & Health Doctor + Jobs ---
     if (method === "GET" && pathname === "/api/doctor") {
-      const report = await runDoctorReport(registry);
-      sendJson(res, 200, report);
+      const report = await runDoctorReport(registry, {
+        getActiveSseStreams: () => streams.size,
+        getJobStats: () => jobManager.getRuntimeStats(),
+      });
+      await replyJson(200, report);
       return;
     }
 
@@ -635,9 +814,46 @@ export function createStudioApp(
         }
       }
 
+      if (streams.size >= MAX_SSE_CLIENTS) {
+        throw new StudioError(
+          503,
+          "SSE_CLIENT_LIMIT",
+          `Active SSE client limit (${MAX_SSE_CLIENTS}) reached`,
+        );
+      }
+
+      let keepalive: NodeJS.Timeout | undefined;
+      let unsubscribe = () => {};
+      let cleaned = false;
+      const cleanup = (shutdownReason?: string) => {
+        if (cleaned) return;
+        cleaned = true;
+        if (keepalive) clearInterval(keepalive);
+        streams.delete(res);
+        streamCleanups.delete(res);
+        unsubscribe();
+        res.off("close", onDisconnect);
+        res.off("error", onDisconnect);
+        req.off("close", onDisconnect);
+        if (shutdownReason && !res.destroyed && !res.writableEnded) {
+          res.write(
+            `event: shutdown\ndata: ${JSON.stringify({ reason: shutdownReason })}\n\nevent: done\ndata: ${JSON.stringify({ status: "failed", exitCode: -1, reason: shutdownReason })}\n\n`,
+          );
+          res.end();
+        }
+      };
+      const onDisconnect = () => cleanup();
+
       streams.add(res);
+      streamCleanups.set(res, cleanup);
       const writeEvent = (data: string) => {
-        if (!res.destroyed && !res.writableEnded) res.write(data);
+        if (cleaned || res.destroyed || res.writableEnded) return;
+        if (res.writableLength > MAX_SSE_BUFFER_BYTES) {
+          cleanup();
+          if (!res.destroyed) res.destroy();
+          return;
+        }
+        res.write(data);
       };
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
@@ -681,26 +897,18 @@ export function createStudioApp(
             exitCode: job.exitCode ?? 0,
           })}\n\n`,
         );
-        streams.delete(res);
-        res.end();
+        cleanup();
+        if (!res.destroyed && !res.writableEnded) res.end();
         return;
       }
 
-      const keepalive = setInterval(() => {
+      keepalive = setInterval(() => {
         writeEvent(": keepalive\n\n");
       }, 15_000);
       keepalive.unref();
 
-      let unsubscribe = () => {};
-      const cleanup = () => {
-        clearInterval(keepalive);
-        streams.delete(res);
-        unsubscribe();
-        res.off("close", cleanup);
-      };
-
       unsubscribe = jobManager.subscribe(jobId, (event) => {
-        if (res.destroyed || res.writableEnded) return;
+        if (cleaned || res.destroyed || res.writableEnded) return;
         if (event.type === "chunk") {
           writeEvent(
             `id: ${event.offset}\nevent: chunk\ndata: ${JSON.stringify({
@@ -716,16 +924,18 @@ export function createStudioApp(
             })}\n\n`,
           );
           cleanup();
-          res.end();
+          if (!res.destroyed && !res.writableEnded) res.end();
         }
       });
-      res.on("close", cleanup);
+      res.once("close", onDisconnect);
+      res.once("error", onDisconnect);
+      req.once("close", onDisconnect);
       return;
     }
 
     // --- Module 2: Packs, Formats, Banlists, Overrides, Board, Presets, Cards, Art ---
     if (method === "GET" && pathname === "/api/packs") {
-      sendJson(res, 200, { packs: listPackSummaries(registry) });
+      await replyJson(200, { packs: listPackSummaries(registry) });
       return;
     }
 
@@ -760,7 +970,7 @@ export function createStudioApp(
 
       // GET /api/packs/:packId
       if (method === "GET" && sub.length === 0) {
-        sendJson(res, 200, getPackDetail(pack, registry));
+        await replyJson(200, getPackDetail(pack, registry));
         return;
       }
 
@@ -854,18 +1064,30 @@ export function createStudioApp(
           paged = records.slice(offset, offset + limit);
         }
 
-        sendJson(res, 200, {
-          packId: pack.packId,
-          total: records.length,
-          ...(offsetRaw !== null || limitRaw !== null
-            ? { offset, limit: paged.length }
-            : {}),
-          cards: paged.map((rec) => ({
-            card: rec.card,
-            cardFile: rec.cardFile,
-            sourceDigest: rec.getSourceDigest(),
-          })),
-        });
+        const catalogSig = getPackCatalogSignature(pack);
+        const queryHash = crypto
+          .createHash("sha256")
+          .update(url.search)
+          .digest("hex")
+          .slice(0, 8);
+        const etag = `W/"cards-${catalogSig}-${queryHash}"`;
+        await replyJson(
+          200,
+          {
+            packId: pack.packId,
+            total: records.length,
+            ...(offsetRaw !== null || limitRaw !== null
+              ? { offset, limit: paged.length }
+              : {}),
+            cards: paged.map((rec) => ({
+              card: rec.card,
+              cardFile: rec.cardFile,
+              sourceDigest: rec.getSourceDigest(),
+            })),
+          },
+          { "Cache-Control": "private, no-cache" },
+          { etag },
+        );
         return;
       }
 
@@ -899,6 +1121,14 @@ export function createStudioApp(
           );
         }
         const etag = `"${Math.trunc(st.mtimeMs).toString(36)}-${st.size.toString(36)}"`;
+        if (matchesIfNoneMatch(req.headers["if-none-match"], etag)) {
+          res.writeHead(304, {
+            ETag: etag,
+            "Cache-Control": "no-cache",
+          });
+          res.end();
+          return;
+        }
         streamFileResponse(
           res,
           found.filePath,
@@ -1105,8 +1335,14 @@ export function createStudioApp(
             ? { limit: Number.parseInt(limitRaw.trim(), 10) }
             : {}),
         });
-        sendJson(
-          res,
+        const catalogSig = getPackCatalogSignature(pack);
+        const queryHash = crypto
+          .createHash("sha256")
+          .update(url.search)
+          .digest("hex")
+          .slice(0, 8);
+        const etag = `W/"drafts-${catalogSig}-r${result.store.revision ?? 0}-${queryHash}"`;
+        await replyJson(
           200,
           includeStoreDrafts
             ? result
@@ -1125,6 +1361,8 @@ export function createStudioApp(
                   : {}),
                 ...(result.limit !== undefined ? { limit: result.limit } : {}),
               },
+          { "Cache-Control": "private, no-cache" },
+          { etag },
         );
         return;
       }
@@ -1439,7 +1677,7 @@ export function createStudioApp(
           registry,
           executeCustomCommand: method === "POST",
         });
-        sendJson(res, 200, report);
+        await replyJson(200, report);
         return;
       }
     }
@@ -1447,7 +1685,7 @@ export function createStudioApp(
     // --- Module 4: Live Nakama Ops ---
     if (method === "GET" && pathname === "/api/nakama/status") {
       const report = await getNakamaStatus(registry);
-      sendJson(res, 200, report);
+      await replyJson(200, report);
       return;
     }
 
@@ -1460,7 +1698,7 @@ export function createStudioApp(
     ) {
       const packId = decodeSegment(segments[3]!);
       const clientPack = await getNakamaPack(registry, packId);
-      sendJson(res, 200, clientPack);
+      await replyJson(200, clientPack);
       return;
     }
 
@@ -1470,7 +1708,7 @@ export function createStudioApp(
         registry,
         body as Parameters<typeof createNakamaRoom>[1],
       );
-      sendJson(res, 201, room);
+      await replyJson(201, room);
       return;
     }
 
@@ -1483,7 +1721,7 @@ export function createStudioApp(
     ) {
       const code = decodeSegment(segments[3]!);
       const room = await getNakamaRoomStatus(registry, code);
-      sendJson(res, 200, room);
+      await replyJson(200, room);
       return;
     }
 
@@ -1496,13 +1734,13 @@ export function createStudioApp(
     ) {
       const code = decodeSegment(segments[3]!);
       const series = await getNakamaSeriesStatus(registry, code);
-      sendJson(res, 200, series);
+      await replyJson(200, series);
       return;
     }
 
     if (method === "GET" && pathname === "/api/nakama/replays") {
       const list = await listNakamaReplays(registry);
-      sendJson(res, 200, list);
+      await replyJson(200, list);
       return;
     }
 
@@ -1515,7 +1753,7 @@ export function createStudioApp(
     ) {
       const replayId = decodeSegment(segments[3]!);
       const replay = await getNakamaReplay(registry, replayId);
-      sendJson(res, 200, replay);
+      await replyJson(200, replay);
       return;
     }
 
@@ -1535,15 +1773,20 @@ export function createStudioApp(
         const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
         const lowerPath = rawPath.toLowerCase();
 
-        // Guard against encoded or literal path traversal ONLY on the pathname (not query string!)
+        // Guard against encoded or literal path traversal and NUL bytes across API & static paths
+        if (lowerPath.includes("%00") || rawPath.includes("\0")) {
+          throw new StudioError(
+            400,
+            "PATH_TRAVERSAL",
+            "Null bytes are not allowed in request paths",
+          );
+        }
         if (
           lowerPath.startsWith("/api/") &&
           (lowerPath.includes("%2e%2e") ||
             lowerPath.includes("%2e.") ||
             lowerPath.includes(".%2e") ||
-            lowerPath.includes("..") ||
-            lowerPath.includes("%00") ||
-            rawPath.includes("\0"))
+            lowerPath.includes(".."))
         ) {
           throw new StudioError(
             400,
@@ -1564,7 +1807,7 @@ export function createStudioApp(
         }
 
         if ((req.method ?? "GET").toUpperCase() === "GET") {
-          const served = serveStaticFile(res, webDistDir, url.pathname);
+          const served = serveStaticFile(req, res, webDistDir, url.pathname);
           if (served) return;
         }
 
@@ -1595,25 +1838,33 @@ export function createStudioApp(
         host !== undefined
           ? host
           : process.env.STUDIO_BIND_HOST?.trim() || "127.0.0.1";
+      const listenHost =
+        targetHost.startsWith("[") && targetHost.endsWith("]")
+          ? targetHost.slice(1, -1)
+          : targetHost;
       return new Promise((resolve, reject) => {
         server.once("error", reject);
-        server.listen(targetPort, targetHost, () => {
+        server.listen(targetPort, listenHost, () => {
           server.off("error", reject);
           const addr = server.address() as AddressInfo;
           boundPort = addr.port;
-          const displayHost = targetHost === "::1" ? "[::1]" : targetHost;
+          const displayHost = net.isIPv6(listenHost)
+            ? `[${listenHost}]`
+            : listenHost;
           const url = `http://${displayHost}:${addr.port}`;
-          resolve({ host: targetHost, port: addr.port, url });
+          resolve({ host: listenHost, port: addr.port, url });
         });
       });
     },
     close() {
       return new Promise((resolve, reject) => {
         boundPort = null;
-        jobManager.shutdown();
-        for (const stream of Array.from(streams)) {
-          if (!stream.destroyed && !stream.writableEnded) stream.end();
+        for (const closeStream of Array.from(streamCleanups.values())) {
+          closeStream("shutdown");
         }
+        streamCleanups.clear();
+        streams.clear();
+        jobManager.shutdown();
         if (!server.listening) {
           resolve();
           return;
