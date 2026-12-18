@@ -253,6 +253,12 @@ describe("CardStudioTab Accessibility & Wave 9 UX", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    window.sessionStorage?.clear();
+  });
+
+  // Ensure initial clean sessionStorage before CardStudioTab tests
+  beforeEach(() => {
+    window.sessionStorage?.clear();
   });
 
   it("portals studio modals outside inert main shell and restores focus cleanly", async () => {
@@ -558,5 +564,204 @@ describe("CardStudioTab Accessibility & Wave 9 UX", () => {
     await waitFor(() => {
       expect(nameEnInput.value).toBe("CARD-002 Flame");
     });
+  });
+
+  it("persists catalog filters in sessionStorage, cancels multi-chunk Select filtered, and confirms >500 batch operations", async () => {
+    const user = userEvent.setup();
+    const summary = makePackSummary({ writable: true, cardCount: 600 });
+    stubStudioApis(summary, [
+      makeCardView("CARD-001"),
+      makeCardView("CARD-002"),
+    ]);
+
+    const chunkCards = Array.from({ length: 500 }, (_, i) =>
+      makeCardView(`CARD-${String(i + 1).padStart(4, "0")}`),
+    );
+    const extraCards = Array.from({ length: 100 }, (_, i) =>
+      makeCardView(`CARD-${String(i + 501).padStart(4, "0")}`),
+    );
+    let rejectChunk2!: (err: unknown) => void;
+    const getDraftsSpy = vi
+      .spyOn(studioApi, "getDrafts")
+      .mockImplementation((_packId, params, signal) => {
+        const q = params && !("aborted" in params) ? params : undefined;
+        if ((q?.limit ?? 50) === 500 && (q?.offset ?? 0) === 0) {
+          return Promise.resolve({
+            store: {
+              schema: "tcg-authoring-drafts-1",
+              packId: "demo-elements",
+              updatedAt: "2026-01-01T00:00:00Z",
+              revision: 1,
+            },
+            cards: chunkCards,
+            total: 600,
+            filteredTotal: 600,
+          });
+        }
+        if ((q?.limit ?? 50) === 500 && (q?.offset ?? 0) === 500) {
+          return new Promise((_res, rej) => {
+            rejectChunk2 = rej;
+            signal?.addEventListener("abort", () => {
+              rej(new DOMException("Aborted", "AbortError"));
+            });
+          });
+        }
+        return Promise.resolve({
+          store: {
+            schema: "tcg-authoring-drafts-1",
+            packId: "demo-elements",
+            updatedAt: "2026-01-01T00:00:00Z",
+            revision: 1,
+          },
+          cards: chunkCards.slice(0, 2),
+          total: 600,
+          filteredTotal: 600,
+        });
+      });
+
+    const batchVerifySpy = vi
+      .spyOn(studioApi, "batchVerifyDrafts")
+      .mockResolvedValue({
+        packId: "demo-elements",
+        verified: [],
+        rejected: [],
+        revision: 2,
+      });
+
+    const { unmount } = render(
+      <I18nProvider initialLocale="en">
+        <CardStudioTab
+          packId="demo-elements"
+          settings={SAMPLE_SETTINGS}
+          onOpenSettings={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    const statusFilter = (await screen.findByLabelText(
+      UI_STRINGS["studio.catalog.filter_status"].en,
+    )) as HTMLSelectElement;
+    await user.selectOptions(statusFilter, "needs_review");
+    await waitFor(() => {
+      const saved = window.sessionStorage.getItem(
+        "studio.catalog.filters.demo-elements",
+      );
+      expect(saved).toContain('"statusFilter":"needs_review"');
+    });
+
+    // Unmount and re-mount restores saved statusFilter
+    unmount();
+    render(
+      <I18nProvider initialLocale="en">
+        <CardStudioTab
+          packId="demo-elements"
+          settings={SAMPLE_SETTINGS}
+          onOpenSettings={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+    const restoredStatus = (await screen.findByLabelText(
+      UI_STRINGS["studio.catalog.filter_status"].en,
+    )) as HTMLSelectElement;
+    expect(restoredStatus.value).toBe("needs_review");
+
+    // Multi-chunk Select All Filtered shows progress + Cancel button
+    await user.click(
+      screen.getByRole("button", { name: /Select All Filtered \(600\)/ }),
+    );
+    expect(
+      await screen.findByRole("button", {
+        name: UI_STRINGS["studio.catalog.cancel_select"].en,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        UI_STRINGS["studio.catalog.selecting_progress"].en
+          .replace("{loaded}", "500")
+          .replace("{total}", "600"),
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["studio.catalog.cancel_select"].en,
+      }),
+    );
+    expect(
+      screen.queryByRole("button", {
+        name: UI_STRINGS["studio.catalog.cancel_select"].en,
+      }),
+    ).not.toBeInTheDocument();
+    void rejectChunk2;
+
+    // Now let chunk 2 resolve so 600 cards are selected -> Mark Verified requires >500 alertdialog confirmation
+    getDraftsSpy.mockImplementation((_packId, params) => {
+      const q = params && !("aborted" in params) ? params : undefined;
+      if ((q?.limit ?? 50) === 500 && (q?.offset ?? 0) === 500) {
+        return Promise.resolve({
+          store: {
+            schema: "tcg-authoring-drafts-1",
+            packId: "demo-elements",
+            updatedAt: "2026-01-01T00:00:00Z",
+            revision: 1,
+          },
+          cards: extraCards,
+          total: 600,
+          filteredTotal: 600,
+        });
+      }
+      if ((q?.limit ?? 50) === 500 && (q?.offset ?? 0) === 0) {
+        return Promise.resolve({
+          store: {
+            schema: "tcg-authoring-drafts-1",
+            packId: "demo-elements",
+            updatedAt: "2026-01-01T00:00:00Z",
+            revision: 1,
+          },
+          cards: chunkCards,
+          total: 600,
+          filteredTotal: 600,
+        });
+      }
+      return Promise.resolve({
+        store: {
+          schema: "tcg-authoring-drafts-1",
+          packId: "demo-elements",
+          updatedAt: "2026-01-01T00:00:00Z",
+          revision: 1,
+        },
+        cards: chunkCards.slice(0, 2),
+        total: 600,
+        filteredTotal: 600,
+      });
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: /Select All Filtered \(600\)/ }),
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/600 selected/)).toBeInTheDocument();
+    });
+
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["studio.catalog.mark_verified"].en,
+      }),
+    );
+    const confirmAlert = screen.getByRole("alertdialog");
+    expect(batchVerifySpy).not.toHaveBeenCalled();
+
+    await user.click(
+      within(confirmAlert).getByRole("button", {
+        name: UI_STRINGS["studio.catalog.large_batch_proceed"].en.replace(
+          "{count}",
+          "600",
+        ),
+      }),
+    );
+    await waitFor(() => {
+      expect(batchVerifySpy).toHaveBeenCalledTimes(1);
+    });
+    expect(batchVerifySpy.mock.calls[0]![1].cardIds).toHaveLength(600);
   });
 });

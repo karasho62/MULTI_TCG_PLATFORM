@@ -4,9 +4,11 @@
  * into ./.local-packs/ with a generated index.json for Nakama nk.fileRead mounting.
  */
 import * as acorn from "acorn";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseAndValidateEs5 } from "@tcg/sdk/es5-ast-guard";
 
 const DEFAULT_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -235,7 +237,9 @@ export function preflightDir(src) {
     const data = fs.readFileSync(file, "utf8");
     try {
       if (name === "rules.es5.js")
-        acorn.parse(data, { ecmaVersion: 5, sourceType: "script" });
+        parseAndValidateEs5(data, acorn.parse, {
+          label: `Pack ${path.basename(src)} rules.es5.js`,
+        });
       else {
         const parsed = JSON.parse(data);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
@@ -407,6 +411,17 @@ export function discoverScanDirPacks(scanDir, root = DEFAULT_ROOT) {
   return discovered;
 }
 
+export function computePackContentSha256(src) {
+  const hash = crypto.createHash("sha256");
+  for (const name of REQUIRED_FILES) {
+    const file = path.join(src, name);
+    const buf = fs.readFileSync(file);
+    hash.update(`${name}\0${buf.length}\0`);
+    hash.update(buf);
+  }
+  return hash.digest("hex");
+}
+
 export function stagePacks(options = {}) {
   const root = path.resolve(options.root || DEFAULT_ROOT);
   const outDir = path.resolve(root, options.outDir || ".local-packs");
@@ -428,26 +443,31 @@ export function stagePacks(options = {}) {
   if (!skipDemo) {
     const builtinDemo = path.join(root, "packs", "demo-elements", "dist");
     if (fs.lstatSync(builtinDemo, { throwIfNoEntry: false }))
-      candidates.push(builtinDemo);
+      candidates.push({ src: builtinDemo, fromScanDir: false });
   }
   for (const raw of String(rawTcgPacks).split(",")) {
-    if (raw.trim()) candidates.push(path.resolve(root, raw.trim()));
+    if (raw.trim()) {
+      candidates.push({
+        src: path.resolve(root, raw.trim()),
+        fromScanDir: false,
+      });
+    }
   }
   for (const scanDir of rawScanDirs) {
     for (const found of discoverScanDirPacks(scanDir, root)) {
-      candidates.push(found);
+      candidates.push({ src: found, fromScanDir: true });
     }
   }
 
   const seenRealPaths = new Set();
   const sources = [];
-  for (const src of candidates) {
-    if (!fs.lstatSync(src, { throwIfNoEntry: false }))
-      throw new Error(`Pack source directory does not exist: ${src}`);
-    const real = fs.realpathSync(src);
+  for (const item of candidates) {
+    if (!fs.lstatSync(item.src, { throwIfNoEntry: false }))
+      throw new Error(`Pack source directory does not exist: ${item.src}`);
+    const real = fs.realpathSync(item.src);
     if (seenRealPaths.has(real)) continue;
     seenRealPaths.add(real);
-    sources.push(src);
+    sources.push(item);
   }
   if (!sources.length)
     throw new Error(
@@ -456,8 +476,9 @@ export function stagePacks(options = {}) {
 
   assertNoSymlinkInside(root, outDir);
   const outReal = resolveNearestRealPath(outDir);
-  const seen = new Set();
-  const packs = sources.map((src) => {
+  const seenDigestsById = new Map();
+  const packs = [];
+  for (const { src, fromScanDir } of sources) {
     if (!fs.lstatSync(src, { throwIfNoEntry: false }))
       throw new Error(`Pack source directory does not exist: ${src}`);
     const real = fs.realpathSync(src);
@@ -471,9 +492,14 @@ export function stagePacks(options = {}) {
     const { packId, packVersion, engineCompat } = manifest ?? {};
     if (typeof packId !== "string" || !SAFE_PACK_ID.test(packId))
       throw new Error(`Invalid packId "${String(packId)}" in ${src}`);
-    if (seen.has(packId))
+    const contentSha256 = computePackContentSha256(src);
+    if (seenDigestsById.has(packId)) {
+      if (fromScanDir && seenDigestsById.get(packId) === contentSha256) {
+        continue;
+      }
       throw new Error(`Duplicate packId "${packId}" in ${src}`);
-    seen.add(packId);
+    }
+    seenDigestsById.set(packId, contentSha256);
     if (!isValidSemver(packVersion))
       throw new Error(
         `Invalid packVersion "${String(packVersion)}" in ${src}: expected strict semver`,
@@ -483,8 +509,8 @@ export function stagePacks(options = {}) {
       throw new Error(`Unsafe pack destination: ${dst}`);
     const compat = checkEngineCompat(engineCompat);
     if (!compat.ok) throw new Error(`${src}: ${compat.errors.join("; ")}`);
-    return { src, dst, packId, packVersion };
-  });
+    packs.push({ src, dst, packId, packVersion, contentSha256 });
+  }
 
   // Preserve the bind-mounted directory inode and publish the index last.
   fs.mkdirSync(outDir, { recursive: true, mode: 0o755 });
@@ -494,13 +520,14 @@ export function stagePacks(options = {}) {
     fs.rmSync(path.join(outDir, entry), { recursive: true, force: true });
   }
   const index = { schema: "tcg-packs-index-1", packs: [] };
-  for (const { src, dst, packId, packVersion } of packs) {
+  for (const { src, dst, packId, packVersion, contentSha256 } of packs) {
     copyRequiredPackFiles(src, dst);
     index.packs.push({
       packId,
       packVersion,
       manifestPath: `packs/${packId}/manifest.json`,
       rulesPath: `packs/${packId}/rules.es5.js`,
+      contentSha256,
     });
   }
   const tmp = path.join(outDir, ".index.json.tmp");

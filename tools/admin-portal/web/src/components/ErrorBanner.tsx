@@ -48,13 +48,15 @@ export function ErrorBanner({
   const isLlmConfig = info !== null && info.code === "LLM_NOT_CONFIGURED";
   const isRateLimited =
     info !== null && (info.code === "LLM_RATE_LIMITED" || info.status === 429);
+  const isCircuitOpen = info !== null && info.code === "LLM_CIRCUIT_OPEN";
+  const isTransientLlmCooldown = isRateLimited || isCircuitOpen;
   const isServiceSettingsError =
     info !== null &&
-    !isRateLimited &&
+    !isTransientLlmCooldown &&
     (info.code.startsWith("NAKAMA_") || info.code.startsWith("LLM_"));
   const isUpstreamOrRetryable =
     info !== null && (info.retryable || isServiceSettingsError);
-  const retryAfterDetail = isRateLimited
+  const retryAfterDetail = isTransientLlmCooldown
     ? info?.details?.find(
         (d) => d.code === "RETRY_AFTER" || d.field === "retryAfterSec",
       )
@@ -77,11 +79,20 @@ export function ErrorBanner({
       <div className="row-between">
         <div>
           <span>{displayText}</span>
-          {isRateLimited && (
+          {isTransientLlmCooldown && (
             <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
               {Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
-                ? t("err.rate_limit_hint", { seconds: retryAfterSeconds })
-                : t("err.rate_limit_generic")}
+                ? t(
+                    isCircuitOpen
+                      ? "err.circuit_open_hint"
+                      : "err.rate_limit_hint",
+                    { seconds: retryAfterSeconds },
+                  )
+                : t(
+                    isCircuitOpen
+                      ? "err.circuit_open_generic"
+                      : "err.rate_limit_generic",
+                  )}
             </div>
           )}
         </div>

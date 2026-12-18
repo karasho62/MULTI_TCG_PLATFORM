@@ -135,19 +135,24 @@ const PackMatrixRow = memo(function PackMatrixRow({
         )}
         {!p.trust.trusted && (
           <div style={{ color: "var(--warn)", fontSize: 12 }}>
-            Untrusted:{" "}
-            {p.trust.reason ?? "Click Trust Pack Scripts to enable pack gates."}
+            {t("doctor.matrix.untrusted_prefix", {
+              reason: p.trust.reason ?? t("doctor.matrix.trust_default_reason"),
+            })}
           </div>
         )}
         {p.distFreshness !== "fresh" && (
           <div style={{ color: "var(--warn)", fontSize: 12 }}>
-            dist/ {p.distFreshness}: run pack:build
-            {p.trust.trusted ? "" : " (after trusting scripts)"}.
+            {t("doctor.matrix.dist_hint", {
+              freshness: p.distFreshness,
+              suffix: p.trust.trusted
+                ? ""
+                : t("doctor.matrix.dist_trust_suffix"),
+            })}
           </div>
         )}
         {p.stagingStatus === "unstaged" && p.hasDist && (
           <div className="muted" style={{ fontSize: 12 }}>
-            Built dist/ is unstaged: run stage:packs above.
+            {t("doctor.matrix.unstaged_hint")}
           </div>
         )}
         {p.compat.errors.length === 0 &&
@@ -156,7 +161,10 @@ const PackMatrixRow = memo(function PackMatrixRow({
           p.distFreshness === "fresh" &&
           p.stagingStatus === "fresh" && (
             <span className="muted">
-              Matches {p.compat.protocolVersion} / SDK {p.compat.sdkApiVersion}
+              {t("doctor.matrix.matches_hint", {
+                protocol: p.compat.protocolVersion,
+                sdk: p.compat.sdkApiVersion,
+              })}
             </span>
           )}
       </td>
@@ -165,7 +173,10 @@ const PackMatrixRow = memo(function PackMatrixRow({
           <button
             type="button"
             className="sm"
-            aria-label={`Run typecheck for ${p.packId}`}
+            aria-label={t("doctor.aria.run_task", {
+              task: t("doctor.btn.typecheck"),
+              packId: p.packId,
+            })}
             aria-disabled={
               !p.trust.trusted || taskBusy || !canRunWorkspaceTasks
             }
@@ -180,7 +191,10 @@ const PackMatrixRow = memo(function PackMatrixRow({
           <button
             type="button"
             className="sm"
-            aria-label={`Run test for ${p.packId}`}
+            aria-label={t("doctor.aria.run_task", {
+              task: t("doctor.btn.test"),
+              packId: p.packId,
+            })}
             aria-disabled={
               !p.trust.trusted || taskBusy || !canRunWorkspaceTasks
             }
@@ -195,7 +209,10 @@ const PackMatrixRow = memo(function PackMatrixRow({
           <button
             type="button"
             className="sm"
-            aria-label={`Run build for ${p.packId}`}
+            aria-label={t("doctor.aria.run_task", {
+              task: t("doctor.btn.build"),
+              packId: p.packId,
+            })}
             aria-disabled={
               !p.trust.trusted ||
               taskBusy ||
@@ -647,7 +664,8 @@ export function DoctorTab({
                 report.runtime.activeSseStreams !== undefined ||
                 report.runtime.activeJobs !== undefined ||
                 report.runtime.historyJobs !== undefined ||
-                report.runtime.cacheCounts !== undefined) && (
+                report.runtime.cacheCounts !== undefined ||
+                report.runtime.llmStats !== undefined) && (
                 <div
                   className="studio-runtime-metrics"
                   aria-label={t("doctor.runtime.title")}
@@ -694,6 +712,30 @@ export function DoctorTab({
                       })}
                     </span>
                   )}
+                  {report.runtime.llmStats && (
+                    <>
+                      <span className="pill">
+                        {t("doctor.runtime.llm_stats", {
+                          requests: report.runtime.llmStats.llmRequests,
+                          retries: report.runtime.llmStats.llmRetries,
+                          rateLimited: report.runtime.llmStats.llmRateLimited,
+                        })}
+                      </span>
+                      <span
+                        className={`pill ${
+                          report.runtime.llmStats.llmCircuitOpen > 0
+                            ? "warn"
+                            : "ok"
+                        }`}
+                      >
+                        {report.runtime.llmStats.llmCircuitOpen > 0
+                          ? t("doctor.runtime.llm_circuit_open", {
+                              count: report.runtime.llmStats.llmCircuitOpen,
+                            })
+                          : t("doctor.runtime.llm_circuit_ok")}
+                      </span>
+                    </>
+                  )}
                 </div>
               )}
           </>
@@ -730,7 +772,7 @@ export function DoctorTab({
                 void triggerTask("ci:fast");
             }}
           >
-            Run ci:fast
+            {t("doctor.gate.ci_fast")}
           </button>
           <button
             type="button"
@@ -776,7 +818,7 @@ export function DoctorTab({
                 void triggerTask("stage:packs");
             }}
           >
-            stage:packs (All Built Packs)
+            {t("doctor.gate.stage_packs")}
           </button>
           <button
             type="button"

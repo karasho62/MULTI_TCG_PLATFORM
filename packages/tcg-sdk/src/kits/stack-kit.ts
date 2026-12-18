@@ -61,6 +61,16 @@ export function currentPrioritySeat(
   return window.order[idx] ?? null;
 }
 
+/**
+ * Returns how many consecutive passes remain before an open priority window
+ * closes, or `0` when the window is already closed.
+ */
+export function remainingPriorityPasses(window: PriorityWindowState): number {
+  if (isClosed(window)) return 0;
+  const passes = Math.max(0, truncInt(window.consecutivePasses));
+  return Math.max(0, window.order.length - passes);
+}
+
 export function recordPriorityPass(window: PriorityWindowState): {
   closed: boolean;
   nextSeat: number | null;

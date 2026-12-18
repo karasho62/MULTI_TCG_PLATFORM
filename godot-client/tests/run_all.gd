@@ -84,6 +84,7 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 	await _test_wave8_a11y_topology_and_motion(assets)
 	await _test_wave9_remote_ux_and_a11y(assets)
 	await _test_wave10_polish_and_resilience(assets)
+	await _test_wave11_ops_replay_and_a11y(assets)
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -4309,5 +4310,350 @@ func _test_wave10_polish_and_resilience(assets: PackAssetLoader) -> void:
 	vp.queue_free()
 	await process_frame
 	for path in [w10_settings, w10_profile]:
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+	for path in [w10_settings, w10_profile]:
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+func _test_wave11_ops_replay_and_a11y(assets: PackAssetLoader) -> void:
+	# 1. CosmeticsManager audio volume, UI scale, high contrast persistence + ThemeFactory tokens
+	var w11_settings := "user://w11-settings-%d.cfg" % Time.get_ticks_usec()
+	var w11_profile := "user://w11-profile-%d.cfg" % Time.get_ticks_usec()
+	var cos := CosmeticsManager.new()
+	cos.settings_path = w11_settings
+	cos.set_sfx_volume(45)
+	cos.set_ui_scale(1.15)
+	cos.set_high_contrast(true)
+
+	var cos_reload := CosmeticsManager.new()
+	cos_reload.settings_path = w11_settings
+	cos_reload.load_settings()
+	_assert(cos_reload.sfx_volume_pct == 45 and is_equal_approx(cos_reload.ui_scale, 1.15) and cos_reload.high_contrast_mode == true,
+		"CosmeticsManager persists sfx_volume_pct, ui_scale, and high_contrast_mode across reload")
+	_assert(TcgThemeFactory.high_contrast and TcgThemeFactory.scaled_font(12) >= 13 and TcgThemeFactory.text_muted() == Color("#f1f5f9"),
+		"TcgThemeFactory applies high_contrast tokens and ui_scale typography")
+
+	var vp := SubViewport.new()
+	vp.size = Vector2i(1280, 760)
+	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	root.add_child(vp)
+
+	var cs := CosmeticsScene.new()
+	var i18n := TcgI18n.new()
+	vp.add_child(cs)
+	cs.bind_services(cos_reload, assets, i18n)
+	await process_frame
+	_assert(is_equal_approx(cs._volume_slider.value, 45.0) and cs._high_contrast_check.button_pressed,
+		"CosmeticsScene syncs volume slider and high-contrast toggle from persisted state")
+	_assert(cs._mute_check.focus_neighbor_bottom == cs._mute_check.get_path_to(cs._volume_slider)
+		and cs._volume_slider.focus_neighbor_bottom == cs._volume_slider.get_path_to(cs._ui_scale_opt)
+		and cs._ui_scale_opt.focus_neighbor_bottom == cs._ui_scale_opt.get_path_to(cs._high_contrast_check),
+		"CosmeticsScene wires focus_neighbor loop across volume, UI scale, and high-contrast controls")
+	cs._volume_slider.value_changed.emit(30.0)
+	_assert(cos_reload.sfx_volume_pct == 30 and cs._volume_lbl.text.find("30%") >= 0,
+		"CosmeticsScene volume slider updates CosmeticsManager and localized label")
+	cos_reload.set_high_contrast(false)
+	cos_reload.set_ui_scale(1.0)
+	vp.remove_child(cs); cs.queue_free()
+
+	# 2. PackAssetLoader incremental preload queue + unregister cancellation
+	var w11_art_root := "user://w11-art-%d" % Time.get_ticks_usec()
+	var w11_art_dir := ProjectSettings.globalize_path(w11_art_root.path_join("w11ns"))
+	DirAccess.make_dir_recursive_absolute(w11_art_dir)
+	var pre_img := Image.create(64, 64, false, Image.FORMAT_RGBA8)
+	pre_img.fill(Color("#38bdf8"))
+	for cid in ["c1", "c2", "c3", "c4"]:
+		pre_img.save_png(w11_art_dir.path_join("%s.png" % cid))
+	var pre_loader := PackAssetLoader.new()
+	pre_loader.asset_root = w11_art_root
+	pre_loader.register_client_pack({
+		"manifest": {"packId": "w11-preload", "assetNamespace": "w11ns", "formats": []},
+		"catalog": {"cards": {
+			"c1": {"cardId": "c1", "artKey": "c1"},
+			"c2": {"cardId": "c2", "artKey": "c2"},
+			"c3": {"cardId": "c3", "artKey": "c3"},
+			"c4": {"cardId": "c4", "artKey": "c4"},
+		}},
+	})
+	var ready_ids: Array[String] = []
+	pre_loader.texture_ready.connect(func(_pid: String, card_id: String) -> void: ready_ids.append(card_id))
+	pre_loader.queue_pack_art_preload("w11-preload", ["c1", "c2", "c3", "c4"], 2)
+	_assert(pre_loader.get_preload_queue_size() == 4, "queue_pack_art_preload enqueues 4 uncached cards")
+	var batch_count := pre_loader.process_preload_batch(2)
+	_assert(batch_count == 2 and ready_ids.size() == 2 and pre_loader.get_preload_queue_size() == 2,
+		"process_preload_batch decodes bounded batch and emits texture_ready")
+	pre_loader.unregister_pack("w11-preload")
+	_assert(pre_loader.get_preload_queue_size() == 0, "unregister_pack clears pending preload queue items")
+	var stale_after := pre_loader.process_preload_batch(4)
+	_assert(stale_after == 0 and ready_ids.size() == 2, "Cancelled preload emits zero stale texture_ready signals")
+	for cid in ["c1", "c2", "c3", "c4"]:
+		DirAccess.remove_absolute(w11_art_dir.path_join("%s.png" % cid))
+	DirAccess.remove_absolute(w11_art_dir)
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(w11_art_root))
+
+	# 3. AppShell + LobbyScene copy helpers + DeckLab JSON preview/shortcuts + ReplayPlayerScene search/filter/delete
+	var shell := AppShell.new()
+	shell.settings_path_override = w11_settings
+	shell.profile_path_override = w11_profile
+	vp.add_child(shell)
+	await process_frame
+
+	var lobby := shell.lobby_scene
+	_assert(lobby._copy_room_btn.disabled and lobby._copy_series_btn.disabled,
+		"Lobby copy buttons stay disabled until a room or series code exists")
+	lobby._waiting_room_code = "RM42XY"
+	lobby._update_copy_buttons()
+	lobby._series_code_edit.text = "SR99AB"
+	lobby._series_code_edit.text_changed.emit("SR99AB")
+	_assert(not lobby._copy_room_btn.disabled and not lobby._copy_series_btn.disabled,
+		"Lobby copy buttons enable when room and series codes are present")
+	lobby._copy_room_btn.pressed.emit()
+	_assert(lobby._last_copied_text == "RM42XY" and lobby._copy_room_btn.text == i18n.tr_key("lobby.copied_code"),
+		"Lobby Copy Room Code copies RM42XY and shows localized Copied feedback")
+	lobby._copy_series_btn.pressed.emit()
+	_assert(lobby._last_copied_text == "SR99AB" and lobby._copy_series_btn.text == i18n.tr_key("lobby.copied_code"),
+		"Lobby Copy Series Code copies SR99AB and shows localized Copied feedback")
+
+	# DeckLab JSON Copy/Paste + readonly export + live preview + Ctrl+F / Ctrl+S shortcuts
+	var lab := shell.deck_lab_scene
+	var lab_sess := _session()
+	lab_sess.auth_token = "tok"
+	shell.assets.register_client_pack({
+		"manifest": {
+			"packId": "w11-deck-pack",
+			"formats": [{"formatId": "std", "name": {"en": "Standard"}, "deckRules": [{"sectionId": "main", "minCards": 0, "maxCards": 60}]}],
+		},
+		"catalog": {"cards": {
+			"card-a": {"cardId": "card-a", "name": {"en": "Card A"}, "cardType": "unit"},
+			"card-b": {"cardId": "card-b", "name": {"en": "Card B"}, "cardType": "unit"},
+		}},
+	})
+	lab.session = lab_sess
+	lab.load_pack("w11-deck-pack")
+	await process_frame
+	lab._deck_name_edit.text = "Shortcut Deck"
+	lab._sections["main"] = ["card-a", "card-b"]
+	lab._open_export_dialog()
+	_assert(lab._json_edit.editable == false and lab._json_copy_btn.visible and not lab._json_paste_btn.visible,
+		"DeckLab export modal makes JSON TextEdit read-only and hides Paste button")
+	lab._json_copy_btn.pressed.emit()
+	_assert(lab._last_copied_json.find("Shortcut Deck") >= 0, "DeckLab Copy JSON copies serialized deck payload")
+	lab._json_dialog.hide()
+
+	lab._open_import_dialog()
+	_assert(lab._json_edit.editable == true and lab._json_paste_btn.visible,
+		"DeckLab import modal enables editable JSON TextEdit and Paste button")
+	lab._json_edit.text = "{bad json"
+	lab._json_edit.text_changed.emit()
+	_assert(lab._json_preview_lbl.text == i18n.tr_key("deck.json_preview_invalid"),
+		"DeckLab JSON preview reports invalid syntax immediately")
+	lab._json_paste_btn.pressed.emit()
+	_assert(lab._json_preview_lbl.text.find("2") >= 0,
+		"DeckLab Paste JSON restores valid JSON and updates live card count preview")
+	lab._json_dialog.hide()
+
+	shell._switch_page("deck_lab")
+	lab._deck_name_edit.grab_focus()
+	var ev_f := InputEventKey.new()
+	ev_f.keycode = KEY_F
+	ev_f.ctrl_pressed = true
+	ev_f.pressed = true
+	lab._input(ev_f)
+	_assert(vp.gui_get_focus_owner() == lab._search_edit, "DeckLab Ctrl+F moves keyboard focus to card search input")
+	var reqs_before_save := lab_sess.requests.size()
+	var ev_s := InputEventKey.new()
+	ev_s.keycode = KEY_S
+	ev_s.ctrl_pressed = true
+	ev_s.pressed = true
+	lab._input(ev_s)
+	_assert(lab_sess.requests.size() == reqs_before_save + 1 and str(lab_sess.requests.back().get("id")) == "tcg_deck_save",
+		"DeckLab Ctrl+S triggers save_current_deck()")
+	lab_sess.reply(lab_sess.requests.size() - 1, {"deck": {"deckId": "saved-w11"}})
+	lab_sess.queue_free()
+
+	# ReplayPlayerScene search, pack filter, J/K/L & PageUp/Down, delete + AppShell Esc modal guard
+	shell._switch_page("replays")
+	var rp := shell.replay_scene
+	var rp_sess := _session()
+	rp_sess.auth_token = "tok"
+	rp.bind_services(rp_sess, i18n, assets, cos)
+	rp.refresh_replays()
+	await process_frame
+	_assert(rp_sess.requests.size() == 1 and str(rp_sess.requests[0].get("id")) == "tcg_replay_list" and (rp_sess.requests[0].get("payload") as Dictionary).is_empty(),
+		"ReplayPlayerScene sends empty {} payload for All Packs filter")
+	rp_sess.reply(0, {"replays": [
+		{"replayId": "r-alpha", "packId": "pack-a", "formatId": "std", "actionCount": 14, "winnerTeam": "A"},
+		{"replayId": "r-beta", "packId": "pack-b", "formatId": "ffa4", "actionCount": 14, "winnerTeam": "B"},
+	]})
+	_assert(rp._pack_filter_opt.item_count == 3 and rp._replay_list.item_count == 2,
+		"ReplayPlayerScene populates distinct pack filter options and lists both replays")
+
+	var pack_b_idx := -1
+	for pi in range(rp._pack_filter_opt.item_count):
+		if str(rp._pack_filter_opt.get_item_metadata(pi)) == "pack-b":
+			pack_b_idx = pi
+			break
+	_assert(pack_b_idx > 0, "Replay pack filter includes pack-b option")
+	rp._pack_filter_opt.select(pack_b_idx)
+	rp._pack_filter_opt.item_selected.emit(pack_b_idx)
+	await process_frame
+	_assert(rp_sess.requests.size() == 2 and (rp_sess.requests[1].get("payload") as Dictionary).get("packId") == "pack-b",
+		"Replay pack filter requests tcg_replay_list with { packId: 'pack-b' }")
+	rp_sess.reply(1, {"replays": [{"replayId": "r-beta", "packId": "pack-b", "formatId": "ffa4", "actionCount": 14, "winnerTeam": "B"}]})
+	rp._pack_filter_opt.select(0)
+	rp._pack_filter_opt.item_selected.emit(0)
+	await process_frame
+	rp_sess.reply(2, {"replays": [
+		{"replayId": "r-alpha", "packId": "pack-a", "formatId": "std", "actionCount": 14, "winnerTeam": "A"},
+		{"replayId": "r-beta", "packId": "pack-b", "formatId": "ffa4", "actionCount": 14, "winnerTeam": "B"},
+	]})
+
+	rp._replay_search_edit.text = "r-beta"
+	rp._replay_search_edit.text_changed.emit("r-beta")
+	_assert(rp._replay_list.item_count == 1 and str(rp._filtered_replays[0].get("replayId")) == "r-beta",
+		"Replay search input filters list to matching replay ID")
+	rp._replay_list.select(0)
+	rp._replay_list.item_activated.emit(0)
+	var frames_out: Array = []
+	for fi in range(14):
+		frames_out.append({"step": fi, "projection": {"packId": "pack-a", "turnNumber": 1, "phase": "main", "viewer": {"kind": "spectator"}, "teams": [], "zones": []}})
+	rp_sess.reply(rp_sess.requests.size() - 1, {"seatCount": 2, "totalFrames": 14, "frames": frames_out})
+	await process_frame
+	_assert(rp._frames.size() == 14 and vp.gui_get_focus_owner() == rp._play_btn,
+		"Replay item_activated loads frames and shifts focus to Play button")
+
+	var ev_pgdn := InputEventKey.new(); ev_pgdn.keycode = KEY_PAGEDOWN; ev_pgdn.pressed = true
+	rp._handle_shortcut_key(ev_pgdn)
+	_assert(rp._current_index == 10, "Replay PageDown seeks +10 frames")
+	var ev_j := InputEventKey.new(); ev_j.keycode = KEY_J; ev_j.pressed = true
+	rp._handle_shortcut_key(ev_j)
+	_assert(rp._current_index == 0, "Replay J seeks -10 frames")
+	var ev_l := InputEventKey.new(); ev_l.keycode = KEY_L; ev_l.pressed = true
+	rp._handle_shortcut_key(ev_l)
+	_assert(rp._current_index == 10, "Replay L seeks +10 frames")
+	var ev_k := InputEventKey.new(); ev_k.keycode = KEY_K; ev_k.pressed = true
+	rp._handle_shortcut_key(ev_k)
+	_assert(rp._playing == true, "Replay K toggles playback")
+	rp.pause_playback()
+
+	# Delete Replay confirm dialog (false then true) + AppShell Esc guard
+	rp._delete_replay_btn.pressed.emit()
+	_assert(rp._delete_dialog.visible, "Delete Replay opens ConfirmationDialog")
+	var esc_ev := InputEventAction.new(); esc_ev.action = "ui_cancel"; esc_ev.pressed = true
+	shell._error_bar.visible = true
+	shell._input(esc_ev)
+	_assert(shell._error_bar.visible, "AppShell._input does not swallow ui_cancel while Replay delete dialog is open")
+	shell._error_bar.visible = false
+	var req_before_del := rp_sess.requests.size()
+	rp._delete_dialog.confirmed.emit()
+	_assert(rp_sess.requests.size() == req_before_del + 1 and str(rp_sess.requests.back().get("id")) == "tcg_replay_delete",
+		"Confirming Delete Replay dispatches tcg_replay_delete RPC")
+	rp_sess.reply(rp_sess.requests.size() - 1, {"deleted": false})
+	_assert(rp._replays.size() == 2 and rp._action_state == "delete_not_owned",
+		"Replay delete with {deleted: false} retains list and shows not-owned message")
+	rp._delete_replay_btn.pressed.emit()
+	rp._delete_dialog.confirmed.emit()
+	rp_sess.reply(rp_sess.requests.size() - 1, {"deleted": true})
+	_assert(rp._replays.size() == 1 and rp._frames.is_empty(),
+		"Replay delete with {deleted: true} removes active replay and clears playback view")
+	rp_sess.queue_free()
+
+	# 4. Tabletop 4P FFA Spectator Perspective Rotation + Prompt Focus Restore + Audio Volume = 0
+	var tbl := TabletopScene.new()
+	var ts_w11 := _session()
+	vp.add_child(tbl)
+	tbl.bind_services(ts_w11, i18n, assets, cos)
+	var ffa_proj := {
+		"matchId": "ffa-w11",
+		"revision": 3,
+		"packId": "sample-pack",
+		"turnNumber": 2,
+		"phase": "main",
+		"turn": {"activeSeat": 0, "turnDirection": "clockwise"},
+		"viewer": {"kind": "spectator"},
+		"teams": [
+			{"teamId": "t0", "seats": [0]},
+			{"teamId": "t1", "seats": [1]},
+			{"teamId": "t2", "seats": [2]},
+			{"teamId": "t3", "seats": [3]},
+		],
+		"seats": [{"seatIndex": 0}, {"seatIndex": 1}, {"seatIndex": 2}, {"seatIndex": 3}],
+		"topology": {
+			"layoutMode": "ffa_ring",
+			"cardZones": [{"zoneId": "hand", "ownerScope": "seat", "anchor": "hand"}],
+		},
+		"zones": [
+			{"zoneId": "hand", "ownerSeat": 0, "concealed": true, "entities": [{"ref": {"entityId": "h0", "generation": 1}, "hidden": true}]},
+			{"zoneId": "hand", "ownerSeat": 2, "concealed": true, "entities": [{"ref": {"entityId": "h2", "generation": 1}, "hidden": true}]},
+		],
+		"legalActions": {},
+	}
+	tbl.apply_projection(ffa_proj)
+	await process_frame
+	var renders_before := tbl._surface.render_count
+	_assert(tbl._inspector._show_spectator_seats and tbl._inspector._hotseat_box.get_child_count() == 4,
+		"InspectorPanel displays enabled spectator P1..P4 perspective buttons on 4P FFA")
+	_assert(not (tbl._inspector._hotseat_box.get_child(2) as Button).disabled,
+		"Spectator perspective buttons stay clickable even while _spectator=true")
+	(tbl._inspector._hotseat_box.get_child(2) as Button).pressed.emit()
+	_assert(tbl._surface.spectator_focus_seat == 2 and tbl._surface.render_count > renders_before and not tbl._surface._hand_panel.visible,
+		"Spectator perspective rotation updates render_count on same revision without exposing hands")
+	tbl.reset_for_match()
+	_assert(tbl._surface.spectator_focus_seat == -1, "reset_for_match clears spectator_focus_seat")
+
+	# Prompt focus restore when OP_SYNC destroys pre-prompt CardView via _clear_children
+	var p1_proj := {
+		"matchId": "prompt-w11",
+		"revision": 1,
+		"packId": "sample-pack",
+		"turnNumber": 1,
+		"phase": "main",
+		"turn": {"activeSeat": 0},
+		"viewer": {"kind": "seat", "seatIndex": 0},
+		"teams": [{"teamId": "t0", "seats": [0]}, {"teamId": "t1", "seats": [1]}],
+		"seats": [{"seatIndex": 0}, {"seatIndex": 1}],
+		"topology": {"layoutMode": "1v1", "cardZones": [{"zoneId": "hand", "ownerScope": "seat", "anchor": "hand"}]},
+		"zones": [{"zoneId": "hand", "ownerSeat": 0, "entities": [{"ref": {"entityId": "src-card", "generation": 1}, "cardId": "card-a"}]}],
+		"legalActions": {},
+	}
+	tbl.apply_projection(p1_proj)
+	await process_frame
+	var src_cv := tbl._surface.get_card_view("src-card#1")
+	_assert(src_cv != null, "Pre-prompt CardView exists on surface")
+	src_cv.grab_focus()
+	var p1_prompt := p1_proj.duplicate(true)
+	p1_prompt["revision"] = 2
+	p1_prompt["legalActions"] = {
+		"prompt": {
+			"promptId": "pr-w11",
+			"kind": "choose_option",
+			"label": {"en": "Pick mode"},
+			"options": [{"optionId": "opt0", "label": {"en": "Continue"}}],
+		},
+		"actions": [],
+	}
+	tbl.apply_projection(p1_prompt)
+	await process_frame
+	_assert(tbl._prompt_overlay.visible, "PromptOverlay opened over TabletopScene")
+	var p1_after := p1_proj.duplicate(true)
+	p1_after["revision"] = 3
+	p1_after["zones"] = [{"zoneId": "hand", "ownerSeat": 0, "entities": [{"ref": {"entityId": "next-card", "generation": 1}, "cardId": "card-a"}]}]
+	tbl.apply_projection(p1_after)
+	await process_frame
+	var after_owner := vp.gui_get_focus_owner()
+	_assert(after_owner != null and is_instance_valid(after_owner) and tbl.is_ancestor_of(after_owner),
+		"Closing prompt after OP_SYNC destroys pre-prompt CardView restores focus to a live Tabletop control")
+
+	cos.set_sfx_volume(0)
+	tbl._fx_bus.play_tone(440.0, 0.05)
+	cos.set_sfx_volume(100)
+	vp.remove_child(tbl); tbl.queue_free(); ts_w11.queue_free()
+
+	vp.remove_child(shell); shell.queue_free()
+	vp.queue_free()
+	await process_frame
+	for path in [w11_settings, w11_profile]:
 		if FileAccess.file_exists(path):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))

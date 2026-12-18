@@ -124,6 +124,8 @@ function renderApp(initialLocale: "en" | "ja" | "zh" = "en") {
 
 describe("App accessibility, landmarks, modals, and locale switching", () => {
   beforeEach(() => {
+    window.sessionStorage?.clear();
+    delete document.documentElement.dataset.theme;
     vi.spyOn(studioApi, "listPacks").mockResolvedValue({
       packs: [SAMPLE_PACK],
     });
@@ -136,6 +138,8 @@ describe("App accessibility, landmarks, modals, and locale switching", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    window.sessionStorage?.clear();
+    delete document.documentElement.dataset.theme;
   });
 
   it("renders skip link, separated <nav> and tablist, sr-only h1, and focusable tabpanel", async () => {
@@ -411,5 +415,84 @@ describe("App accessibility, landmarks, modals, and locale switching", () => {
         UI_STRINGS["app.settings_modal.godot_dir"].en,
       ),
     ).toHaveFocus();
+  });
+
+  it("persists high-contrast theme and renders fromEnv Nakama fields read-only", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(studioApi, "getSettings").mockResolvedValue({
+      ...SAMPLE_SETTINGS,
+      nakama: {
+        ...SAMPLE_SETTINGS.nakama,
+        fromEnv: {
+          httpUrl: true,
+          consoleUrl: false,
+          serverKey: true,
+        },
+      },
+    });
+    const updateSpy = vi
+      .spyOn(studioApi, "updateSettings")
+      .mockResolvedValue(SAMPLE_SETTINGS);
+
+    renderApp("en");
+
+    // Persist selected tab across re-mount via sessionStorage
+    const packsTab = await screen.findByRole("tab", {
+      name: UI_STRINGS["app.tab.packs"].en,
+    });
+    await user.click(packsTab);
+    expect(window.sessionStorage.getItem("studio.ui.tab")).toBe("packs");
+
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["app.settings_button"].en,
+      }),
+    );
+    const dialog = await screen.findByRole("dialog");
+
+    expect(
+      within(dialog).getByText(
+        UI_STRINGS["app.settings_modal.nakama_env_hint"].en,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByLabelText(
+        UI_STRINGS["app.settings_modal.nakama_url"].en,
+      ),
+    ).toBeDisabled();
+    expect(
+      within(dialog).getByLabelText(
+        UI_STRINGS["app.settings_modal.nakama_console"].en,
+      ),
+    ).not.toBeDisabled();
+    expect(
+      within(dialog).getByLabelText(
+        UI_STRINGS["app.settings_modal.nakama_key"].en,
+      ),
+    ).toBeDisabled();
+
+    // Theme switch updates dataset.theme and localStorage
+    const themeSelect = within(dialog).getByLabelText(
+      UI_STRINGS["app.settings_modal.theme_label"].en,
+    );
+    await user.selectOptions(themeSelect, "high-contrast");
+    expect(document.documentElement.dataset.theme).toBe("high-contrast");
+    expect(window.localStorage.getItem("studio.ui.theme")).toBe(
+      "high-contrast",
+    );
+
+    // Saving omits env-locked Nakama fields
+    await user.click(
+      within(dialog).getByRole("button", {
+        name: UI_STRINGS["app.settings_modal.save"].en,
+      }),
+    );
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    const patchArg = updateSpy.mock.calls[0]![0] as {
+      nakama?: Record<string, unknown>;
+    };
+    expect(patchArg.nakama).toEqual({
+      consoleUrl: "http://127.0.0.1:7351",
+    });
   });
 });

@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import vm from "node:vm";
 import {
   AuthorityOwner,
   clone,
   canonicalJson,
   isEntityRef,
+  isPlainObject,
   validateBoundedJsonValue,
   parseWireIntentEnvelope,
   validateSeatRing,
@@ -4054,4 +4056,69 @@ test("Wave 10: redactReplayRecord teams fallback, getClockFacts terminal field p
   const pick2 = chooseDefaultBotAction(liveProj, tieLegal, "tie-seed");
   assert.deepEqual(pick1, pick2);
   assert.equal(pick1?.intent.kind, "deploy");
+});
+
+test("Wave 11: validation closes NaN banlist/maxCopiesPerCard bypass and bounds cardId identifiers", () => {
+  const { catalog, format } = deckFixture();
+
+  // NaN and Infinity banlist limits must fail closed (never bypass BANNED_CARD / COPY_LIMIT_EXCEEDED)
+  for (const badLimit of [
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ]) {
+    const res = validateDeckAgainstFormat(
+      { sections: { main: ["C-01", "C-02"] } },
+      { ...format, banlist: { "C-02": badLimit } },
+      catalog,
+    );
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.errors[0]?.code, "INVALID_DECK");
+  }
+
+  // Non-integer / NaN spec.maxCopiesPerCard also fails closed
+  const badCopiesRes = validateDeckAgainstFormat(
+    { sections: { main: ["C-01", "C-02"] } },
+    {
+      ...format,
+      deckRules: {
+        ...format.deckRules,
+        sections: [
+          { ...format.deckRules.sections[0]!, maxCopiesPerCard: Number.NaN },
+        ],
+      },
+    },
+    catalog,
+  );
+  assert.equal(badCopiesRes.ok, false);
+  if (!badCopiesRes.ok) {
+    assert.equal(badCopiesRes.errors[0]?.code, "INVALID_DECK");
+  }
+
+  // Empty or oversized cardId fails as INVALID_CARD_ID before UNKNOWN_CARD diagnostic formatting
+  for (const badId of ["", "X".repeat(200)]) {
+    const badCardRes = validateDeckAgainstFormat(
+      { sections: { main: [badId, "C-01"] } },
+      format,
+      catalog,
+    );
+    assert.equal(badCardRes.ok, false);
+    if (!badCardRes.ok) {
+      assert.equal(badCardRes.errors[0]?.code, "INVALID_CARD_ID");
+      assert.equal(badCardRes.errors[0]?.path, "/sections/main/0");
+    }
+  }
+
+  // Bad non-object envelope returns bounded validation failure without spread corruption
+  const badEnv = parseWireIntentEnvelope(12345);
+  assert.equal(badEnv.ok, false);
+  if (!badEnv.ok) assert.equal(badEnv.code, "INVALID_REQUEST");
+
+  // Cross-realm VM plain objects & EntityRefs are accepted while custom classes / built-ins stay rejected
+  const crossRef = vm.runInNewContext("({ entityId: 'e1', generation: 0 })");
+  assert.equal(isPlainObject(crossRef), true);
+  assert.equal(isEntityRef(crossRef), true);
+  class CustomObj {}
+  assert.equal(isPlainObject(new CustomObj()), false);
+  assert.equal(isPlainObject(vm.runInNewContext("new Date()")), false);
 });

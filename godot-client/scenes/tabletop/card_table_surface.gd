@@ -32,6 +32,7 @@ var _pending_attack_source: Dictionary = {}
 var _pending_targeted_action: Dictionary = {}
 var _interaction_locked := false
 var _prompt_active: bool = false
+var spectator_focus_seat: int = -1
 var _last_selected_refs: Array = []
 var _last_highlight_ids: Dictionary = {}
 var _i18n: TcgI18n
@@ -74,6 +75,7 @@ func clear_board() -> void:
 	_last_rendered_match_id = ""
 	_last_rendered_viewer_key = ""
 	_prompt_active = false
+	spectator_focus_seat = -1
 	_rebuild_deferred_during_drag = false
 	_clear_pending_selections()
 	_direction_badge.text = ""
@@ -192,14 +194,35 @@ func _build_layout() -> void:
 func get_card_view(ref_key: String) -> CardView:
 	return _card_views_by_key.get(ref_key) as CardView
 
-func restore_card_focus(ref_key: String) -> void:
+func set_spectator_focus_seat(seat_index: int) -> void:
+	if spectator_focus_seat == seat_index:
+		return
+	spectator_focus_seat = seat_index
+	_clear_pending_selections()
+	if not _current_projection.is_empty() and _i18n != null and _assets != null and _cosmetics != null:
+		render_projection(
+			_current_projection,
+			_i18n,
+			_assets,
+			_cosmetics,
+			_last_selected_refs,
+			_last_highlight_ids,
+			_prompt_active
+		)
+
+func restore_card_focus(ref_key: String) -> bool:
+	if _prompt_active:
+		return false
 	_restoring_focus = true
 	var cv := get_card_view(ref_key)
+	var ok := false
 	if cv != null and cv.is_visible_in_tree():
 		cv.grab_focus()
+		ok = true
 	else:
-		_focus_fallback_control()
+		ok = _focus_fallback_control()
 	_restoring_focus = false
+	return ok
 
 func _input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
@@ -236,7 +259,7 @@ func render_projection(
 	var rev := TcgUtils.as_int(projection.get("revision"), -1)
 	var mid := TcgUtils.as_string(projection.get("matchId", ""))
 	var viewer := TcgUtils.as_dict(projection.get("viewer"))
-	var viewer_key := "%s:%s" % [TcgUtils.as_string(viewer.get("kind", "")), str(viewer.get("seatIndex", ""))]
+	var viewer_key := "%s:%s:%d" % [TcgUtils.as_string(viewer.get("kind", "")), str(viewer.get("seatIndex", "")), spectator_focus_seat]
 	var same_rev_sync := (
 		not prompt_active
 		and not _prompt_active
@@ -382,8 +405,19 @@ func _rebuild_board_ui() -> void:
 	_bg.add_theme_stylebox_override("panel", TcgThemeFactory.make_panel_style(mat["bg"], mat["border"], 8, 1, 8))
 
 	var viewer := TcgUtils.as_dict(projection.get("viewer"))
-	var viewer_seat: int = TcgUtils.as_int(viewer.get("seatIndex", 0)) if TcgUtils.as_string(viewer.get("kind", "")) == "seat" else 0
+	var viewer_kind := TcgUtils.as_string(viewer.get("kind", ""))
 	var teams := TcgUtils.projection_teams(projection)
+	var viewer_seat: int = 0
+	if viewer_kind == "seat":
+		viewer_seat = TcgUtils.as_int(viewer.get("seatIndex", 0))
+	else:
+		var candidate_seat := spectator_focus_seat if spectator_focus_seat >= 0 else 0
+		if TcgUtils.team_id_of_seat(teams, candidate_seat) != "":
+			viewer_seat = candidate_seat
+		elif not teams.is_empty():
+			var first_seats := TcgUtils.as_array(TcgUtils.as_dict(teams[0]).get("seats", []))
+			if not first_seats.is_empty():
+				viewer_seat = TcgUtils.as_int(first_seats[0], 0)
 	var topology := TcgUtils.as_dict(projection.get("topology", {}))
 	var field_specs := _field_specs(topology)
 	var layout_mode: String = TcgUtils.as_string(topology.get("layoutMode", "1v1"))
@@ -419,11 +453,26 @@ func _rebuild_board_ui() -> void:
 
 	var highlight_candidate_ids := _merged_highlight_ids()
 
-	# Render opposing teams (top row)
+	var own_idx := -1
+	var own_team: Dictionary = {}
+	for ti in range(teams.size()):
+		var t: Variant = teams[ti]
+		if t is Dictionary and TcgUtils.as_string(t.get("teamId", "")) == viewer_team_id:
+			own_idx = ti
+			own_team = t
+			break
+
+	# Render opposing teams (top row) in clockwise seat/ring order after viewer's team
 	var opp_teams: Array = []
-	for t in teams:
-		if t is Dictionary and TcgUtils.as_string(t.get("teamId", "")) != viewer_team_id:
-			opp_teams.append(t)
+	if own_idx >= 0:
+		for off in range(1, teams.size()):
+			var t_rot: Variant = teams[(own_idx + off) % teams.size()]
+			if t_rot is Dictionary:
+				opp_teams.append(t_rot)
+	else:
+		for t in teams:
+			if t is Dictionary and TcgUtils.as_string(t.get("teamId", "")) != viewer_team_id:
+				opp_teams.append(t)
 	for t in opp_teams:
 		var opp_panel := _build_team_side_panel(
 			projection, t, true, is_multi_team, selected_ids, highlight_candidate_ids, mat, field_specs, teams.size()
@@ -443,13 +492,6 @@ func _rebuild_board_ui() -> void:
 	_shared_panel.visible = not shared_rows.is_empty()
 
 	# Render viewer's team (bottom side)
-	var own_team: Dictionary = {}
-	for t in teams:
-		if not t is Dictionary:
-			continue
-		if TcgUtils.as_string(t.get("teamId", "")) == viewer_team_id:
-			own_team = t
-			break
 	if not own_team.is_empty():
 		var own_panel := _build_team_side_panel(
 			projection, own_team, false, is_multi_team, selected_ids, highlight_candidate_ids, mat, field_specs, teams.size()
@@ -459,7 +501,7 @@ func _rebuild_board_ui() -> void:
 	# Render Teammate Hand Strip (team-visible hand zones)
 	var show_mate := false
 	var mate_summaries: PackedStringArray = []
-	var show_hands := not field_specs.has("hand") and TcgUtils.as_string(viewer.get("kind")) == "seat"
+	var show_hands := not field_specs.has("hand") and viewer_kind == "seat"
 	if is_multi_team and show_hands:
 		for z in TcgUtils.as_array(projection.get("zones", [])):
 			if not z is Dictionary:
@@ -547,34 +589,40 @@ func _rebuild_board_ui() -> void:
 					if ref_id != "":
 						_card_views_by_key[ref_id] = cv
 					_hand_row.add_child(cv)
-	if focus_ref_key != "" and _card_views_by_key.has(focus_ref_key):
-		var next_cv := _card_views_by_key[focus_ref_key] as Control
-		if next_cv != null and next_cv.is_visible_in_tree():
+	if not _prompt_active:
+		if focus_ref_key != "" and _card_views_by_key.has(focus_ref_key):
+			var next_cv := _card_views_by_key[focus_ref_key] as Control
+			if next_cv != null and next_cv.is_visible_in_tree():
+				_restoring_focus = true
+				next_cv.grab_focus()
+				_restoring_focus = false
+		elif focus_was_inside:
 			_restoring_focus = true
-			next_cv.grab_focus()
+			_focus_fallback_control()
 			_restoring_focus = false
-	elif focus_was_inside and not _prompt_active:
-		_restoring_focus = true
-		_focus_fallback_control()
-		_restoring_focus = false
 	_apply_inspector_focus_target()
 
-func _focus_fallback_control() -> void:
+func _focus_fallback_control() -> bool:
 	for cv_v in _card_views_by_key.values():
 		var cv := cv_v as CardView
 		if cv != null and cv.is_visible_in_tree() and cv.is_actionable:
 			cv.grab_focus()
-			return
+			return true
 	for cv_v in _card_views_by_key.values():
 		var cv := cv_v as CardView
 		if cv != null and cv.is_visible_in_tree():
 			cv.grab_focus()
-			return
+			return true
 	if _action_bar != null and _action_bar.visible:
 		for child in _action_bar.get_children():
 			if child is Button and child.visible and not (child as Button).disabled:
 				(child as Control).grab_focus()
-				return
+				return true
+	for extra in _surface_focus_controls:
+		if extra != null and is_instance_valid(extra) and extra.is_visible_in_tree() and extra.focus_mode != Control.FOCUS_NONE:
+			extra.grab_focus()
+			return true
+	return false
 
 func _is_highlighted(ref: Variant, ids: Dictionary) -> bool:
 	var rk := TcgUtils.ref_key(ref)

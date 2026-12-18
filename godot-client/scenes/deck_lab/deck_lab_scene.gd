@@ -64,6 +64,10 @@ var _curve_label: Label
 var _status_label: Label
 var _json_dialog: AcceptDialog
 var _json_edit: TextEdit
+var _json_copy_btn: Button
+var _json_paste_btn: Button
+var _json_preview_lbl: Label
+var _last_copied_json: String = ""
 var _delete_dialog: ConfirmationDialog
 var _delete_opener: Control = null
 var _inspector: InspectorPanel
@@ -334,12 +338,35 @@ func _build_ui() -> void:
 	# JSON Import/Export dialog
 	_json_dialog = AcceptDialog.new()
 	_json_dialog.title = "Deck JSON"
-	_json_dialog.min_size = Vector2i(520, 360)
+	_json_dialog.min_size = Vector2i(540, 410)
 	TcgThemeFactory.style_dialog(_json_dialog)
+	var json_box := VBoxContainer.new()
+	json_box.add_theme_constant_override("separation", 6)
+	var json_btns := HBoxContainer.new()
+	json_btns.add_theme_constant_override("separation", 8)
+	_json_copy_btn = Button.new()
+	_json_copy_btn.text = "Copy JSON"
+	TcgThemeFactory.style_button(_json_copy_btn, false)
+	_json_copy_btn.pressed.connect(_on_copy_json_pressed)
+	json_btns.add_child(_json_copy_btn)
+	_json_paste_btn = Button.new()
+	_json_paste_btn.text = "Paste JSON"
+	TcgThemeFactory.style_button(_json_paste_btn, false)
+	_json_paste_btn.pressed.connect(_on_paste_json_pressed)
+	json_btns.add_child(_json_paste_btn)
+	json_box.add_child(json_btns)
 	_json_edit = TextEdit.new()
-	_json_edit.custom_minimum_size = Vector2(480, 280)
+	_json_edit.custom_minimum_size = Vector2(500, 270)
+	_json_edit.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	TcgThemeFactory.style_text_edit(_json_edit)
-	_json_dialog.add_child(_json_edit)
+	_json_edit.text_changed.connect(_update_json_preview)
+	json_box.add_child(_json_edit)
+	_json_preview_lbl = Label.new()
+	_json_preview_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_json_preview_lbl.add_theme_font_size_override("font_size", 11)
+	_json_preview_lbl.add_theme_color_override("font_color", TcgThemeFactory.text_muted())
+	json_box.add_child(_json_preview_lbl)
+	_json_dialog.add_child(json_box)
 	_json_dialog.confirmed.connect(_on_json_dialog_confirmed)
 	_json_dialog.canceled.connect(_restore_json_opener_focus)
 	add_child(_json_dialog)
@@ -426,6 +453,11 @@ func load_pack(pack_id: String) -> void:
 
 	# Populate filter dropdowns from pre-indexed catalog
 	_rebuild_catalog_index()
+	var preload_ids: Array = []
+	for entry in _catalog_entries:
+		preload_ids.append(entry["cid"])
+	if not preload_ids.is_empty():
+		assets.queue_pack_art_preload(_pack_id, preload_ids, 6)
 	var colors_set := {}
 	var types_set := {}
 	for entry in _catalog_entries:
@@ -542,6 +574,11 @@ func refresh_locale() -> void:
 		_json_dialog.title = i18n.tr_key("deck.import_title")
 	else:
 		_json_dialog.title = i18n.tr_key("deck.json_title")
+	if _json_copy_btn != null:
+		_json_copy_btn.text = i18n.tr_key("deck.copy_json")
+	if _json_paste_btn != null:
+		_json_paste_btn.text = i18n.tr_key("deck.paste_json")
+	_update_json_preview()
 	_inspector.refresh_locale()
 	if _pack_id != "":
 		_render_catalog()
@@ -1068,11 +1105,75 @@ func _restore_json_opener_focus() -> void:
 	if target != null and is_instance_valid(target) and target.is_visible_in_tree() and target.focus_mode != Control.FOCUS_NONE:
 		target.grab_focus()
 
+func _input(event: InputEvent) -> void:
+	if not is_visible_in_tree():
+		return
+	if (_json_dialog != null and _json_dialog.visible) or (_delete_dialog != null and _delete_dialog.visible):
+		return
+	if not (event is InputEventKey):
+		return
+	var key := event as InputEventKey
+	if not key.pressed or key.echo or not (key.is_command_or_control_pressed() or key.ctrl_pressed):
+		return
+	if key.keycode == KEY_S:
+		save_current_deck()
+		if get_viewport() != null:
+			get_viewport().set_input_as_handled()
+	elif key.keycode == KEY_F:
+		if _search_edit != null and _search_edit.is_inside_tree():
+			_search_edit.grab_focus()
+			_search_edit.select_all()
+		if get_viewport() != null:
+			get_viewport().set_input_as_handled()
+
+func _on_copy_json_pressed() -> void:
+	if _json_edit == null:
+		return
+	_last_copied_json = _json_edit.text
+	if not DisplayServer.get_name().to_lower().contains("headless"):
+		DisplayServer.clipboard_set(_json_edit.text)
+	if _json_preview_lbl != null:
+		_json_preview_lbl.text = _tr("lobby.copied_code", "Copied!")
+
+func _on_paste_json_pressed() -> void:
+	if _json_edit == null or _json_mode != "import":
+		return
+	var raw := DisplayServer.clipboard_get() if not DisplayServer.get_name().to_lower().contains("headless") else _last_copied_json
+	if raw == "" and _last_copied_json != "":
+		raw = _last_copied_json
+	_json_edit.text = raw
+	_update_json_preview()
+
+func _update_json_preview() -> void:
+	if _json_preview_lbl == null or _json_edit == null:
+		return
+	var parsed: Variant = JSON.parse_string(_json_edit.text)
+	if parsed is Dictionary and parsed.get("sections") is Dictionary:
+		var sec_dict: Dictionary = parsed["sections"]
+		var total_cards := 0
+		for cards in sec_dict.values():
+			if cards is Array:
+				total_cards += cards.size()
+		if _json_mode == "export":
+			_json_preview_lbl.text = _tr("deck.json_preview_readonly", "Read-only export · %d cards") % total_cards
+		else:
+			_json_preview_lbl.text = _tr("deck.json_preview_valid", "Valid JSON · %d cards across %d sections") % [total_cards, sec_dict.size()]
+		_json_preview_lbl.add_theme_color_override("font_color", Color("#86efac"))
+	else:
+		_json_preview_lbl.text = _tr("deck.json_preview_invalid", "Invalid JSON syntax")
+		_json_preview_lbl.add_theme_color_override("font_color", Color("#fca5a5"))
+
 func _open_export_dialog() -> void:
 	_capture_json_opener()
 	_json_mode = "export"
 	_json_dialog.title = _tr("deck.export_title", "Export Deck JSON (Copy)")
+	_json_edit.editable = false
+	if _json_copy_btn != null:
+		_json_copy_btn.visible = true
+	if _json_paste_btn != null:
+		_json_paste_btn.visible = false
 	_json_edit.text = export_deck_json()
+	_update_json_preview()
 	_json_dialog.popup_centered()
 	_json_edit.grab_focus.call_deferred()
 
@@ -1080,7 +1181,13 @@ func _open_import_dialog() -> void:
 	_capture_json_opener()
 	_json_mode = "import"
 	_json_dialog.title = _tr("deck.import_title", "Import Deck JSON (Paste & Confirm)")
+	_json_edit.editable = true
+	if _json_copy_btn != null:
+		_json_copy_btn.visible = true
+	if _json_paste_btn != null:
+		_json_paste_btn.visible = true
 	_json_edit.text = ""
+	_update_json_preview()
 	_json_dialog.popup_centered()
 	_json_edit.grab_focus.call_deferred()
 

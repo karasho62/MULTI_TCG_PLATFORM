@@ -125,7 +125,7 @@ func _on_banner_finished() -> void:
 		_display_banner(TcgUtils.as_string(next.get("text", "")), next.get("accent", TcgThemeFactory.BORDER_ACCENT))
 
 func play_tone(freq_hz: float = 520.0, duration_sec: float = 0.07) -> void:
-	if cosmetics != null and cosmetics.sfx_muted:
+	if cosmetics != null and (cosmetics.sfx_muted or cosmetics.sfx_volume_pct <= 0):
 		return
 	if not is_inside_tree() or DisplayServer.get_name() == "headless" or _sfx_pool.is_empty():
 		return
@@ -141,7 +141,8 @@ func play_tone(freq_hz: float = 520.0, duration_sec: float = 0.07) -> void:
 	gen.mix_rate = 22050.0
 	gen.buffer_length = duration_sec + 0.05
 	player.stream = gen
-	player.volume_db = -14.0
+	var pct := clampi(cosmetics.sfx_volume_pct, 1, 100) if cosmetics != null else 100
+	player.volume_db = -14.0 + linear_to_db(float(pct) / 100.0)
 	player.play()
 	var pb := player.get_stream_playback() as AudioStreamGeneratorPlayback
 	if pb == null:

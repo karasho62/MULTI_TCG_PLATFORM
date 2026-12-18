@@ -40,6 +40,93 @@ type Props = {
   onAnnounce?: (msg: string) => void;
 };
 
+type SavedCatalogFilters = {
+  query: string;
+  setFilter: string;
+  typeFilter: string;
+  colorFilter: string;
+  statusFilter: "" | ReviewStatus;
+  flagFilter: "" | "stale" | "proposals" | "locked";
+  pageSize: number;
+};
+
+const VALID_PAGE_SIZES = new Set([25, 50, 100, 200, 500]);
+const VALID_STATUSES = new Set<string>([
+  "unparsed",
+  "draft",
+  "needs_review",
+  "verified",
+  "blocked",
+]);
+const VALID_FLAGS = new Set<string>(["stale", "proposals", "locked"]);
+const LARGE_BATCH_CONFIRM_THRESHOLD = 500;
+type LargeBatchAction = "compile" | "llm" | "export" | "verify";
+
+const DEFAULT_CATALOG_FILTERS: SavedCatalogFilters = {
+  query: "",
+  setFilter: "",
+  typeFilter: "",
+  colorFilter: "",
+  statusFilter: "",
+  flagFilter: "",
+  pageSize: 50,
+};
+
+function readSavedCatalogFilters(packId: string | null): SavedCatalogFilters {
+  if (!packId || typeof window === "undefined" || !window.sessionStorage) {
+    return DEFAULT_CATALOG_FILTERS;
+  }
+  try {
+    const raw = window.sessionStorage.getItem(
+      `studio.catalog.filters.${packId}`,
+    );
+    if (!raw) return DEFAULT_CATALOG_FILTERS;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return DEFAULT_CATALOG_FILTERS;
+    }
+    const rec = parsed as Record<string, unknown>;
+    return {
+      query: typeof rec.query === "string" ? rec.query : "",
+      setFilter: typeof rec.setFilter === "string" ? rec.setFilter : "",
+      typeFilter: typeof rec.typeFilter === "string" ? rec.typeFilter : "",
+      colorFilter: typeof rec.colorFilter === "string" ? rec.colorFilter : "",
+      statusFilter:
+        typeof rec.statusFilter === "string" &&
+        VALID_STATUSES.has(rec.statusFilter)
+          ? (rec.statusFilter as ReviewStatus)
+          : "",
+      flagFilter:
+        typeof rec.flagFilter === "string" && VALID_FLAGS.has(rec.flagFilter)
+          ? (rec.flagFilter as "stale" | "proposals" | "locked")
+          : "",
+      pageSize:
+        typeof rec.pageSize === "number" && VALID_PAGE_SIZES.has(rec.pageSize)
+          ? rec.pageSize
+          : 50,
+    };
+  } catch {
+    return DEFAULT_CATALOG_FILTERS;
+  }
+}
+
+function writeSavedCatalogFilters(
+  packId: string | null,
+  filters: SavedCatalogFilters,
+): void {
+  if (!packId || typeof window === "undefined" || !window.sessionStorage) {
+    return;
+  }
+  try {
+    window.sessionStorage.setItem(
+      `studio.catalog.filters.${packId}`,
+      JSON.stringify(filters),
+    );
+  } catch {
+    /* ignore storage restriction */
+  }
+}
+
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -75,18 +162,30 @@ export function CardStudioTab({
   const [batches, setBatches] = useState<AgentBatchSummary[]>([]);
 
   // Filters, Pagination & Selection
-  const [query, setQuery] = useState("");
+  const initialFilters = useMemo(() => readSavedCatalogFilters(packId), []);
+  const [query, setQuery] = useState(initialFilters.query);
   const debouncedQuery = useDebouncedValue(query, 150);
-  const [setFilter, setSetFilter] = useState("");
-  const [typeFilter, setTypeFilter] = useState("");
-  const [colorFilter, setColorFilter] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"" | ReviewStatus>("");
+  const [setFilter, setSetFilter] = useState(initialFilters.setFilter);
+  const [typeFilter, setTypeFilter] = useState(initialFilters.typeFilter);
+  const [colorFilter, setColorFilter] = useState(initialFilters.colorFilter);
+  const [statusFilter, setStatusFilter] = useState<"" | ReviewStatus>(
+    initialFilters.statusFilter,
+  );
   const [flagFilter, setFlagFilter] = useState<
     "" | "stale" | "proposals" | "locked"
-  >("");
+  >(initialFilters.flagFilter);
   const [page, setPage] = useState(0);
-  const [pageSize, setPageSize] = useState(50);
+  const [pageSize, setPageSize] = useState(initialFilters.pageSize);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [selectFilteredProgress, setSelectFilteredProgress] = useState<{
+    loaded: number;
+    total: number;
+  } | null>(null);
+  const [filterSelectionNotice, setFilterSelectionNotice] = useState(false);
+  const [pendingLargeBatch, setPendingLargeBatch] = useState<{
+    action: LargeBatchAction;
+    count: number;
+  } | null>(null);
   const [activeCardId, setActiveCardId] = useState<string | null>(null);
   const [activeCardSnapshot, setActiveCardSnapshot] =
     useState<DraftCardView | null>(null);
@@ -164,6 +263,9 @@ export function CardStudioTab({
   >(null);
   const selectAllAbortRef = useRef<AbortController | null>(null);
   const filterGenRef = useRef(0);
+  const restoredPackRef = useRef<string | null>(packId);
+  const selectedIdsCountRef = useRef(0);
+  selectedIdsCountRef.current = selectedIds.size;
   const emitDialogRef = useRef<HTMLDivElement | null>(null);
   const emitCloseRef = useRef<HTMLButtonElement | null>(null);
   const emitTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -233,6 +335,18 @@ export function CardStudioTab({
     selectAllAbortRef.current?.abort();
   }
 
+  useEffect(() => {
+    if (selectedIdsCountRef.current > 0) {
+      setFilterSelectionNotice(true);
+    }
+  }, [filterScopeKey]);
+
+  useEffect(() => {
+    if (selectedIds.size === 0) {
+      setFilterSelectionNotice(false);
+    }
+  }, [selectedIds.size]);
+
   const isCurrentPack = useCallback(
     (targetPackId: string | null) =>
       Boolean(
@@ -244,7 +358,10 @@ export function CardStudioTab({
   );
 
   const loadAll = useCallback(
-    async (targetPackId: string, options?: { preserveBanner?: boolean }) => {
+    async (
+      targetPackId: string,
+      options?: { preserveBanner?: boolean; filters?: SavedCatalogFilters },
+    ) => {
       if (activePackRef.current !== targetPackId) return;
       loadAbortRef.current?.abort();
       pageAbortRef.current?.abort();
@@ -261,7 +378,19 @@ export function CardStudioTab({
       setBusy(true);
       if (!options?.preserveBanner) setBanner(null);
       try {
-        const draftParams = buildFilterParams();
+        const f = options?.filters;
+        const draftParams: DraftsQueryParams = f
+          ? {
+              offset: 0,
+              limit: f.pageSize,
+              ...(f.query.trim() ? { q: f.query.trim() } : {}),
+              ...(f.setFilter ? { setId: f.setFilter } : {}),
+              ...(f.typeFilter ? { cardType: f.typeFilter } : {}),
+              ...(f.colorFilter ? { color: f.colorFilter } : {}),
+              ...(f.statusFilter ? { status: f.statusFilter } : {}),
+              ...(f.flagFilter ? { flag: f.flagFilter } : {}),
+            }
+          : buildFilterParams();
         const [packDetail, draftData, inboxData, batchData] = await Promise.all(
           [
             studioApi.getPackDetail(targetPackId, signal),
@@ -272,7 +401,7 @@ export function CardStudioTab({
         );
         if (stale()) return;
         loadedFilterKeyRef.current = JSON.stringify([
-          draftParams.offset ?? 0,
+          f ? 0 : page,
           draftParams.limit ?? 50,
           draftParams.q ?? "",
           draftParams.setId ?? "",
@@ -349,14 +478,20 @@ export function CardStudioTab({
     setStoreRevision(0);
     setInbox(null);
     setBatches([]);
-    setQuery("");
-    setSetFilter("");
-    setTypeFilter("");
-    setColorFilter("");
-    setStatusFilter("");
-    setFlagFilter("");
+    const restored = readSavedCatalogFilters(packId);
+    restoredPackRef.current = packId;
+    setQuery(restored.query);
+    setSetFilter(restored.setFilter);
+    setTypeFilter(restored.typeFilter);
+    setColorFilter(restored.colorFilter);
+    setStatusFilter(restored.statusFilter);
+    setFlagFilter(restored.flagFilter);
     setPage(0);
+    setPageSize(restored.pageSize);
     setSelectedIds(new Set());
+    setSelectFilteredProgress(null);
+    setFilterSelectionNotice(false);
+    setPendingLargeBatch(null);
     setActiveCardId(null);
     setActiveCardSnapshot(null);
     setAudit(null);
@@ -389,7 +524,7 @@ export function CardStudioTab({
     setLoading(false);
     setLoadFailed(false);
     setBusy(false);
-    if (packId) void loadAll(packId);
+    if (packId) void loadAll(packId, { filters: restored });
     return () => {
       mountedRef.current = false;
       activePackRef.current = null;
@@ -397,6 +532,28 @@ export function CardStudioTab({
       cleanup();
     };
   }, [packId]);
+
+  useEffect(() => {
+    if (!packId || restoredPackRef.current !== packId) return;
+    writeSavedCatalogFilters(packId, {
+      query,
+      setFilter,
+      typeFilter,
+      colorFilter,
+      statusFilter,
+      flagFilter,
+      pageSize,
+    });
+  }, [
+    packId,
+    query,
+    setFilter,
+    typeFilter,
+    colorFilter,
+    statusFilter,
+    flagFilter,
+    pageSize,
+  ]);
 
   useEffect(() => {
     if (!packId) return;
@@ -1300,44 +1457,111 @@ export function CardStudioTab({
   }, [cards]);
 
   const handleSelectAllFiltered = useCallback(() => {
-    if (filteredTotalCount <= cards.length) {
+    if (filteredTotalCount === cards.length && cards.length > 0) {
       setSelectedIds(new Set(cards.map((c) => c.card.cardId)));
+      setFilterSelectionNotice(false);
       return;
     }
+    const targetPackId = activePackRef.current;
+    if (!targetPackId || !isCurrentPack(targetPackId)) return;
     selectAllAbortRef.current?.abort();
     const controller = new AbortController();
     selectAllAbortRef.current = controller;
     const expectedFilterGen = filterGenRef.current;
-    void perform(async (targetPackId) => {
-      const ids = new Set<string>();
-      const chunkLimit = 500;
-      for (let offset = 0; offset < filteredTotalCount; offset += chunkLimit) {
-        if (
-          !isCurrentPack(targetPackId) ||
-          controller.signal.aborted ||
-          filterGenRef.current !== expectedFilterGen
+    setBanner(null);
+    setSelectFilteredProgress({ loaded: 0, total: filteredTotalCount });
+    void (async () => {
+      try {
+        const ids = new Set<string>();
+        const chunkLimit = 500;
+        for (
+          let offset = 0;
+          offset < filteredTotalCount;
+          offset += chunkLimit
         ) {
-          return;
+          if (
+            !isCurrentPack(targetPackId) ||
+            controller.signal.aborted ||
+            filterGenRef.current !== expectedFilterGen
+          ) {
+            return;
+          }
+          const pageRes = await studioApi.getDrafts(
+            targetPackId,
+            buildFilterParams(offset, chunkLimit),
+            controller.signal,
+          );
+          for (const c of pageRes.cards) ids.add(c.card.cardId);
+          if (
+            isCurrentPack(targetPackId) &&
+            !controller.signal.aborted &&
+            filterGenRef.current === expectedFilterGen
+          ) {
+            setSelectFilteredProgress({
+              loaded: Math.min(filteredTotalCount, ids.size),
+              total: filteredTotalCount,
+            });
+          }
+          if (pageRes.cards.length < chunkLimit) break;
         }
-        const pageRes = await studioApi.getDrafts(
-          targetPackId,
-          buildFilterParams(offset, chunkLimit),
-          controller.signal,
-        );
-        for (const c of pageRes.cards) ids.add(c.card.cardId);
-        if (pageRes.cards.length < chunkLimit) break;
+        if (
+          isCurrentPack(targetPackId) &&
+          !controller.signal.aborted &&
+          filterGenRef.current === expectedFilterGen
+        ) {
+          setSelectedIds(ids);
+          setFilterSelectionNotice(false);
+        }
+      } catch (err) {
+        if (isCurrentPack(targetPackId) && !isAbortError(err)) {
+          setBanner({
+            kind: "error",
+            text: err instanceof Error ? err.message : String(err),
+            error: err,
+          });
+        }
+      } finally {
+        if (
+          isCurrentPack(targetPackId) &&
+          selectAllAbortRef.current === controller
+        ) {
+          setSelectFilteredProgress(null);
+        }
       }
-      if (
-        isCurrentPack(targetPackId) &&
-        !controller.signal.aborted &&
-        filterGenRef.current === expectedFilterGen
-      ) {
-        setSelectedIds(ids);
-      }
-    });
-  }, [filteredTotalCount, cards, perform, isCurrentPack, buildFilterParams]);
+    })();
+  }, [filteredTotalCount, cards, isCurrentPack, buildFilterParams]);
 
-  const handleClearSelection = useCallback(() => setSelectedIds(new Set()), []);
+  const handleCancelSelectFiltered = useCallback(() => {
+    selectAllAbortRef.current?.abort();
+    setSelectFilteredProgress(null);
+  }, []);
+
+  const handleClearSelection = useCallback(() => {
+    setSelectedIds(new Set());
+    setFilterSelectionNotice(false);
+  }, []);
+
+  const runCatalogBatchAction = useCallback(
+    (action: LargeBatchAction, bypassConfirm = false) => {
+      const count = targetBatchIds().length;
+      if (!bypassConfirm && count > LARGE_BATCH_CONFIRM_THRESHOLD) {
+        setPendingLargeBatch({ action, count });
+        return;
+      }
+      setPendingLargeBatch(null);
+      if (action === "compile") void handleCompile();
+      else if (action === "llm") void handleLlmGenerate();
+      else if (action === "export") void handleExportAgentBatch();
+      else void handleBatchVerify();
+    },
+    [
+      targetBatchIds,
+      handleCompile,
+      handleLlmGenerate,
+      handleExportAgentBatch,
+      handleBatchVerify,
+    ],
+  );
 
   const handleLocFieldChange = useCallback(
     (
@@ -1961,6 +2185,60 @@ export function CardStudioTab({
         </div>
       )}
 
+      {pendingLargeBatch && (
+        <div
+          className="banner warn row-between"
+          role="alertdialog"
+          aria-label={t("studio.catalog.large_batch_confirm", {
+            action: pendingLargeBatch.action,
+            count: pendingLargeBatch.count,
+          })}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setPendingLargeBatch(null);
+            }
+          }}
+        >
+          <span>
+            {t("studio.catalog.large_batch_confirm", {
+              action:
+                pendingLargeBatch.action === "compile"
+                  ? t("studio.catalog.compile_builtin", {
+                      count: pendingLargeBatch.count,
+                    })
+                  : pendingLargeBatch.action === "llm"
+                    ? t("studio.catalog.llm_generate")
+                    : pendingLargeBatch.action === "export"
+                      ? t("studio.catalog.export_batch")
+                      : t("studio.catalog.mark_verified"),
+              count: pendingLargeBatch.count,
+            })}
+          </span>
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="sm"
+              autoFocus
+              onClick={() => setPendingLargeBatch(null)}
+            >
+              {t("common.cancel")}
+            </button>
+            <button
+              type="button"
+              className="sm primary"
+              onClick={() =>
+                runCatalogBatchAction(pendingLargeBatch.action, true)
+              }
+            >
+              {t("studio.catalog.large_batch_proceed", {
+                count: pendingLargeBatch.count,
+              })}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Split Workspace */}
       <div className="studio-split">
         <CardCatalogPane
@@ -1987,6 +2265,8 @@ export function CardStudioTab({
           activeCardId={activeCardId}
           previewLocale={previewLocale}
           batchCount={batchCount}
+          selectFilteredProgress={selectFilteredProgress}
+          filterSelectionNotice={filterSelectionNotice}
           llmDryRun={llmDryRun}
           importTriggerRef={importTriggerRef}
           emitTriggerRef={emitTriggerRef}
@@ -2025,14 +2305,15 @@ export function CardStudioTab({
           onToggleSelectPage={handleToggleSelectPage}
           onSelectPage={handleSelectPage}
           onSelectAllFiltered={handleSelectAllFiltered}
+          onCancelSelectFiltered={handleCancelSelectFiltered}
           onClearSelection={handleClearSelection}
-          onCompile={() => void handleCompile()}
-          onLlmGenerate={() => void handleLlmGenerate()}
+          onCompile={() => runCatalogBatchAction("compile")}
+          onLlmGenerate={() => runCatalogBatchAction("llm")}
           onLlmDryRunChange={setLlmDryRun}
           onOpenSettings={onOpenSettings}
-          onExportAgentBatch={() => void handleExportAgentBatch()}
+          onExportAgentBatch={() => runCatalogBatchAction("export")}
           onOpenImportModal={handleOpenImportModal}
-          onBatchVerify={() => void handleBatchVerify()}
+          onBatchVerify={() => runCatalogBatchAction("verify")}
           onEmitPackCode={() => void handleEmitPackCode()}
         />
 

@@ -5,7 +5,11 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./pack-builder": "./src/pack-builder.ts"
+    "./pack-builder": "./src/pack-builder.ts",
+    "./es5-ast-guard": {
+      "types": "./src/es5-ast-guard.d.mts",
+      "default": "./src/es5-ast-guard.mjs"
+    }
   },
   "dependencies": {
     "@tcg/platform-kernel": "*"

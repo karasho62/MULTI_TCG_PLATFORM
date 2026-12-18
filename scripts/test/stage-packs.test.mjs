@@ -377,3 +377,72 @@ test("stagePacks --scan-dir discovers */dist/manifest.json and */manifest.json d
   assert.equal(fs.existsSync(path.join(outDir, "hidden-pack")), false);
   assert.equal(fs.existsSync(path.join(outDir, "outside-pack")), false);
 });
+
+test("stagePacks enforces Goja ES5 stdlib AST guard, emits contentSha256, and deduplicates identical scan-dir copies", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "stage-packs-wave11-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const outDir = path.join(tmp, "out");
+  const badStdlib = makeValidPack(path.join(tmp, "bad-stdlib"), {
+    packId: "bad-stdlib",
+    rules: 'exports.bad = function () { return new Set(["a"]); };\n',
+  });
+  assert.throws(
+    () =>
+      stagePacks({
+        root: tmp,
+        outDir,
+        skipDemo: true,
+        tcgPacks: badStdlib,
+      }),
+    /Set/,
+  );
+
+  const badRegExp = makeValidPack(path.join(tmp, "bad-regexp"), {
+    packId: "bad-regexp",
+    rules: 'exports.re = function () { return new RegExp("a", "u"); };\n',
+  });
+  assert.throws(
+    () =>
+      stagePacks({
+        root: tmp,
+        outDir,
+        skipDemo: true,
+        tcgPacks: badRegExp,
+      }),
+    /RegExp/,
+  );
+
+  const packMain = makeValidPack(path.join(tmp, "main-pack"), {
+    packId: "dup-pack",
+    rules: "exports.v = 1;\n",
+  });
+  const scanRoot = path.join(tmp, "scan");
+  const packClone = makeValidPack(path.join(scanRoot, "dup-pack-copy"), {
+    packId: "dup-pack",
+    rules: "exports.v = 1;\n",
+  });
+  assert.ok(fs.existsSync(packClone));
+
+  const staged1 = stagePacks({
+    root: tmp,
+    outDir,
+    skipDemo: true,
+    tcgPacks: packMain,
+    scanDirs: [scanRoot],
+  });
+  const sha1 = staged1.index.packs[0].contentSha256;
+  assert.match(sha1, /^[a-f0-9]{64}$/);
+  assert.equal(staged1.index.packs.length, 1);
+
+  fs.writeFileSync(path.join(packMain, "rules.es5.js"), "exports.v = 2;\n");
+  const staged2 = stagePacks({
+    root: tmp,
+    outDir,
+    skipDemo: true,
+    tcgPacks: packMain,
+  });
+  const sha2 = staged2.index.packs[0].contentSha256;
+  assert.match(sha2, /^[a-f0-9]{64}$/);
+  assert.notEqual(sha2, sha1);
+});

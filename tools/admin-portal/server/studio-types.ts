@@ -118,7 +118,14 @@ export type StudioLocalSettings = {
 export type PublicNakamaConnectionConfig = Omit<
   NakamaConnectionConfig,
   "serverKey"
-> & { hasServerKey: boolean };
+> & {
+  hasServerKey: boolean;
+  fromEnv?: {
+    httpUrl: boolean;
+    consoleUrl: boolean;
+    serverKey: boolean;
+  };
+};
 export type TrustedPackEntry = { configDigest: string; trustedAt: string };
 export type PackTrustInfo = {
   trusted: boolean;
@@ -255,6 +262,12 @@ export type LlmRetryStats = {
   totalRetryDelayMs: number;
 };
 
+export type LlmTokenUsage = {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+};
+
 export type LlmGenerateResult = {
   packId: string;
   provider: LlmProviderKind;
@@ -262,6 +275,8 @@ export type LlmGenerateResult = {
   dryRun: boolean;
   outcomes: LlmCardGenerationOutcome[];
   retryStats?: LlmRetryStats;
+  tokenUsage?: LlmTokenUsage;
+  resolvedModels?: string[];
 };
 
 export type AgentBatchCardItem = {
@@ -403,6 +418,13 @@ export type StudioCacheCounts = {
   authoringStores: number;
 };
 
+export type StudioLlmStats = {
+  llmRequests: number;
+  llmRetries: number;
+  llmRateLimited: number;
+  llmCircuitOpen: number;
+};
+
 export type StudioRuntimeInfo = {
   mode: StudioRuntimeMode;
   hasNpm: boolean;
@@ -419,6 +441,7 @@ export type StudioRuntimeInfo = {
   activeJobs?: number;
   historyJobs?: number;
   cacheCounts?: StudioCacheCounts;
+  llmStats?: StudioLlmStats;
 };
 
 export type DoctorReport = {
@@ -433,6 +456,7 @@ export type DoctorReport = {
     packVersion: string;
     manifestPath: string;
     rulesPath: string;
+    contentSha256?: string;
   }>;
   packs: DoctorPackCheck[];
 };
@@ -532,6 +556,7 @@ export type StudioErrorCode =
   | "JOB_CONCURRENCY_LIMIT"
   | "JOB_NOT_FOUND"
   | "LLM_ABORTED"
+  | "LLM_CIRCUIT_OPEN"
   | "LLM_EMPTY_RESPONSE"
   | "LLM_INVALID_JSON"
   | "LLM_NETWORK_ERROR"
@@ -557,6 +582,7 @@ export type StudioErrorCode =
   | "PAYLOAD_TOO_LARGE"
   | "PROPOSAL_NOT_FOUND"
   | "READ_ONLY_PACK"
+  | "REPLAY_NOT_FOUND"
   | "REQUEST_ABORTED"
   | "REVISION_CONFLICT"
   | "SHUTDOWN"

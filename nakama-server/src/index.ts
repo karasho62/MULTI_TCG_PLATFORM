@@ -39,6 +39,7 @@ export type NakamaRpcErrorCode =
   | "INVALID_EXPECTED_VERSION"
   | "INVALID_VERSION"
   | "INVALID_REPLAY_ID"
+  | "INVALID_REPLAY_IDS"
   | "INVALID_REPLAY"
   | "INVALID_VIEWER_KIND"
   | "INVALID_VIEWER_SEAT"
@@ -121,9 +122,11 @@ import {
 import {
   buildMatchReplayFrames,
   deleteMatchReplay,
+  deleteMatchReplaysBatch,
   getRedactedMatchReplay,
   getReplayCheckpointCacheStats,
   listUserReplaysPage,
+  MAX_REPLAY_BATCH_DELETE,
   MAX_REPLAY_FRAMES_PER_CHUNK,
 } from "./replay-service.js";
 import {
@@ -136,6 +139,7 @@ import {
   redactTeamSeriesForViewer,
   joinPrivateRoom,
   joinTeamSeries,
+  recoverTeamSeries,
   rematchPrivateRoom,
 } from "./room-service.js";
 
@@ -356,7 +360,18 @@ export const rpcHealth: nkruntime.RpcFunction = publicRpc(
       metrics: {
         activeMatches: matchMetrics.activeMatches,
         syncRateLimited: matchMetrics.syncRateLimited,
+        matchesInitialized: matchMetrics.matchesInitialized,
+        matchesCompleted: matchMetrics.matchesCompleted,
+        matchLoopMaxMs: matchMetrics.matchLoopMaxMs,
+        waitingTimeoutForfeits: matchMetrics.waitingTimeoutForfeits,
+        replaySaveFailures: matchMetrics.replaySaveFailures,
+        seriesReportFailures: matchMetrics.seriesReportFailures,
         casRetries: roomMetrics.casRetries,
+        staleLaunchRecoveries: roomMetrics.staleLaunchRecoveries,
+        seriesRestartRecoveries: roomMetrics.seriesRestartRecoveries,
+        packCacheHits: packStats.hits,
+        packCacheMisses: packStats.misses,
+        packs: packStats.packs,
       },
     });
   },
@@ -475,6 +490,15 @@ export const rpcSeriesStatus = authenticated(
   "tcg_series_status",
 );
 
+export const rpcSeriesRecover = authenticated(
+  (nk, userId, body) =>
+    redactTeamSeriesForViewer(
+      recoverTeamSeries(nk, userId, requireString(body, "seriesCode")),
+      userId,
+    ),
+  "tcg_series_recover",
+);
+
 export const rpcDeckSave = authenticated((nk, userId, body) => {
   const deck = optionalDeck(body);
   if (!deck) invalid("deck");
@@ -521,11 +545,29 @@ export const rpcReplayList = authenticated((nk, userId, body) => {
   });
 }, "tcg_replay_list");
 
-export const rpcReplayDelete = authenticated(
-  (nk, userId, body) =>
-    deleteMatchReplay(nk, userId, requireString(body, "replayId")),
-  "tcg_replay_delete",
-);
+export const rpcReplayDelete = authenticated((nk, userId, body) => {
+  if (body.replayIds !== undefined) {
+    if (
+      !Array.isArray(body.replayIds) ||
+      body.replayIds.length === 0 ||
+      body.replayIds.length > MAX_REPLAY_BATCH_DELETE
+    ) {
+      invalid("replayIds");
+    }
+    for (let i = 0; i < body.replayIds.length; i++) {
+      const rid = body.replayIds[i];
+      if (
+        typeof rid !== "string" ||
+        !rid.trim() ||
+        rid.length > MAX_RPC_STR_LEN
+      ) {
+        invalid("replayIds");
+      }
+    }
+    return deleteMatchReplaysBatch(nk, userId, body.replayIds as string[]);
+  }
+  return deleteMatchReplay(nk, userId, requireString(body, "replayId"));
+}, "tcg_replay_delete");
 
 function parseReplayViewer(body: Body): SeatViewer {
   const viewerKind = optionalString(body, "viewerKind");

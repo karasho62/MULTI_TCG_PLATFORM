@@ -6,6 +6,7 @@ extends RefCounted
 ## Zero hardcoded card IDs, zero hardcoded SHA-256 digests, zero client script execution.
 
 signal textures_cleared
+signal texture_ready(pack_id: String, card_id: String)
 
 const MIN_IMAGE_DIM := 48
 const MAX_IMAGE_DIM := 2048
@@ -24,6 +25,10 @@ var _texture_byte_sizes: Dictionary = {} # cacheKey -> estimated RGBA8 byte size
 var _texture_cache_bytes: int = 0
 var _miss_cache: Dictionary = {} # cacheKey -> true (isolated negative cache)
 var asset_root: String = "user://asset-packs"
+var _preload_queue: Array[Dictionary] = []
+var _preload_queued_keys: Dictionary = {}
+var _preload_generation: int = 0
+var _preload_pump_running: bool = false
 
 func register_client_pack(client_pack: Dictionary) -> bool:
 	var manifest := TcgUtils.as_dict(client_pack.get("manifest"))
@@ -47,6 +52,69 @@ func register_client_pack(client_pack: Dictionary) -> bool:
 func unregister_pack(pack_id: String) -> void:
 	_packs.erase(pack_id)
 	_pack_lru.erase(pack_id)
+	_preload_generation += 1
+	var kept: Array[Dictionary] = []
+	for item in _preload_queue:
+		if TcgUtils.as_string(item.get("pack_id")) == pack_id:
+			_preload_queued_keys.erase(TcgUtils.as_string(item.get("cache_key")))
+		else:
+			kept.append(item)
+	_preload_queue = kept
+
+func get_preload_queue_size() -> int:
+	return _preload_queue.size()
+
+func queue_pack_art_preload(pack_id: String, card_ids: Array, batch_size: int = 4) -> void:
+	if pack_id == "" or card_ids.is_empty():
+		return
+	for cid in card_ids:
+		var card_id := TcgUtils.as_nonempty_string(cid)
+		if card_id == "":
+			continue
+		var cache_key := "%s|%s|" % [pack_id, card_id]
+		if _texture_cache.has(cache_key) or _preload_queued_keys.has(cache_key):
+			continue
+		_preload_queued_keys[cache_key] = true
+		_preload_queue.append({"pack_id": pack_id, "card_id": card_id, "cache_key": cache_key})
+	if _preload_queue.is_empty() or _preload_pump_running:
+		return
+	var loop := Engine.get_main_loop()
+	if loop is SceneTree:
+		_pump_preload_queue(_preload_generation, maxi(1, batch_size))
+
+func process_preload_batch(max_count: int = 4) -> int:
+	var processed := 0
+	var limit := maxi(1, max_count)
+	var gen := _preload_generation
+	while processed < limit and not _preload_queue.is_empty():
+		if gen != _preload_generation:
+			break
+		var item: Dictionary = _preload_queue.pop_front()
+		var cache_key := TcgUtils.as_string(item.get("cache_key"))
+		_preload_queued_keys.erase(cache_key)
+		var pid := TcgUtils.as_string(item.get("pack_id"))
+		var cid := TcgUtils.as_string(item.get("card_id"))
+		if pid == "" or cid == "" or not _packs.has(pid):
+			continue
+		var tex := get_card_texture(pid, cid)
+		processed += 1
+		if gen == _preload_generation and tex != null:
+			texture_ready.emit(pid, cid)
+	return processed
+
+func _pump_preload_queue(gen: int, batch_size: int) -> void:
+	_preload_pump_running = true
+	var tree := Engine.get_main_loop() as SceneTree
+	if tree == null:
+		_preload_pump_running = false
+		return
+	await tree.process_frame
+	while gen == _preload_generation and not _preload_queue.is_empty():
+		process_preload_batch(batch_size)
+		if gen != _preload_generation or _preload_queue.is_empty():
+			break
+		await tree.process_frame
+	_preload_pump_running = false
 
 func get_texture_cache_bytes() -> int:
 	return _texture_cache_bytes
@@ -318,6 +386,9 @@ func _has_text_render_comment(path: String) -> bool:
 	return false
 
 func clear_texture_cache() -> void:
+	_preload_generation += 1
+	_preload_queue.clear()
+	_preload_queued_keys.clear()
 	_texture_cache.clear()
 	_texture_byte_sizes.clear()
 	_texture_cache_bytes = 0

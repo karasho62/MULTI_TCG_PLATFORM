@@ -197,10 +197,27 @@ export function PacksTab({
   const [focusedPresetKey, setFocusedPresetKey] = useState<string | null>(null);
   const packRowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
   const presetRowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
+  const stageAllBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pendingUnmountFocusRef = useRef<string | null>(null);
 
   useEffect(() => {
     packRowRefs.current.length = packs.length;
-  }, [packs.length]);
+    const pendingPackId = pendingUnmountFocusRef.current;
+    if (pendingPackId !== null) {
+      pendingUnmountFocusRef.current = null;
+      const targetIdx = packs.findIndex((p) => p.packId === pendingPackId);
+      if (targetIdx >= 0) {
+        setFocusedPackId(pendingPackId);
+        packRowRefs.current[targetIdx]?.focus();
+      } else {
+        stageAllBtnRef.current?.focus();
+      }
+    }
+  }, [packs]);
+
+  useEffect(() => {
+    presetRowRefs.current.length = detail?.presetValidations.length ?? 0;
+  }, [detail?.presetValidations.length]);
 
   const mountedRef = useRef(true);
   const loadAbortRef = useRef<AbortController | null>(null);
@@ -638,15 +655,25 @@ export function PacksTab({
     }
   };
 
-  const handleUnmount = async (packDir: string) => {
+  const handleUnmount = async (packDir: string, targetPackId: string) => {
     if (unmountingDir !== null) return;
     setMessage(null);
     setUnmountingDir(packDir);
+    const idx = packs.findIndex((p) => p.packId === targetPackId);
+    const fallbackPack =
+      idx >= 0 ? (packs[idx + 1] ?? packs[idx - 1] ?? null) : null;
     try {
       await studioApi.unmountPack(packDir);
-      if (mountedRef.current) onRefreshPacks();
+      if (mountedRef.current) {
+        pendingUnmountFocusRef.current = fallbackPack?.packId ?? "";
+        setStatusAnnouncement(
+          t("packs.announced.unmounted", { packId: targetPackId }),
+        );
+        onRefreshPacks();
+      }
     } catch (err) {
       if (mountedRef.current) {
+        pendingUnmountFocusRef.current = null;
         setMessage({
           kind: "error",
           text: err instanceof Error ? err.message : String(err),
@@ -740,6 +767,7 @@ export function PacksTab({
             <div className="muted">{t("packs.subtitle")}</div>
           </div>
           <button
+            ref={stageAllBtnRef}
             type="button"
             className="ok"
             aria-disabled={jobBusy || packs.length === 0}
@@ -914,7 +942,9 @@ export function PacksTab({
                       <button
                         type="button"
                         className="sm primary"
-                        aria-label={`Build ${p.packId}`}
+                        aria-label={t("packs.aria.build_pack", {
+                          packId: p.packId,
+                        })}
                         aria-disabled={
                           !p.trust.trusted || jobBusy || p.writable === false
                         }
@@ -942,7 +972,9 @@ export function PacksTab({
                       <button
                         type="button"
                         className="sm"
-                        aria-label={`Test ${p.packId}`}
+                        aria-label={t("packs.aria.test_pack", {
+                          packId: p.packId,
+                        })}
                         aria-disabled={!p.trust.trusted || jobBusy}
                         title={
                           !p.trust.trusted
@@ -963,11 +995,13 @@ export function PacksTab({
                         <button
                           type="button"
                           className="sm danger"
-                          aria-label={`Unmount ${p.packId}`}
+                          aria-label={t("packs.aria.unmount_pack", {
+                            packId: p.packId,
+                          })}
                           aria-disabled={unmountingDir !== null}
                           onClick={() => {
                             if (unmountingDir === null)
-                              void handleUnmount(p.packDir);
+                              void handleUnmount(p.packDir, p.packId);
                           }}
                         >
                           {unmountingDir === p.packDir
@@ -1024,7 +1058,7 @@ export function PacksTab({
               <div className="panel-header">
                 <div>
                   <h3 className="panel-title">
-                    {detail.manifest.name.en} &mdash;{" "}
+                    {resolveLocalizedText(detail.manifest.name, locale)} &mdash;{" "}
                     <span className="mono">{detail.summary.packId}</span>
                   </h3>
                   <div className="muted mono">{detail.summary.packDir}</div>
@@ -1146,7 +1180,8 @@ export function PacksTab({
                         )}
                         {detail.manifest.formats.map((f) => (
                           <option key={f.formatId} value={f.formatId}>
-                            {f.formatId} &mdash; {f.name.en}
+                            {f.formatId} &mdash;{" "}
+                            {resolveLocalizedText(f.name, locale)}
                           </option>
                         ))}
                       </select>
@@ -1310,7 +1345,12 @@ export function PacksTab({
                                     setFocusedPresetKey(
                                       `${nextItem.presetId}:${nextItem.formatId}`,
                                     );
-                                    presetRowRefs.current[nextIdx]?.focus();
+                                    const rowEl =
+                                      presetRowRefs.current[nextIdx];
+                                    rowEl?.focus();
+                                    rowEl?.scrollIntoView?.({
+                                      block: "nearest",
+                                    });
                                   }
                                 }}
                               >
@@ -1365,7 +1405,7 @@ export function PacksTab({
                       )}
                       {detail.manifest.presets.map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.id} &mdash; {p.name.en}
+                          {p.id} &mdash; {resolveLocalizedText(p.name, locale)}
                         </option>
                       ))}
                     </select>

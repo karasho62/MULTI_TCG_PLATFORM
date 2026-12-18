@@ -317,4 +317,41 @@ describe("useJobStream", () => {
     });
     expect(screen.getByTestId("is-truncated")).toHaveTextContent("true");
   });
+
+  it("surfaces SSE_CLIENT_LIMIT immediately when job probe returns non-retryable 503 SSE_CLIENT_LIMIT", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "SSE_CLIENT_LIMIT",
+            message: "Active SSE client limit reached",
+          },
+        }),
+        { status: 503 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const onError = vi.fn();
+
+    render(<JobStreamHarness job={makeJob()} onError={onError} />);
+    await act(async () => {
+      MockEventSource.instances[0]!.triggerError();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 503,
+        code: "SSE_CLIENT_LIMIT",
+        retryable: false,
+      }),
+    );
+    expect(screen.getByTestId("stream-error")).toHaveTextContent(
+      "Active SSE client limit reached",
+    );
+    expect(screen.getByTestId("announcement")).toHaveTextContent(
+      "Unit Suite stream error: Active SSE client limit reached",
+    );
+  });
 });

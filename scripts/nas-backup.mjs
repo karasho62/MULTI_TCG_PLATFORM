@@ -127,6 +127,8 @@ export function parseBackupArgs(argv) {
     composeFiles: [],
     file: null,
     keep: 7,
+    maxAgeHours: 24,
+    verifySha256: true,
     skipVerify: false,
     expectPacks: null,
   };
@@ -136,7 +138,12 @@ export function parseBackupArgs(argv) {
     if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--json") opts.json = true;
     else if (arg === "--skip-verify") opts.skipVerify = true;
-    else if (arg === "--backup-dir") {
+    else if (arg === "--no-verify-sha256") opts.verifySha256 = false;
+    else if (arg === "--max-age-hours") {
+      opts.maxAgeHours = Number(readNamedValue(argv, i++, arg));
+    } else if (arg.startsWith("--max-age-hours=")) {
+      opts.maxAgeHours = Number(arg.slice(16));
+    } else if (arg === "--backup-dir") {
       opts.backupDir = readNamedValue(argv, i++, arg);
     } else if (arg.startsWith("--backup-dir=")) {
       opts.backupDir = arg.slice(13);
@@ -178,7 +185,7 @@ export function parseBackupArgs(argv) {
       );
     }
     const sub = positionals[0];
-    if (!["backup", "restore", "list", "prune"].includes(sub)) {
+    if (!["backup", "restore", "list", "prune", "verify"].includes(sub)) {
       throw new Error(`Unknown subcommand "${sub}"`);
     }
     opts.subcommand = sub;
@@ -189,6 +196,9 @@ export function parseBackupArgs(argv) {
     }
     if (!Number.isSafeInteger(opts.keep) || opts.keep < 1) {
       throw new Error("--keep must be a positive integer >= 1");
+    }
+    if (!Number.isFinite(opts.maxAgeHours) || opts.maxAgeHours <= 0) {
+      throw new Error("--max-age-hours must be a positive number > 0");
     }
     if (
       opts.expectPacks !== null &&
@@ -262,6 +272,47 @@ export function listBackups(options = {}) {
   }
   backups.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
   return { backupDir, backups };
+}
+
+export function verifyBackupHealth(options = {}) {
+  const root = path.resolve(options.root || DEFAULT_ROOT);
+  const maxAgeHours = options.maxAgeHours ?? 24;
+  if (!Number.isFinite(maxAgeHours) || maxAgeHours <= 0) {
+    throw new Error("--max-age-hours must be a positive number > 0");
+  }
+  const verifySha256 = options.verifySha256 !== false;
+  const nowMs = (options.nowFn ? options.nowFn() : new Date()).getTime();
+  const { backupDir, backups } = listBackups({ ...options, root });
+  if (backups.length === 0) {
+    throw new Error(`No backups found in ${backupDir}`);
+  }
+  const latest = backups[0];
+  if (latest.sizeBytes <= 0) {
+    throw new Error(`Latest backup ${latest.name} is empty (0 bytes)`);
+  }
+  if (!latest.hasSha256) {
+    throw new Error(`Latest backup ${latest.name} is missing .sha256 checksum`);
+  }
+  const ageHours = Math.max(0, nowMs - latest.mtimeMs) / 3_600_000;
+  if (ageHours > maxAgeHours) {
+    throw new Error(
+      `Latest backup ${latest.name} is stale (${ageHours.toFixed(2)}h old > ${maxAgeHours}h max)`,
+    );
+  }
+  let sha256 = null;
+  if (verifySha256) {
+    sha256 = verifyBackupChecksum(latest.path, root).sha256;
+  }
+  return {
+    ok: true,
+    backupDir,
+    latest: latest.name,
+    sizeBytes: latest.sizeBytes,
+    ageHours: Number(ageHours.toFixed(3)),
+    maxAgeHours,
+    sha256Verified: verifySha256,
+    ...(sha256 ? { sha256 } : {}),
+  };
 }
 
 export function pruneBackups(options = {}) {
@@ -484,11 +535,12 @@ if (isMain) {
   }
   if (opts.help) {
     console.log(
-      "Usage: node scripts/nas-backup.mjs <backup|restore|list|prune> [options]\n" +
+      "Usage: node scripts/nas-backup.mjs <backup|restore|list|prune|verify> [options]\n" +
         "  backup [--backup-dir backups] [--env-file .env.nas] [-f compose.yml ...]\n" +
         "  restore --file <dump> [--env-file .env.nas] [-f compose.yml ...] [--expect-packs <n>] [--skip-verify]\n" +
         "  list [--backup-dir backups] [--json]\n" +
-        "  prune [--keep 7] [--backup-dir backups] [--json]",
+        "  prune [--keep 7] [--backup-dir backups] [--json]\n" +
+        "  verify [--backup-dir backups] [--max-age-hours 24] [--no-verify-sha256] [--json]",
     );
     process.exit(0);
   }
@@ -500,6 +552,8 @@ if (isMain) {
       result = await runRestore(opts);
     } else if (opts.subcommand === "list") {
       result = { ok: true, ...listBackups(opts) };
+    } else if (opts.subcommand === "verify") {
+      result = verifyBackupHealth(opts);
     } else {
       result = pruneBackups(opts);
     }
@@ -523,6 +577,10 @@ if (isMain) {
           );
         }
       }
+    } else if (opts.subcommand === "verify") {
+      console.log(
+        `✔ Backup healthy: ${result.latest} (${result.sizeBytes} B, age=${result.ageHours}h <= ${result.maxAgeHours}h, sha256Verified=${result.sha256Verified})`,
+      );
     } else {
       console.log(
         `✔ Pruned ${result.removed.length} backup(s); kept ${result.kept.length}`,

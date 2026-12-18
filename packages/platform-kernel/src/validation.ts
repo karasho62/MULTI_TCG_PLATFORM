@@ -4,6 +4,7 @@ import {
   validateBoundedJsonValue,
   hasOwn,
   MAX_INPUT_BYTES,
+  isFiniteNumber,
   isIdentifier,
   isPlainObject,
   isSafeNonNegativeInt,
@@ -53,9 +54,12 @@ export function parseWireIntentEnvelope(
     obj = decoded.value;
   } else {
     const res = validateBoundedJsonValue(raw);
-    if (!res.ok) return { ...res, message: "Invalid JSON envelope" };
-    if (utf8ByteLength(JSON.stringify(raw) ?? "") > MAX_INPUT_BYTES)
+    if (!res.ok) {
+      return { ok: false, code: res.code, message: "Invalid JSON envelope" };
+    }
+    if (utf8ByteLength(JSON.stringify(raw) ?? "") > MAX_INPUT_BYTES) {
       return { ok: false, code: "INPUT_LIMIT", message: "Envelope too large" };
+    }
   }
   if (!isPlainObject(obj)) {
     return {
@@ -139,9 +143,13 @@ export function validateDeckAgainstFormat(
   }
   const rules = format.deckRules;
   const globalColors: Record<string, true> = Object.create(null);
-  const colorSection = rules.sections.some((s) => s.sectionId === "main")
-    ? "main"
-    : rules.sections[0]?.sectionId;
+  let colorSection = rules.sections[0]?.sectionId;
+  for (let s = 0; s < rules.sections.length; s++) {
+    if (rules.sections[s]!.sectionId === "main") {
+      colorSection = "main";
+      break;
+    }
+  }
 
   for (let i = 0; i < rules.sections.length; i++) {
     const spec = rules.sections[i]!;
@@ -162,11 +170,25 @@ export function validateDeckAgainstFormat(
         `/sections/${spec.sectionId}`,
       );
     }
+    if (
+      !isFiniteNumber(spec.maxCopiesPerCard) ||
+      Math.floor(spec.maxCopiesPerCard) !== spec.maxCopiesPerCard
+    ) {
+      return fail(
+        "INVALID_DECK",
+        `Format section '${spec.sectionId}' has invalid maxCopiesPerCard`,
+        `/sections/${spec.sectionId}`,
+      );
+    }
     const copies: Record<string, number> = Object.create(null);
     for (let j = 0; j < cards.length; j++) {
       const cardId = cards[j];
-      if (typeof cardId !== "string") {
-        return fail("INVALID_CARD_ID", "Card ID must be a string");
+      if (!isIdentifier(cardId)) {
+        return fail(
+          "INVALID_CARD_ID",
+          "Card ID must be a valid non-empty identifier",
+          `/sections/${spec.sectionId}/${j}`,
+        );
       }
       const meta = hasOwn(catalog.cards, cardId)
         ? catalog.cards[cardId]
@@ -193,9 +215,16 @@ export function validateDeckAgainstFormat(
       const banLimit = hasOwn(format.banlist, cardId)
         ? format.banlist[cardId]
         : undefined;
+      if (banLimit !== undefined && !isFiniteNumber(banLimit)) {
+        return fail(
+          "INVALID_DECK",
+          `Format '${format.formatId}' has invalid banlist limit for '${cardId}'`,
+          `/sections/${spec.sectionId}/${j}`,
+        );
+      }
       const maxAllowed =
         banLimit !== undefined
-          ? Math.min(banLimit, spec.maxCopiesPerCard)
+          ? Math.min(Math.floor(banLimit), spec.maxCopiesPerCard)
           : spec.maxCopiesPerCard;
       if (maxAllowed <= 0) {
         return fail(

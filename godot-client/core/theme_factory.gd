@@ -17,6 +17,26 @@ const GLOW_ATTACK := Color("#ef4444")
 const GLOW_SHIELD := Color("#38bdf8")
 
 static var ui_scale: float = 1.0
+static var high_contrast: bool = false
+
+static func apply_cosmetics(cosmetics: Variant) -> void:
+	if cosmetics == null:
+		ui_scale = 1.0
+		high_contrast = false
+		return
+	var next_scale: Variant = cosmetics.get("ui_scale")
+	ui_scale = clampf(float(next_scale), 0.85, 1.5) if (next_scale is float or next_scale is int) else 1.0
+	var next_hc: Variant = cosmetics.get("high_contrast_mode")
+	high_contrast = bool(next_hc) if next_hc != null else false
+
+static func border_subtle() -> Color:
+	return Color("#cbd5e1") if high_contrast else BORDER_SUBTLE
+
+static func text_muted() -> Color:
+	return Color("#f1f5f9") if high_contrast else TEXT_MUTED
+
+static func panel_bg() -> Color:
+	return Color("#080d16") if high_contrast else BG_PANEL
 
 static func scaled_font(base_size: int) -> int:
 	return maxi(10, int(round(float(base_size) * clampf(ui_scale, 0.85, 2.0))))
@@ -66,19 +86,23 @@ static func make_panel_style(
 	border_width: int = 1,
 	pad: int = 8
 ) -> StyleBoxFlat:
+	var eff_bg := panel_bg() if (high_contrast and bg == BG_PANEL) else bg
+	var eff_border := border_subtle() if (high_contrast and border == BORDER_SUBTLE) else border
+	var eff_bw := maxi(border_width, 2) if high_contrast else border_width
 	var box := StyleBoxFlat.new()
-	box.bg_color = bg
-	box.border_color = border
-	box.set_border_width_all(border_width)
+	box.bg_color = eff_bg
+	box.border_color = eff_border
+	box.set_border_width_all(eff_bw)
 	box.set_corner_radius_all(radius)
 	box.set_content_margin_all(pad)
 	return box
 
 static func make_button_style(bg: Color, border: Color, radius: int = 6) -> StyleBoxFlat:
+	var eff_border := border_subtle() if (high_contrast and border == BORDER_SUBTLE) else border
 	var box := StyleBoxFlat.new()
 	box.bg_color = bg
-	box.border_color = border
-	box.set_border_width_all(1)
+	box.border_color = eff_border
+	box.set_border_width_all(2 if high_contrast else 1)
 	box.set_corner_radius_all(radius)
 	box.content_margin_left = 12
 	box.content_margin_right = 12
@@ -89,38 +113,38 @@ static func make_button_style(bg: Color, border: Color, radius: int = 6) -> Styl
 static func style_button(btn: Button, accent: bool = false) -> void:
 	var normal_bg := Color("#1d4ed8") if accent else BG_PANEL_ELEVATED
 	var hover_bg := Color("#2563eb") if accent else Color("#243656")
-	var border := BORDER_ACCENT if accent else BORDER_SUBTLE
+	var border := BORDER_ACCENT if accent else border_subtle()
 	btn.add_theme_stylebox_override("normal", make_button_style(normal_bg, border))
 	btn.add_theme_stylebox_override("hover", make_button_style(hover_bg, BORDER_ACCENT))
 	btn.add_theme_stylebox_override("pressed", make_button_style(normal_bg.darkened(0.2), BORDER_ACCENT))
 	btn.add_theme_stylebox_override("hover_pressed", make_button_style(normal_bg.darkened(0.15), BORDER_ACCENT))
-	var focus_sb := make_button_style(hover_bg, Color("#f8fafc"), 6)
+	var focus_sb := make_button_style(hover_bg, Color("#fde047") if high_contrast else Color("#f8fafc"), 6)
 	focus_sb.set_border_width_all(2)
 	focus_sb.set_expand_margin_all(1)
 	btn.add_theme_stylebox_override("focus", focus_sb)
-	var disabled_sb := make_button_style(BG_PANEL.darkened(0.15), BORDER_SUBTLE.darkened(0.35))
+	var disabled_sb := make_button_style(panel_bg().darkened(0.15), border_subtle().darkened(0.35))
 	btn.add_theme_stylebox_override("disabled", disabled_sb)
 	btn.add_theme_color_override("font_color", TEXT_PRIMARY)
 	btn.add_theme_color_override("font_focus_color", TEXT_PRIMARY)
-	btn.add_theme_color_override("font_disabled_color", TEXT_MUTED)
+	btn.add_theme_color_override("font_disabled_color", text_muted())
 
 static func style_input(edit: LineEdit) -> void:
-	var normal_sb := make_button_style(BG_OBSIDIAN, BORDER_SUBTLE, 6)
+	var normal_sb := make_button_style(BG_OBSIDIAN, border_subtle(), 6)
 	normal_sb.content_margin_left = 10
 	normal_sb.content_margin_right = 10
-	var focus_sb := make_button_style(BG_OBSIDIAN, Color("#f8fafc"), 6)
+	var focus_sb := make_button_style(BG_OBSIDIAN, Color("#fde047") if high_contrast else Color("#f8fafc"), 6)
 	focus_sb.content_margin_left = 10
 	focus_sb.content_margin_right = 10
 	focus_sb.set_border_width_all(2)
 	focus_sb.set_expand_margin_all(1)
-	var ro_sb := make_button_style(BG_PANEL.darkened(0.2), BORDER_SUBTLE.darkened(0.35), 6)
+	var ro_sb := make_button_style(panel_bg().darkened(0.2), border_subtle().darkened(0.35), 6)
 	ro_sb.content_margin_left = 10
 	ro_sb.content_margin_right = 10
 	edit.add_theme_stylebox_override("normal", normal_sb)
 	edit.add_theme_stylebox_override("focus", focus_sb)
 	edit.add_theme_stylebox_override("read_only", ro_sb)
 	edit.add_theme_color_override("font_color", TEXT_PRIMARY)
-	edit.add_theme_color_override("font_placeholder_color", TEXT_MUTED)
+	edit.add_theme_color_override("font_placeholder_color", text_muted())
 	edit.add_theme_color_override("caret_color", BORDER_ACCENT)
 
 static func style_option(opt: OptionButton) -> void:
@@ -131,16 +155,16 @@ static func style_option(opt: OptionButton) -> void:
 		popup.add_theme_stylebox_override("hover", make_panel_style(BG_PANEL_ELEVATED, BORDER_ACCENT, 4, 1, 4))
 		popup.add_theme_color_override("font_color", TEXT_PRIMARY)
 		popup.add_theme_color_override("font_hover_color", TEXT_PRIMARY)
-		popup.add_theme_color_override("font_disabled_color", TEXT_MUTED)
-		popup.add_theme_color_override("font_separator_color", TEXT_MUTED)
+		popup.add_theme_color_override("font_disabled_color", text_muted())
+		popup.add_theme_color_override("font_separator_color", text_muted())
 
 static func style_list(list: ItemList) -> void:
-	var panel_sb := make_panel_style(BG_OBSIDIAN, BORDER_SUBTLE, 6, 1, 6)
-	var focus_sb := make_panel_style(BG_OBSIDIAN, Color("#f8fafc"), 6, 2, 6)
+	var panel_sb := make_panel_style(BG_OBSIDIAN, border_subtle(), 6, 1, 6)
+	var focus_sb := make_panel_style(BG_OBSIDIAN, Color("#fde047") if high_contrast else Color("#f8fafc"), 6, 2, 6)
 	focus_sb.set_expand_margin_all(1)
 	var sel_sb := make_panel_style(Color("#1d4ed8").darkened(0.25), BORDER_ACCENT, 4, 1, 4)
-	var sel_focus_sb := make_panel_style(Color("#1d4ed8"), Color("#f8fafc"), 4, 1, 4)
-	var hover_sb := make_panel_style(BG_PANEL_ELEVATED, BORDER_SUBTLE, 4, 1, 4)
+	var sel_focus_sb := make_panel_style(Color("#1d4ed8"), Color("#fde047") if high_contrast else Color("#f8fafc"), 4, 1, 4)
+	var hover_sb := make_panel_style(BG_PANEL_ELEVATED, border_subtle(), 4, 1, 4)
 	list.add_theme_stylebox_override("panel", panel_sb)
 	list.add_theme_stylebox_override("focus", focus_sb)
 	list.add_theme_stylebox_override("selected", sel_sb)
@@ -151,7 +175,7 @@ static func style_list(list: ItemList) -> void:
 	list.add_theme_color_override("font_hovered_color", TEXT_PRIMARY)
 
 static func style_check(cb: BaseButton) -> void:
-	var focus_sb := make_button_style(BG_PANEL_ELEVATED, Color("#f8fafc"), 6)
+	var focus_sb := make_button_style(BG_PANEL_ELEVATED, Color("#fde047") if high_contrast else Color("#f8fafc"), 6)
 	focus_sb.content_margin_left = 6
 	focus_sb.content_margin_right = 6
 	focus_sb.content_margin_top = 4
@@ -163,7 +187,7 @@ static func style_check(cb: BaseButton) -> void:
 	normal_sb.content_margin_right = 6
 	normal_sb.content_margin_top = 4
 	normal_sb.content_margin_bottom = 4
-	var hover_sb := make_button_style(BG_PANEL_ELEVATED, BORDER_SUBTLE, 6)
+	var hover_sb := make_button_style(BG_PANEL_ELEVATED, border_subtle(), 6)
 	hover_sb.content_margin_left = 6
 	hover_sb.content_margin_right = 6
 	hover_sb.content_margin_top = 4
@@ -176,38 +200,38 @@ static func style_check(cb: BaseButton) -> void:
 	cb.add_theme_stylebox_override("disabled", normal_sb)
 	cb.add_theme_color_override("font_color", TEXT_PRIMARY)
 	cb.add_theme_color_override("font_focus_color", TEXT_PRIMARY)
-	cb.add_theme_color_override("font_disabled_color", TEXT_MUTED)
+	cb.add_theme_color_override("font_disabled_color", text_muted())
 
 static func make_transparent_focus_style() -> StyleBoxFlat:
 	var focus_sb := StyleBoxFlat.new()
 	focus_sb.bg_color = Color(0, 0, 0, 0)
-	focus_sb.border_color = Color("#f8fafc")
+	focus_sb.border_color = Color("#fde047") if high_contrast else Color("#f8fafc")
 	focus_sb.set_border_width_all(2)
 	focus_sb.set_corner_radius_all(4)
 	return focus_sb
 
 static func style_dialog(dlg: AcceptDialog) -> void:
-	dlg.add_theme_stylebox_override("panel", make_panel_style(BG_PANEL, BORDER_ACCENT, 8, 2, 12))
+	dlg.add_theme_stylebox_override("panel", make_panel_style(panel_bg(), BORDER_ACCENT, 8, 2, 12))
 	dlg.add_theme_color_override("title_color", TEXT_PRIMARY)
 	var ok_btn := dlg.get_ok_button()
 	if ok_btn != null:
 		style_button(ok_btn, true)
 
 static func style_text_edit(te: TextEdit) -> void:
-	var normal_sb := make_panel_style(BG_OBSIDIAN, BORDER_SUBTLE, 6, 1, 8)
-	var focus_sb := make_panel_style(BG_OBSIDIAN, Color("#f8fafc"), 6, 2, 8)
-	var ro_sb := make_panel_style(BG_PANEL.darkened(0.2), BORDER_SUBTLE.darkened(0.35), 6, 1, 8)
+	var normal_sb := make_panel_style(BG_OBSIDIAN, border_subtle(), 6, 1, 8)
+	var focus_sb := make_panel_style(BG_OBSIDIAN, Color("#fde047") if high_contrast else Color("#f8fafc"), 6, 2, 8)
+	var ro_sb := make_panel_style(panel_bg().darkened(0.2), border_subtle().darkened(0.35), 6, 1, 8)
 	te.add_theme_stylebox_override("normal", normal_sb)
 	te.add_theme_stylebox_override("focus", focus_sb)
 	te.add_theme_stylebox_override("read_only", ro_sb)
 	te.add_theme_color_override("font_color", TEXT_PRIMARY)
 	te.add_theme_color_override("font_readonly_color", TEXT_PRIMARY)
-	te.add_theme_color_override("font_placeholder_color", TEXT_MUTED)
+	te.add_theme_color_override("font_placeholder_color", text_muted())
 	te.add_theme_color_override("caret_color", BORDER_ACCENT)
 
 static func style_slider(sl: HSlider) -> void:
-	var normal_sb := make_panel_style(BG_OBSIDIAN, BORDER_SUBTLE, 4, 1, 2)
-	var focus_sb := make_panel_style(BG_OBSIDIAN, Color("#f8fafc"), 4, 2, 2)
+	var normal_sb := make_panel_style(BG_OBSIDIAN, border_subtle(), 4, 1, 2)
+	var focus_sb := make_panel_style(BG_OBSIDIAN, Color("#fde047") if high_contrast else Color("#f8fafc"), 4, 2, 2)
 	var area_sb := make_panel_style(BORDER_ACCENT.darkened(0.2), BORDER_ACCENT, 4, 0, 2)
 	var area_hi_sb := make_panel_style(BORDER_ACCENT, Color("#f8fafc"), 4, 1, 2)
 	sl.add_theme_stylebox_override("slider", normal_sb)

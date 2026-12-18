@@ -298,3 +298,79 @@ test("resolveNakamaHttpUrl normalizes trailing slashes/scheme and rejects creden
   );
   assert.equal(res.status, 0, res.stderr);
 });
+
+test("executeGodotScript runs in-process without process.exit and throws typed errors on failure", async (t) => {
+  const { executeGodotScript } = await import("../godot-runner.mjs");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "godot-exec-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const proj = makeFakeProject(path.join(tmp, "proj"));
+  const classCache = path.join(proj, ".godot", "global_script_class_cache.cfg");
+  const uidCache = path.join(proj, ".godot", "uid_cache.bin");
+  fs.writeFileSync(classCache, "list=[]\n");
+  fs.writeFileSync(uidCache, "uid");
+  const nowSec = Math.floor(Date.now() / 1000);
+  fs.utimesSync(path.join(proj, "project.godot"), nowSec - 20, nowSec - 20);
+  fs.utimesSync(path.join(proj, "main.gd"), nowSec - 20, nowSec - 20);
+  fs.utimesSync(classCache, nowSec - 5, nowSec - 5);
+  fs.utimesSync(uidCache, nowSec - 5, nowSec - 5);
+
+  const stubBin = path.join(tmp, "godot-stub");
+  makeStubExecutable(
+    stubBin,
+    `
+case "$*" in
+  *"--version"*)
+    echo "4.3.stable.official.77dcf97d8"
+    exit 0
+    ;;
+esac
+if [ "$GODOT_STUB_MODE" = "missing_banner" ]; then
+  echo "Passed assertions: 4, Failed: 0"
+  exit 0
+fi
+echo "Passed assertions: 9, Failed: 0"
+echo "=== IN_PROC_OK ==="
+exit 0
+`,
+  );
+
+  const ok = executeGodotScript({
+    scriptResPath: "res://tests/run.gd",
+    expectedBanner: "=== IN_PROC_OK ===",
+    suiteName: "InProcSuite",
+    projectDir: proj,
+    env: { ...process.env, GODOT_BIN: stubBin },
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.passedCount, 9);
+  assert.equal(ok.skippedImport, true);
+
+  assert.throws(
+    () =>
+      executeGodotScript({
+        scriptResPath: "res://tests/run.gd",
+        expectedBanner: "=== IN_PROC_OK ===",
+        suiteName: "InProcSuite",
+        projectDir: proj,
+        env: {
+          ...process.env,
+          GODOT_BIN: stubBin,
+          GODOT_STUB_MODE: "missing_banner",
+        },
+      }),
+    /missing expected completion banner/,
+  );
+
+  assert.throws(
+    () =>
+      executeGodotScript({
+        scriptResPath: "/invalid/path.gd",
+        expectedBanner: "OK",
+        suiteName: "InProcSuite",
+        projectDir: proj,
+        env: { GODOT_BIN: stubBin },
+      }),
+    /Invalid Godot script path/,
+  );
+});

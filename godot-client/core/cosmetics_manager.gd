@@ -19,6 +19,9 @@ var playmat_id: String = "midnight_grid"
 var sleeve_id: String = "obsidian_hex"
 var smart_auto_pay: bool = true
 var sfx_muted: bool = false
+var sfx_volume_pct: int = 100
+var ui_scale: float = 1.0
+var high_contrast_mode: bool = false
 var custom_asset_root: String = "user://asset-packs"
 var connection_preset: String = "localhost"
 var remote_url: String = ""
@@ -34,6 +37,10 @@ func _reset_defaults() -> void:
 	custom_asset_root = "user://asset-packs"
 	connection_preset = "localhost"
 	remote_url = ""
+	sfx_volume_pct = 100
+	ui_scale = 1.0
+	high_contrast_mode = false
+	TcgThemeFactory.apply_cosmetics(self)
 
 static func _sanitize_remote_url(raw_url: String) -> String:
 	var cleaned := raw_url.strip_edges()
@@ -92,8 +99,12 @@ func load_settings() -> void:
 	sleeve_id = sl if TcgThemeFactory.SLEEVE_THEMES.has(sl) else "obsidian_hex"
 	square_cards_mode = TcgUtils.as_bool(cfg.get_value("ui", "square_cards_mode", false))
 	reduced_motion = TcgUtils.as_bool(cfg.get_value("ui", "reduced_motion", false))
+	ui_scale = clampf(float(cfg.get_value("ui", "ui_scale", 1.0)), 0.85, 1.5)
+	high_contrast_mode = TcgUtils.as_bool(cfg.get_value("ui", "high_contrast_mode", false))
 	smart_auto_pay = TcgUtils.as_bool(cfg.get_value("gameplay", "smart_auto_pay", true), true)
 	sfx_muted = TcgUtils.as_bool(cfg.get_value("audio", "sfx_muted", false))
+	sfx_volume_pct = clampi(TcgUtils.as_int(cfg.get_value("audio", "sfx_volume_pct", 100), 100), 0, 100)
+	TcgThemeFactory.apply_cosmetics(self)
 	custom_asset_root = _sanitize_asset_root(TcgUtils.as_nonempty_string(cfg.get_value("assets", "root", "")))
 	var cp := TcgUtils.as_nonempty_string(cfg.get_value("connection", "preset", "localhost")).strip_edges().to_lower()
 	connection_preset = cp if CONNECTION_PRESETS.has(cp) else "localhost"
@@ -110,6 +121,9 @@ func save_settings() -> void:
 	cfg.set_value("audio", "sfx_muted", sfx_muted)
 	cfg.set_value("assets", "root", custom_asset_root)
 	cfg.set_value("connection", "preset", connection_preset)
+	cfg.set_value("ui", "ui_scale", clampf(ui_scale, 0.85, 1.5))
+	cfg.set_value("ui", "high_contrast_mode", high_contrast_mode)
+	cfg.set_value("audio", "sfx_volume_pct", clampi(sfx_volume_pct, 0, 100))
 	cfg.set_value("connection", "remote_url", remote_url)
 	last_save_error = cfg.save(settings_path)
 	if last_save_error != OK:
@@ -150,6 +164,31 @@ func set_sleeve(id: String) -> void:
 	if TcgThemeFactory.SLEEVE_THEMES.has(id) and sleeve_id != id:
 		sleeve_id = id
 		save_settings()
+
+func set_sfx_volume(pct: int) -> void:
+	var clamped := clampi(pct, 0, 100)
+	if sfx_volume_pct == clamped:
+		return
+	sfx_volume_pct = clamped
+	save_settings()
+	cosmetics_changed.emit()
+
+func set_ui_scale(scale_val: float) -> void:
+	var clamped := clampf(scale_val, 0.85, 1.5)
+	if is_equal_approx(ui_scale, clamped):
+		return
+	ui_scale = clamped
+	TcgThemeFactory.apply_cosmetics(self)
+	save_settings()
+	cosmetics_changed.emit()
+
+func set_high_contrast(enabled: bool) -> void:
+	if high_contrast_mode == enabled:
+		return
+	high_contrast_mode = enabled
+	TcgThemeFactory.apply_cosmetics(self)
+	save_settings()
+	cosmetics_changed.emit()
 
 func set_connection(preset: String, url: String = "") -> void:
 	var next_preset := preset.strip_edges().to_lower()

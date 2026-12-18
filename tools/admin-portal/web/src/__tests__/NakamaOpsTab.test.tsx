@@ -239,4 +239,108 @@ describe("NakamaOpsTab", () => {
     await waitFor(() => expect(getStatusSpy).toHaveBeenCalledTimes(3));
     expect(jaPackSelect.value).toBe("demo-tactics");
   });
+
+  it("filters replays by pack/format and guards replay deletion with accessible alertdialog", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(studioApi, "getNakamaStatus").mockResolvedValue(
+      makeOnlineStatus(),
+    );
+    const listReplaysSpy = vi
+      .spyOn(studioApi, "listNakamaReplays")
+      .mockResolvedValue({
+        replays: [
+          {
+            replayId: "rep-1",
+            packId: "demo-elements",
+            formatId: "standard",
+            actionCount: 4,
+          },
+          {
+            replayId: "rep-2",
+            packId: "demo-tactics",
+            formatId: "blitz",
+            actionCount: 9,
+          },
+        ],
+      });
+    vi.spyOn(studioApi, "getNakamaReplay").mockResolvedValue({
+      replayId: "rep-1",
+      packId: "demo-elements",
+      actions: [],
+    });
+    const deleteReplaySpy = vi
+      .spyOn(studioApi, "deleteNakamaReplay")
+      .mockResolvedValue({ deleted: true, replayId: "rep-1" });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <NakamaOpsTab onStatusUpdated={vi.fn()} />
+      </I18nProvider>,
+    );
+
+    const packFilter = await screen.findByLabelText(
+      UI_STRINGS["nakama.replays.filter_pack_aria"].en,
+    );
+    await user.selectOptions(packFilter, "demo-tactics");
+    expect(listReplaysSpy).toHaveBeenLastCalledWith(
+      { packId: "demo-tactics" },
+      expect.any(AbortSignal),
+    );
+
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["nakama.replays.reset_filters"].en,
+      }),
+    );
+    expect(listReplaysSpy).toHaveBeenLastCalledWith(
+      {},
+      expect.any(AbortSignal),
+    );
+
+    // Inspect rep-1 so deleting it also clears matching selectedReplay preview
+    await user.click(
+      screen.getByRole("button", {
+        name: `${UI_STRINGS["nakama.replays.inspect_btn"].en} rep-1`,
+      }),
+    );
+    await screen.findByText(/"replayId": "rep-1"/);
+
+    // Click Delete on rep-1 -> alertdialog Cancel returns focus without deleting
+    const delBtn = screen.getByRole("button", {
+      name: "Delete replay rep-1",
+    });
+    await user.click(delBtn);
+    const confirmDialog = screen.getByRole("alertdialog");
+    expect(confirmDialog).toHaveTextContent("rep-1");
+
+    await user.click(
+      within(confirmDialog).getByRole("button", {
+        name: UI_STRINGS["common.cancel"].en,
+      }),
+    );
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(deleteReplaySpy).not.toHaveBeenCalled();
+    expect(delBtn).toHaveFocus();
+
+    // Confirm Delete calls API, removes rep-1, resets selectedReplay, advances focus
+    await user.click(delBtn);
+    await user.click(
+      within(screen.getByRole("alertdialog")).getByRole("button", {
+        name: UI_STRINGS["nakama.replays.delete_confirm_btn"].en,
+      }),
+    );
+    await waitFor(() => {
+      expect(deleteReplaySpy).toHaveBeenCalledWith(
+        "rep-1",
+        expect.any(AbortSignal),
+      );
+    });
+    expect(
+      screen.queryByRole("row", { name: /rep-1/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(UI_STRINGS["nakama.replays.empty_json"].en),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /rep-2/ })).toHaveFocus();
+  });
 });

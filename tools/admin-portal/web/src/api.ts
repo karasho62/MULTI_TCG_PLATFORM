@@ -49,11 +49,12 @@ export class StudioApiError extends Error {
     this.details = options.details;
     this.retryable =
       options.retryable ??
-      (options.status === 408 ||
+      ((options.status === 408 ||
         options.status === 429 ||
         options.status >= 502 ||
         options.code === "NETWORK_ERROR" ||
-        options.code === "REQUEST_TIMEOUT");
+        options.code === "REQUEST_TIMEOUT") &&
+        options.code !== "SSE_CLIENT_LIMIT");
   }
 }
 
@@ -765,9 +766,24 @@ export const studioApi = {
     );
   },
   listNakamaReplays(
-    signal?: AbortSignal,
+    paramsOrSignal?: { packId?: string; formatId?: string } | AbortSignal,
+    maybeSignal?: AbortSignal,
   ): Promise<{ replays: Array<Record<string, unknown>> }> {
-    return requestJson("/api/nakama/replays", signal ? { signal } : undefined);
+    const isSignal =
+      paramsOrSignal !== undefined &&
+      typeof (paramsOrSignal as AbortSignal).aborted === "boolean";
+    const params = isSignal
+      ? undefined
+      : (paramsOrSignal as { packId?: string; formatId?: string } | undefined);
+    const signal = isSignal ? (paramsOrSignal as AbortSignal) : maybeSignal;
+    const qs = new URLSearchParams();
+    if (params?.packId) qs.set("packId", params.packId);
+    if (params?.formatId) qs.set("formatId", params.formatId);
+    const query = qs.toString();
+    return requestJson(
+      query ? `/api/nakama/replays?${query}` : "/api/nakama/replays",
+      signal ? { signal } : undefined,
+    );
   },
   getNakamaReplay(
     replayId: string,
@@ -777,6 +793,15 @@ export const studioApi = {
       `/api/nakama/replays/${encodeURIComponent(replayId)}`,
       signal ? { signal } : undefined,
     );
+  },
+  deleteNakamaReplay(
+    replayId: string,
+    signal?: AbortSignal,
+  ): Promise<{ deleted: boolean; replayId: string }> {
+    return requestJson(`/api/nakama/replays/${encodeURIComponent(replayId)}`, {
+      method: "DELETE",
+      ...(signal ? { signal } : {}),
+    });
   },
 };
 
@@ -799,6 +824,7 @@ export function subscribeToJobStream(
     onDone: (data: { status: JobRecord["status"]; exitCode: number }) => void;
   },
   initialOffset = 0,
+  baseUrl?: string,
 ): () => void {
   let closed = false,
     finished = false,
@@ -861,6 +887,7 @@ export function subscribeToJobStream(
       offset > 0
         ? `/api/jobs/${encodeURIComponent(jobId)}/stream?offset=${offset}`
         : `/api/jobs/${encodeURIComponent(jobId)}/stream`,
+      baseUrl,
     );
     const es = new EventSource(url);
     activeEs = es;
@@ -954,13 +981,42 @@ export function subscribeToJobStream(
           }
           if (scheduleReconnect()) return;
           finished = true;
-          callbacks.onError?.(
-            new StudioApiError({
-              status: 0,
-              code: "SSE_DISCONNECTED",
-              message: "Job stream disconnected after reconnect attempts",
-              retryable: true,
-            }),
+          void studioApi.getDoctor(recoveryController.signal).then(
+            (doc) => {
+              if (closed) return;
+              const active = doc?.runtime?.activeSseStreams;
+              if (typeof active === "number" && active >= 32) {
+                callbacks.onError?.(
+                  new StudioApiError({
+                    status: 503,
+                    code: "SSE_CLIENT_LIMIT",
+                    message:
+                      "Active SSE client limit reached; close another tab and reconnect",
+                    retryable: false,
+                  }),
+                );
+                return;
+              }
+              callbacks.onError?.(
+                new StudioApiError({
+                  status: 0,
+                  code: "SSE_DISCONNECTED",
+                  message: "Job stream disconnected after reconnect attempts",
+                  retryable: true,
+                }),
+              );
+            },
+            () => {
+              if (closed) return;
+              callbacks.onError?.(
+                new StudioApiError({
+                  status: 0,
+                  code: "SSE_DISCONNECTED",
+                  message: "Job stream disconnected after reconnect attempts",
+                  retryable: true,
+                }),
+              );
+            },
           );
         },
         (err) => {

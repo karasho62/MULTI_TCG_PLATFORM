@@ -12,6 +12,10 @@ var assets: PackAssetLoader
 var cosmetics: CosmeticsManager
 
 var _replay_list: ItemList
+var _replay_search_edit: LineEdit
+var _pack_filter_opt: OptionButton
+var _delete_replay_btn: Button
+var _delete_dialog: ConfirmationDialog
 var _viewer_opt: OptionButton
 var _play_btn: Button
 var _speed_btn: Button
@@ -36,10 +40,16 @@ var _list_req_token := 0
 var _load_seq := 0
 var _expected_list_req_id := 0
 var _expected_frames_req_id := 0
+var _expected_delete_req_id := 0
 var _next_chunk_start := -1
 var _refresh_in_flight := false
+var _delete_in_flight := false
 var _chunk_topology: Dictionary = {}
 var _replays: Array = []
+var _filtered_replays: Array = []
+var _last_rebuilt_replays: Array = []
+var _known_pack_ids: Dictionary = {}
+var _pending_delete_id: String = ""
 var _active_replay_id: String = ""
 var _frames: Array = []
 var _current_index: int = 0
@@ -113,10 +123,38 @@ func _build_ui() -> void:
 	_retry_chunk_btn.pressed.connect(_retry_failed_chunks)
 	left_v.add_child(_retry_chunk_btn)
 
+	_replay_search_edit = LineEdit.new()
+	_replay_search_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_replay_search_edit.placeholder_text = "Filter replays by pack, format, winner, or ID..."
+	TcgThemeFactory.style_input(_replay_search_edit)
+	_replay_search_edit.text_changed.connect(func(_t: String) -> void: _rebuild_replay_list())
+	left_v.add_child(_replay_search_edit)
+
+	_pack_filter_opt = OptionButton.new()
+	_pack_filter_opt.clip_text = true
+	_pack_filter_opt.fit_to_longest_item = false
+	_pack_filter_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_pack_filter_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	TcgThemeFactory.style_option(_pack_filter_opt)
+	_pack_filter_opt.add_item("All Packs")
+	_pack_filter_opt.set_item_metadata(0, "")
+	_pack_filter_opt.select(0)
+	_pack_filter_opt.item_selected.connect(func(_idx: int) -> void:
+		_rebuild_replay_list()
+		if session != null and session.has_active_session():
+			refresh_replays()
+	)
+	left_v.add_child(_pack_filter_opt)
+
 	_replay_list = ItemList.new()
 	_replay_list.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	TcgThemeFactory.style_list(_replay_list)
 	_replay_list.item_selected.connect(_on_replay_selected)
+	_replay_list.item_activated.connect(func(idx: int) -> void:
+		_on_replay_selected(idx)
+		if _play_btn != null and _play_btn.is_inside_tree():
+			_play_btn.grab_focus()
+	)
 	left_v.add_child(_replay_list)
 
 	var viewer_lbl := Label.new()
@@ -138,6 +176,30 @@ func _build_ui() -> void:
 			_fetch_replay_frames(_active_replay_id)
 	)
 	left_v.add_child(_viewer_opt)
+
+	_delete_replay_btn = Button.new()
+	_delete_replay_btn.text = "Delete Replay"
+	_delete_replay_btn.disabled = true
+	_delete_replay_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_delete_replay_btn.clip_text = true
+	_delete_replay_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	TcgThemeFactory.style_button(_delete_replay_btn, false)
+	_delete_replay_btn.pressed.connect(_prompt_delete_replay)
+	left_v.add_child(_delete_replay_btn)
+
+	_delete_dialog = ConfirmationDialog.new()
+	_delete_dialog.title = "Delete Replay?"
+	TcgThemeFactory.style_dialog(_delete_dialog)
+	var cancel_btn := _delete_dialog.get_cancel_button()
+	if cancel_btn != null:
+		TcgThemeFactory.style_button(cancel_btn, false)
+	_delete_dialog.confirmed.connect(_on_delete_replay_confirmed)
+	_delete_dialog.canceled.connect(func() -> void:
+		_pending_delete_id = ""
+		if _delete_replay_btn != null and _delete_replay_btn.is_visible_in_tree():
+			_delete_replay_btn.grab_focus()
+	)
+	add_child(_delete_dialog)
 
 	left_panel.add_child(left_v)
 	root.add_child(left_panel)
@@ -295,31 +357,143 @@ func _refresh_action_label() -> void:
 		"err_invalid_frames":
 			_action_label.text = _tr("replay.error_fmt", "Replay error: %s") % _tr("replay.err_invalid_frames", "Invalid frames")
 			action_col = Color("#fca5a5")
+		"deleted":
+			_action_label.text = _tr("replay.deleted", "Deleted replay %s") % str(_action_arg)
+			action_col = Color("#86efac")
+		"delete_not_owned":
+			_action_label.text = _tr("replay.delete_not_owned", "Cannot delete replay (not found or not owned)")
+			action_col = Color("#fde68a")
 		_:
 			_action_label.text = str(_action_arg) if _action_arg != null else ""
 	_action_label.add_theme_color_override("font_color", action_col)
 	_action_label.tooltip_text = _action_label.text
 
-func _rebuild_replay_list() -> void:
-	var prev_sel := _replay_list.get_selected_items()
-	_replay_list.clear()
+func _selected_pack_filter() -> String:
+	if _pack_filter_opt == null or _pack_filter_opt.selected < 0:
+		return ""
+	return str(_pack_filter_opt.get_item_metadata(_pack_filter_opt.selected))
+
+func _sync_pack_filter_options() -> void:
+	if _pack_filter_opt == null:
+		return
+	var prev_pack := _selected_pack_filter()
 	for r in _replays:
 		if r is Dictionary:
-			var label := _tr("replay.list_item", "%s · %s (%d steps)") % [
-				TcgUtils.as_string(r.get("packId", "")),
-				TcgUtils.as_string(r.get("formatId", "")),
-				TcgUtils.as_int(r.get("actionCount", 0)),
-			]
-			var item_idx := _replay_list.add_item(label)
-			_replay_list.set_item_tooltip(item_idx, label)
-	if not prev_sel.is_empty() and prev_sel[0] < _replay_list.item_count:
+			var pid := TcgUtils.as_nonempty_string(r.get("packId"))
+			if pid != "":
+				_known_pack_ids[pid] = true
+	var pack_ids := _known_pack_ids.keys()
+	pack_ids.sort()
+	_pack_filter_opt.clear()
+	_pack_filter_opt.add_item(_tr("replay.all_packs", "All Packs"))
+	_pack_filter_opt.set_item_metadata(0, "")
+	var sel_idx := 0
+	for pid in pack_ids:
+		_pack_filter_opt.add_item(str(pid))
+		_pack_filter_opt.set_item_metadata(_pack_filter_opt.item_count - 1, str(pid))
+		if str(pid) == prev_pack:
+			sel_idx = _pack_filter_opt.item_count - 1
+	_pack_filter_opt.select(sel_idx)
+
+func _rebuild_replay_list() -> void:
+	_last_rebuilt_replays = _replays.duplicate()
+	var prev_sel_id := ""
+	var prev_sel := _replay_list.get_selected_items()
+	if not prev_sel.is_empty() and prev_sel[0] < _filtered_replays.size():
+		prev_sel_id = TcgUtils.as_string(TcgUtils.as_dict(_filtered_replays[prev_sel[0]]).get("replayId"))
+	var query := _replay_search_edit.text.strip_edges().to_lower() if _replay_search_edit != null else ""
+	var pack_filter := _selected_pack_filter()
+	_filtered_replays = []
+	_replay_list.clear()
+	var restore_idx := -1
+	for r in _replays:
+		if not (r is Dictionary):
+			continue
+		var pid := TcgUtils.as_string(r.get("packId", ""))
+		if pack_filter != "" and pid != pack_filter:
+			continue
+		var rid := TcgUtils.as_string(r.get("replayId", ""))
+		var fid := TcgUtils.as_string(r.get("formatId", ""))
+		var winner := TcgUtils.as_string(r.get("winner", r.get("winnerTeam", "")))
+		if query != "":
+			var blob := ("%s %s %s %s" % [rid, pid, fid, winner]).to_lower()
+			if not blob.contains(query):
+				continue
+		_filtered_replays.append(r)
+		var label := _tr("replay.list_item", "%s · %s (%d steps)") % [
+			pid,
+			fid,
+			TcgUtils.as_int(r.get("actionCount", 0)),
+		]
+		var item_idx := _replay_list.add_item(label)
+		_replay_list.set_item_tooltip(item_idx, label)
+		if prev_sel_id != "" and rid == prev_sel_id:
+			restore_idx = item_idx
+	if restore_idx >= 0:
+		_replay_list.select(restore_idx)
+	elif not prev_sel.is_empty() and prev_sel[0] < _replay_list.item_count:
 		_replay_list.select(prev_sel[0])
+	_update_delete_button()
+
+func _update_delete_button() -> void:
+	if _delete_replay_btn != null:
+		_delete_replay_btn.disabled = _delete_in_flight or _active_replay_id == ""
+
+func _prompt_delete_replay() -> void:
+	if _active_replay_id == "" or _delete_in_flight or _delete_dialog == null:
+		return
+	_pending_delete_id = _active_replay_id
+	_delete_dialog.title = _tr("replay.confirm_delete_title", "Delete Replay?")
+	_delete_dialog.dialog_text = _tr("replay.confirm_delete_body", "Permanently delete replay '%s'?") % _pending_delete_id
+	var ok_btn := _delete_dialog.get_ok_button()
+	if ok_btn != null:
+		ok_btn.text = _tr("replay.confirm_delete_ok", "Delete")
+	_delete_dialog.popup_centered()
+	var cancel_btn := _delete_dialog.get_cancel_button()
+	if cancel_btn != null:
+		cancel_btn.grab_focus.call_deferred()
+
+func _on_delete_replay_confirmed() -> void:
+	var target_id := _pending_delete_id if _pending_delete_id != "" else _active_replay_id
+	_pending_delete_id = ""
+	if target_id == "" or session == null:
+		return
+	_delete_in_flight = true
+	_update_delete_button()
+	_expected_delete_req_id = session.call_rpc_seq("tcg_replay_delete", {"replayId": target_id}, func(val: Variant) -> void:
+		_delete_in_flight = false
+		var deleted := TcgUtils.as_bool(TcgUtils.as_dict(val).get("deleted", false))
+		if deleted:
+			_replays = _replays.filter(func(r): return TcgUtils.as_string(TcgUtils.as_dict(r).get("replayId")) != target_id)
+			if _active_replay_id == target_id:
+				_active_replay_id = ""
+				_clear_replay_view_state("deleted", target_id)
+			else:
+				_action_state = "deleted"
+				_action_arg = target_id
+				_refresh_action_label()
+			_rebuild_replay_list()
+		else:
+			_action_state = "delete_not_owned"
+			_action_arg = null
+			_refresh_action_label()
+		_update_delete_button()
+	)
 
 func refresh_locale() -> void:
 	if i18n == null:
 		return
 	_title_lbl.text = i18n.tr_key("replay.title")
 	_refresh_btn.text = i18n.tr_key("replay.refresh")
+	if _replay_search_edit != null:
+		_replay_search_edit.placeholder_text = i18n.tr_key("replay.search_placeholder")
+	if _delete_replay_btn != null:
+		_delete_replay_btn.text = i18n.tr_key("replay.delete")
+	if _delete_dialog != null:
+		_delete_dialog.title = i18n.tr_key("replay.confirm_delete_title")
+		var ok_btn := _delete_dialog.get_ok_button()
+		if ok_btn != null:
+			ok_btn.text = i18n.tr_key("replay.confirm_delete_ok")
 	if _retry_chunk_btn != null:
 		_retry_chunk_btn.text = i18n.tr_key("replay.retry_chunks")
 	_viewer_lbl.text = i18n.tr_key("replay.perspective")
@@ -328,6 +502,7 @@ func refresh_locale() -> void:
 	_play_btn.text = i18n.tr_key("replay.pause") if _playing else i18n.tr_key("replay.play")
 	if _speed_btn != null:
 		_speed_btn.tooltip_text = i18n.tr_key("replay.speed_tooltip")
+	_sync_pack_filter_options()
 	_rebuild_viewer_options(_viewer_seat_count)
 	_rebuild_replay_list()
 	_inspector.refresh_locale()
@@ -363,6 +538,14 @@ func _on_rpc_error(id: String, msg: String) -> void:
 			_refresh_action_label()
 			_update_status_label()
 			_update_transport_controls()
+	elif id == "tcg_replay_delete":
+		if session != null and session.last_error_req_id > 0 and _expected_delete_req_id != 0 and session.last_error_req_id != _expected_delete_req_id:
+			return
+		_delete_in_flight = false
+		_action_state = "error"
+		_action_arg = msg
+		_refresh_action_label()
+		_update_delete_button()
 
 func _rebuild_viewer_options(count: int) -> void:
 	_viewer_seat_count = maxi(count, 0)
@@ -384,7 +567,11 @@ func refresh_replays() -> void:
 		_refresh_action_label()
 	_list_req_token += 1
 	var token := _list_req_token
-	_expected_list_req_id = session.call_rpc_seq("tcg_replay_list", {}, func(val: Variant) -> void:
+	var req_payload: Dictionary = {}
+	var filter_pack := _selected_pack_filter()
+	if filter_pack != "":
+		req_payload["packId"] = filter_pack
+	_expected_list_req_id = session.call_rpc_seq("tcg_replay_list", req_payload, func(val: Variant) -> void:
 		if token != _list_req_token:
 			return
 		_refresh_in_flight = false
@@ -393,6 +580,7 @@ func refresh_replays() -> void:
 			_on_rpc_error("tcg_replay_list", _tr("replay.err_invalid_list", "Invalid replay list"))
 			return
 		_replays = val["replays"].filter(func(r): return r is Dictionary)
+		_sync_pack_filter_options()
 		_rebuild_replay_list()
 		if _frames.is_empty() and _action_state == "loading_list":
 			_action_state = "select_prompt"
@@ -400,9 +588,13 @@ func refresh_replays() -> void:
 	)
 
 func _on_replay_selected(idx: int) -> void:
-	if idx < 0 or idx >= _replays.size():
+	if _last_rebuilt_replays != _replays:
+		_rebuild_replay_list()
+	if idx < 0 or idx >= _filtered_replays.size():
 		return
-	var entry := TcgUtils.as_dict(_replays[idx])
+	var entry := TcgUtils.as_dict(_filtered_replays[idx])
+	_active_replay_id = TcgUtils.as_string(entry.get("replayId"))
+	_update_delete_button()
 	_active_replay_id = TcgUtils.as_string(entry.get("replayId", ""))
 	if _active_replay_id == "":
 		return
@@ -652,7 +844,7 @@ func _handle_shortcut_key(event: InputEvent) -> void:
 	if not key.pressed or key.echo:
 		return
 	match key.keycode:
-		KEY_SPACE:
+		KEY_SPACE, KEY_K:
 			toggle_play()
 		KEY_LEFT:
 			if key.shift_pressed:
@@ -664,6 +856,10 @@ func _handle_shortcut_key(event: InputEvent) -> void:
 				seek_step(_current_index + 10)
 			else:
 				step_forward()
+		KEY_PAGEUP, KEY_J:
+			seek_step(_current_index - 10)
+		KEY_PAGEDOWN, KEY_L:
+			seek_step(_current_index + 10)
 		KEY_HOME:
 			seek_step(0)
 		KEY_END:

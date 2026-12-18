@@ -157,3 +157,55 @@ JSON
   assert.equal(report.suites[0].cases[0].peakHeapDeltaKB, 2048);
   assert.equal(report.suites[0].cases[0].status, "pass");
 });
+
+test("runBenchRunner validates PERF_BUDGET_MULTIPLIER and PERF_SUITE_TIMEOUT_MS via options.env", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bench-env-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(tmp, "node_modules", ".bin"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "tools", "admin-portal", "test"), {
+    recursive: true,
+  });
+  fs.writeFileSync(
+    path.join(tmp, "tools", "admin-portal", "test", "perf.bench.ts"),
+    "// stub\n",
+  );
+  fs.writeFileSync(
+    path.join(tmp, "node_modules", ".bin", "tsx"),
+    `#!/bin/sh
+echo '{"cases":[{"id":"B1","medianMs":5,"softWarnMs":10,"hardFailMs":20,"peakHeapDeltaKB":0}]}'
+`,
+    { mode: 0o755 },
+  );
+
+  assert.throws(
+    () =>
+      runBenchRunner({
+        root: tmp,
+        suites: ["admin-portal"],
+        env: { ...process.env, PERF_BUDGET_MULTIPLIER: "abc" },
+      }),
+    /Invalid PERF_BUDGET_MULTIPLIER/,
+  );
+  assert.throws(
+    () =>
+      runBenchRunner({
+        root: tmp,
+        suites: ["admin-portal"],
+        env: { ...process.env, PERF_SUITE_TIMEOUT_MS: "0" },
+      }),
+    /Invalid PERF_SUITE_TIMEOUT_MS/,
+  );
+
+  const ok = runBenchRunner({
+    root: tmp,
+    suites: ["admin-portal"],
+    env: {
+      ...process.env,
+      PERF_BUDGET_MULTIPLIER: "1.75",
+      PERF_SUITE_TIMEOUT_MS: "15000",
+    },
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.multiplier, 1.75);
+});

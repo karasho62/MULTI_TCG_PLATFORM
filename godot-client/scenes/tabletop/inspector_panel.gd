@@ -8,6 +8,7 @@ signal end_phase_pressed
 signal pass_pressed
 signal concede_pressed
 signal hotseat_seat_selected(seat_index: int)
+signal spectator_seat_selected(seat_index: int)
 signal quick_action_triggered(intent: Dictionary)
 signal action_target_selection_requested(action: Dictionary)
 signal square_mode_toggled(enabled: bool)
@@ -29,6 +30,7 @@ var _can_end := false
 var _can_pass := false
 var _can_concede := false
 var _show_hotseat := false
+var _show_spectator_seats := false
 var _art_preview: TextureRect
 var _art_status: Label
 var _enlarge := Button.new()
@@ -378,14 +380,14 @@ func _update_controls() -> void:
 	_rematch_btn.visible = _game_over and _can_rematch and not _read_only and not _spectator
 	_rematch_btn.disabled = blocked or not _game_over or not _can_rematch
 	if _hotseat_box != null and _hotseat_box.get_parent() is ScrollContainer:
-		(_hotseat_box.get_parent() as Control).visible = _show_hotseat
+		(_hotseat_box.get_parent() as Control).visible = _show_hotseat or _show_spectator_seats
 	elif _hotseat_box != null:
-		_hotseat_box.visible = _show_hotseat and not _read_only and not _spectator
+		_hotseat_box.visible = (_show_hotseat and not _read_only and not _spectator) or _show_spectator_seats
 	_quick_actions_box.get_parent().visible = not _read_only and not _interaction_locked
 	for button in _quick_actions_box.get_children():
 		button.disabled = _actions_blocked()
 	for button in _hotseat_box.get_children():
-		button.disabled = blocked
+		button.disabled = _interaction_locked if _show_spectator_seats else blocked
 
 func _enlarge_art() -> void:
 	if _interaction_locked or _art_preview.texture == null:
@@ -491,7 +493,7 @@ func inspect_card(pack_id: String, entity: Dictionary, meta: Dictionary) -> void
 		stat_summary += _tr("table.attached_fmt", "\n[color=#fde68a][b]Attached:[/b] %s[/color]") % TcgUtils.escape_bbcode(att_name)
 	_card_text.text = TcgUtils.escape_bbcode(body) + stat_summary
 
-func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: int, can_rematch: bool = false) -> void:
+func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: int, can_rematch: bool = false, spectator_focus_seat: int = -1) -> void:
 	_can_rematch = can_rematch
 	_hud.visible = not _read_only or not projection.is_empty()
 	var game_over: Variant = projection.get("gameOver")
@@ -549,21 +551,29 @@ func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: 
 	_game_over = game_over is Dictionary
 	_update_phase_label(projection)
 
-	# Hotseat Seat Switcher (P1..P4)
+	# Hotseat / Spectator Perspective Switcher (P1..P4)
 	for c in _hotseat_box.get_children():
 		_hotseat_box.remove_child(c)
 		c.queue_free()
 	var seats := TcgUtils.as_array(projection.get("seats", []))
 	_show_hotseat = is_hotseat and seats.size() > 1
-	if _show_hotseat:
+	_show_spectator_seats = not is_hotseat and _spectator and not _read_only and not _standalone_actions and seats.size() > 1
+	if _show_hotseat or _show_spectator_seats:
+		var active_spec_seat := spectator_focus_seat if spectator_focus_seat >= 0 else 0
 		for s in seats:
 			if not s is Dictionary:
 				continue
 			var idx := TcgUtils.as_int(s.get("seatIndex", 0))
 			var btn := Button.new()
-			btn.text = "P%d" % (idx + 1)
-			TcgThemeFactory.style_button(btn, idx == hotseat_seat)
-			btn.pressed.connect(func() -> void: hotseat_seat_selected.emit(idx))
+			if _show_spectator_seats:
+				btn.text = _tr("table.view_seat_fmt", "Seat P%d") % (idx + 1)
+				btn.tooltip_text = "%s: %s" % [_tr("table.spectator_view", "Board View"), btn.text]
+				TcgThemeFactory.style_button(btn, idx == active_spec_seat)
+				btn.pressed.connect(func() -> void: spectator_seat_selected.emit(idx))
+			else:
+				btn.text = "P%d" % (idx + 1)
+				TcgThemeFactory.style_button(btn, idx == hotseat_seat)
+				btn.pressed.connect(func() -> void: hotseat_seat_selected.emit(idx))
 			_hotseat_box.add_child(btn)
 
 	# Quick legal actions

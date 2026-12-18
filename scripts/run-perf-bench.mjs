@@ -24,12 +24,41 @@ export const BENCH_SUITES = [
   { name: "admin-portal", entry: "tools/admin-portal/test/perf.bench.ts" },
 ];
 
-export function parseBenchArgs(argv) {
+export function resolveBudgetMultiplier(env = process.env) {
+  const raw = env?.PERF_BUDGET_MULTIPLIER;
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return 1.0;
+  }
+  const num = Number(String(raw).trim());
+  if (!Number.isFinite(num) || num <= 0) {
+    throw new Error(
+      `Invalid PERF_BUDGET_MULTIPLIER "${String(raw)}": expected positive finite number > 0`,
+    );
+  }
+  return num;
+}
+
+export function resolveSuiteTimeoutMs(env = process.env) {
+  const raw = env?.PERF_SUITE_TIMEOUT_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return 120_000;
+  }
+  const trimmed = String(raw).trim();
+  const num = Number(trimmed);
+  if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(num) || num <= 0) {
+    throw new Error(
+      `Invalid PERF_SUITE_TIMEOUT_MS "${String(raw)}": expected positive integer milliseconds`,
+    );
+  }
+  return num;
+}
+
+export function parseBenchArgs(argv, env = process.env) {
   const opts = {
     help: false,
     json: false,
-    strict: process.env.PERF_STRICT === "1",
-    skip: process.env.SKIP_PERF_BENCH === "1",
+    strict: env.PERF_STRICT === "1",
+    skip: env.SKIP_PERF_BENCH === "1",
     requireAll: false,
     filter: null,
     suites: [],
@@ -78,6 +107,10 @@ export function parseBenchArgs(argv) {
       );
     }
   }
+  if (!opts.help && !opts.skip) {
+    resolveBudgetMultiplier(env);
+    resolveSuiteTimeoutMs(env);
+  }
   return opts;
 }
 
@@ -102,6 +135,9 @@ function parseJsonReport(stdout) {
 
 export function runBenchRunner(options = {}) {
   const root = path.resolve(options.root || DEFAULT_ROOT);
+  const env = options.env || process.env;
+  const multiplier = resolveBudgetMultiplier(env);
+  const timeoutMs = resolveSuiteTimeoutMs(env);
   const selected =
     options.suites && options.suites.length > 0
       ? BENCH_SUITES.filter((s) => options.suites.includes(s.name))
@@ -144,8 +180,8 @@ export function runBenchRunner(options = {}) {
     const proc = spawnSync(tsxBin, args, {
       cwd: root,
       encoding: "utf8",
-      env: process.env,
-      timeout: 120_000,
+      env,
+      timeout: timeoutMs,
     });
 
     const parsed = parseJsonReport(proc.stdout);
@@ -211,7 +247,7 @@ export function runBenchRunner(options = {}) {
   return {
     ok,
     strict: options.strict === true,
-    multiplier: Number(process.env.PERF_BUDGET_MULTIPLIER || "1.0"),
+    multiplier,
     suites: results,
   };
 }

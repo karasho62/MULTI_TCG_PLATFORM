@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import * as acorn from "acorn";
 import {
   PLATFORM_PROTOCOL_VERSION,
   type BoardTopologySpec,
@@ -10,6 +11,7 @@ import {
   type PackManifest,
 } from "@tcg/platform-kernel";
 import { SDK_API_VERSION } from "@tcg/sdk";
+import { parseAndValidateEs5 } from "@tcg/sdk/es5-ast-guard";
 import {
   MAX_CACHED_PACKS,
   MAX_CLIENT_PACK_BYTES,
@@ -726,5 +728,134 @@ describe("pack boundaries", () => {
       () => loadPack(hHuge.nk, "huge-c"),
       (e: Error) => e.message.startsWith("INVALID_PACK_CLIENT"),
     );
+  });
+
+  it("hot-reloads same-version packs on contentSha256 change, tracks cache hits/misses, and validates ES5 bundle stdlib guard", () => {
+    clearPackCacheForTests();
+    const h = createMockNakama({ includeDemoElements: false });
+    const logger = createMockLogger();
+
+    const makeRules = (tag: string) =>
+      `module.exports = {
+        packId: "pack-hot",
+        validateDeck: function() { return { ok: true, errors: [], warnings: [] }; },
+        createInitialState: function() { return { hotTag: "${tag}" }; },
+        dispatch: function(state) { return { nextState: state, events: [] }; },
+        projectForSeat: function(state) { return { view: state }; },
+        queryLegalActions: function() { return { prompt: null, actions: [] }; },
+        extractClockFacts: function() { return { activeSeat: 0, clockRunning: false, turnNumber: 1, terminal: false }; }
+      };`;
+
+    const fxHot = makeVirtualPackFixture({
+      packId: "pack-hot",
+      rulesSource: makeRules("aaa"),
+    });
+    fxHot.manifest.packVersion = "1.0.0";
+    fxHot.catalog.packVersion = "1.0.0";
+    h.registerVirtualPack(fxHot);
+    h.setFile(
+      "packs/index.json",
+      JSON.stringify({
+        packs: [
+          {
+            packId: "pack-hot",
+            packVersion: "1.0.0",
+            manifestPath: "packs/pack-hot/manifest.json",
+            rulesPath: "packs/pack-hot/rules.es5.js",
+            contentSha256: "aaa",
+          },
+        ],
+      }),
+    );
+
+    const vA = loadPack(h.nk, "pack-hot", "1.0.0");
+    assert.deepEqual(
+      vA.module.createInitialState(
+        {
+          matchId: "m-hot",
+          packId: "pack-hot",
+          packVersion: "1.0.0",
+          formatId: "fmt-1v1",
+          randomSeed: "s",
+          seats: [],
+        },
+        fxHot.manifest.formats[0]!,
+        fxHot.catalog,
+      ),
+      { hotTag: "aaa" },
+    );
+    let stats = getPackCacheStats();
+    assert.equal(stats.misses, 1);
+    assert.equal(stats.hits, 0);
+    assert.deepEqual(stats.packs["pack-hot"], { loaded: true, loadCount: 1 });
+
+    // Warm hit increments hits without reloading
+    assert.equal(loadPack(h.nk, "pack-hot", "1.0.0"), vA);
+    stats = getPackCacheStats();
+    assert.equal(stats.hits, 1);
+    assert.equal(stats.misses, 1);
+
+    // Restage same packVersion ("1.0.0") with updated rules and new contentSha256
+    h.setFile("packs/pack-hot/rules.es5.js", makeRules("bbb"));
+    h.setFile(
+      "packs/index.json",
+      JSON.stringify({
+        packs: [
+          {
+            packId: "pack-hot",
+            packVersion: "1.0.0",
+            manifestPath: "packs/pack-hot/manifest.json",
+            rulesPath: "packs/pack-hot/rules.es5.js",
+            contentSha256: "bbb",
+          },
+        ],
+      }),
+    );
+
+    const report = listInstalledPacksReport(h.nk, logger);
+    assert.equal(report.packs.length, 1);
+    assert.equal(getPackCacheStats().packs["pack-hot"]?.loaded, false);
+
+    const vB = loadPack(h.nk, "pack-hot", "1.0.0");
+    assert.notEqual(vB, vA);
+    assert.deepEqual(
+      vB.module.createInitialState(
+        {
+          matchId: "m-hot",
+          packId: "pack-hot",
+          packVersion: "1.0.0",
+          formatId: "fmt-1v1",
+          randomSeed: "s",
+          seats: [],
+        },
+        fxHot.manifest.formats[0]!,
+        fxHot.catalog,
+      ),
+      { hotTag: "bbb" },
+    );
+    stats = getPackCacheStats();
+    assert.equal(stats.misses, 2);
+    assert.deepEqual(stats.packs["pack-hot"], { loaded: true, loadCount: 2 });
+
+    // ES5 AST guard rejects forbidden ES6+ runtime calls and validates dist/index.js when built
+    assert.throws(
+      () =>
+        parseAndValidateEs5("var x = Promise.resolve(1);", acorn.parse, {
+          label: "Nakama bundle dist/index.js",
+        }),
+      /Promise/,
+    );
+    const distFile = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../dist/index.js",
+    );
+    if (fs.existsSync(distFile)) {
+      const distCode = fs.readFileSync(distFile, "utf8");
+      assert.doesNotThrow(() =>
+        parseAndValidateEs5(distCode, acorn.parse, {
+          label: "Nakama bundle dist/index.js",
+        }),
+      );
+    }
   });
 });

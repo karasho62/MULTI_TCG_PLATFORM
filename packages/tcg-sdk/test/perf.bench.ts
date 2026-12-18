@@ -5,14 +5,19 @@ import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
 import {
   advanceContinuation,
+  advanceContinuationStack,
   buildContinuousIndex,
   chooseTriggerOrder,
   completeRunningTrigger,
   createContinuationFrame,
+  createContinuationStack,
   createTriggerQueue,
   enqueueTriggerBatch,
+  fx,
   getIndexedStatModifier,
+  pushContinuationFrame,
   resumeContinuation,
+  resumeContinuationStack,
   settleTriggerQueue,
   suggestResourcePayment,
   upsertModifiersBatch,
@@ -338,6 +343,69 @@ export async function runSdkBenchmarks(): Promise<{
               }
             }
           },
+        },
+        multiplier,
+      ),
+    );
+  }
+
+  if (matchesFilter("B2f")) {
+    const stackSteps = fx.seq(
+      Array.from({ length: 120 }, () => [
+        fx.op("step", {}, "b"),
+        fx.when("b", [
+          fx.chooseOption("opt", 0, { en: "Choose" }, [
+            { id: "go", label: { en: "Go" } },
+          ]),
+          fx.op("after"),
+        ]),
+      ]).flat(),
+    );
+    let pid = 0;
+    let totalOps = 0;
+    cases.push(
+      await measureBenchCase(
+        {
+          id: "B2f",
+          label:
+            "Multi-frame ContinuationStack (~480 steps, suspend/branch/resume x 20)",
+          softWarnMs: 80,
+          hardFailMs: 200,
+          run: () => {
+            totalOps = 0;
+            const ctx = {
+              state: { n: 0 },
+              allocatePromptId: () => `p-${++pid}`,
+              executeOp: (st: { n: number }, op: string) => {
+                totalOps++;
+                st.n++;
+                return op === "step";
+              },
+            };
+            for (let i = 0; i < 20; i++) {
+              const stack = createContinuationStack();
+              pushContinuationFrame(stack, {
+                frameId: `f-${i}`,
+                sourceRef: { entityId: "u1", generation: 1 },
+                controllerSeat: 0,
+                cardId: "C1",
+                abilityId: "ab1",
+                steps: stackSteps,
+              });
+              let step = advanceContinuationStack(stack, ctx, 2000);
+              while (!step.done) {
+                if (
+                  !step.prompt ||
+                  !resumeContinuationStack(stack, step.prompt.promptId, "go")
+                ) {
+                  throw new Error("ContinuationStack suspend/resume failed");
+                }
+                step = advanceContinuationStack(stack, ctx, 2000);
+              }
+            }
+          },
+          checkInvariant: () =>
+            totalOps === 4800 ? null : `expected 4800 ops, got ${totalOps}`,
         },
         multiplier,
       ),

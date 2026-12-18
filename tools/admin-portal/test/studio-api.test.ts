@@ -36,9 +36,13 @@ import {
   withReadOnlyPackGuard,
   withReadOnlyPackGuardAsync,
 } from "../server/command-utils.js";
-import { generateCardRulesWithLlm } from "../server/llm-client.js";
+import {
+  generateCardRulesWithLlm,
+  resetLlmCircuitBreakersForTests,
+} from "../server/llm-client.js";
 import { callNakamaRpc } from "../server/nakama-ops-service.js";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -5957,5 +5961,632 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     assert.match(c1.getText(), /event: done/);
     assert.match(c1.getText(), /"reason":"shutdown"/);
     assert.ok(Date.now() - closeStart < 1500);
+  });
+
+  test("Wave 11 fromEnv flags, dist-only discovery, contentSha256 inspectPackStaging & GET /api/health?detail=1", async (t) => {
+    const savedEnv = {
+      STUDIO_NAKAMA_FROM_ENV: process.env.STUDIO_NAKAMA_FROM_ENV,
+      NAKAMA_HTTP_URL: process.env.NAKAMA_HTTP_URL,
+      NAKAMA_CONSOLE_URL: process.env.NAKAMA_CONSOLE_URL,
+      NAKAMA_SERVER_KEY: process.env.NAKAMA_SERVER_KEY,
+    };
+    t.after(() => {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    });
+
+    const w11Root = path.join(tmpRoot, "w11-platform");
+    const w11Ext = path.join(tmpRoot, "w11-ext");
+    const distOnlyDir = path.join(w11Ext, "dist-only-pack", "dist");
+    fs.mkdirSync(path.join(w11Root, "packs"), { recursive: true });
+    fs.mkdirSync(path.join(w11Root, ".local-packs", "dist-only-pack"), {
+      recursive: true,
+    });
+    fs.mkdirSync(distOnlyDir, { recursive: true });
+
+    const manifestPayload = {
+      schema: "tcg-pack-manifest-1",
+      packId: "dist-only-pack",
+      packVersion: "1.0.0",
+      engineCompat: {
+        protocolVersion: "tcg-platform-v1",
+        minSdkVersion: "1.0.0",
+      },
+      name: { en: "Dist Only Pack" },
+      description: { en: "Compiled external pack" },
+      locales: ["en"],
+      defaultLocale: "en",
+      cardFiles: ["cards.json"],
+      boardFile: "board.json",
+      rulesEntry: "rules.es5.js",
+      formats: [
+        {
+          formatId: "std-1v1",
+          name: { en: "Std" },
+          seatCount: 2,
+          turnSchedule: "alternating_seat",
+          roomKind: "single_table",
+          params: { startingShields: 4 },
+          deckRules: {
+            sections: [
+              {
+                sectionId: "main",
+                label: { en: "Main" },
+                minCards: 1,
+                maxCards: 60,
+                maxCopiesPerCard: 4,
+              },
+            ],
+            banlist: [],
+          },
+          presets: [],
+        },
+      ],
+      presets: [],
+    };
+    const fileMap: Record<string, string> = {
+      "manifest.json": JSON.stringify(manifestPayload),
+      "board.json": JSON.stringify({
+        layoutMode: "1v1",
+        cardZones: [
+          {
+            zoneId: "hand",
+            label: { en: "Hand" },
+            owner: "seat",
+            visibility: "owner_only",
+            kind: "fan",
+            anchor: "hand",
+          },
+        ],
+      }),
+      "catalog.json": JSON.stringify({ cards: [] }),
+      "rules.es5.js": "exports.pack = {};\n",
+      "client-pack.json": JSON.stringify({ packId: "dist-only-pack" }),
+    };
+
+    const hasher = crypto.createHash("sha256");
+    for (const [name, content] of Object.entries(fileMap)) {
+      const srcPath = path.join(distOnlyDir, name);
+      const stagedPath = path.join(
+        w11Root,
+        ".local-packs",
+        "dist-only-pack",
+        name,
+      );
+      fs.writeFileSync(srcPath, content);
+      fs.writeFileSync(stagedPath, content);
+      // Set dist/ mtime +10s newer than staged to prove contentSha256 immune to mtime skew
+      const newer = new Date(Date.now() + 10_000);
+      fs.utimesSync(srcPath, newer, newer);
+      hasher.update(name);
+      hasher.update("\0");
+      hasher.update(content);
+      hasher.update("\0");
+    }
+    // Also place sibling source copies inside dist-only-pack/dist/.. omitted -> dist-only discovery check
+    // Ensure pack-level dist/manifest.json triggers check in distOnlyDir directly:
+    fs.writeFileSync(
+      path.join(w11Root, ".local-packs", "index.json"),
+      JSON.stringify({
+        schema: "tcg-packs-index-1",
+        packs: [
+          {
+            packId: "dist-only-pack",
+            packVersion: "1.0.0",
+            manifestPath: "packs/dist-only-pack/manifest.json",
+            rulesPath: "packs/dist-only-pack/rules.es5.js",
+            contentSha256: hasher.digest("hex"),
+          },
+        ],
+      }),
+    );
+
+    // Note: dist-only-pack has NO root manifest.json, only dist/manifest.json
+    // Compute computeDistFreshness/inspectPackStaging expects packDir/dist/*. So wrap dist-only pack with dist inside external OR mount:
+    // Actually distOnlyDir already IS <ext>/dist-only-pack/dist, so let's also test a packDir with dist/ subdir for inspectPackStaging:
+    const stagedTestDir = path.join(w11Root, "packs", "sha-check-pack");
+    fs.mkdirSync(path.join(stagedTestDir, "dist"), { recursive: true });
+    fs.mkdirSync(path.join(w11Root, ".local-packs", "sha-check-pack"), {
+      recursive: true,
+    });
+    const shaManifest = { ...manifestPayload, packId: "sha-check-pack" };
+    const shaFiles: Record<string, string> = {
+      ...fileMap,
+      "manifest.json": JSON.stringify(shaManifest),
+      "client-pack.json": JSON.stringify({ packId: "sha-check-pack" }),
+    };
+    fs.writeFileSync(
+      path.join(stagedTestDir, "manifest.json"),
+      shaFiles["manifest.json"]!,
+    );
+    fs.writeFileSync(
+      path.join(stagedTestDir, "board.json"),
+      shaFiles["board.json"]!,
+    );
+    fs.writeFileSync(path.join(stagedTestDir, "cards.json"), "[]");
+    const shaHasher = crypto.createHash("sha256");
+    for (const [name, content] of Object.entries(shaFiles)) {
+      const distPath = path.join(stagedTestDir, "dist", name);
+      const stagedPath = path.join(
+        w11Root,
+        ".local-packs",
+        "sha-check-pack",
+        name,
+      );
+      fs.writeFileSync(distPath, content);
+      fs.writeFileSync(stagedPath, content);
+      const newer = new Date(Date.now() + 10_000);
+      fs.utimesSync(distPath, newer, newer);
+      shaHasher.update(name);
+      shaHasher.update("\0");
+      shaHasher.update(content);
+      shaHasher.update("\0");
+    }
+    const shaDigest = shaHasher.digest("hex");
+    fs.writeFileSync(
+      path.join(w11Root, ".local-packs", "index.json"),
+      JSON.stringify({
+        schema: "tcg-packs-index-1",
+        packs: [
+          {
+            packId: "sha-check-pack",
+            packVersion: "1.0.0",
+            manifestPath: "packs/sha-check-pack/manifest.json",
+            rulesPath: "packs/sha-check-pack/rules.es5.js",
+            contentSha256: shaDigest,
+          },
+        ],
+      }),
+    );
+
+    process.env.STUDIO_NAKAMA_FROM_ENV = "1";
+    process.env.NAKAMA_HTTP_URL = "http://127.0.0.1:7350";
+    delete process.env.NAKAMA_CONSOLE_URL;
+    process.env.NAKAMA_SERVER_KEY = "env-key-only";
+
+    const w11App = createStudioApp({
+      platformRoot: w11Root,
+      externalPacksRoot: w11Ext,
+      settingsFile: path.join(tmpRoot, ".studio.w11-env.json"),
+    });
+    const w11Started = await w11App.start(0, "127.0.0.1");
+    t.after(async () => {
+      await w11App.close();
+    });
+
+    // 1. dist-only-pack discovered under externalPacksRoot
+    const discovered = w11App.registry.listDiscoveredPacks();
+    assert.ok(
+      discovered.some(
+        (p) => p.packId === "dist-only-pack" && p.source === "external",
+      ),
+    );
+
+    // 2. Partial fromEnv flags
+    const settingsRes = await fetchJson<{
+      nakama: {
+        fromEnv?: { httpUrl: boolean; consoleUrl: boolean; serverKey: boolean };
+      };
+    }>(w11Started.url, "/api/settings");
+    assert.equal(settingsRes.status, 200);
+    assert.deepEqual(settingsRes.data.nakama.fromEnv, {
+      httpUrl: true,
+      consoleUrl: false,
+      serverKey: true,
+    });
+
+    delete process.env.STUDIO_NAKAMA_FROM_ENV;
+    const settingsOff = await fetchJson<{
+      nakama: {
+        fromEnv?: { httpUrl: boolean; consoleUrl: boolean; serverKey: boolean };
+      };
+    }>(w11Started.url, "/api/settings");
+    assert.deepEqual(settingsOff.data.nakama.fromEnv, {
+      httpUrl: false,
+      consoleUrl: false,
+      serverKey: false,
+    });
+
+    // 3. GET /api/health?detail=1
+    const healthDetail = await fetchJson<{
+      ok: boolean;
+      packsCount: number;
+      stagedPacksCount: number;
+      activeSseStreams: number;
+      cacheCounts: { cardFiles: number; catalogIndexes: number };
+    }>(w11Started.url, "/api/health?detail=1");
+    assert.equal(healthDetail.status, 200);
+    assert.equal(healthDetail.data.ok, true);
+    assert.equal(healthDetail.data.packsCount, 2);
+    assert.equal(healthDetail.data.stagedPacksCount, 1);
+
+    // 4. contentSha256 inspectPackStaging fresh despite +10s mtime, then stale on 1-byte mismatch (with & without contentSha256)
+    const docFresh = await fetchJson<DoctorReport>(
+      w11Started.url,
+      "/api/doctor",
+    );
+    const shaCheckFresh = docFresh.data.packs.find(
+      (p) => p.packId === "sha-check-pack",
+    );
+    assert.equal(shaCheckFresh?.stagingStatus, "fresh");
+
+    fs.writeFileSync(
+      path.join(w11Root, ".local-packs", "sha-check-pack", "rules.es5.js"),
+      "exports.pack = { changed: true };\n",
+    );
+    const docStaleHash = await fetchJson<DoctorReport>(
+      w11Started.url,
+      "/api/doctor",
+    );
+    assert.equal(
+      docStaleHash.data.packs.find((p) => p.packId === "sha-check-pack")
+        ?.stagingStatus,
+      "stale",
+    );
+
+    // Legacy index (omitting contentSha256) also catches byte mismatch cleanly via fileDigestsMatch
+    fs.writeFileSync(
+      path.join(w11Root, ".local-packs", "index.json"),
+      JSON.stringify({
+        schema: "tcg-packs-index-1",
+        packs: [
+          {
+            packId: "sha-check-pack",
+            packVersion: "1.0.0",
+            manifestPath: "packs/sha-check-pack/manifest.json",
+            rulesPath: "packs/sha-check-pack/rules.es5.js",
+          },
+        ],
+      }),
+    );
+    const docLegacyStale = await fetchJson<DoctorReport>(
+      w11Started.url,
+      "/api/doctor",
+    );
+    assert.equal(
+      docLegacyStale.data.packs.find((p) => p.packId === "sha-check-pack")
+        ?.stagingStatus,
+      "stale",
+    );
+  });
+
+  test("Wave 11 LLM tokenUsage/circuit-breaker, compact batch export/O(N) import, and GET/DELETE /api/nakama/replays", async (t) => {
+    resetLlmCircuitBreakersForTests();
+    t.after(() => resetLlmCircuitBreakersForTests());
+
+    // 1. Mock OpenAI server for tokenUsage + multi-card concurrency + 30s circuit breaker
+    let llmFail = false;
+    let llmHits = 0;
+    const llmServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (d: Buffer) => chunks.push(d));
+      req.on("end", () => {
+        llmHits++;
+        if (llmFail) {
+          res.writeHead(502, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "upstream down" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            model: "test-model-2026",
+            usage: {
+              prompt_tokens: 100,
+              completion_tokens: 25,
+              total_tokens: 125,
+            },
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    engineMode: "declarative",
+                    declarativeSpec: { trigger: "onPlay" },
+                    unparsedClauses: [],
+                  }),
+                },
+              },
+            ],
+          }),
+        );
+      });
+    });
+    await new Promise<void>((r) => llmServer.listen(0, "127.0.0.1", r));
+    const llmPort = (llmServer.address() as AddressInfo).port;
+    t.after(async () => {
+      await new Promise<void>((r) => llmServer.close(() => r()));
+    });
+
+    // 2. Mock Nakama server for filtered list + tcg_replay_delete + REPLAY_NOT_FOUND
+    let seenListPayload: Record<string, unknown> | null = null;
+    let seenDeletePayload: Record<string, unknown> | null = null;
+    const nkServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (d: Buffer) => chunks.push(d));
+      req.on("end", () => {
+        const urlPath = req.url ?? "";
+        if (urlPath.includes("/v2/account/authenticate/device")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ token: "w11-nk-token" }));
+          return;
+        }
+        if (urlPath.includes("/v2/rpc/tcg_replay_list")) {
+          const outer = JSON.parse(
+            Buffer.concat(chunks).toString("utf8"),
+          ) as string;
+          seenListPayload = JSON.parse(outer) as Record<string, unknown>;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              payload: JSON.stringify({ ok: true, value: { replays: [] } }),
+            }),
+          );
+          return;
+        }
+        if (urlPath.includes("/v2/rpc/tcg_replay_delete")) {
+          const outer = JSON.parse(
+            Buffer.concat(chunks).toString("utf8"),
+          ) as string;
+          seenDeletePayload = JSON.parse(outer) as Record<string, unknown>;
+          const deleted = seenDeletePayload.replayId === "replay-ok-1";
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              payload: JSON.stringify({ ok: true, value: { deleted } }),
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise<void>((r) => nkServer.listen(0, "127.0.0.1", r));
+    const nkPort = (nkServer.address() as AddressInfo).port;
+    t.after(async () => {
+      await new Promise<void>((r) => nkServer.close(() => r()));
+    });
+
+    await fetchJson(baseUrl, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        llm: {
+          provider: "openai-compatible",
+          baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+          model: "test-model",
+          apiKey: "w11-test-key",
+        },
+        nakama: {
+          httpUrl: `http://127.0.0.1:${nkPort}`,
+          consoleUrl: `http://127.0.0.1:7351`,
+          serverKey: "w11-server-key",
+        },
+      }),
+    });
+
+    // Multi-card pooled LLM generate -> aggregated tokenUsage & resolvedModels
+    const genOk = await fetchJson<LlmGenerateResult>(
+      baseUrl,
+      "/api/packs/fixture-core/authoring/llm-generate",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          cardIds: ["FX-001", "FX-002"],
+          dryRun: true,
+        }),
+      },
+    );
+    assert.equal(genOk.status, 200);
+    assert.deepEqual(genOk.data.tokenUsage, {
+      inputTokens: 200,
+      outputTokens: 50,
+      totalTokens: 250,
+    });
+    assert.deepEqual(genOk.data.resolvedModels, ["test-model-2026"]);
+
+    // Trip circuit breaker with 3 consecutive 502s -> 4th fails immediately with 503 LLM_CIRCUIT_OPEN
+    llmFail = true;
+    llmHits = 0;
+    for (let i = 0; i < 3; i++) {
+      const failRes = await fetchJson<{ error: { code: string } }>(
+        baseUrl,
+        "/api/packs/fixture-core/authoring/llm-generate",
+        {
+          method: "POST",
+          body: JSON.stringify({ cardIds: ["FX-001"], dryRun: true }),
+        },
+      );
+      assert.equal(failRes.status, 502);
+    }
+    assert.equal(llmHits, 3);
+
+    const openRes = await fetch(
+      `${baseUrl}/api/packs/fixture-core/authoring/llm-generate`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cardIds: ["FX-001"], dryRun: true }),
+      },
+    );
+    assert.equal(openRes.status, 503);
+    assert.ok(Number(openRes.headers.get("retry-after")) >= 1);
+    const openBody = (await openRes.json()) as { error: { code: string } };
+    assert.equal(openBody.error.code, "LLM_CIRCUIT_OPEN");
+    assert.equal(llmHits, 3); // did NOT call upstream
+
+    const docWithBreaker = await fetchJson<DoctorReport>(
+      baseUrl,
+      "/api/doctor",
+    );
+    assert.ok(
+      (docWithBreaker.data.runtime?.llmStats?.llmCircuitOpen ?? 0) >= 1,
+    );
+    assert.ok((docWithBreaker.data.runtime?.llmStats?.llmRequests ?? 0) >= 5);
+
+    // Compact batch export (> 500 items) & O(N) importAgentBatch
+    const bulkPackDir = path.join(tmpRoot, "w11-bulk-pack");
+    fs.mkdirSync(path.join(bulkPackDir, "cards"), { recursive: true });
+    const bulkCards = Array.from({ length: 550 }, (_, idx) => ({
+      cardId: `BK-${String(idx + 1).padStart(4, "0")}`,
+      setId: "SET01",
+      cardType: "unit",
+      colors: ["blue"],
+      cost: 1,
+      name: { en: `Bulk ${idx + 1}` },
+      text: { en: `Bulk card text ${idx + 1}` },
+      stats: { attack: 1000, hp: 1000 },
+      traits: [],
+      keywords: [],
+      extra: {},
+    }));
+    fs.writeFileSync(
+      path.join(bulkPackDir, "manifest.json"),
+      JSON.stringify({
+        schema: "tcg-pack-manifest-1",
+        packId: "fixture-bulk",
+        packVersion: "0.1.0",
+        engineCompat: {
+          protocolVersion: "tcg-platform-v1",
+          minSdkVersion: "1.0.0",
+        },
+        name: { en: "Bulk Fixture" },
+        description: { en: "Bulk fixture" },
+        locales: ["en"],
+        defaultLocale: "en",
+        cardFiles: ["cards/bulk.json"],
+        boardFile: "board.json",
+        rulesEntry: "src/index.ts",
+        formats: [
+          {
+            formatId: "std-1v1",
+            name: { en: "Std" },
+            seatCount: 2,
+            turnSchedule: "alternating_seat",
+            roomKind: "single_table",
+            params: { startingShields: 4 },
+            deckRules: {
+              sections: [
+                {
+                  sectionId: "main",
+                  label: { en: "Main" },
+                  minCards: 1,
+                  maxCards: 60,
+                  maxCopiesPerCard: 4,
+                },
+              ],
+              banlist: [],
+            },
+            presets: [],
+          },
+        ],
+        presets: [],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(bulkPackDir, "board.json"),
+      JSON.stringify({
+        layoutMode: "1v1",
+        cardZones: [
+          {
+            zoneId: "hand",
+            label: { en: "Hand" },
+            owner: "seat",
+            visibility: "owner_only",
+            kind: "fan",
+            anchor: "hand",
+          },
+        ],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(bulkPackDir, "cards", "bulk.json"),
+      JSON.stringify(bulkCards),
+    );
+    const mountBulk = await fetchJson(baseUrl, "/api/packs/mount", {
+      method: "POST",
+      body: JSON.stringify({ path: bulkPackDir }),
+    });
+    assert.equal(mountBulk.status, 201);
+    t.after(async () => {
+      await fetchJson(baseUrl, "/api/packs/unmount", {
+        method: "POST",
+        body: JSON.stringify({ path: bulkPackDir }),
+      });
+    });
+
+    const expBulk = await fetchJson<AgentBatchExportResult>(
+      baseUrl,
+      "/api/packs/fixture-bulk/authoring/agent-batch/export",
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    assert.equal(expBulk.status, 201);
+    assert.equal(expBulk.data.cardCount, 550);
+    const rawBatchJson = fs.readFileSync(expBulk.data.jsonPath, "utf8").trim();
+    assert.equal(rawBatchJson.includes("\n"), false);
+
+    const impSmall = await fetchJson<AgentBatchImportResult>(
+      baseUrl,
+      "/api/packs/fixture-bulk/authoring/agent-batch/import",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          items: [
+            {
+              cardId: "BK-0001",
+              engineMode: "declarative",
+              status: "verified",
+              declarativeSpec: { trigger: "onPlay" },
+            },
+          ],
+        }),
+      },
+    );
+    assert.equal(impSmall.status, 200);
+    assert.deepEqual(impSmall.data.applied, ["BK-0001"]);
+
+    // Filtered GET /api/nakama/replays & DELETE /api/nakama/replays/:replayId
+    const listFiltered = await fetchJson(
+      baseUrl,
+      "/api/nakama/replays?packId=fixture-core&formatId=std-1v1",
+    );
+    assert.equal(listFiltered.status, 200);
+    assert.deepEqual(seenListPayload, {
+      packId: "fixture-core",
+      formatId: "std-1v1",
+    });
+
+    const badFilter = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/nakama/replays?packId=bad%20pack",
+    );
+    assert.equal(badFilter.status, 400);
+    assert.equal(badFilter.data.error.code, "INVALID_PACK_ID");
+
+    const delOk = await fetchJson<{ deleted: boolean; replayId: string }>(
+      baseUrl,
+      "/api/nakama/replays/replay-ok-1",
+      { method: "DELETE", body: JSON.stringify({}) },
+    );
+    assert.equal(delOk.status, 200);
+    assert.deepEqual(delOk.data, { deleted: true, replayId: "replay-ok-1" });
+    assert.deepEqual(seenDeletePayload, { replayId: "replay-ok-1" });
+
+    const delMissing = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/nakama/replays/replay-missing",
+      { method: "DELETE", body: JSON.stringify({}) },
+    );
+    assert.equal(delMissing.status, 404);
+    assert.equal(delMissing.data.error.code, "REPLAY_NOT_FOUND");
+
+    const delBadId = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/nakama/replays/bad%20id",
+      { method: "DELETE", body: JSON.stringify({}) },
+    );
+    assert.equal(delBadId.status, 400);
+    assert.equal(delBadId.data.error.code, "INVALID_REPLAY_ID");
   });
 });

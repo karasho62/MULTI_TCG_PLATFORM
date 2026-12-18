@@ -254,4 +254,40 @@ describe("DoctorTab Wave 10 telemetry, guards, errorRetry & stream focus", () =>
     fireEvent.click(reconnectBtn);
     expect(screen.getByRole("log")).toHaveFocus();
   });
+
+  it("renders DoctorReport.runtime.llmStats counters, circuit status, and localized PackMatrixRow labels", async () => {
+    vi.spyOn(studioApi, "getDoctor").mockResolvedValue(
+      makeDoctorReport({
+        runtime: makeRuntime({
+          mode: "workspace",
+          hasNpm: true,
+          hasPackageJson: true,
+          llmStats: {
+            llmRequests: 12,
+            llmRetries: 2,
+            llmRateLimited: 1,
+            llmCircuitOpen: 1,
+          },
+        }),
+      }),
+    );
+    vi.spyOn(studioApi, "listJobs").mockResolvedValue({ jobs: [] });
+
+    render(
+      <I18nProvider initialLocale="ja">
+        <DoctorTab activePackId="demo-elements" onPacksChanged={vi.fn()} />
+      </I18nProvider>,
+    );
+
+    const strip = await screen.findByLabelText(
+      UI_STRINGS["doctor.runtime.title"].ja,
+    );
+    expect(strip).toHaveTextContent("LLM: リクエスト 12 · リトライ 2 · 429 1");
+    expect(strip).toHaveTextContent("LLM 遮断中 (1)");
+    expect(
+      screen.getByRole("button", {
+        name: "demo-elements の typecheck を実行",
+      }),
+    ).toBeInTheDocument();
+  });
 });

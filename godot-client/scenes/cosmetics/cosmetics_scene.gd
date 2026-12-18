@@ -22,6 +22,11 @@ var _sleeve_opt: OptionButton
 var _square_check: CheckButton
 var _autopay_check: CheckButton
 var _mute_check: CheckButton
+var _volume_lbl: Label
+var _volume_slider: HSlider
+var _ui_scale_lbl: Label
+var _ui_scale_opt: OptionButton
+var _high_contrast_check: CheckButton
 var _reduced_motion_check: CheckButton
 var _asset_root_edit: LineEdit
 var _feedback_label: Label
@@ -72,7 +77,7 @@ func _build_ui() -> void:
 
 	var v := VBoxContainer.new()
 	v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	v.add_theme_constant_override("separation", 6)
+	v.add_theme_constant_override("separation", 4)
 	_panel.add_child(v)
 
 	_hdr_lbl = Label.new()
@@ -82,10 +87,12 @@ func _build_ui() -> void:
 	_hdr_lbl.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
 	v.add_child(_hdr_lbl)
 
+	var pm_row := HBoxContainer.new()
+	pm_row.add_theme_constant_override("separation", 8)
 	_pm_lbl = Label.new()
 	_pm_lbl.text = "Tabletop Playmat Theme"
-	_pm_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	v.add_child(_pm_lbl)
+	_pm_lbl.custom_minimum_size = Vector2(180, 0)
+	pm_row.add_child(_pm_lbl)
 	_playmat_opt = OptionButton.new()
 	_playmat_opt.clip_text = true
 	_playmat_opt.fit_to_longest_item = false
@@ -96,12 +103,15 @@ func _build_ui() -> void:
 		_playmat_opt.add_item(str(TcgThemeFactory.PLAYMAT_THEMES[pid]["name"]))
 		_playmat_opt.set_item_metadata(_playmat_opt.item_count - 1, pid)
 	_playmat_opt.item_selected.connect(_on_playmat_selected)
-	v.add_child(_playmat_opt)
+	pm_row.add_child(_playmat_opt)
+	v.add_child(pm_row)
 
+	var sl_row := HBoxContainer.new()
+	sl_row.add_theme_constant_override("separation", 8)
 	_sl_lbl = Label.new()
 	_sl_lbl.text = "Card Sleeve Design"
-	_sl_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	v.add_child(_sl_lbl)
+	_sl_lbl.custom_minimum_size = Vector2(180, 0)
+	sl_row.add_child(_sl_lbl)
 	_sleeve_opt = OptionButton.new()
 	_sleeve_opt.clip_text = true
 	_sleeve_opt.fit_to_longest_item = false
@@ -112,7 +122,8 @@ func _build_ui() -> void:
 		_sleeve_opt.add_item(str(TcgThemeFactory.SLEEVE_THEMES[sid]["name"]))
 		_sleeve_opt.set_item_metadata(_sleeve_opt.item_count - 1, sid)
 	_sleeve_opt.item_selected.connect(_on_sleeve_selected)
-	v.add_child(_sleeve_opt)
+	sl_row.add_child(_sleeve_opt)
+	v.add_child(sl_row)
 
 	v.add_child(HSeparator.new())
 
@@ -151,6 +162,73 @@ func _build_ui() -> void:
 			cosmetics_updated.emit()
 	)
 	v.add_child(_mute_check)
+
+	var vol_row := HBoxContainer.new()
+	vol_row.add_theme_constant_override("separation", 8)
+	_volume_lbl = Label.new()
+	_volume_lbl.text = "SFX Volume: 100%"
+	_volume_lbl.custom_minimum_size = Vector2(150, 0)
+	vol_row.add_child(_volume_lbl)
+
+	_volume_slider = HSlider.new()
+	_volume_slider.min_value = 0.0
+	_volume_slider.max_value = 100.0
+	_volume_slider.step = 5.0
+	_volume_slider.value = 100.0
+	_volume_slider.custom_minimum_size = Vector2(180, 20)
+	_volume_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	TcgThemeFactory.style_slider(_volume_slider)
+	_volume_slider.value_changed.connect(func(val: float) -> void:
+		var pct := clampi(int(round(val)), 0, 100)
+		_refresh_volume_label(pct)
+		if cosmetics:
+			cosmetics.set_sfx_volume(pct)
+			_check_save_feedback()
+			cosmetics_updated.emit()
+	)
+	vol_row.add_child(_volume_slider)
+	v.add_child(vol_row)
+
+	var scale_row := HBoxContainer.new()
+	scale_row.add_theme_constant_override("separation", 8)
+	_ui_scale_lbl = Label.new()
+	_ui_scale_lbl.text = "UI Scale"
+	_ui_scale_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scale_row.add_child(_ui_scale_lbl)
+
+	_ui_scale_opt = OptionButton.new()
+	_ui_scale_opt.clip_text = true
+	_ui_scale_opt.fit_to_longest_item = false
+	_ui_scale_opt.custom_minimum_size = Vector2(110, 0)
+	_ui_scale_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	TcgThemeFactory.style_option(_ui_scale_opt)
+	for scale_val in [0.9, 1.0, 1.15, 1.3]:
+		var scale_txt := ("%.2f" % scale_val).rstrip("0").rstrip(".") + "x"
+		_ui_scale_opt.add_item(scale_txt)
+		_ui_scale_opt.set_item_metadata(_ui_scale_opt.item_count - 1, scale_val)
+	_ui_scale_opt.select(1)
+	_ui_scale_opt.item_selected.connect(func(idx: int) -> void:
+		if cosmetics and idx >= 0:
+			cosmetics.set_ui_scale(float(_ui_scale_opt.get_item_metadata(idx)))
+			_check_save_feedback()
+			refresh_locale()
+			cosmetics_updated.emit()
+	)
+	scale_row.add_child(_ui_scale_opt)
+	v.add_child(scale_row)
+
+	_high_contrast_check = CheckButton.new()
+	_high_contrast_check.text = "High Contrast Mode (Borders & Muted Text)"
+	_high_contrast_check.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	TcgThemeFactory.style_check(_high_contrast_check)
+	_high_contrast_check.toggled.connect(func(on: bool) -> void:
+		if cosmetics:
+			cosmetics.set_high_contrast(on)
+			_check_save_feedback()
+			refresh_locale()
+			cosmetics_updated.emit()
+	)
+	v.add_child(_high_contrast_check)
 
 	_reduced_motion_check = CheckButton.new()
 	_reduced_motion_check.text = "Reduce Tabletop Motion & Animations"
@@ -195,7 +273,7 @@ func _build_ui() -> void:
 	_feedback_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 	v.add_child(_feedback_label)
 
-	var chain: Array[Control] = [_playmat_opt, _sleeve_opt, _square_check, _autopay_check, _mute_check, _reduced_motion_check, _asset_root_edit]
+	var chain: Array[Control] = [_playmat_opt, _sleeve_opt, _square_check, _autopay_check, _mute_check, _volume_slider, _ui_scale_opt, _high_contrast_check, _reduced_motion_check, _asset_root_edit]
 	for idx in range(chain.size()):
 		if idx > 0:
 			chain[idx].focus_neighbor_top = chain[idx].get_path_to(chain[idx - 1])
@@ -207,6 +285,12 @@ func _build_ui() -> void:
 	_reload_btn.focus_neighbor_left = _reload_btn.get_path_to(_asset_root_edit)
 	_reload_btn.focus_neighbor_top = _reload_btn.get_path_to(_reduced_motion_check)
 	_reload_btn.focus_neighbor_bottom = _reload_btn.get_path_to(_playmat_opt)
+
+func _refresh_volume_label(pct: int) -> void:
+	if _volume_lbl == null:
+		return
+	var fmt := i18n.tr_key("cosmetics.sfx_volume") if i18n != null else "SFX Volume: %d%%"
+	_volume_lbl.text = fmt % pct
 
 func _update_panel_width() -> void:
 	if _panel == null or size.x <= 0.0:
@@ -250,14 +334,31 @@ func refresh_locale() -> void:
 		_square_check.text = i18n.tr_key("table.square_cards")
 		_autopay_check.text = i18n.tr_key("table.auto_pay")
 		_mute_check.text = i18n.tr_key("cosmetics.mute_sfx")
+		_refresh_volume_label(cosmetics.sfx_volume_pct if cosmetics != null else int(round(_volume_slider.value)))
+		_ui_scale_lbl.text = i18n.tr_key("cosmetics.ui_scale")
+		_high_contrast_check.text = i18n.tr_key("cosmetics.high_contrast")
 		_reduced_motion_check.text = i18n.tr_key("cosmetics.reduced_motion")
 		_art_lbl.text = i18n.tr_key("cosmetics.art_dir")
 		_reload_btn.text = i18n.tr_key("cosmetics.reload_art")
+		if _panel != null:
+			_panel.add_theme_stylebox_override("panel", TcgThemeFactory.make_panel_style(TcgThemeFactory.panel_bg(), TcgThemeFactory.border_subtle(), 12, 1, 20))
+		TcgThemeFactory.style_option(_playmat_opt)
+		TcgThemeFactory.style_option(_sleeve_opt)
+		TcgThemeFactory.style_option(_ui_scale_opt)
+		TcgThemeFactory.style_check(_square_check)
+		TcgThemeFactory.style_check(_autopay_check)
+		TcgThemeFactory.style_check(_mute_check)
+		TcgThemeFactory.style_check(_high_contrast_check)
+		TcgThemeFactory.style_check(_reduced_motion_check)
+		TcgThemeFactory.style_slider(_volume_slider)
+		TcgThemeFactory.style_input(_asset_root_edit)
+		TcgThemeFactory.style_button(_reload_btn, false)
 		_refresh_feedback_label()
 
 func _sync_from_state() -> void:
 	if cosmetics == null:
 		return
+	TcgThemeFactory.apply_cosmetics(cosmetics)
 	for i in range(_playmat_opt.item_count):
 		if str(_playmat_opt.get_item_metadata(i)) == cosmetics.playmat_id:
 			_playmat_opt.select(i)
@@ -266,9 +367,16 @@ func _sync_from_state() -> void:
 		if str(_sleeve_opt.get_item_metadata(i)) == cosmetics.sleeve_id:
 			_sleeve_opt.select(i)
 			break
+	for i in range(_ui_scale_opt.item_count):
+		if absf(float(_ui_scale_opt.get_item_metadata(i)) - cosmetics.ui_scale) < 0.04:
+			_ui_scale_opt.select(i)
+			break
 	_square_check.set_pressed_no_signal(cosmetics.square_cards_mode)
 	_autopay_check.set_pressed_no_signal(cosmetics.smart_auto_pay)
 	_mute_check.set_pressed_no_signal(cosmetics.sfx_muted)
+	_volume_slider.set_value_no_signal(cosmetics.sfx_volume_pct)
+	_refresh_volume_label(cosmetics.sfx_volume_pct)
+	_high_contrast_check.set_pressed_no_signal(cosmetics.high_contrast_mode)
 	_reduced_motion_check.set_pressed_no_signal(cosmetics.reduced_motion)
 	if not _asset_root_edit.has_focus() and _asset_root_edit.text == _last_synced_asset_root:
 		_asset_root_edit.text = cosmetics.custom_asset_root

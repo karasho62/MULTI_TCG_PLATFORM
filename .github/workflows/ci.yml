@@ -64,9 +64,26 @@ jobs:
           node --check scripts/*.mjs scripts/test/*.mjs
           npm run test:scripts
           docker compose config --quiet
-          docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile stage --profile studio --profile tls config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile stage --profile studio --profile tls --profile backup --profile ops config --quiet
       - name: Run performance benchmark gates
-        run: PERF_BUDGET_MULTIPLIER=1.5 node scripts/run-perf-bench.mjs --require-all
+        shell: bash
+        run: |
+          set -o pipefail
+          STATUS=0
+          PERF_BUDGET_MULTIPLIER=1.5 node scripts/run-perf-bench.mjs --require-all --json > perf-report.json || STATUS=$?
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync("perf-report.json", "utf8"));
+            const lines = ["### Performance Benchmarks (`multiplier=${r.multiplier}`)", "", "| Suite | Case | Median (ms) | Soft (ms) | Hard (ms) | Status |", "| --- | --- | ---: | ---: | ---: | --- |"];
+            for (const s of r.suites || []) {
+              for (const c of s.cases || []) {
+                lines.push(`| ${s.suite} | ${c.id} | ${c.medianMs} | ${c.softWarnMs} | ${c.hardFailMs} | ${c.status} |`);
+              }
+            }
+            if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          '
+          rm -f perf-report.json
+          exit "$STATUS"
       - name: Upload Nakama runtime and staged packs
         uses: actions/upload-artifact@v4
         with:
@@ -97,6 +114,11 @@ jobs:
         with:
           path: /tmp/godot-4.3-stable
           key: godot-4.3-stable-linux-x86_64
+      - name: Cache Godot project import state
+        uses: actions/cache@v4
+        with:
+          path: godot-client/.godot
+          key: godot-import-${{ hashFiles('godot-client/project.godot', 'godot-client/**/*.gd', 'godot-client/**/*.tscn', 'godot-client/**/*.tres') }}
       - name: Install and verify Godot 4.3 headless
         if: steps.godot-cache.outputs.cache-hit != 'true'
         shell: bash
@@ -135,6 +157,11 @@ jobs:
         with:
           path: /tmp/godot-4.3-stable
           key: godot-4.3-stable-linux-x86_64
+      - name: Cache Godot project import state
+        uses: actions/cache@v4
+        with:
+          path: godot-client/.godot
+          key: godot-import-${{ hashFiles('godot-client/project.godot', 'godot-client/**/*.gd', 'godot-client/**/*.tscn', 'godot-client/**/*.tres') }}
       - name: Install and verify Godot 4.3 headless
         if: steps.godot-cache.outputs.cache-hit != 'true'
         shell: bash
@@ -173,6 +200,8 @@ jobs:
           NAKAMA_SERVER_KEY: ci-synthetic-server-key
           GODOT_LOG_FILE: .ci-diagnostics/godot-live-e2e.log
         run: GODOT_BIN=/tmp/godot-4.3-stable/Godot_v4.3-stable_linux.x86_64 npm run test:godot-live
+      - name: Set up Docker Buildx for Studio container caching
+        uses: docker/setup-buildx-action@v3
       - name: Build and verify NAS Studio container against live Nakama
         env:
           COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}

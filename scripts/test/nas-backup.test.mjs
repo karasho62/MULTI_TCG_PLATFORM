@@ -12,6 +12,7 @@ import {
   runBackup,
   runRestore,
   verifyBackupChecksum,
+  verifyBackupHealth,
 } from "../nas-backup.mjs";
 
 const REPO_ROOT = path.resolve(
@@ -231,4 +232,110 @@ test("runRestore verifies sha256, rejects tampering, stops/restarts nakama, and 
     /SHA-256 mismatch/,
   );
   assert.equal(touchedDocker, false);
+});
+
+test("verifyBackupHealth enforces age bounds and checksum integrity and nas-backup.sh passes sh -n", (t) => {
+  const shSyntax = spawnSync(
+    "sh",
+    ["-n", path.join(REPO_ROOT, "scripts", "nas-backup.sh")],
+    { encoding: "utf8" },
+  );
+  assert.equal(shSyntax.status, 0, shSyntax.stderr);
+
+  const parsedVerify = parseBackupArgs([
+    "verify",
+    "--max-age-hours",
+    "12",
+    "--no-verify-sha256",
+  ]);
+  assert.equal(parsedVerify.subcommand, "verify");
+  assert.equal(parsedVerify.maxAgeHours, 12);
+  assert.equal(parsedVerify.verifySha256, false);
+  assert.throws(
+    () => parseBackupArgs(["verify", "--max-age-hours", "0"]),
+    /positive number/,
+  );
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "nas-verify-health-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  assert.throws(
+    () => verifyBackupHealth({ root: tmp, maxAgeHours: 24 }),
+    /No backups found/,
+  );
+
+  const backup = runBackup({
+    root: tmp,
+    execFn: (_cmd, _args, opts) => {
+      fs.writeSync(opts.stdio[1], Buffer.from("PGDMP-HEALTHY"));
+      return { status: 0, stdout: "", stderr: "" };
+    },
+    nowFn: () => new Date("2026-12-19T00:00:00.000Z"),
+  });
+  const mtimeMs = new Date("2026-12-19T00:00:00.000Z").getTime();
+  fs.utimesSync(backup.dumpPath, mtimeMs / 1000, mtimeMs / 1000);
+
+  const fresh = verifyBackupHealth({
+    root: tmp,
+    maxAgeHours: 24,
+    nowFn: () => new Date("2026-12-19T12:00:00.000Z"),
+  });
+  assert.equal(fresh.ok, true);
+  assert.equal(fresh.sha256Verified, true);
+  assert.equal(fresh.ageHours, 12);
+
+  assert.throws(
+    () =>
+      verifyBackupHealth({
+        root: tmp,
+        maxAgeHours: 24,
+        nowFn: () => new Date("2026-12-20T01:00:00.000Z"),
+      }),
+    /stale/,
+  );
+
+  fs.writeFileSync(backup.dumpPath, "CORRUPT");
+  fs.utimesSync(backup.dumpPath, mtimeMs / 1000, mtimeMs / 1000);
+  assert.throws(
+    () =>
+      verifyBackupHealth({
+        root: tmp,
+        maxAgeHours: 24,
+        nowFn: () => new Date("2026-12-19T01:00:00.000Z"),
+      }),
+    /SHA-256 mismatch/,
+  );
+
+  // Verify nas-backup.sh prune safely handles dirs with spaces without word splitting
+  const envFile = path.join(tmp, ".env.nas");
+  fs.writeFileSync(envFile, "POSTGRES_PASSWORD=StrongDbValue987\n");
+  const spacedDir = path.join(tmp, "spaced backups");
+  fs.mkdirSync(spacedDir, { recursive: true });
+  for (let i = 1; i <= 3; i++) {
+    const f = path.join(spacedDir, `nakama-backup-0${i}.dump`);
+    fs.writeFileSync(f, `D${i}`);
+    fs.writeFileSync(`${f}.sha256`, `abc  nakama-backup-0${i}.dump\n`);
+    fs.utimesSync(f, i * 1000, i * 1000);
+  }
+  const pruneSh = spawnSync(
+    "sh",
+    [path.join(REPO_ROOT, "scripts", "nas-backup.sh"), "prune", "1"],
+    {
+      encoding: "utf8",
+      env: { ...process.env, ENV_FILE: envFile, BACKUP_DIR: spacedDir },
+    },
+  );
+  assert.equal(pruneSh.status, 0, pruneSh.stderr);
+  assert.equal(
+    fs.existsSync(path.join(spacedDir, "nakama-backup-03.dump")),
+    true,
+  );
+  assert.equal(
+    fs.existsSync(path.join(spacedDir, "nakama-backup-01.dump")),
+    false,
+  );
+  assert.equal(
+    fs.existsSync(path.join(spacedDir, "nakama-backup-01.dump.sha256")),
+    false,
+  );
 });

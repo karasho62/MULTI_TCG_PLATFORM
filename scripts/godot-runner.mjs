@@ -7,9 +7,9 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const GODOT_PROJECT = path.join(ROOT, "godot-client");
 
-export function findGodotBinary() {
+export function findGodotBinary(env = process.env) {
   const candidates = [
-    process.env.GODOT_BIN,
+    env.GODOT_BIN,
     path.join(os.homedir(), ".local/bin/godot43"),
     "/Applications/Godot.app/Contents/MacOS/Godot",
     path.join(os.homedir(), "Applications/Godot.app/Contents/MacOS/Godot"),
@@ -22,12 +22,12 @@ export function findGodotBinary() {
     if (bin.includes("/") || bin.includes("\\")) {
       const stat = fs.statSync(bin, { throwIfNoEntry: false });
       if (!stat) {
-        if (bin === process.env.GODOT_BIN)
+        if (bin === env.GODOT_BIN)
           console.warn(`GODOT_BIN path does not exist: ${bin}`);
         continue;
       }
       if (stat.isDirectory()) {
-        if (bin === process.env.GODOT_BIN)
+        if (bin === env.GODOT_BIN)
           console.warn(
             `GODOT_BIN points to a directory, expected executable binary: ${bin}`,
           );
@@ -42,7 +42,7 @@ export function findGodotBinary() {
     if (!probe.error && probe.status === 0 && /^4\.3(?:\.|-|$)/.test(version))
       return { bin, version };
     if (!probe.error && probe.status === 0) skipped.push(`${bin} (${version})`);
-    else if (bin === process.env.GODOT_BIN) {
+    else if (bin === env.GODOT_BIN) {
       const detail =
         probe.error?.message || probe.signal || `exit ${probe.status}`;
       console.warn(`GODOT_BIN failed version check (${detail}): ${bin}`);
@@ -80,8 +80,11 @@ function hasNewerProjectInput(dir, thresholdMs) {
   return false;
 }
 
-export function needsGodotImport(projectDir = GODOT_PROJECT) {
-  if (process.env.GODOT_FORCE_IMPORT === "1") return true;
+export function needsGodotImport(
+  projectDir = GODOT_PROJECT,
+  env = process.env,
+) {
+  if (env.GODOT_FORCE_IMPORT === "1") return true;
   const classCache = path.join(
     projectDir,
     ".godot",
@@ -180,7 +183,13 @@ function validateSafeLogFilePath(rawPath) {
   return resolved;
 }
 
-export function runGodotScript({
+function createRunnerError(message, exitCode = 1) {
+  const err = new Error(message);
+  err.exitCode = exitCode;
+  return err;
+}
+
+export function executeGodotScript({
   scriptResPath,
   expectedBanner,
   suiteName,
@@ -192,38 +201,30 @@ export function runGodotScript({
     typeof scriptResPath !== "string" ||
     !scriptResPath.startsWith("res://")
   ) {
-    console.error(`Invalid Godot script path: ${String(scriptResPath)}`);
-    process.exit(1);
+    throw createRunnerError(
+      `Invalid Godot script path: ${String(scriptResPath)}`,
+    );
   }
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    console.error(`Invalid Godot timeoutMs: ${String(timeoutMs)}`);
-    process.exit(1);
+    throw createRunnerError(`Invalid Godot timeoutMs: ${String(timeoutMs)}`);
   }
   if (!fs.existsSync(projectDir)) {
-    console.error(`Godot project directory not found: ${projectDir}`);
-    process.exit(1);
+    throw createRunnerError(`Godot project directory not found: ${projectDir}`);
   }
-  let nakamaUrl = null;
-  let logFile = null;
-  try {
-    nakamaUrl = resolveNakamaHttpUrl(env);
-    logFile = validateSafeLogFilePath(env.GODOT_LOG_FILE);
-  } catch (err) {
-    console.error(err?.message || String(err));
-    process.exit(1);
-  }
-  const found = findGodotBinary();
+  const nakamaUrl = resolveNakamaHttpUrl(env);
+  const logFile = validateSafeLogFilePath(env.GODOT_LOG_FILE);
+  const found = findGodotBinary(env);
   if (!found) {
-    console.error(
+    throw createRunnerError(
       "Godot 4.3 binary not found. Set GODOT_BIN=/path/to/godot43 or install Godot 4.3.",
     );
-    process.exit(1);
   }
 
   console.log(`Using Godot: ${found.bin} (${found.version})`);
 
   // Ensure class_name global script cache is imported when missing or stale.
-  if (needsGodotImport(projectDir)) {
+  let skippedImport = false;
+  if (needsGodotImport(projectDir, env)) {
     const imp = spawnSync(
       found.bin,
       [
@@ -249,10 +250,13 @@ export function runGodotScript({
         imp.error?.code === "ETIMEDOUT"
           ? "timed out after 60s"
           : imp.error?.message || imp.signal || imp.status;
-      console.error(`Godot import failed (${reason}).`);
-      process.exit(imp.status || 1);
+      throw createRunnerError(
+        `Godot import failed (${reason}).`,
+        imp.status || 1,
+      );
     }
   } else {
+    skippedImport = true;
     console.log("Skipping Godot --import (.godot cache is up to date)");
   }
 
@@ -295,10 +299,9 @@ export function runGodotScript({
       if (execErrorLine) chunks.push(execErrorLine + "\n");
       fs.writeFileSync(logFile, chunks.join(""), { encoding: "utf8" });
     } catch (err) {
-      console.error(
+      throw createRunnerError(
         `Failed to write GODOT_LOG_FILE (${logFile}): ${err?.message || err}`,
       );
-      process.exit(1);
     }
   }
   const combined = `${run.stdout || ""}\n${run.stderr || ""}`;
@@ -319,18 +322,39 @@ export function runGodotScript({
     failedCount !== 0 ||
     !hasBanner
   ) {
+    const reasons = [];
     if (!summaryMatch) {
-      console.error(`${suiteName} did not print an assertion summary line.`);
+      reasons.push(`${suiteName} did not print an assertion summary line.`);
     } else if (failedCount !== 0 || passedCount <= 0) {
-      console.error(
+      reasons.push(
         `${suiteName} assertion summary invalid (passed=${passedCount}, failed=${failedCount}).`,
       );
     } else if (!hasBanner) {
-      console.error(
+      reasons.push(
         `${suiteName} missing expected completion banner: ${expectedBanner}`,
       );
     }
-    console.error(`${suiteName} failed.`);
-    process.exit(run.status || 1);
+    reasons.push(`${suiteName} failed.`);
+    throw createRunnerError(reasons.join("\n"), run.status || 1);
+  }
+  return {
+    ok: true,
+    bin: found.bin,
+    version: found.version,
+    scriptResPath,
+    suiteName,
+    passedCount,
+    failedCount,
+    skippedImport,
+    logFile,
+  };
+}
+
+export function runGodotScript(options) {
+  try {
+    return executeGodotScript(options);
+  } catch (err) {
+    console.error(err?.message || String(err));
+    process.exit(Number.isInteger(err?.exitCode) ? err.exitCode : 1);
   }
 }

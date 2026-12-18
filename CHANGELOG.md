@@ -4,7 +4,11 @@ All notable changes to the Multi-TCG Platform Engine (`MULTI_TCG_PLATFORM`) are 
 
 The format follows Conventional Releases while keeping repository history 100% IP-free.
 
-## [Unreleased] — Wave 10
+## [Unreleased] — Wave 11
+
+- **Infra, NAS Ops, TLS Studio, CI & Docs**: Upgraded `docker-compose.nas.yml` `pack-stager` to non-root `${HOST_UID:-1000}:${HOST_GID:-1000}` + `.stager-lock.sha256` lockfile cache + `TCG_PACKS_SCAN_DIR`, added zero-socket `backup-runner` (`--profile backup`) and `verify-runner` (`--profile ops`) services + POSIX `scripts/nas-backup.sh` (`backup`/`restore`/`list`/`prune`/`verify`/`reload-nakama`), added opt-in `TLS_ENABLE_STUDIO=1` `/studio/` proxying (`absolute_redirect off;`, unbuffered SSE) in `docker-compose.tls.yml`, added `nas-backup.mjs verify` (`verifyBackupHealth`) + `verify-deploy.mjs --max-backup-age-hours`, added `run-perf-bench.mjs` `resolveBudgetMultiplier`/`PERF_SUITE_TIMEOUT_MS` validation and `godot-runner.mjs` testable `executeGodotScript`, wired `stage-packs.mjs` to `@tcg/sdk/es5-ast-guard` (`parseAndValidateEs5`) + `contentSha256` index digests + cross-mount `demo-elements` deduplication, added CI Buildx/Godot-import caching & `$GITHUB_STEP_SUMMARY` perf summary, and added `ADR-0006` + `restart nakama` upgrade runbooks across `README.md`/`CONTEXT.md`.
+
+## [0.2.3] — Wave 10 (PR [#33](https://github.com/karasho62/MULTI_TCG_PLATFORM/pull/33))
 
 - **Infra, TLS Proxy, Backup CLI, CI & Docs**: Added `docker-compose.tls.yml` (`profiles: ["tls"]`, port `7443`, `:ro` certs, WebSocket `3600s` + gzip), `scripts/nas-backup.mjs` (`backup`/`restore`/`list`/`prune --keep`, `0o600` `.dump` + `.sha256` inside gitignored/dockerignored `backups/`, Nakama stop/start + `verify-deploy` hook, + `scripts/test/nas-backup.test.mjs`), `stage-packs.mjs` `--scan-dir` deterministic pack discovery, `verify-deploy.mjs` `--health-only` / `--expect-packs` / `--expect-zero-skipped`, `check-ip-hygiene.mjs` RFC1918/CGNAT private IPv4 guard, `docker-compose.nas.yml` `STUDIO_EXTERNAL_PACKS_ROOT=none` + `STUDIO_PORT` allowlist note, CI TLS/backup smoke checks, `ADR-0005`, and updated `README.md`/`CONTEXT.md` (including Godot `E2E_TIMEOUT_SCALE` & `LobbyScene` env prefill docs).
 

@@ -16,6 +16,7 @@ import {
   rpc,
   withStartupRetry,
 } from "./nakama-smoke.mjs";
+import { verifyBackupHealth } from "./nas-backup.mjs";
 
 const DEFAULT_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -58,6 +59,8 @@ export function parseVerifyArgs(argv) {
     healthOnly: false,
     expectPacks: null,
     expectZeroSkipped: false,
+    maxBackupAgeHours: null,
+    backupDir: "backups",
     skipStudio: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -69,7 +72,27 @@ export function parseVerifyArgs(argv) {
     else if (arg === "--skip-nakama-smoke") opts.skipNakamaSmoke = true;
     else if (arg === "--health-only") opts.healthOnly = true;
     else if (arg === "--expect-zero-skipped") opts.expectZeroSkipped = true;
-    else if (arg === "--expect-packs") {
+    else if (arg === "--max-backup-age-hours") {
+      const val = argv[++i];
+      if (!val || val.startsWith("-")) {
+        throw new Error("Missing value for --max-backup-age-hours");
+      }
+      opts.maxBackupAgeHours = Number(val);
+    } else if (arg.startsWith("--max-backup-age-hours=")) {
+      const val = arg.slice(23);
+      if (!val) throw new Error("Missing value for --max-backup-age-hours");
+      opts.maxBackupAgeHours = Number(val);
+    } else if (arg === "--backup-dir") {
+      const val = argv[++i];
+      if (!val || val.startsWith("-")) {
+        throw new Error("Missing value for --backup-dir");
+      }
+      opts.backupDir = val;
+    } else if (arg.startsWith("--backup-dir=")) {
+      const val = arg.slice(13);
+      if (!val) throw new Error("Missing value for --backup-dir");
+      opts.backupDir = val;
+    } else if (arg === "--expect-packs") {
       const val = argv[++i];
       if (!val || val.startsWith("-")) {
         throw new Error("Missing value for --expect-packs");
@@ -99,6 +122,12 @@ export function parseVerifyArgs(argv) {
     (!Number.isSafeInteger(opts.expectPacks) || opts.expectPacks < 1)
   ) {
     throw new Error("--expect-packs must be a positive integer >= 1");
+  }
+  if (
+    opts.maxBackupAgeHours !== null &&
+    (!Number.isFinite(opts.maxBackupAgeHours) || opts.maxBackupAgeHours <= 0)
+  ) {
+    throw new Error("--max-backup-age-hours must be a positive number > 0");
   }
   return opts;
 }
@@ -385,9 +414,22 @@ export async function runVerifyDeploy(options = {}) {
     studio = await verifyStudioEndpoint(rawStudioUrl, studioTimeoutMs);
   }
 
-  if (!envResult && !nakamaSmoke && !nakamaHealth && !studio) {
+  let backupHealth = null;
+  if (
+    options.maxBackupAgeHours !== null &&
+    options.maxBackupAgeHours !== undefined
+  ) {
+    backupHealth = verifyBackupHealth({
+      root,
+      backupDir: options.backupDir || "backups",
+      maxAgeHours: options.maxBackupAgeHours,
+      ...(options.nowFn ? { nowFn: options.nowFn } : {}),
+    });
+  }
+
+  if (!envResult && !nakamaSmoke && !nakamaHealth && !studio && !backupHealth) {
     throw new Error(
-      "Nothing selected to verify: enable Nakama smoke/health, set STUDIO_URL, or pass --env-file / --require-non-default-env",
+      "Nothing selected to verify: enable Nakama smoke/health, set STUDIO_URL, pass --max-backup-age-hours, or pass --env-file / --require-non-default-env",
     );
   }
 
@@ -397,6 +439,7 @@ export async function runVerifyDeploy(options = {}) {
     nakamaSmoke,
     nakamaHealth,
     studio,
+    backupHealth,
   };
 }
 
@@ -414,8 +457,8 @@ if (isMain) {
   }
   if (opts.help) {
     console.log(
-      "Usage: node scripts/verify-deploy.mjs [--env-file <path>] [--require-non-default-env] [--health-only] [--expect-packs <n>] [--expect-zero-skipped] [--skip-nakama-smoke] [--skip-studio] [--json] [--help]\n" +
-        "Validates non-default NAS secrets, checks Nakama health/pack counts or runs scripts/nakama-smoke.mjs, and probes STUDIO_URL when set.",
+      "Usage: node scripts/verify-deploy.mjs [--env-file <path>] [--require-non-default-env] [--health-only] [--expect-packs <n>] [--expect-zero-skipped] [--max-backup-age-hours <n>] [--backup-dir <dir>] [--skip-nakama-smoke] [--skip-studio] [--json] [--help]\n" +
+        "Validates non-default NAS secrets, checks Nakama health/pack counts or runs scripts/nakama-smoke.mjs, checks backup freshness, and probes STUDIO_URL when set.",
     );
     process.exit(0);
   }
@@ -440,6 +483,11 @@ if (isMain) {
       if (report.studio) {
         console.log(
           `✔ Pack Studio verified at ${report.studio.studioUrl} (nakamaOnline=true)`,
+        );
+      }
+      if (report.backupHealth) {
+        console.log(
+          `✔ Backup verified: ${report.backupHealth.latest} (age=${report.backupHealth.ageHours}h <= ${report.backupHealth.maxAgeHours}h)`,
         );
       }
     }

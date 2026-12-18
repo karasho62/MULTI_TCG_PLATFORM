@@ -440,4 +440,97 @@ describe("subscribeToJobStream", () => {
     );
     unsub();
   });
+
+  it("supports /studio/ baseUrl SSE routing and detects 503 SSE_CLIENT_LIMIT", async () => {
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      const url = String(input);
+      if (url.endsWith("/api/doctor")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              runtime: { activeSseStreams: 32 },
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            jobId: "job-5",
+            task: "test",
+            label: "Limit Job",
+            status: "running",
+            exitCode: null,
+            output: "",
+            startedAt: "2026-01-01T00:00:00Z",
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const onError = vi.fn();
+    const unsub = subscribeToJobStream(
+      "job-5",
+      {
+        onSnapshot: vi.fn(),
+        onChunk: vi.fn(),
+        onDone: vi.fn(),
+        onError,
+      },
+      128,
+      "/studio/",
+    );
+
+    expect(MockEventSource.instances[0]!.url).toBe(
+      "/studio/api/jobs/job-5/stream?offset=128",
+    );
+
+    for (const delay of [500, 1500, 3000, 5000]) {
+      MockEventSource.instances.at(-1)!.triggerError();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(delay);
+    }
+    MockEventSource.instances.at(-1)!.triggerError();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0]![0]).toMatchObject({
+      status: 503,
+      code: "SSE_CLIENT_LIMIT",
+      retryable: false,
+    });
+    unsub();
+
+    // Filtered replay query & delete replay request contract
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ replays: [] }), { status: 200 }),
+    );
+    await studioApi.listNakamaReplays({
+      packId: "demo-elements",
+      formatId: "standard",
+    });
+    expect(fetchMock.mock.calls.at(-1)![0]).toBe(
+      "/api/nakama/replays?packId=demo-elements&formatId=standard",
+    );
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ deleted: true, replayId: "rep-1" }), {
+        status: 200,
+      }),
+    );
+    await expect(studioApi.deleteNakamaReplay("rep-1")).resolves.toEqual({
+      deleted: true,
+      replayId: "rep-1",
+    });
+    const deleteCall = fetchMock.mock.calls.at(-1)!;
+    expect(deleteCall[0]).toBe("/api/nakama/replays/rep-1");
+    expect(deleteCall[1]).toMatchObject({
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+  });
 });

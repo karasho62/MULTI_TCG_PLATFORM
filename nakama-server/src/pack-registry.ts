@@ -17,6 +17,7 @@ export type PackIndexEntry = {
   packVersion: string;
   manifestPath: string;
   rulesPath: string;
+  contentSha256?: string;
 };
 
 export type LoadedPack = {
@@ -39,11 +40,15 @@ export const MAX_CLIENT_PACK_BYTES = 16 * 1024 * 1024;
 type CachedPackEntry = LoadedPack & {
   _indexManifestPath?: string;
   _indexRulesPath?: string;
+  _indexContentSha256?: string | undefined;
 };
 
 const packCache: Record<string, CachedPackEntry> = Object.create(null);
 const packOrder: string[] = [];
 let packCacheEvictions = 0;
+let packCacheHits = 0;
+let packCacheMisses = 0;
+const packLoadCounts: Record<string, number> = Object.create(null);
 
 type PackSummaryList = ReturnType<typeof summarize>[];
 type CachedManifestSummary = {
@@ -52,6 +57,7 @@ type CachedManifestSummary = {
   packId: string;
   packVersion: string;
   rulesPath: string;
+  contentSha256?: string | undefined;
   summary: ReturnType<typeof summarize>;
 };
 type CachedSummaryEntry = {
@@ -75,11 +81,28 @@ export function getPackCacheStats(): {
   count: number;
   max: number;
   evictions: number;
+  hits: number;
+  misses: number;
+  packs: Record<string, { loaded: boolean; loadCount: number }>;
 } {
+  const packs: Record<string, { loaded: boolean; loadCount: number }> =
+    Object.create(null);
+  const seenIds = Object.create(null) as Record<string, boolean>;
+  for (const pid of Object.keys(packLoadCounts)) seenIds[pid] = true;
+  for (const pid of Object.keys(packCache)) seenIds[pid] = true;
+  for (const pid of Object.keys(seenIds)) {
+    packs[pid] = {
+      loaded: Boolean(packCache[pid]),
+      loadCount: packLoadCounts[pid] ?? 0,
+    };
+  }
   return {
     count: packOrder.length,
     max: MAX_CACHED_PACKS,
     evictions: packCacheEvictions,
+    hits: packCacheHits,
+    misses: packCacheMisses,
+    packs,
   };
 }
 
@@ -108,6 +131,12 @@ export function invalidatePackCache(packId?: string): void {
   }
   packOrder.length = 0;
   packCacheEvictions = 0;
+  packCacheHits = 0;
+  packCacheMisses = 0;
+  const loadKeys = Object.keys(packLoadCounts);
+  for (let i = 0; i < loadKeys.length; i++) {
+    delete packLoadCounts[loadKeys[i]!];
+  }
 }
 
 function parsePackJson<T>(raw: string, errorCode: string): T {
@@ -261,6 +290,7 @@ export function loadPack(
   const cached = packCache[packId];
   if (cached) {
     checkVersion(cached.manifest, expectedVersion);
+    packCacheHits++;
     const idx = packOrder.indexOf(packId);
     if (idx >= 0 && idx < packOrder.length - 1) {
       packOrder.splice(idx, 1);
@@ -268,6 +298,7 @@ export function loadPack(
     }
     return cached;
   }
+  packCacheMisses++;
   const entry = readPackIndex(nk).find((e) => e?.packId === packId);
   if (!entry) throw new Error(`PACK_NOT_FOUND:${packId}`);
   const manifest = readManifest(nk, entry, expectedVersion);
@@ -354,8 +385,11 @@ export function loadPack(
     effectiveCatalogsByFormat: Object.create(null),
     _indexManifestPath: entry.manifestPath,
     _indexRulesPath: entry.rulesPath,
+    _indexContentSha256:
+      typeof entry.contentSha256 === "string" ? entry.contentSha256 : undefined,
   };
   packCache[packId] = loaded;
+  packLoadCounts[packId] = (packLoadCounts[packId] ?? 0) + 1;
   packOrder.push(packId);
   while (packOrder.length > MAX_CACHED_PACKS) {
     const oldest = packOrder.shift()!;
@@ -412,12 +446,17 @@ export function listInstalledPacksReport(
   for (const entry of entries) {
     try {
       validateCompiledEntryPaths(entry);
+      const nextContentSha =
+        typeof entry.contentSha256 === "string"
+          ? entry.contentSha256
+          : undefined;
       const existingCached = packCache[entry.packId];
       if (
         existingCached &&
         (existingCached.manifest.packVersion !== entry.packVersion ||
           existingCached._indexManifestPath !== entry.manifestPath ||
-          existingCached._indexRulesPath !== entry.rulesPath)
+          existingCached._indexRulesPath !== entry.rulesPath ||
+          existingCached._indexContentSha256 !== nextContentSha)
       ) {
         invalidatePackCache(entry.packId);
       }
@@ -430,7 +469,8 @@ export function listInstalledPacksReport(
         cachedManifest.rawManifestJson === rawManifestJson &&
         cachedManifest.packId === entry.packId &&
         cachedManifest.packVersion === entry.packVersion &&
-        cachedManifest.rulesPath === entry.rulesPath
+        cachedManifest.rulesPath === entry.rulesPath &&
+        cachedManifest.contentSha256 === nextContentSha
       ) {
         summaryEntry = cachedManifest.summary;
       } else {
@@ -442,6 +482,7 @@ export function listInstalledPacksReport(
           packId: entry.packId,
           packVersion: entry.packVersion,
           rulesPath: entry.rulesPath,
+          contentSha256: nextContentSha,
           summary: summaryEntry,
         };
       }

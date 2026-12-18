@@ -15,6 +15,7 @@ import {
   emitPackCode,
   exportAgentBatch,
   generatePackCardsWithLlm,
+  getAuthoringCacheStats,
   getDraftCardViewsPaged,
   importAgentBatch,
   listAgentBatches,
@@ -35,9 +36,14 @@ import {
   packLockKey,
   resolveInsideDirReal,
 } from "./command-utils.js";
-import { runDoctorReport, runDoctorTask } from "./doctor-service.js";
+import {
+  getHealthStagedCount,
+  runDoctorReport,
+  runDoctorTask,
+} from "./doctor-service.js";
 import {
   createNakamaRoom,
+  deleteNakamaReplay,
   getNakamaPack,
   getNakamaReplay,
   getNakamaRoomStatus,
@@ -47,6 +53,7 @@ import {
 } from "./nakama-ops-service.js";
 import {
   filterPackCardLazyEntries,
+  getPackCacheStats,
   getPackCatalogSignature,
   getPackDetail,
   listPackSummaries,
@@ -699,10 +706,30 @@ export function createStudioApp(
 
     // --- Health & Settings ---
     if (method === "GET" && pathname === "/api/health") {
+      const detailFlag = url.searchParams.get("detail");
+      const wantDetail = detailFlag === "1" || detailFlag === "true";
+      if (!wantDetail) {
+        await replyJson(200, {
+          ok: true,
+          service: "multi-tcg-pack-studio",
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+      const packCaches = getPackCacheStats();
+      const authoringCaches = getAuthoringCacheStats();
       await replyJson(200, {
         ok: true,
         service: "multi-tcg-pack-studio",
         timestamp: new Date().toISOString(),
+        packsCount: registry.listDiscoveredPacks().length,
+        stagedPacksCount: getHealthStagedCount(registry.platformRoot),
+        activeSseStreams: streams.size,
+        cacheCounts: {
+          cardFiles: packCaches.cardFiles,
+          catalogIndexes: packCaches.catalogIndexes,
+          authoringStores: authoringCaches.authoringStores,
+        },
       });
       return;
     }
@@ -1739,21 +1766,31 @@ export function createStudioApp(
     }
 
     if (method === "GET" && pathname === "/api/nakama/replays") {
-      const list = await listNakamaReplays(registry);
+      const packId = url.searchParams.get("packId") ?? undefined;
+      const formatId = url.searchParams.get("formatId") ?? undefined;
+      const list = await listNakamaReplays(registry, {
+        ...(packId !== undefined ? { packId } : {}),
+        ...(formatId !== undefined ? { formatId } : {}),
+      });
       await replyJson(200, list);
       return;
     }
 
     if (
-      method === "GET" &&
+      (method === "GET" || method === "DELETE") &&
       segments.length === 4 &&
       segments[0] === "api" &&
       segments[1] === "nakama" &&
       segments[2] === "replays"
     ) {
       const replayId = decodeSegment(segments[3]!);
-      const replay = await getNakamaReplay(registry, replayId);
-      await replyJson(200, replay);
+      if (method === "DELETE") {
+        const deleted = await deleteNakamaReplay(registry, replayId);
+        await replyJson(200, deleted);
+      } else {
+        const replay = await getNakamaReplay(registry, replayId);
+        await replyJson(200, replay);
+      }
       return;
     }
 

@@ -26,6 +26,7 @@ import {
   rpcRoomStatus,
   rpcSeriesCreate,
   rpcSeriesJoin,
+  rpcSeriesRecover,
   rpcSeriesStatus,
   type NakamaErrorCode,
 } from "../src/index.js";
@@ -6027,5 +6028,504 @@ describe("bot-first cooldown, reject backoff, and human disconnect pause", () =>
     assert.equal(typeof hRes.value?.caches?.packCacheEvictions, "number");
     assert.equal(typeof hRes.value?.metrics?.syncRateLimited, "number");
     assert.equal(typeof hRes.value?.metrics?.casRetries, "number");
+  });
+
+  it("sweeps checkpointCache on replay delete/prune, handles batch delete, recovers series via rpcSeriesRecover, and applies waiting_timeout_forfeit guards", () => {
+    clearPackCacheForTests();
+    clearReplayCheckpointCacheForTests();
+    resetMatchRuntimeMetricsForTests();
+    const h = createMockNakama();
+    const logger = createMockLogger();
+
+    // 1. checkpointCache sweep on single & batch rpcReplayDelete + pruneUserReplays + >25 guard
+    for (let i = 0; i < 3; i++) {
+      const rec = buildRealDemoReplay(h, {
+        replayId: `r-del-${i}`,
+        recordedAtMs: 500_000 + i,
+        matchId: `m-del-${i}`,
+      });
+      saveMatchReplay(h.nk, rec, ["u-del"]);
+    }
+    buildMatchReplayFrames(
+      h.nk,
+      "u-del",
+      "r-del-0",
+      { kind: "seat", seatIndex: 0 },
+      { startStep: 1, maxFrames: 1 },
+    );
+    buildMatchReplayFrames(
+      h.nk,
+      "u-del",
+      "r-del-1",
+      { kind: "seat", seatIndex: 0 },
+      { startStep: 1, maxFrames: 1 },
+    );
+    assert.equal(getReplayCheckpointCacheStats().count, 2);
+
+    const singleDel = JSON.parse(
+      rpcReplayDelete(
+        createMockContext({ userId: "u-del" }),
+        logger,
+        h.nk,
+        JSON.stringify({ replayId: "r-del-0" }),
+      ) as string,
+    ) as { ok: boolean; value?: { deleted?: boolean } };
+    assert.equal(singleDel.ok, true);
+    assert.equal(singleDel.value?.deleted, true);
+    assert.equal(getReplayCheckpointCacheStats().count, 1);
+
+    const batchDel = JSON.parse(
+      rpcReplayDelete(
+        createMockContext({ userId: "u-del" }),
+        logger,
+        h.nk,
+        JSON.stringify({ replayIds: ["r-del-1", "r-del-2", "missing-id"] }),
+      ) as string,
+    ) as {
+      ok: boolean;
+      value?: { deletedIds?: string[]; missingIds?: string[] };
+    };
+    assert.equal(batchDel.ok, true);
+    assert.deepEqual(batchDel.value?.deletedIds, ["r-del-1", "r-del-2"]);
+    assert.deepEqual(batchDel.value?.missingIds, ["missing-id"]);
+    assert.equal(getReplayCheckpointCacheStats().count, 0);
+
+    const overBatch = JSON.parse(
+      rpcReplayDelete(
+        createMockContext({ userId: "u-del" }),
+        logger,
+        h.nk,
+        JSON.stringify({
+          replayIds: Array.from({ length: 26 }, (_, i) => `over-${i}`),
+        }),
+      ) as string,
+    ) as { ok: boolean; error?: string };
+    assert.equal(overBatch.ok, false);
+    assert.equal(overBatch.error, "INVALID_REPLAY_IDS");
+
+    // Retention pruning sweeps checkpointCache for pruned replay
+    const oldestRec = buildRealDemoReplay(h, {
+      replayId: "prune-oldest",
+      recordedAtMs: 1_000,
+      matchId: "m-prune-old",
+    });
+    saveMatchReplay(h.nk, oldestRec, ["u-prune-cp"]);
+    buildMatchReplayFrames(
+      h.nk,
+      "u-prune-cp",
+      "prune-oldest",
+      { kind: "seat", seatIndex: 0 },
+      { startStep: 1, maxFrames: 1 },
+    );
+    assert.equal(getReplayCheckpointCacheStats().count, 1);
+    for (let i = 0; i < MAX_USER_REPLAYS_RETAINED; i++) {
+      saveMatchReplay(
+        h.nk,
+        {
+          ...oldestRec,
+          replayId: `prune-new-${i}`,
+          recordedAtMs: 2_000 + i,
+          actions: [],
+        },
+        ["u-prune-cp"],
+      );
+    }
+    assert.equal(getReplayCheckpointCacheStats().count, 0);
+
+    // 2. Team series waiting_timeout_forfeit + rpcSeriesRecover
+    const origNow = Date.now;
+    let fakeNow = 30_000_000;
+    Date.now = () => fakeNow;
+    try {
+      const sCreate = JSON.parse(
+        rpcSeriesCreate(
+          createMockContext({ userId: "ts-a0" }),
+          logger,
+          h.nk,
+          JSON.stringify({
+            packId: "demo-elements",
+            formatId: "demo-3on3",
+            boardCount: 2,
+          }),
+        ) as string,
+      ) as { ok: boolean; value: { seriesCode: string } };
+      const sc = sCreate.value.seriesCode;
+      for (const [uid, team, boardIndex] of [
+        ["ts-b0", "B", 0],
+        ["ts-a1", "A", 1],
+        ["ts-b1", "B", 1],
+      ] as const) {
+        rpcSeriesJoin(
+          createMockContext({ userId: uid }),
+          logger,
+          h.nk,
+          JSON.stringify({ seriesCode: sc, team, boardIndex }),
+        );
+      }
+
+      const launchedBoards = h.createdMatches.slice(-2);
+      const b0 = launchedBoards[0]!;
+      const b1 = launchedBoards[1]!;
+
+      const b0Ctx = createMockContext({ matchId: b0.matchId });
+      const b0Disp = createMockDispatcher();
+      const b0Init = matchInit(b0Ctx, logger, h.nk, {
+        ...b0.params,
+        waitingTimeoutMs: 5_000,
+      });
+      const b0Args = [b0Ctx, logger, h.nk, b0Disp, 1, b0Init.state] as const;
+      const pA0 = createMockPresence("ts-a0", { sessionId: "s-ts-a0" });
+      matchJoinAttempt(...b0Args, pA0, {});
+      matchJoin(...b0Args, [pA0]);
+
+      const b1Ctx = createMockContext({ matchId: b1.matchId });
+      const b1Disp = createMockDispatcher();
+      const b1Init = matchInit(b1Ctx, logger, h.nk, {
+        ...b1.params,
+        waitingTimeoutMs: 5_000,
+      });
+      const b1Args = [b1Ctx, logger, h.nk, b1Disp, 1, b1Init.state] as const;
+
+      fakeNow += 6_000;
+      matchLoop(...b0Args, []);
+      matchLoop(...b1Args, []);
+
+      const stAfter = JSON.parse(
+        rpcSeriesStatus(
+          createMockContext({ userId: "ts-b1" }),
+          logger,
+          h.nk,
+          JSON.stringify({ seriesCode: sc }),
+        ) as string,
+      ) as {
+        ok: boolean;
+        value: {
+          status: string;
+          scoreA: number;
+          scoreB: number;
+          winnerTeam: string | null;
+          boards: Array<{ winnerTeam: string | null }>;
+        };
+      };
+      assert.equal(stAfter.ok, true);
+      assert.equal(stAfter.value.boards[0]?.winnerTeam, "A");
+      assert.equal(stAfter.value.boards[1]?.winnerTeam, "draw");
+      assert.equal(stAfter.value.scoreA, 1);
+      assert.equal(stAfter.value.status, "finished");
+      assert.equal(stAfter.value.winnerTeam, "A");
+
+      matchTerminate(...b0Args, 0);
+      matchTerminate(...b1Args, 0);
+
+      // rpcSeriesRecover relaunches vanished board cleanly
+      const s2 = JSON.parse(
+        rpcSeriesCreate(
+          createMockContext({ userId: "r2-a0" }),
+          logger,
+          h.nk,
+          JSON.stringify({
+            packId: "demo-elements",
+            formatId: "demo-3on3",
+            boardCount: 2,
+          }),
+        ) as string,
+      ) as { ok: boolean; value: { seriesCode: string } };
+      const sc2 = s2.value.seriesCode;
+      for (const [uid, team, boardIndex] of [
+        ["r2-b0", "B", 0],
+        ["r2-a1", "A", 1],
+        ["r2-b1", "B", 1],
+      ] as const) {
+        rpcSeriesJoin(
+          createMockContext({ userId: uid }),
+          logger,
+          h.nk,
+          JSON.stringify({ seriesCode: sc2, team, boardIndex }),
+        );
+      }
+      const s2Boards = h.createdMatches.slice(-2);
+      h.setMatchSignal(s2Boards[0]!.matchId, () =>
+        JSON.stringify({ revision: 1, gameOver: null }),
+      );
+      h.setMatchSignal(s2Boards[1]!.matchId, () => {
+        throw new Error("Match not found");
+      });
+      const recRes = JSON.parse(
+        rpcSeriesRecover(
+          createMockContext({ userId: "r2-b1" }),
+          logger,
+          h.nk,
+          JSON.stringify({ seriesCode: sc2 }),
+        ) as string,
+      ) as {
+        ok: boolean;
+        value: { boards: Array<{ matchId: string | null }> };
+      };
+      assert.equal(recRes.ok, true);
+      assert.equal(recRes.value.boards[0]?.matchId, s2Boards[0]!.matchId);
+      assert.notEqual(recRes.value.boards[1]?.matchId, s2Boards[1]!.matchId);
+
+      // 3. roomMode: "bot" with 0 humans closes cleanly without bot forfeit win
+      const pack = loadPack(h.nk, "demo-elements");
+      const ember = pack.manifest.presets[0]!.deck;
+      const tide = pack.manifest.presets[1]!.deck;
+      const forfeitsBeforeBot = getMatchRuntimeMetrics().waitingTimeoutForfeits;
+      const botId = "bot-unjoined.test";
+      const botCtx = createMockContext({ matchId: botId });
+      const botDisp = createMockDispatcher();
+      const botInit = matchInit(botCtx, logger, h.nk, {
+        packId: "demo-elements",
+        formatId: "demo-1v1",
+        roomCode: "BOT0",
+        roomMode: "bot",
+        hostUserId: "bot-human",
+        randomSeed: "bot-unjoined-seed",
+        waitingTimeoutMs: 5_000,
+        seats: [
+          {
+            seatIndex: 0,
+            userId: "bot-human",
+            displayName: "Human",
+            isBot: false,
+            deck: ember,
+          },
+          {
+            seatIndex: 1,
+            userId: "bot-seat-1",
+            displayName: "Bot",
+            isBot: true,
+            deck: tide,
+          },
+        ],
+      });
+      fakeNow += 6_000;
+      const botEnded = matchLoop(
+        botCtx,
+        logger,
+        h.nk,
+        botDisp,
+        2,
+        botInit.state,
+        [],
+      );
+      assert.equal(botEnded, null);
+      assert.equal(
+        getMatchRuntimeMetrics().waitingTimeoutForfeits,
+        forfeitsBeforeBot,
+      );
+      assert.equal(listUserReplays(h.nk, "bot-human").length, 0);
+
+      // 4. 2v2 partial teams: Seat 0 + Seat 2 -> draw forfeit; Seat 0 + Seat 1 -> Team A ("alpha") win
+      const m2v2DrawId = "m-2v2-draw.test";
+      const m2v2DrawCtx = createMockContext({ matchId: m2v2DrawId });
+      const m2v2DrawDisp = createMockDispatcher();
+      const m2v2DrawInit = matchInit(m2v2DrawCtx, logger, h.nk, {
+        packId: "demo-elements",
+        formatId: "demo-2v2",
+        roomCode: "T2D",
+        roomMode: "multiplayer",
+        hostUserId: "u2v2-0",
+        randomSeed: "2v2-draw-seed",
+        waitingTimeoutMs: 5_000,
+        seats: [0, 1, 2, 3].map((i) => ({
+          seatIndex: i,
+          userId: `u2v2-${i}`,
+          displayName: `P${i}`,
+          isBot: false,
+          deck: i % 2 === 0 ? ember : tide,
+        })),
+      });
+      const u2p0 = createMockPresence("u2v2-0", { sessionId: "s-2d-0" });
+      const u2p2 = createMockPresence("u2v2-2", { sessionId: "s-2d-2" });
+      matchJoin(
+        m2v2DrawCtx,
+        logger,
+        h.nk,
+        m2v2DrawDisp,
+        1,
+        m2v2DrawInit.state,
+        [u2p0, u2p2],
+      );
+      fakeNow += 6_000;
+      matchLoop(
+        m2v2DrawCtx,
+        logger,
+        h.nk,
+        m2v2DrawDisp,
+        2,
+        m2v2DrawInit.state,
+        [],
+      );
+      const drawSig = JSON.parse(
+        matchSignal(
+          m2v2DrawCtx,
+          logger,
+          h.nk,
+          m2v2DrawDisp,
+          3,
+          m2v2DrawInit.state,
+          "",
+        )!.data!,
+      ) as {
+        gameOver: { reason: string; winningSeats: number[] } | null;
+      };
+      assert.equal(drawSig.gameOver?.reason, "waiting_timeout_forfeit");
+      assert.deepEqual(drawSig.gameOver?.winningSeats, []);
+      matchTerminate(
+        m2v2DrawCtx,
+        logger,
+        h.nk,
+        m2v2DrawDisp,
+        4,
+        m2v2DrawInit.state,
+        0,
+      );
+
+      const m2v2WinId = "m-2v2-win.test";
+      const m2v2WinCtx = createMockContext({ matchId: m2v2WinId });
+      const m2v2WinDisp = createMockDispatcher();
+      const m2v2WinInit = matchInit(m2v2WinCtx, logger, h.nk, {
+        packId: "demo-elements",
+        formatId: "demo-2v2",
+        roomCode: "T2W",
+        roomMode: "multiplayer",
+        hostUserId: "u2w-0",
+        randomSeed: "2v2-win-seed",
+        waitingTimeoutMs: 5_000,
+        seats: [0, 1, 2, 3].map((i) => ({
+          seatIndex: i,
+          userId: `u2w-${i}`,
+          displayName: `P${i}`,
+          isBot: false,
+          deck: i % 2 === 0 ? ember : tide,
+        })),
+      });
+      const w2p0 = createMockPresence("u2w-0", { sessionId: "s-2w-0" });
+      const w2p1 = createMockPresence("u2w-1", { sessionId: "s-2w-1" });
+      matchJoin(m2v2WinCtx, logger, h.nk, m2v2WinDisp, 1, m2v2WinInit.state, [
+        w2p0,
+        w2p1,
+      ]);
+      fakeNow += 6_000;
+      matchLoop(
+        m2v2WinCtx,
+        logger,
+        h.nk,
+        m2v2WinDisp,
+        2,
+        m2v2WinInit.state,
+        [],
+      );
+      const winSig = JSON.parse(
+        matchSignal(
+          m2v2WinCtx,
+          logger,
+          h.nk,
+          m2v2WinDisp,
+          3,
+          m2v2WinInit.state,
+          "",
+        )!.data!,
+      ) as {
+        gameOver: {
+          reason: string;
+          winningSeats: number[];
+          winningTeamId?: string;
+        } | null;
+      };
+      assert.equal(winSig.gameOver?.reason, "waiting_timeout_forfeit");
+      assert.deepEqual(winSig.gameOver?.winningSeats, [0, 1]);
+      assert.equal(winSig.gameOver?.winningTeamId, "alpha");
+      matchTerminate(
+        m2v2WinCtx,
+        logger,
+        h.nk,
+        m2v2WinDisp,
+        4,
+        m2v2WinInit.state,
+        0,
+      );
+
+      // 5. 4P FFA with 1 connected human awards winningSeats: [0]
+      const ffaId = "m-ffa-forfeit.test";
+      const ffaCtx = createMockContext({ matchId: ffaId });
+      const ffaDisp = createMockDispatcher();
+      const ffaInit = matchInit(ffaCtx, logger, h.nk, {
+        packId: "demo-elements",
+        formatId: "demo-ffa",
+        roomCode: "FFAW",
+        roomMode: "multiplayer",
+        hostUserId: "ffa-0",
+        randomSeed: "ffa-forfeit-seed",
+        waitingTimeoutMs: 5_000,
+        seats: [0, 1, 2, 3].map((i) => ({
+          seatIndex: i,
+          userId: `ffa-${i}`,
+          displayName: `F${i}`,
+          isBot: false,
+          deck: i % 2 === 0 ? ember : tide,
+        })),
+      });
+      const fp0 = createMockPresence("ffa-0", { sessionId: "s-ffa-0" });
+      matchJoin(ffaCtx, logger, h.nk, ffaDisp, 1, ffaInit.state, [fp0]);
+      fakeNow += 6_000;
+      matchLoop(ffaCtx, logger, h.nk, ffaDisp, 2, ffaInit.state, []);
+      const ffaSig = JSON.parse(
+        matchSignal(ffaCtx, logger, h.nk, ffaDisp, 3, ffaInit.state, "")!.data!,
+      ) as {
+        gameOver: {
+          reason: string;
+          winningSeats: number[];
+          losingSeats: number[];
+        } | null;
+      };
+      assert.equal(ffaSig.gameOver?.reason, "waiting_timeout_forfeit");
+      assert.deepEqual(ffaSig.gameOver?.winningSeats, [0]);
+      assert.deepEqual(ffaSig.gameOver?.losingSeats, [1, 2, 3]);
+      matchTerminate(ffaCtx, logger, h.nk, ffaDisp, 4, ffaInit.state, 0);
+
+      // 6. Expanded rpcHealth.metrics verification
+      const healthRes = JSON.parse(
+        rpcHealth(createMockContext(), logger, h.nk, "") as string,
+      ) as {
+        ok: boolean;
+        value?: {
+          metrics?: {
+            matchesInitialized?: number;
+            matchesCompleted?: number;
+            matchLoopMaxMs?: number;
+            waitingTimeoutForfeits?: number;
+            replaySaveFailures?: number;
+            seriesReportFailures?: number;
+            staleLaunchRecoveries?: number;
+            seriesRestartRecoveries?: number;
+            packCacheHits?: number;
+            packCacheMisses?: number;
+            packs?: Record<string, { loaded: boolean; loadCount: number }>;
+          };
+        };
+      };
+      assert.equal(healthRes.ok, true);
+      assert.ok((healthRes.value?.metrics?.matchesInitialized ?? 0) >= 6);
+      assert.ok((healthRes.value?.metrics?.matchesCompleted ?? 0) >= 5);
+      assert.ok((healthRes.value?.metrics?.waitingTimeoutForfeits ?? 0) >= 5);
+      assert.equal(typeof healthRes.value?.metrics?.matchLoopMaxMs, "number");
+      assert.equal(
+        typeof healthRes.value?.metrics?.replaySaveFailures,
+        "number",
+      );
+      assert.equal(
+        typeof healthRes.value?.metrics?.seriesReportFailures,
+        "number",
+      );
+      assert.ok((healthRes.value?.metrics?.seriesRestartRecoveries ?? 0) >= 1);
+      assert.ok((healthRes.value?.metrics?.packCacheMisses ?? 0) >= 1);
+      assert.equal(
+        healthRes.value?.metrics?.packs?.["demo-elements"]?.loaded,
+        true,
+      );
+    } finally {
+      Date.now = origNow;
+    }
   });
 });
