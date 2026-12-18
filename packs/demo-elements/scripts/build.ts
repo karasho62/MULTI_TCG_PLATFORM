@@ -2,7 +2,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildGamePack } from "@tcg/sdk/pack-builder";
 
-const PACK_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const PACK_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+);
 const OUT_DIR = path.join(PACK_DIR, "dist");
 
 const summary = await buildGamePack({ packDir: PACK_DIR, outDir: OUT_DIR });

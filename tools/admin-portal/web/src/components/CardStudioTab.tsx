@@ -79,6 +79,9 @@ export function CardStudioTab({
   const [typeFilter, setTypeFilter] = useState("");
   const [colorFilter, setColorFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<"" | ReviewStatus>("");
+  const [flagFilter, setFlagFilter] = useState<
+    "" | "stale" | "proposals" | "locked"
+  >("");
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(50);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -92,6 +95,7 @@ export function CardStudioTab({
   const [hookLog, setHookLog] = useState("");
   const hookUnsubRef = useRef<(() => void) | null>(null);
 
+  const mountedRef = useRef(true);
   const loadAbortRef = useRef<AbortController | null>(null);
   const loadGenRef = useRef(0);
   const activePackRef = useRef(packId);
@@ -202,6 +206,7 @@ export function CardStudioTab({
     }
   };
   useEffect(() => {
+    mountedRef.current = true;
     activePackRef.current = packId;
     const cleanup = () => {
       loadAbortRef.current?.abort();
@@ -221,6 +226,7 @@ export function CardStudioTab({
     setTypeFilter("");
     setColorFilter("");
     setStatusFilter("");
+    setFlagFilter("");
     setPage(0);
     setSelectedIds(new Set());
     setActiveCardId(null);
@@ -249,6 +255,7 @@ export function CardStudioTab({
     setBusy(false);
     if (packId) void loadAll(packId);
     return () => {
+      mountedRef.current = false;
       activePackRef.current = null;
       cleanup();
     };
@@ -318,6 +325,8 @@ export function CardStudioTab({
       return {
         view,
         effStatus: (draft?.status ?? "unparsed") as ReviewStatus,
+        hasProposals: (draft?.pendingProposals?.length ?? 0) > 0,
+        hasLocks: (draft?.manualOverrides.lockedFields.length ?? 0) > 0,
         colorSet: new Set(card.colors),
         searchHaystack: [
           card.cardId,
@@ -346,11 +355,79 @@ export function CardStudioTab({
       if (typeFilter && card.cardType !== typeFilter) continue;
       if (colorFilter && !item.colorSet.has(colorFilter)) continue;
       if (statusFilter && item.effStatus !== statusFilter) continue;
+      if (flagFilter === "stale" && !item.view.staleDigest) continue;
+      if (flagFilter === "proposals" && !item.hasProposals) continue;
+      if (flagFilter === "locked" && !item.hasLocks) continue;
       if (q && !item.searchHaystack.includes(q)) continue;
       out.push(item.view);
     }
     return out;
-  }, [indexedCards, query, setFilter, typeFilter, colorFilter, statusFilter]);
+  }, [
+    indexedCards,
+    query,
+    setFilter,
+    typeFilter,
+    colorFilter,
+    statusFilter,
+    flagFilter,
+  ]);
+
+  const cardById = useMemo(
+    () => new Map(cards.map((c) => [c.card.cardId, c])),
+    [cards],
+  );
+
+  const importPreview = useMemo(() => {
+    const raw = importJsonText.trim();
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      const items = Array.isArray(parsed)
+        ? parsed
+        : parsed &&
+            typeof parsed === "object" &&
+            Array.isArray((parsed as { items?: unknown }).items)
+          ? (parsed as { items: unknown[] }).items
+          : null;
+      if (!items) {
+        return {
+          valid: false as const,
+          error: "Expected a JSON array or { items: [...] } object.",
+        };
+      }
+      let lockedOrVerified = 0;
+      let unknown = 0;
+      for (const entry of items) {
+        const id =
+          entry && typeof entry === "object"
+            ? (entry as { cardId?: unknown }).cardId
+            : undefined;
+        if (typeof id !== "string" || !cardById.has(id)) {
+          unknown++;
+          continue;
+        }
+        const draft = cardById.get(id)?.draft;
+        if (
+          draft &&
+          (draft.manualOverrides.lockedFields.length > 0 ||
+            draft.status === "verified")
+        ) {
+          lockedOrVerified++;
+        }
+      }
+      return {
+        valid: true as const,
+        total: items.length,
+        lockedOrVerified,
+        unknown,
+      };
+    } catch (err) {
+      return {
+        valid: false as const,
+        error: err instanceof Error ? err.message : "Invalid JSON",
+      };
+    }
+  }, [importJsonText, cardById]);
 
   const totalPages = Math.max(1, Math.ceil(filteredCards.length / pageSize));
   const safePage = Math.min(page, totalPages - 1);
@@ -359,7 +436,12 @@ export function CardStudioTab({
     [filteredCards, safePage, pageSize],
   );
   const hasActiveFilters = Boolean(
-    query.trim() || setFilter || typeFilter || colorFilter || statusFilter,
+    query.trim() ||
+    setFilter ||
+    typeFilter ||
+    colorFilter ||
+    statusFilter ||
+    flagFilter,
   );
   const resetFilters = () => {
     setQuery("");
@@ -367,6 +449,7 @@ export function CardStudioTab({
     setTypeFilter("");
     setColorFilter("");
     setStatusFilter("");
+    setFlagFilter("");
     setPage(0);
   };
   const jumpToActiveCardPage = () => {
@@ -399,24 +482,33 @@ export function CardStudioTab({
   };
 
   const handleFilesUpload = async (fileList: FileList | null) => {
-    if (!packId || !fileList || fileList.length === 0) return;
+    const targetPackId = packId;
+    if (!targetPackId || !fileList || fileList.length === 0) return;
     setBanner(null);
     try {
       let lastScan: InboxScanResult | null = null;
       for (const file of Array.from(fileList)) {
+        if (!mountedRef.current || activePackRef.current !== targetPackId)
+          return;
         const base64 = await readFileAsBase64(file);
-        const res = await studioApi.uploadInboxFile(packId, {
+        if (!mountedRef.current || activePackRef.current !== targetPackId)
+          return;
+        const res = await studioApi.uploadInboxFile(targetPackId, {
           filename: file.name,
           contentBase64: base64,
         });
+        if (!mountedRef.current || activePackRef.current !== targetPackId)
+          return;
         lastScan = res.scan;
       }
+      if (!mountedRef.current || activePackRef.current !== targetPackId) return;
       if (lastScan) setInbox(lastScan);
       setBanner({
         kind: "ok",
         text: `Uploaded ${fileList.length} file(s) into pack inbox.`,
       });
     } catch (err) {
+      if (!mountedRef.current || activePackRef.current !== targetPackId) return;
       setBanner({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
@@ -617,10 +709,19 @@ export function CardStudioTab({
     try {
       let payload: { batchId?: string; items?: AgentBatchImportEntry[] };
       if (importJsonText.trim()) {
-        const parsed = JSON.parse(importJsonText) as
-          AgentBatchImportEntry[] | { items: AgentBatchImportEntry[] };
+        const parsed: unknown = JSON.parse(importJsonText);
+        const items = Array.isArray(parsed)
+          ? parsed
+          : parsed !== null &&
+              typeof parsed === "object" &&
+              Array.isArray((parsed as { items?: unknown }).items)
+            ? (parsed as { items: unknown[] }).items
+            : null;
+        if (!items) {
+          throw new Error("Expected a JSON array or { items: [...] } object");
+        }
         payload = {
-          items: Array.isArray(parsed) ? parsed : parsed.items,
+          items: items as AgentBatchImportEntry[],
         };
       } else {
         payload = { batchId: importBatchId };
@@ -762,8 +863,21 @@ export function CardStudioTab({
       };
       if (draftDirtyFields.has("status")) payload.status = draftStatus;
       if (draftDirtyFields.has("engineMode")) payload.engineMode = engineMode;
-      if (draftDirtyFields.has("declarativeSpec"))
-        payload.declarativeSpec = specJson.trim() ? JSON.parse(specJson) : null;
+      if (draftDirtyFields.has("declarativeSpec")) {
+        if (!specJson.trim()) {
+          payload.declarativeSpec = null;
+        } else {
+          const parsedSpec: unknown = JSON.parse(specJson);
+          if (
+            parsedSpec === null ||
+            typeof parsedSpec !== "object" ||
+            Array.isArray(parsedSpec)
+          ) {
+            throw new Error("Declarative Spec JSON must be an object");
+          }
+          payload.declarativeSpec = parsedSpec;
+        }
+      }
       if (draftDirtyFields.has("scriptSnippet"))
         payload.scriptSnippet = scriptSnippet;
       if (draftDirtyFields.has("reviewNotes"))
@@ -1166,6 +1280,19 @@ export function CardStudioTab({
                   {audit.customAudit.stderr.slice(0, 1000)}
                 </pre>
               )}
+              {audit.customAudit.parsed !== undefined && (
+                <details style={{ marginTop: 6 }}>
+                  <summary style={{ cursor: "pointer", fontSize: 12 }}>
+                    Inspect Custom Audit JSON
+                  </summary>
+                  <div
+                    className="console"
+                    style={{ maxHeight: 160, marginTop: 4 }}
+                  >
+                    {JSON.stringify(audit.customAudit.parsed, null, 2)}
+                  </div>
+                </details>
+              )}
             </div>
           ) : (
             audit?.hasCustomAuditCommand && (
@@ -1189,14 +1316,42 @@ export function CardStudioTab({
                 Unparsed: {audit.draftCounts.unparsed}
               </span>
               {audit.staleDigestCards.length > 0 && (
-                <span className="pill warn">
+                <button
+                  type="button"
+                  className="sm"
+                  style={{
+                    borderRadius: 999,
+                    padding: "2px 8px",
+                    fontSize: 11.5,
+                  }}
+                  onClick={() => {
+                    setFlagFilter((prev) => (prev === "stale" ? "" : "stale"));
+                    setPage(0);
+                  }}
+                  title="Filter catalog to stale-digest cards"
+                >
                   Stale Digest: {audit.staleDigestCards.length}
-                </span>
+                </button>
               )}
               {audit.pendingProposalCards.length > 0 && (
-                <span className="pill violet">
+                <button
+                  type="button"
+                  className="sm"
+                  style={{
+                    borderRadius: 999,
+                    padding: "2px 8px",
+                    fontSize: 11.5,
+                  }}
+                  onClick={() => {
+                    setFlagFilter((prev) =>
+                      prev === "proposals" ? "" : "proposals",
+                    );
+                    setPage(0);
+                  }}
+                  title="Filter catalog to cards with pending proposals"
+                >
                   Proposals: {audit.pendingProposalCards.length}
-                </span>
+                </button>
               )}
               <span
                 className={`pill ${audit.illegalPresets.length > 0 ? "error" : "ok"}`}
@@ -1293,6 +1448,22 @@ export function CardStudioTab({
                   {st}
                 </option>
               ))}
+            </select>
+            <select
+              aria-label="Filter by Attention Flag"
+              style={{ width: 130 }}
+              value={flagFilter}
+              onChange={(e) => {
+                setFlagFilter(
+                  e.target.value as "" | "stale" | "proposals" | "locked",
+                );
+                setPage(0);
+              }}
+            >
+              <option value="">All Flags</option>
+              <option value="proposals">Has Proposals</option>
+              <option value="stale">Stale Digest</option>
+              <option value="locked">Locked Fields</option>
             </select>
             {hasActiveFilters && (
               <button className="sm ghost" onClick={resetFilters}>
@@ -1766,8 +1937,9 @@ export function CardStudioTab({
                   </div>
                   <div className="grid-3" style={{ gap: 6 }}>
                     <div className="field">
-                      <label>Name (EN)</label>
+                      <label htmlFor="card-loc-name-en">Name (EN)</label>
                       <input
+                        id="card-loc-name-en"
                         type="text"
                         value={locNameEn}
                         disabled={busy}
@@ -1778,8 +1950,9 @@ export function CardStudioTab({
                       />
                     </div>
                     <div className="field">
-                      <label>Name (JA)</label>
+                      <label htmlFor="card-loc-name-ja">Name (JA)</label>
                       <input
+                        id="card-loc-name-ja"
                         type="text"
                         value={locNameJa}
                         disabled={busy}
@@ -1790,8 +1963,9 @@ export function CardStudioTab({
                       />
                     </div>
                     <div className="field">
-                      <label>Name (ZH)</label>
+                      <label htmlFor="card-loc-name-zh">Name (ZH)</label>
                       <input
+                        id="card-loc-name-zh"
                         type="text"
                         value={locNameZh}
                         disabled={busy}
@@ -1803,8 +1977,9 @@ export function CardStudioTab({
                     </div>
                   </div>
                   <div className="field">
-                    <label>Printed Text (EN)</label>
+                    <label htmlFor="card-loc-text-en">Printed Text (EN)</label>
                     <textarea
+                      id="card-loc-text-en"
                       rows={2}
                       value={locTextEn}
                       disabled={busy}
@@ -1816,8 +1991,9 @@ export function CardStudioTab({
                   </div>
                   <div className="grid-2" style={{ gap: 6 }}>
                     <div className="field">
-                      <label>Text (JA)</label>
+                      <label htmlFor="card-loc-text-ja">Text (JA)</label>
                       <textarea
+                        id="card-loc-text-ja"
                         rows={2}
                         value={locTextJa}
                         disabled={busy}
@@ -1828,8 +2004,9 @@ export function CardStudioTab({
                       />
                     </div>
                     <div className="field">
-                      <label>Text (ZH)</label>
+                      <label htmlFor="card-loc-text-zh">Text (ZH)</label>
                       <textarea
+                        id="card-loc-text-zh"
                         rows={2}
                         value={locTextZh}
                         disabled={busy}
@@ -1895,9 +2072,20 @@ export function CardStudioTab({
                           </div>
                         </div>
                         <div>
-                          Status {prop.status ?? "—"} · Mode{" "}
-                          {prop.engineMode ?? "—"} · Digest{" "}
-                          {prop.sourceDigest ?? "—"}
+                          Status:{" "}
+                          <span className="mono">
+                            {activeCardView.draft?.status ?? "unparsed"} &rarr;{" "}
+                            {prop.status ?? "(unchanged)"}
+                          </span>{" "}
+                          · Mode:{" "}
+                          <span className="mono">
+                            {activeCardView.draft?.engineMode ?? "declarative"}{" "}
+                            &rarr; {prop.engineMode ?? "(unchanged)"}
+                          </span>{" "}
+                          · Digest{" "}
+                          <span className="mono">
+                            {prop.sourceDigest?.slice(0, 12) ?? "—"}
+                          </span>
                         </div>
                         {prop.unparsedClauses?.map((clause, i) => (
                           <div key={i}>Unparsed: {clause}</div>
@@ -1906,13 +2094,60 @@ export function CardStudioTab({
                           <div className="muted">{prop.notes}</div>
                         )}
                         {prop.declarativeSpec !== undefined && (
-                          <div className="console" style={{ maxHeight: 120 }}>
-                            {JSON.stringify(prop.declarativeSpec, null, 2)}
+                          <div className="grid-2" style={{ gap: 6 }}>
+                            <div>
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                Current Spec
+                              </div>
+                              <div
+                                className="console"
+                                style={{ maxHeight: 120 }}
+                              >
+                                {JSON.stringify(
+                                  activeCardView.draft?.declarativeSpec ?? null,
+                                  null,
+                                  2,
+                                )}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                Proposed Spec
+                              </div>
+                              <div
+                                className="console"
+                                style={{ maxHeight: 120 }}
+                              >
+                                {JSON.stringify(prop.declarativeSpec, null, 2)}
+                              </div>
+                            </div>
                           </div>
                         )}
                         {prop.scriptSnippet && (
-                          <div className="console" style={{ maxHeight: 120 }}>
-                            {prop.scriptSnippet}
+                          <div className="grid-2" style={{ gap: 6 }}>
+                            <div>
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                Current Script
+                              </div>
+                              <div
+                                className="console"
+                                style={{ maxHeight: 120 }}
+                              >
+                                {activeCardView.draft?.scriptSnippet ||
+                                  "(none)"}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                Proposed Script
+                              </div>
+                              <div
+                                className="console"
+                                style={{ maxHeight: 120 }}
+                              >
+                                {prop.scriptSnippet}
+                              </div>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -1980,8 +2215,9 @@ export function CardStudioTab({
 
                 <div className="grid-2">
                   <div className="field">
-                    <label>Review Status</label>
+                    <label htmlFor="card-draft-status">Review Status</label>
                     <select
+                      id="card-draft-status"
                       value={draftStatus}
                       disabled={busy}
                       onChange={(e) => {
@@ -1997,8 +2233,9 @@ export function CardStudioTab({
                     </select>
                   </div>
                   <div className="field">
-                    <label>Engine Mode</label>
+                    <label htmlFor="card-engine-mode">Engine Mode</label>
                     <select
+                      id="card-engine-mode"
                       value={engineMode}
                       disabled={busy}
                       onChange={(e) => {
@@ -2037,8 +2274,11 @@ export function CardStudioTab({
                 </div>
 
                 <div className="field">
-                  <label>Declarative Spec (JSON)</label>
+                  <label htmlFor="card-declarative-spec">
+                    Declarative Spec (JSON)
+                  </label>
                   <textarea
+                    id="card-declarative-spec"
                     className="code"
                     rows={8}
                     value={specJson}
@@ -2051,8 +2291,11 @@ export function CardStudioTab({
                 </div>
 
                 <div className="field">
-                  <label>TypeScript Script Escape Hatch</label>
+                  <label htmlFor="card-script-snippet">
+                    TypeScript Script Escape Hatch
+                  </label>
                   <textarea
+                    id="card-script-snippet"
                     className="code"
                     rows={5}
                     placeholder="// Optional custom TypeScript handler snippet when declarativeSpec is insufficient"
@@ -2066,8 +2309,9 @@ export function CardStudioTab({
                 </div>
 
                 <div className="field">
-                  <label>Review Notes</label>
+                  <label htmlFor="card-review-notes">Review Notes</label>
                   <input
+                    id="card-review-notes"
                     type="text"
                     value={reviewNotes}
                     disabled={busy}
@@ -2223,6 +2467,16 @@ export function CardStudioTab({
                 }}
               />
             </div>
+            {importPreview && (
+              <div
+                className={`banner ${importPreview.valid ? "info" : "warn"}`}
+                style={{ fontSize: 12 }}
+              >
+                {importPreview.valid
+                  ? `Preview: ${importPreview.total} item(s) — ${importPreview.lockedOrVerified} targeting locked/verified cards (will queue pendingProposals)${importPreview.unknown > 0 ? `, ${importPreview.unknown} unknown cardId(s)` : ""}.`
+                  : `JSON preview invalid: ${importPreview.error}`}
+              </div>
+            )}
             <div className="row-between">
               <button
                 disabled={busy}

@@ -46,6 +46,7 @@ var _phase_label: Label
 var _clock_label: Label
 var _hotseat_box: HBoxContainer
 var _quick_actions_box: VBoxContainer
+var _log_title: Label
 var _log_box: RichTextLabel
 var _end_btn: Button
 var _pass_btn: Button
@@ -214,6 +215,12 @@ func _build_ui() -> void:
 	vbox.add_child(ctrl_row2)
 
 	# Match Log
+	_log_title = Label.new()
+	_log_title.text = "Match Log"
+	_log_title.add_theme_font_size_override("font_size", 11)
+	_log_title.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
+	vbox.add_child(_log_title)
+
 	_log_box = RichTextLabel.new()
 	_log_box.custom_minimum_size = Vector2(0, 100)
 	_log_box.scroll_following = true
@@ -237,12 +244,14 @@ func refresh_locale() -> void:
 	_pass_btn.text = _i18n.tr_key("table.pass")
 	_concede_btn.text = _i18n.tr_key("table.concede")
 	_square_toggle.text = _i18n.tr_key("table.square_cards")
+	_log_title.text = _i18n.tr_key("table.action_log")
 	if not _inspection.is_empty():
 		inspect_card(_inspection.pack_id, _inspection.entity, _inspection.meta)
 
 func set_read_only(enabled: bool) -> void:
 	_read_only = enabled
 	_hud.visible = not enabled
+	_log_title.visible = not enabled
 	_log_box.visible = not enabled
 	_square_toggle.visible = not enabled
 	_art_preview.get_parent().size_flags_vertical = Control.SIZE_EXPAND_FILL if enabled else Control.SIZE_FILL
@@ -347,10 +356,27 @@ func inspect_card(pack_id: String, entity: Dictionary, meta: Dictionary) -> void
 
 	var body := _i18n.resolve_text(meta.get("text", ""))
 	var stats := TcgUtils.as_dict(entity.get("stats", {}))
+	if stats.is_empty():
+		stats = TcgUtils.as_dict(meta.get("stats", {}))
 	var stat_summary := ""
 	if stats.has("ap") and stats.has("hp"):
 		var dmg := TcgUtils.as_int(TcgUtils.as_dict(entity.get("counters", {})).get("damage", 0))
 		stat_summary = "\n[b]Current Stats:[/b] AP %d / HP %d (Damage: %d)" % [TcgUtils.as_int(stats["ap"]), TcgUtils.as_int(stats["hp"]), dmg]
+	elif stats.has("hp"):
+		var dmg := TcgUtils.as_int(TcgUtils.as_dict(entity.get("counters", {})).get("damage", 0))
+		stat_summary = "\n[b]Current Stats:[/b] HP %d (Damage: %d)" % [TcgUtils.as_int(stats["hp"]), dmg]
+	elif stats.has("apBonus") or stats.has("hpBonus"):
+		stat_summary = "\n[b]Bonus Stats:[/b] +%d / +%d" % [TcgUtils.as_int(stats.get("apBonus", 0)), TcgUtils.as_int(stats.get("hpBonus", 0))]
+	elif not stats.is_empty():
+		var extra_parts := PackedStringArray()
+		var stat_keys := stats.keys()
+		stat_keys.sort()
+		for sk in stat_keys:
+			var sv: Variant = stats[sk]
+			if sv is int or sv is float or sv is String:
+				extra_parts.append("%s %s" % [TcgUtils.escape_bbcode(str(sk)), TcgUtils.escape_bbcode(str(sv))])
+		if not extra_parts.is_empty():
+			stat_summary = "\n[b]Stats:[/b] %s" % ", ".join(extra_parts)
 	var atts := TcgUtils.as_array(entity.get("attachments", []))
 	for att in atts:
 		if not att is Dictionary:

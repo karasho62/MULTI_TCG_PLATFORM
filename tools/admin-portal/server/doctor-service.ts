@@ -41,12 +41,58 @@ function resolveGodotBinaryPath(): string | null {
   return null;
 }
 
+type StagedIndexCache =
+  | { exists: false }
+  | {
+      exists: true;
+      ok: true;
+      packs: DoctorReport["stagedPacks"];
+      packIds: Set<string>;
+    }
+  | { exists: true; ok: false; error: string };
+
+function readStagedIndexCache(platformRoot: string): StagedIndexCache {
+  const indexPath = path.join(platformRoot, ".local-packs", "index.json");
+  if (!fs.existsSync(indexPath)) {
+    return { exists: false };
+  }
+  try {
+    const parsed = JSON.parse(
+      fs.readFileSync(
+        resolveInsideDir(platformRoot, ".local-packs", "index.json"),
+        "utf8",
+      ),
+    ) as {
+      packs?: Array<{
+        packId: string;
+        packVersion: string;
+        manifestPath: string;
+        rulesPath: string;
+      }>;
+    };
+    const packs = Array.isArray(parsed.packs) ? parsed.packs : [];
+    return {
+      exists: true,
+      ok: true,
+      packs,
+      packIds: new Set(packs.map((p) => p.packId)),
+    };
+  } catch (err) {
+    return {
+      exists: true,
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 function inspectPackStaging(
   platformRoot: string,
   packDir: string,
   packId: string,
   manifestVersion: string,
   hasDist: boolean,
+  stagedIndex: StagedIndexCache,
 ): {
   stagingStatus: StagingFreshness;
   stagedVersion?: string;
@@ -61,20 +107,23 @@ function inspectPackStaging(
     if (!fs.existsSync(stagedManifestPath)) {
       return {
         stagingStatus: "unstaged",
-        stagingDetails: "Not staged in .local-packs/",
+        stagingDetails: hasDist
+          ? "Built dist/ is not staged in .local-packs/; run stage:packs"
+          : "Not staged in .local-packs/ (run pack:build then stage:packs)",
       };
     }
 
     if (!fs.statSync(stagedRulesPath, { throwIfNoEntry: false })?.isFile())
       throw new Error("Missing staged rules.es5.js in .local-packs/");
-    const index = JSON.parse(
-      fs.readFileSync(resolveInsideDir(root, "index.json"), "utf8"),
-    ) as DoctorReport;
-    if (
-      !Array.isArray(index.packs) ||
-      !index.packs.some((p) => p.packId === packId)
-    )
+    if (!stagedIndex.exists) {
+      throw new Error("Missing .local-packs/index.json");
+    }
+    if (!stagedIndex.ok) {
+      throw new Error(stagedIndex.error);
+    }
+    if (!stagedIndex.packIds.has(packId)) {
       throw new Error("Pack missing from .local-packs/index.json");
+    }
     let stagedVersion = "";
     try {
       const stagedManifest = JSON.parse(
@@ -154,12 +203,15 @@ export async function runDoctorReport(
         : "Recommended Node.js 22+ for native fetch/WebSocket and test runner.",
   });
 
-  // 2. npm version
-  const npmRes = await runSubprocess("npm", ["--version"], {
-    cwd: registry.platformRoot,
-    timeoutMs: 5000,
-  });
-  checks.push({
+  // 2-4. Run npm, docker, and godot environment probes in parallel
+  const npmCheckPromise: Promise<DoctorCheckItem> = runSubprocess(
+    "npm",
+    ["--version"],
+    {
+      cwd: registry.platformRoot,
+      timeoutMs: 5000,
+    },
+  ).then((npmRes) => ({
     id: "npm",
     label: "npm CLI",
     status: npmRes.exitCode === 0 ? "ok" : "error",
@@ -167,23 +219,23 @@ export async function runDoctorReport(
     ...(npmRes.exitCode !== 0 && npmRes.stderr
       ? { details: npmRes.stderr.trim() }
       : {}),
-  });
+  }));
 
-  // 3. Docker CLI & Nakama/Postgres containers
-  const dockerVer = await runSubprocess("docker", ["--version"], {
-    cwd: registry.platformRoot,
-    timeoutMs: 5000,
-  });
-  if (dockerVer.exitCode !== 0) {
-    checks.push({
-      id: "docker",
-      label: "Docker & Nakama Stack",
-      status: "warn",
-      value: "Docker CLI not found",
-      details:
-        "Install Docker Desktop/Engine to run local Nakama + PostgreSQL.",
+  const dockerCheckPromise: Promise<DoctorCheckItem> = (async () => {
+    const dockerVer = await runSubprocess("docker", ["--version"], {
+      cwd: registry.platformRoot,
+      timeoutMs: 5000,
     });
-  } else {
+    if (dockerVer.exitCode !== 0) {
+      return {
+        id: "docker",
+        label: "Docker & Nakama Stack",
+        status: "warn",
+        value: "Docker CLI not found",
+        details:
+          "Install Docker Desktop/Engine to run local Nakama + PostgreSQL.",
+      };
+    }
     const psRes = await runSubprocess(
       "docker",
       ["ps", "--format", "{{.Names}}\t{{.Status}}"],
@@ -193,69 +245,68 @@ export async function runDoctorReport(
       },
     );
     if (psRes.exitCode !== 0) {
-      checks.push({
+      return {
         id: "docker",
         label: "Docker & Nakama Stack",
         status: "warn",
         value: "Daemon offline",
         details: `${dockerVer.stdout.trim()} — Docker daemon is not running.`,
-      });
-    } else {
-      const runningLines = psRes.stdout
-        .split("\n")
-        .map((l) => l.trim())
-        .filter(Boolean);
-      const stackLines = runningLines.filter((line) => {
-        const [name = "", status = ""] = line.split("\t");
-        return (
-          /nakama|postgres/i.test(name) &&
-          /^Up\b/i.test(status) &&
-          !/unhealthy|restarting/i.test(status)
-        );
-      });
-      const names = stackLines.map((line) => line.split("\t")[0]!);
-      const ready = names.some(
-        (name, i) =>
-          /nakama/i.test(name) &&
-          names.some((other, j) => j !== i && /postgres/i.test(other)),
+      };
+    }
+    const runningLines = psRes.stdout
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const stackLines = runningLines.filter((line) => {
+      const [name = "", status = ""] = line.split("\t");
+      return (
+        /nakama|postgres/i.test(name) &&
+        /^Up\b/i.test(status) &&
+        !/unhealthy|restarting/i.test(status)
       );
-      checks.push({
-        id: "docker",
-        label: "Docker & Nakama Stack",
-        status: ready ? "ok" : "warn",
-        value:
-          stackLines.length > 0
-            ? `${stackLines.length} stack container(s) running`
-            : "No Nakama/Postgres containers running",
-        details:
-          stackLines.length > 0
-            ? stackLines.join("; ")
-            : `${dockerVer.stdout.trim()} — Start with: docker compose up -d --wait`,
-      });
-    }
-  }
-
-  // 4. Godot 4.3 binary
-  let godotBin = resolveGodotBinaryPath();
-  if (!godotBin) {
-    const whichRes = await runSubprocess("which", ["godot"], {
-      cwd: registry.platformRoot,
-      timeoutMs: 3000,
     });
-    if (whichRes.exitCode === 0 && whichRes.stdout.trim()) {
-      godotBin = whichRes.stdout.trim();
-    }
-  }
-  if (!godotBin) {
-    checks.push({
-      id: "godot",
-      label: "Godot Desktop Binary",
-      status: "warn",
-      value: "Not detected",
+    const names = stackLines.map((line) => line.split("\t")[0]!);
+    const ready = names.some(
+      (name, i) =>
+        /nakama/i.test(name) &&
+        names.some((other, j) => j !== i && /postgres/i.test(other)),
+    );
+    return {
+      id: "docker",
+      label: "Docker & Nakama Stack",
+      status: ready ? "ok" : "warn",
+      value:
+        stackLines.length > 0
+          ? `${stackLines.length} stack container(s) running`
+          : "No Nakama/Postgres containers running",
       details:
-        "Set GODOT_BIN or install Godot 4.3 at ~/.local/bin/godot43 to run headless client tests.",
-    });
-  } else {
+        stackLines.length > 0
+          ? stackLines.join("; ")
+          : `${dockerVer.stdout.trim()} — Start with: docker compose up -d --wait`,
+    };
+  })();
+
+  const godotCheckPromise: Promise<DoctorCheckItem> = (async () => {
+    let godotBin = resolveGodotBinaryPath();
+    if (!godotBin) {
+      const whichRes = await runSubprocess("which", ["godot"], {
+        cwd: registry.platformRoot,
+        timeoutMs: 3000,
+      });
+      if (whichRes.exitCode === 0 && whichRes.stdout.trim()) {
+        godotBin = whichRes.stdout.trim();
+      }
+    }
+    if (!godotBin) {
+      return {
+        id: "godot",
+        label: "Godot Desktop Binary",
+        status: "warn",
+        value: "Not detected",
+        details:
+          "Set GODOT_BIN or install Godot 4.3 at ~/.local/bin/godot43 to run headless client tests.",
+      };
+    }
     const gVer = await runSubprocess(godotBin, ["--version"], {
       cwd: registry.platformRoot,
       timeoutMs: 5000,
@@ -264,16 +315,22 @@ export async function runDoctorReport(
     const version = /^(\d+)\.(\d+)/.exec(versionText);
     const major = Number(version?.[1]),
       minor = Number(version?.[2]);
-    const supported =
-      gVer.exitCode === 0 && (major > 4 || (major === 4 && minor >= 3));
-    checks.push({
+    const supported = gVer.exitCode === 0 && major === 4 && minor === 3;
+    return {
       id: "godot",
       label: "Godot Desktop Binary",
       status: supported ? "ok" : "warn",
       value: versionText,
-      details: supported ? godotBin : "Expected Godot >= 4.3 at " + godotBin,
-    });
-  }
+      details: supported ? godotBin : "Expected Godot 4.3.x at " + godotBin,
+    };
+  })();
+
+  const [npmCheck, dockerCheck, godotCheck] = await Promise.all([
+    npmCheckPromise,
+    dockerCheckPromise,
+    godotCheckPromise,
+  ]);
+  checks.push(npmCheck, dockerCheck, godotCheck);
 
   // 5. Kernel Protocol & SDK API versions
   checks.push({
@@ -310,7 +367,7 @@ export async function runDoctorReport(
     const sizeBytes = fs.statSync(bundlePath).size;
     const kb = (sizeBytes / 1024).toFixed(1);
     const pct = ((sizeBytes / NAKAMA_BUNDLE_BUDGET_BYTES) * 100).toFixed(1);
-    const withinBudget = sizeBytes <= NAKAMA_BUNDLE_BUDGET_BYTES;
+    const withinBudget = sizeBytes < NAKAMA_BUNDLE_BUDGET_BYTES;
     checks.push({
       id: "nakama-bundle",
       label: "Nakama ES5 Bundle",
@@ -322,6 +379,7 @@ export async function runDoctorReport(
 
   // 7. Engine compatibility & staging staleness across EVERY discovered pack
   // Wrapped per-pack in try/catch so one corrupt pack never crashes /api/doctor.
+  const stagedIndex = readStagedIndexCache(registry.platformRoot);
   const packs: DoctorPackCheck[] = [];
   for (const discovered of registry.listDiscoveredPacks()) {
     try {
@@ -339,6 +397,7 @@ export async function runDoctorReport(
         manifest.packId,
         manifest.packVersion,
         hasDist,
+        stagedIndex,
       );
       packs.push({
         trust: registry.getPackTrustInfo(discovered),
@@ -386,15 +445,10 @@ export async function runDoctorReport(
   }
 
   // 8. Staged .local-packs/index.json + staleness summary
-  const stagedIndexPath = path.join(
-    registry.platformRoot,
-    ".local-packs",
-    "index.json",
-  );
   let stagedPacks: DoctorReport["stagedPacks"] = [];
   const staleStagedPacks = packs.filter((p) => p.stagingStatus === "stale");
 
-  if (!fs.existsSync(stagedIndexPath)) {
+  if (!stagedIndex.exists) {
     checks.push({
       id: "staged-packs",
       label: "Staged Nakama Packs",
@@ -402,46 +456,31 @@ export async function runDoctorReport(
       value: "None staged",
       details: "Run stage:packs to populate .local-packs/index.json.",
     });
+  } else if (!stagedIndex.ok) {
+    checks.push({
+      id: "staged-packs",
+      label: "Staged Nakama Packs",
+      status: "error",
+      value: "Corrupt index.json",
+      details: stagedIndex.error,
+    });
   } else {
-    try {
-      const parsed = JSON.parse(
-        fs.readFileSync(
-          resolveInsideDir(registry.platformRoot, ".local-packs", "index.json"),
-          "utf8",
-        ),
-      ) as {
-        packs?: Array<{
-          packId: string;
-          packVersion: string;
-          manifestPath: string;
-          rulesPath: string;
-        }>;
-      };
-      stagedPacks = Array.isArray(parsed.packs) ? parsed.packs : [];
-      const hasStale = staleStagedPacks.length > 0;
-      const summaryNames =
-        stagedPacks.map((p) => `${p.packId}@${p.packVersion}`).join(", ") ||
-        "Empty index.json";
-      checks.push({
-        id: "staged-packs",
-        label: "Staged Nakama Packs",
-        status: stagedPacks.length === 0 || hasStale ? "warn" : "ok",
-        value: hasStale
-          ? `${stagedPacks.length} staged (${staleStagedPacks.length} stale)`
-          : `${stagedPacks.length} pack(s) staged`,
-        details: hasStale
-          ? `Stale: ${staleStagedPacks.map((p) => p.packId).join(", ")} — re-run stage:packs. Current: ${summaryNames}`
-          : summaryNames,
-      });
-    } catch (err) {
-      checks.push({
-        id: "staged-packs",
-        label: "Staged Nakama Packs",
-        status: "error",
-        value: "Corrupt index.json",
-        details: err instanceof Error ? err.message : String(err),
-      });
-    }
+    stagedPacks = stagedIndex.packs;
+    const hasStale = staleStagedPacks.length > 0;
+    const summaryNames =
+      stagedPacks.map((p) => `${p.packId}@${p.packVersion}`).join(", ") ||
+      "Empty index.json";
+    checks.push({
+      id: "staged-packs",
+      label: "Staged Nakama Packs",
+      status: stagedPacks.length === 0 || hasStale ? "warn" : "ok",
+      value: hasStale
+        ? `${stagedPacks.length} staged (${staleStagedPacks.length} stale)`
+        : `${stagedPacks.length} pack(s) staged`,
+      details: hasStale
+        ? `Stale: ${staleStagedPacks.map((p) => p.packId).join(", ")} — re-run stage:packs. Current: ${summaryNames}`
+        : summaryNames,
+    });
   }
 
   return {

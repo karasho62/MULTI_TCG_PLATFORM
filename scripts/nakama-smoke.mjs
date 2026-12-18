@@ -36,6 +36,10 @@ async function authDevice(deviceId) {
   const rawText = await res.text();
   assert.equal(res.status, 200, `Auth failed (${res.status}): ${rawText}`);
   const data = JSON.parse(rawText);
+  assert.ok(
+    typeof data?.token === "string" && data.token.length > 0,
+    `Auth response missing token: ${rawText}`,
+  );
   return data.token;
 }
 
@@ -324,12 +328,26 @@ async function main() {
   const replayFramesSpec = await rpc(tokA, "tcg_replay_frames", {
     replayId: repNotif.replayId,
     viewerSeat: -1,
+    startStep: 0,
+    maxFrames: 2,
+    compactTopology: true,
   });
   assert.equal(replayFramesSpec.ok, true, JSON.stringify(replayFramesSpec));
+  assert.ok(replayFramesSpec.value.topology);
+  assert.equal(replayFramesSpec.value.frames.length, 2);
   assert.equal(
-    replayFramesSpec.value.frames.length,
+    replayFramesSpec.value.totalFrames,
     fetchedReplay.value.actions.length + 1,
   );
+  const replayFramesTail = await rpc(tokA, "tcg_replay_frames", {
+    replayId: repNotif.replayId,
+    viewerSeat: -1,
+    startStep: replayFramesSpec.value.nextStartStep,
+    maxFrames: 20,
+    compactTopology: true,
+  });
+  assert.equal(replayFramesTail.ok, true, JSON.stringify(replayFramesTail));
+  assert.equal(replayFramesTail.value.truncated, false);
   const replayFramesSeat0 = await rpc(tokA, "tcg_replay_frames", {
     replayId: repNotif.replayId,
     viewerSeat: 0,
@@ -340,7 +358,7 @@ async function main() {
     "seat",
   );
   console.log(
-    `✔ Replay saved, retrieved & reconstructed (${replayFramesSpec.value.frames.length} visual frames)`,
+    `✔ Replay saved, retrieved & chunk-reconstructed (${replayFramesSpec.value.totalFrames} visual frames)`,
   );
 
   // Verify Deck Lab delete RPC cleanly removes draft deck

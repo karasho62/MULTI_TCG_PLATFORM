@@ -4,7 +4,7 @@ extends PanelContainer
 ## High-craft reusable visual TCG card component.
 ## Supports external artwork (TextureRect) + color-coded programmatic card frame fallback,
 ## 90° smooth rest rotation, Square-Cards compact mode (Card Battle Lab inspired),
-## stacked attachment/Pilot sub-strip with glowing LINK aura, damage badges,
+## stacked attachment sub-strip with glowing LINK aura, damage badges,
 ## hover inspection, click actions, and native drag-and-drop.
 
 signal card_hovered(entity: Dictionary, meta: Dictionary)
@@ -138,7 +138,7 @@ func _build_visual_tree() -> void:
 	foot.add_child(_damage_badge)
 	_face.add_child(foot)
 
-	# Attachment / Pilot sub-strip
+	# Attachment sub-strip
 	_attach_strip = PanelContainer.new()
 	_attach_strip.visible = false
 	_attach_strip.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -177,6 +177,12 @@ func setup(
 	p_resource_size: bool = false,
 	p_show_seat_chip: bool = false
 ) -> void:
+	if _hover_tween != null and _hover_tween.is_valid():
+		_hover_tween.kill()
+	_hover_tween = null
+	scale = Vector2.ONE
+	_pointer_down = false
+	_drag_started = false
 	pack_id = p_pack_id
 	entity = p_entity
 	_i18n = p_i18n
@@ -275,7 +281,7 @@ func setup(
 	elif cost != null:
 		_cost_label.text = "C%d" % TcgUtils.as_int(cost)
 	else:
-		_cost_label.text = card_id
+		_cost_label.text = TcgUtils.as_string(card_meta.get("cardType", entity.get("entityKind", ""))).to_upper()
 
 	_seat_chip.text = "P%d" % (TcgUtils.as_int(entity.get("controllerSeat", 0)) + 1) if p_show_seat_chip else ""
 	_title_label.text = _i18n.resolve_text(card_meta.get("name", card_id))
@@ -328,7 +334,7 @@ func setup(
 	_damage_badge.text = "-%d" % dmg if dmg > 0 else ""
 	_stats_label.get_parent().visible = _stats_label.text != "" or _damage_badge.text != ""
 
-	# Attachment / Pilot strip
+	# Attachment strip
 	var attachments := TcgUtils.as_array(entity.get("attachments", []))
 	if attachments.size() > 0:
 		var first_att := TcgUtils.as_dict(attachments[0])

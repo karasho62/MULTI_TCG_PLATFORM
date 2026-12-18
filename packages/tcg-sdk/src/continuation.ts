@@ -129,7 +129,8 @@ export function advanceContinuation<TState>(
       const min = Math.min(Math.max(0, next.min), next.candidateRefs.length);
       let candidateMeta: Record<string, PromptCandidateMeta> | undefined;
       if (ctx.describeCandidate) {
-        const collected: Record<string, PromptCandidateMeta> = {};
+        const collected: Record<string, PromptCandidateMeta> =
+          Object.create(null);
         let hasMeta = false;
         for (const r of next.candidateRefs) {
           const meta = ctx.describeCandidate(ctx.state, r, next.seatIndex);

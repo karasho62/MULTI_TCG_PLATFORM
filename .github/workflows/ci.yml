@@ -29,6 +29,10 @@ jobs:
           SIZE=$(wc -c < nakama-server/dist/index.js)
           echo "nakama-server/dist/index.js = ${SIZE} bytes"
           test "$SIZE" -lt 1572864
+      - name: Validate platform scripts and Docker Compose config
+        run: |
+          node --check scripts/*.mjs
+          docker compose config --quiet
       - name: Live Nakama Docker smoke test (demo-elements)
         run: |
           docker compose up -d --wait

@@ -1,6 +1,6 @@
 /**
  * External Game Pack Builder:
- * Validates manifest/board/cards/locales, compiles pack TS entry into a slim
+ * Validates `manifest.json`, `board.json`, `cardFiles`, and `rulesEntry`, compiles pack TS entry into a slim
  * ES5 CommonJS bundle (`rules.es5.js`) consumable by Nakama Goja's `nk.fileRead`
  * loader, and emits a script-free `client-pack.json` for Godot clients.
  */
@@ -141,23 +141,65 @@ export async function buildGamePack(
 
   if (!Array.isArray(board?.cardZones))
     throw new Error("Invalid board.cardZones");
+  const seenZoneIds: Record<string, boolean> = Object.create(null);
+  for (let i = 0; i < board.cardZones.length; i++) {
+    const zone = board.cardZones[i];
+    if (!nonempty(zone?.zoneId))
+      throw new Error(`Invalid zoneId in board.cardZones at index ${i}`);
+    if (seenZoneIds[zone!.zoneId])
+      throw new Error(`Duplicate zoneId: ${zone!.zoneId}`);
+    seenZoneIds[zone!.zoneId] = true;
+  }
   const mergedCards: Record<string, CardMetadata> = Object.create(null);
   for (const relCardFile of manifest.cardFiles) {
     const full = packFile(packDir, relCardFile);
     const raw = JSON.parse(fs.readFileSync(full, "utf8")) as
       CardMetadata[] | { cards: CardMetadata[] };
     const list = Array.isArray(raw) ? raw : raw?.cards;
-    if (!Array.isArray(list) || !list.length) throw new Error("Missing cards");
-    for (const card of list) {
+    if (!Array.isArray(list) || !list.length)
+      throw new Error(`Missing cards in ${relCardFile}`);
+    for (let i = 0; i < list.length; i++) {
+      const card = list[i];
       if (
         ![card?.cardId, card?.setId, card?.cardType, card?.name?.en].every(
           nonempty,
         )
       )
-        throw new Error("Invalid card metadata");
-      if (mergedCards[card.cardId])
-        throw new Error(`Duplicate cardId: ${card.cardId}`);
-      mergedCards[card.cardId] = card;
+        throw new Error(
+          `Invalid card metadata in ${relCardFile} at index ${i}${nonempty(card?.cardId) ? ` (${card!.cardId})` : ""}`,
+        );
+      if (mergedCards[card!.cardId])
+        throw new Error(`Duplicate cardId: ${card!.cardId}`);
+      mergedCards[card!.cardId] = card!;
+    }
+  }
+
+  for (const fmt of manifest.formats) {
+    if (fmt?.overrides && typeof fmt.overrides === "object") {
+      for (const cardId of Object.keys(fmt.overrides)) {
+        if (!mergedCards[cardId]) {
+          throw new Error(
+            `Unknown override card '${cardId}' in format '${fmt.formatId ?? ""}'`,
+          );
+        }
+      }
+    }
+  }
+  if (Array.isArray(manifest.presets)) {
+    for (const preset of manifest.presets) {
+      const sections = preset?.deck?.sections;
+      if (!sections || typeof sections !== "object") continue;
+      for (const sectionId of Object.keys(sections)) {
+        const cardIds = sections[sectionId];
+        if (!Array.isArray(cardIds)) continue;
+        for (const cardId of cardIds) {
+          if (typeof cardId !== "string" || !mergedCards[cardId]) {
+            throw new Error(
+              `Unknown preset card '${String(cardId)}' in preset '${preset.id ?? ""}'`,
+            );
+          }
+        }
+      }
     }
   }
 

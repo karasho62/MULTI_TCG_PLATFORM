@@ -10,7 +10,7 @@ See [README.md](../../../README.md) and [CONTEXT.md](../../../CONTEXT.md) for th
 
 - `godot-client/` is a thin, game-agnostic Godot 4.3 tabletop renderer with **zero duplicated game rules**.
 - All legal actions, zone visibility, prompts, clocks, and outcomes come strictly from the authoritative Nakama server.
-- Visual assets (card artwork, sleeves, playmats, SFX) are loaded optionally from local external Asset Packs under `user://asset-packs/<assetNamespace>/<artKey>.<extension>`, falling back cleanly to programmatic `CardView` frames.
+- Optional card artwork is loaded from local external Asset Packs under `user://asset-packs/<assetNamespace>/<artKey>.<extension>`, falling back cleanly to programmatic `CardView` frames (playmats/sleeves use programmatic `TcgThemeFactory` themes and SFX uses procedural `AnimationAudioBus`).
 
 ## Public field rows and inspection
 
@@ -22,9 +22,10 @@ See [README.md](../../../README.md) and [CONTEXT.md](../../../CONTEXT.md) for th
 
 ## Session Renewal, Chunked Replay & Bot-First UX
 
-- `TcgSession` handles single-flight JWT renewal (`refresh_session()` -> `session_refreshed`) via `/v2/account/session/refresh` with in-place `/v2/account/authenticate/device?create=true` fallback (without resetting match state or emitting `authenticated`), proactive expiry skew checks (`is_token_expiring_soon`), HTTP 401 single retry, concurrent RPC coalescing, and WebSocket reconnect token refresh.
-- `ReplayPlayerScene` fetches `tcg_replay_frames` in 50-frame chunks (`includeLegalActions: false, compactTopology: true`), re-attaches chunk-level `topology` onto frame projections, appends chunks progressively while guarding stale async callbacks with `_load_seq`, and prefers `summary.seatCount` over `participants.size()`.
+- `TcgSession` handles single-flight JWT renewal (`refresh_session()` -> `session_refreshed`) via `/v2/account/session/refresh` with in-place `/v2/account/authenticate/device?create=true` fallback (without resetting match state or emitting `authenticated`), preserves `refresh_token` and reschedules reconnects with jitter on transient network/5xx errors, exposes `call_rpc_seq` / `last_error_req_id` for scoped error handling, supports proactive expiry skew checks (`is_token_expiring_soon`), HTTP 401 single retry, concurrent RPC coalescing, and non-destructive hotseat reconnect sync (`OP_SYNC` without `hotseat_switch_pending`).
+- `ReplayPlayerScene` fetches `tcg_replay_frames` in 50-frame chunks (`includeLegalActions: false, compactTopology: true`), re-attaches chunk-level `topology` onto frame projections, appends chunks progressively while waiting cleanly at chunk boundaries when `_loading_chunks` is true, guards stale async callbacks and `rpc_error` responses via `_load_seq` / `call_rpc_seq`, handles `terminate` / `seatIndex < 0` frames cleanly, and prefers `summary.seatCount` over `participants.size()`.
 - `TabletopScene` shows a localized waiting-for-opponent/bot banner (`table.waiting_opponent`) when `gameOver == null` and a seat viewer's `legalActions` has neither `prompt` nor `actions`. Live bot tests wait for an active human prompt, action, or terminal state before asserting opening interaction.
+- `TcgThemeFactory.FACTION_COLORS` maps explicit `black` and `brown` entries alongside core colors; `CardView` resets `_hover_tween`, `scale`, and pointer/drag flags on reuse; `InspectorPanel` displays bonus (`apBonus`/`hpBonus`) and generic pack stats; `DeckLabScene` pre-indexes searchable card entries on `load_pack()` and responsively sizes `_catalog_grid.columns` to viewport width.
 
 ## Verification
 

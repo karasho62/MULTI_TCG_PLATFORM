@@ -36,4 +36,5 @@ godot-client/export_presets.cfg
 # Logs & Scratch
 *.log
 .tmp/
+.codex-tasks/
 coverage/

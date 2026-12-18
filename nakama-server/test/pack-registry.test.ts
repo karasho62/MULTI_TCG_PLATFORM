@@ -394,4 +394,86 @@ describe("pack boundaries", () => {
     assert.equal(listInstalledPacksSummary(h.nk, logger).length, 1);
     assert.equal(logger.entries.filter((e) => e.level === "warn").length, 12);
   });
+
+  it("freezes runtimeSdk, rejects malformed manifest arrays / mismatched module packId, and deduplicates index entries", () => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+
+    // Freeze test: mutating sdk inside pack does not pollute runtimeSdk
+    const mutating = makeVirtualPackFixture({
+      packId: "mutator",
+      rulesSource: `
+        try { sdk.sdkApiVersion = "9.9.9"; } catch (_) {}
+        exports.default = {
+          packId: "mutator",
+          packVersion: "1.2.3",
+          validateDeck: function() { return sdk.kernel.ok(true); },
+          createInitialState: function() { return sdk.kernel.ok({ ver: sdk.sdkApiVersion }); },
+          dispatch: function(s) { return sdk.kernel.ok({ state: s, events: [], gameOver: null }); },
+          projectForSeat: function() { return {}; },
+          queryLegalActions: function() { return null; },
+          extractClockFacts: function() { return { terminal: false, turnNumber: 1, turnOwnerSeats: [0], decisionSeats: [], turnClockRunning: true, decisionClockRunning: false }; }
+        };
+      `,
+    });
+    h.registerVirtualPack(mutating);
+    const loaded = loadPack(h.nk, "mutator");
+    assert.deepEqual(JSON.parse(loaded.clientPackRpcResponse), {
+      ok: true,
+      value: JSON.parse(loaded.clientPackJson),
+    });
+    const initRes = loaded.module.createInitialState(
+      {
+        matchId: "m1",
+        packId: "mutator",
+        packVersion: "1.2.3",
+        formatId: "rebalanced-1v1",
+        randomSeed: "s",
+        seats: [],
+      },
+      loaded.manifest.formats[0]!,
+      loaded.catalog,
+    );
+    assert.equal(initRes.ok, true);
+    if (initRes.ok) {
+      assert.deepEqual(initRes.value, { ver: "1.0.0" });
+    }
+
+    // Mismatched module.packId rejected
+    const mismatchMod = makeVirtualPackFixture({
+      packId: "mismatch-mod",
+      rulesSource: mutating.rulesSource.replace(
+        'packId: "mutator"',
+        'packId: "wrong-id"',
+      ),
+    });
+    h.registerVirtualPack(mismatchMod);
+    assert.throws(
+      () => loadPack(h.nk, "mismatch-mod"),
+      /INVALID_PACK_MODULE:mismatch-mod/,
+    );
+
+    // Non-array formats rejected
+    const badManifest = makeVirtualPackFixture({ packId: "bad-arrays" });
+    const badEntry = h.registerVirtualPack(badManifest);
+    h.setFile(
+      badEntry.manifestPath,
+      JSON.stringify({ ...badManifest.manifest, formats: null }),
+    );
+    assert.throws(
+      () => loadPack(h.nk, "bad-arrays"),
+      /INVALID_PACK_MANIFEST:bad-arrays/,
+    );
+
+    // Duplicate index entries deduplicated in listInstalledPacksSummary
+    const demo = readPackIndex(h.nk)[0]!;
+    h.setFile("packs/index.json", JSON.stringify({ packs: [demo, demo] }));
+    const summaries = listInstalledPacksSummary(h.nk, logger);
+    assert.equal(summaries.length, 1);
+    assert.ok(
+      logger.entries.some(
+        (e) => e.level === "warn" && e.format.includes("duplicate pack"),
+      ),
+    );
+  });
 });

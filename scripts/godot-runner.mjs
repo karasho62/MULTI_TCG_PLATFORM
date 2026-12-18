@@ -11,13 +11,18 @@ export function findGodotBinary() {
   const candidates = [
     process.env.GODOT_BIN,
     path.join(os.homedir(), ".local/bin/godot43"),
+    "/Applications/Godot.app/Contents/MacOS/Godot",
     "godot4",
     "godot",
   ].filter(Boolean);
 
   const skipped = [];
   for (const bin of candidates) {
-    if (bin.includes("/") && !fs.existsSync(bin)) continue;
+    if ((bin.includes("/") || bin.includes("\\")) && !fs.existsSync(bin)) {
+      if (bin === process.env.GODOT_BIN)
+        console.warn(`GODOT_BIN path does not exist: ${bin}`);
+      continue;
+    }
     const probe = spawnSync(bin, ["--version"], {
       encoding: "utf8",
       timeout: 10_000,
@@ -26,6 +31,8 @@ export function findGodotBinary() {
     if (probe.status === 0 && /^4\.3(?:\.|-|$)/.test(version))
       return { bin, version };
     if (probe.status === 0) skipped.push(`${bin} (${version})`);
+    else if (bin === process.env.GODOT_BIN)
+      console.warn(`GODOT_BIN failed version check: ${bin}`);
   }
   if (skipped.length) {
     console.error("Skipped incompatible Godot versions:", skipped.join(", "));

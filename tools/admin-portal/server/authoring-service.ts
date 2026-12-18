@@ -19,6 +19,8 @@ import { generateCardRulesWithLlm } from "./llm-client.js";
 import {
   buildCardCatalog,
   computeCardSourceDigest,
+  findPackCardMetadata,
+  loadPackCardMetadataEntries,
   loadPackCardRecords,
   readPackBoard,
   readPackManifest,
@@ -192,15 +194,15 @@ export async function upsertCardDraft(
 ): Promise<AuthoringCardDraft> {
   return packMutex.withLock(packLockKey(pack.packDir), () => {
     const manifest = readPackManifest(pack);
-    const records = loadPackCardRecords(pack, manifest);
-    const rec = records.find((r) => r.card.cardId === cardId);
-    if (!rec) {
+    const card = findPackCardMetadata(pack, manifest, cardId);
+    if (!card) {
       throw new StudioError(
         404,
         "CARD_NOT_FOUND",
         `Card '${cardId}' not found in pack '${pack.packId}'`,
       );
     }
+    const cardDigest = computeCardSourceDigest(card);
 
     const store = loadAuthoringStore(pack);
     if (
@@ -230,9 +232,9 @@ export async function upsertCardDraft(
             : {}),
         }
       : {
-          cardId: rec.card.cardId,
-          setId: rec.card.setId,
-          sourceDigest: rec.sourceDigest,
+          cardId: card.cardId,
+          setId: card.setId,
+          sourceDigest: cardDigest,
           status: "draft",
           engineMode: "declarative",
           manualOverrides: {
@@ -264,8 +266,7 @@ export async function upsertCardDraft(
       if (!draft.reviewNotes && target.notes) {
         draft.reviewNotes = target.notes;
       }
-      if (target.sourceDigest === rec.sourceDigest)
-        draft.sourceDigest = rec.sourceDigest;
+      if (target.sourceDigest === cardDigest) draft.sourceDigest = cardDigest;
       draft.lastGeneratedBy = target.source;
       draft.lastGeneratedAt = target.createdAt;
       proposals.splice(input.acceptProposalIndex, 1);
@@ -332,9 +333,8 @@ export async function upsertCardDraft(
       };
     }
 
-    if (input.acknowledgeSourceChange === true)
-      draft.sourceDigest = rec.sourceDigest;
-    draft.setId = rec.card.setId;
+    if (input.acknowledgeSourceChange === true) draft.sourceDigest = cardDigest;
+    draft.setId = card.setId;
     if (
       input.acceptProposalIndex === undefined &&
       input.dismissProposalIndex === undefined
@@ -359,12 +359,13 @@ export function applyGeneratedProposalToStore(
   store: AuthoringStore,
   card: CardMetadata,
   incoming: Omit<AuthoringProposal, "createdAt">,
+  precomputedCardDigest?: string,
 ): {
   action: "updated" | "proposed";
   draft: AuthoringCardDraft;
   reason?: string;
 } {
-  const digest = computeCardSourceDigest(card);
+  const digest = precomputedCardDigest ?? computeCardSourceDigest(card);
   const now = new Date().toISOString();
   const digestMismatch =
     incoming.sourceDigest !== undefined && incoming.sourceDigest !== digest;
@@ -747,13 +748,16 @@ export async function compilePackCards(
   if (compileHook?.command) registry.assertPackTrusted(pack, "compile");
   return packMutex.withLock(packLockKey(pack.packDir), async () => {
     const manifest = readPackManifest(pack);
-    const records = loadPackCardRecords(pack, manifest);
+    const records = loadPackCardMetadataEntries(pack, manifest);
+    const requestedSet =
+      input.cardIds && input.cardIds.length > 0 ? new Set(input.cardIds) : null;
+    const filterSetId = input.setId?.trim() || "";
     const selected = records.filter((r) => {
-      if (input.cardIds && input.cardIds.length > 0) {
-        return input.cardIds.includes(r.card.cardId);
+      if (requestedSet) {
+        return requestedSet.has(r.card.cardId);
       }
-      if (input.setId && input.setId.trim() !== "") {
-        return r.card.setId === input.setId.trim();
+      if (filterSetId !== "") {
+        return r.card.setId === filterSetId;
       }
       return true;
     });
@@ -1042,7 +1046,7 @@ export async function generatePackCardsWithLlm(
   const settings = registry.getSettings();
   const manifest = readPackManifest(pack);
   const board = readPackBoard(pack, manifest);
-  const records = loadPackCardRecords(pack, manifest);
+  const records = loadPackCardMetadataEntries(pack, manifest);
   const recordMap = new Map(records.map((r) => [r.card.cardId, r]));
   const dryRun = input.dryRun === true;
 
@@ -1059,6 +1063,7 @@ export async function generatePackCardsWithLlm(
       continue;
     }
 
+    const cardDigest = computeCardSourceDigest(rec.card);
     const generated = await generateCardRulesWithLlm({
       config: settings.llm,
       manifest,
@@ -1071,7 +1076,7 @@ export async function generatePackCardsWithLlm(
 
     const proposal: AuthoringProposal = {
       source: "llm",
-      sourceDigest: rec.sourceDigest,
+      sourceDigest: cardDigest,
       engineMode: generated.engineMode,
       unparsedClauses: generated.unparsedClauses,
       createdAt: new Date().toISOString(),
@@ -1094,7 +1099,7 @@ export async function generatePackCardsWithLlm(
     await packMutex.withLock(packLockKey(pack.packDir), () => {
       const store = loadAuthoringStore(pack);
       const live = new Map(
-        loadPackCardRecords(pack).map((r) => [r.card.cardId, r.card]),
+        loadPackCardMetadataEntries(pack).map((r) => [r.card.cardId, r.card]),
       );
       let dirty = false;
       for (const outcome of outcomes) {
@@ -1167,6 +1172,12 @@ function renderAgentBatchMarkdown(bundle: AgentBatchBundle): string {
     lines.push(
       `### ${item.cardId} — ${item.card.name.en} (${item.card.setId} / ${item.card.cardType})`,
     );
+    if (item.card.name.ja) {
+      lines.push(`- **Name (JA)**: ${item.card.name.ja}`);
+    }
+    if (item.card.name.zh) {
+      lines.push(`- **Name (ZH)**: ${item.card.name.zh}`);
+    }
     lines.push(`- **Digest**: \`${item.sourceDigest.slice(0, 12)}\``);
     lines.push(`- **Colors**: ${item.card.colors.join(", ") || "none"}`);
     lines.push(
@@ -1206,9 +1217,11 @@ export function exportAgentBatch(
   const manifest = readPackManifest(pack);
   const { cards } = getDraftCardViews(pack);
 
+  const requestedSet =
+    input.cardIds && input.cardIds.length > 0 ? new Set(input.cardIds) : null;
   const selected = cards.filter((view) => {
-    if (input.cardIds && input.cardIds.length > 0) {
-      return input.cardIds.includes(view.card.cardId);
+    if (requestedSet) {
+      return requestedSet.has(view.card.cardId);
     }
     if (input.setId && view.card.setId !== input.setId) {
       return false;
@@ -1347,7 +1360,7 @@ export async function importAgentBatch(
 
     const manifest = readPackManifest(pack);
     const records = loadPackCardRecords(pack, manifest);
-    const cardMap = new Map(records.map((r) => [r.card.cardId, r.card]));
+    const cardMap = new Map(records.map((r) => [r.card.cardId, r]));
     const store = loadAuthoringStore(pack);
 
     const applied: string[] = [];
@@ -1359,8 +1372,8 @@ export async function importAgentBatch(
         skipped.push({ cardId: "(unknown)", reason: "Missing cardId" });
         continue;
       }
-      const card = cardMap.get(item.cardId);
-      if (!card) {
+      const rec = cardMap.get(item.cardId);
+      if (!rec) {
         skipped.push({
           cardId: item.cardId,
           reason: "Card not found in pack catalog",
@@ -1369,24 +1382,50 @@ export async function importAgentBatch(
       }
 
       const sourceDigest = item.sourceDigest ?? digests.get(item.cardId);
-      const res = applyGeneratedProposalToStore(store, card, {
-        ...(sourceDigest !== undefined ? { sourceDigest } : {}),
-        source: "agent",
-        ...(item.engineMode !== undefined
-          ? { engineMode: item.engineMode }
-          : {}),
-        ...(item.status !== undefined ? { status: item.status } : {}),
-        ...(item.declarativeSpec !== undefined
-          ? { declarativeSpec: item.declarativeSpec }
-          : {}),
-        ...(item.scriptSnippet !== undefined
-          ? { scriptSnippet: item.scriptSnippet }
-          : {}),
-        ...(item.unparsedClauses !== undefined
-          ? { unparsedClauses: item.unparsedClauses }
-          : {}),
-        ...(item.notes !== undefined ? { notes: item.notes } : {}),
-      });
+      const hasAuthoringFields =
+        item.declarativeSpec !== undefined ||
+        item.scriptSnippet !== undefined ||
+        item.status !== undefined ||
+        item.engineMode !== undefined ||
+        item.unparsedClauses !== undefined ||
+        item.notes !== undefined;
+      const existingDraft = store.drafts[item.cardId];
+      const hasDigestDrift =
+        existingDraft !== undefined &&
+        sourceDigest !== undefined &&
+        sourceDigest !== rec.sourceDigest;
+      if (!hasAuthoringFields && !hasDigestDrift) {
+        skipped.push({
+          cardId: item.cardId,
+          reason:
+            "No rule fields provided (declarativeSpec, scriptSnippet, status, engineMode, unparsedClauses, or notes)",
+        });
+        continue;
+      }
+
+      const res = applyGeneratedProposalToStore(
+        store,
+        rec.card,
+        {
+          ...(sourceDigest !== undefined ? { sourceDigest } : {}),
+          source: "agent",
+          ...(item.engineMode !== undefined
+            ? { engineMode: item.engineMode }
+            : {}),
+          ...(item.status !== undefined ? { status: item.status } : {}),
+          ...(item.declarativeSpec !== undefined
+            ? { declarativeSpec: item.declarativeSpec }
+            : {}),
+          ...(item.scriptSnippet !== undefined
+            ? { scriptSnippet: item.scriptSnippet }
+            : {}),
+          ...(item.unparsedClauses !== undefined
+            ? { unparsedClauses: item.unparsedClauses }
+            : {}),
+          ...(item.notes !== undefined ? { notes: item.notes } : {}),
+        },
+        rec.sourceDigest,
+      );
       if (res.action === "proposed") {
         proposed.push(item.cardId);
       } else {
@@ -1394,7 +1433,9 @@ export async function importAgentBatch(
       }
     }
 
-    saveAuthoringStore(pack, store);
+    if (applied.length > 0 || proposed.length > 0) {
+      saveAuthoringStore(pack, store);
+    }
     return {
       packId: pack.packId,
       applied,
@@ -1491,6 +1532,10 @@ export async function emitPackCode(
       scriptSnippet?: string;
     }> = [];
     const skippedCardIds: string[] = [];
+    let skippedMissingDraft = 0;
+    let skippedStale = 0;
+    let skippedUnparsed = 0;
+    let skippedUnverified = 0;
 
     for (const view of cards) {
       const id = view.card.cardId;
@@ -1498,6 +1543,7 @@ export async function emitPackCode(
       const draft = view.draft;
       if (!draft) {
         skippedCardIds.push(id);
+        skippedMissingDraft++;
         continue;
       }
       const eligible =
@@ -1509,6 +1555,9 @@ export async function emitPackCode(
               (draft.status === "draft" || draft.status === "needs_review"))));
       if (!eligible) {
         skippedCardIds.push(id);
+        if (view.staleDigest) skippedStale++;
+        else if (draft.unparsedClauses?.length) skippedUnparsed++;
+        else skippedUnverified++;
         continue;
       }
       emitted.push({
@@ -1528,10 +1577,23 @@ export async function emitPackCode(
     emitted.sort((a, b) => a.cardId.localeCompare(b.cardId));
 
     if (emitted.length === 0) {
+      const reasons: string[] = [];
+      if (skippedUnparsed > 0)
+        reasons.push(`${skippedUnparsed} with unparsedClauses`);
+      if (skippedStale > 0)
+        reasons.push(`${skippedStale} with stale sourceDigest`);
+      if (skippedUnverified > 0)
+        reasons.push(`${skippedUnverified} not verified`);
+      if (skippedMissingDraft > 0)
+        reasons.push(`${skippedMissingDraft} missing drafts`);
+      const suffix =
+        reasons.length > 0
+          ? ` Skipped: ${reasons.join(", ")}. Resolve blockers or pass force: true.`
+          : " Select cards with drafts or mark drafts as verified first.";
       throw new StudioError(
         400,
         "NO_EMITTABLE_DRAFTS",
-        "No eligible drafts found to emit. Select cards with drafts or mark drafts as verified first.",
+        `No eligible drafts found to emit.${suffix}`,
       );
     }
 

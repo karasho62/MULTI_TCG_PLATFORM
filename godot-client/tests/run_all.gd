@@ -69,7 +69,8 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 	_test_team_fields(assets)
 	await _test_pr12_fixes(assets)
 	await _test_multi_resolution_layouts(assets)
-	_test_large_deck_lab_catalog()
+	await _test_large_deck_lab_catalog()
+	await _test_wave2_hardening(assets)
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -1053,6 +1054,10 @@ func _test_inspector_multi_target(assets: PackAssetLoader) -> void:
 	_assert(quick_intents.back().targetSeat == 2, "Single seat quick action")
 	insp.inspect_card("demo-elements", {"attachments": [{"cardId": "one"}, {"cardId": "two"}]}, {"text": "[b]"})
 	_assert("[lb]b]" in insp._card_text.text and insp._card_text.text.count("Attached:") == 2, "Escape card text and show both attachments")
+	insp.inspect_card("demo-elements", {"ref": {"entityId": "pil-1"}}, {"name": "Pilot", "stats": {"apBonus": 2, "hpBonus": 1}})
+	_assert("+2 / +1" in insp._card_text.text, "Inspector renders bonus stats (apBonus/hpBonus)")
+	insp.inspect_card("demo-elements", {"ref": {"entityId": "gen-1"}, "stats": {"shot": 3, "range": 2}}, {"name": "Unit"})
+	_assert("range 2" in insp._card_text.text and "shot 3" in insp._card_text.text, "Inspector renders generic pack stats")
 	insp.inspect_card("demo-elements", {"orientation": "face_down"}, {"name": "secret"})
 	_assert(insp._card_name.text == "Face-Down Card" and insp._art_preview.texture == null, "Hide face-down details")
 	insp.update_match_state({"viewer": {"kind": "spectator"}, "legalActions": {"canConcede": true}}, false, 0)
@@ -1439,6 +1444,7 @@ func _test_lobby(assets: PackAssetLoader) -> void:
 	service.reply(2, {"manifest": {"packId": "old"}})
 	service.reply(3, {"decks": []})
 	_assert(assets.get_pack("old").is_empty() and lobby._deck_opt.item_count == 2 and lobby._deck_opt.get_item_metadata(1).id == "x", "Reject stale packs and mismatched saved decks")
+	lobby._format_opt.select(1)
 	lobby._on_format_changed(1)
 	_assert(lobby._deck_opt.item_count == 2 and lobby._deck_opt.get_item_metadata(1).id == "y", "Format change filters presets and saved decks")
 	lobby._on_create_series()
@@ -2090,7 +2096,7 @@ func _test_multi_resolution_layouts(assets: PackAssetLoader) -> void:
 func _test_large_deck_lab_catalog() -> void:
 	var assets := PackAssetLoader.new()
 	var cards := {}
-	for i in range(1200):
+	for i in range(2400):
 		var cid := "BIG-%04d" % i
 		cards[cid] = {
 			"cardId": cid,
@@ -2110,17 +2116,311 @@ func _test_large_deck_lab_catalog() -> void:
 	cos.settings_path = SETTINGS
 	lab.bind_services(null, TcgI18n.new(), assets, cos)
 	lab.load_pack("big-pack")
-	_assert(lab._catalog_entries.size() == 1200 and lab._filtered_entries.size() == 1200 and lab._catalog_grid.get_child_count() == 40,
-		"DeckLab indexes 1200 cards cleanly and renders page 1 (40 cards)")
+	_assert(lab._catalog_entries.size() == 2400 and lab._filtered_entries.size() == 2400 and lab._catalog_grid.get_child_count() == 40,
+		"DeckLab indexes 2400 cards cleanly and renders page 1 (40 cards)")
+	_assert(lab._page_label.text == "1 / 60 (2400)", "Page label shows page 1 / 60 (2400)")
 	lab._next_btn.pressed.emit()
-	_assert(lab._catalog_page == 1 and lab._catalog_grid.get_child_count() == 40, "Pagination reuses cached filtered entries on 1200-card catalog")
-	lab._search_edit.text = "カード1199"
+	_assert(lab._catalog_page == 1 and lab._catalog_grid.get_child_count() == 40, "Pagination reuses cached filtered entries on 2400-card catalog")
+	lab._search_edit.text = "カード2399"
 	lab._reset_catalog()
-	_assert(lab._filtered_entries.size() == 1 and lab._filtered_entries[0]["cid"] == "BIG-1199",
-		"Pre-indexed search_blob matches JA name on 1200-card catalog")
+	_assert(lab._filtered_entries.size() == 1 and lab._filtered_entries[0]["cid"] == "BIG-2399",
+		"Pre-indexed search_blob matches JA name on 2400-card catalog")
 	lab._search_edit.text = ""
 	lab._type_opt.select(1) # command
 	lab._color_opt.select(2) # red
 	lab._reset_catalog()
-	_assert(lab._filtered_entries.size() == 200, "Combined type + color filter returns exact count (1200/6=200) on large catalog")
+	_assert(lab._filtered_entries.size() == 400, "Combined type + color filter returns exact count (2400/6=400) on 2000+ catalog")
 	lab.queue_free()
+
+	# Responsive DeckLab catalog columns across 1280x720 and 1920x1080 without overflowing scroll_w
+	var r_lab := DeckLabScene.new()
+	var r_vp := SubViewport.new()
+	r_vp.size = Vector2i(1280, 720)
+	root.add_child(r_vp)
+	r_vp.add_child(r_lab)
+	r_lab.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	r_lab.bind_services(null, TcgI18n.new(), assets, cos)
+	r_lab.load_pack("big-pack")
+	await process_frame
+	await process_frame
+	var cols_720 := r_lab._catalog_grid.columns
+	var fits_720 := r_lab._catalog_grid.get_combined_minimum_size().x <= r_lab._catalog_scroll.size.x
+	r_vp.size = Vector2i(1920, 1080)
+	await process_frame
+	await process_frame
+	var cols_1080 := r_lab._catalog_grid.columns
+	var fits_1080 := r_lab._catalog_grid.get_combined_minimum_size().x <= r_lab._catalog_scroll.size.x
+	_assert(cols_720 == 4 and fits_720 and cols_1080 >= 8 and fits_1080,
+		"DeckLab _catalog_grid.columns scales responsively without overflow (%d cols at 720p, %d cols at 1080p)" % [cols_720, cols_1080])
+	r_vp.queue_free()
+
+func _test_wave2_hardening(assets: PackAssetLoader) -> void:
+	# 1. Explicit black and brown FACTION_COLORS (not falling back to colorless)
+	var colorless := TcgThemeFactory.faction_color("colorless")
+	var black_col := TcgThemeFactory.faction_color("black")
+	var brown_col := TcgThemeFactory.faction_color("brown")
+	_assert(TcgThemeFactory.FACTION_COLORS.has("black") and TcgThemeFactory.FACTION_COLORS.has("brown"),
+		"FACTION_COLORS defines explicit black and brown entries")
+	_assert(black_col != colorless and brown_col != colorless and black_col != brown_col,
+		"Black and brown faction colors are distinct from colorless")
+	_assert(TcgThemeFactory.faction_color("BLACK") == black_col and TcgThemeFactory.faction_color("Brown") == brown_col,
+		"faction_color normalizes case for black and brown")
+
+	# 1b. CardView reuse resets hover tween/scale/pointer flags and avoids card_id duplication in _cost_label
+	var reuse_cv := CardView.new()
+	root.add_child(reuse_cv)
+	reuse_cv.setup("demo-elements", {"ref": {"entityId": "tok-1"}, "cardId": "TOKEN-X", "entityKind": "token"}, TcgI18n.new(), assets, CosmeticsManager.new())
+	_assert(reuse_cv._cost_label.text == "TOKEN", "CardView _cost_label shows cardType/entityKind instead of duplicating card_id")
+	reuse_cv.scale = Vector2(1.06, 1.06)
+	reuse_cv._pointer_down = true
+	reuse_cv._drag_started = true
+	reuse_cv.setup("demo-elements", {"ref": {"entityId": "tok-1"}, "cardId": "TOKEN-X", "entityKind": "token"}, TcgI18n.new(), assets, CosmeticsManager.new())
+	_assert(reuse_cv.scale == Vector2.ONE and not reuse_cv._pointer_down and not reuse_cv._drag_started,
+		"CardView reuse resets scale, _pointer_down, and _drag_started")
+	reuse_cv.queue_free()
+
+	# 2. Rapid hotseat seat-switching & reconnect jitter
+	var s := _session()
+	s.base_http_url = "http://127.0.0.1:7350"
+	s.server_key = "defaultkey"
+	s.device_id = "dev-jitter"
+	s.user_id = "u-1"
+	s.refresh_token = "rt-jitter"
+	var table := TabletopScene.new()
+	root.add_child(table)
+	var cos := CosmeticsManager.new()
+	cos.settings_path = SETTINGS
+	table.bind_services(s, TcgI18n.new(), assets, cos)
+	s.join_match("hotseat-rapid", false, true)
+	var cid := str(assets.list_cards("demo-elements")[0]["cardId"])
+	var base_proj := _make_sample_projection("team_2v2", "demo-elements", cid)
+	s._handle_ws_frame(_projection_frame("hotseat-rapid", 0))
+	s.request_sync(1)
+	s.request_sync(2)
+	s.request_sync(3)
+	_assert(s.pending_hotseat_seat == 3 and table._surface._interaction_locked,
+		"Rapid hotseat P2->P3->P4 tracks final target seat 3 and keeps UI locked")
+	s._handle_ws_frame(_projection_frame("hotseat-rapid", 1))
+	s._handle_ws_frame(_projection_frame("hotseat-rapid", 2))
+	_assert(s.pending_hotseat_seat == 3 and s.hotseat_view_seat == 0 and table._surface._interaction_locked,
+		"Stale intermediate seat confirmations (1, 2) do not unlock pending seat 3")
+	var p3_proj := base_proj.duplicate(true)
+	p3_proj["matchId"] = "hotseat-rapid"
+	p3_proj["viewer"] = {"kind": "seat", "seatIndex": 3}
+	s._handle_ws_frame(JSON.stringify({"match_data": {"match_id": "hotseat-rapid", "op_code": TcgSession.OP_PROJECTION,
+		"data": Marshalls.utf8_to_base64(JSON.stringify(p3_proj))}}))
+	_assert(s.pending_hotseat_seat == -1 and s.hotseat_view_seat == 3 and not table._surface._interaction_locked,
+		"Final target seat 3 unlocks tabletop and renders seat 3")
+
+	# Pending seat preserved on STALE_REVISION resync
+	s.sent.clear()
+	s.request_sync(2)
+	s.request_sync()
+	_assert(s.sent.size() == 2 and s.sent[1].payload.get("hotseatViewSeat", -1) == 2,
+		"Resync during pending hotseat switch preserves pending_hotseat_seat")
+	# Confirm seat 2, then verify WS reconnect syncs hotseat_view_seat without emitting hotseat_switch_pending
+	s._handle_ws_frame(_projection_frame("hotseat-rapid", 2))
+	var pending_emits := {"cnt": 0}
+	s.hotseat_switch_pending.connect(func(_seat: int) -> void: pending_emits["cnt"] += 1)
+	s.sent.clear()
+	s._send_match_data(TcgSession.OP_SYNC, {"hotseatViewSeat": s.hotseat_view_seat})
+	_assert(pending_emits["cnt"] == 0 and s.pending_hotseat_seat == -1 and s.sent.size() == 1 and s.sent[0].payload.get("hotseatViewSeat") == 2,
+		"Hotseat WS reconnect syncs current seat directly without emitting hotseat_switch_pending")
+
+	# Reconnect jitter & transient refresh failure preserves refresh_token and reschedules
+	s._reconnect_attempts = 2
+	s._schedule_reconnect()
+	_assert(s._reconnect_scheduled and s._reconnect_countdown >= 0.2 and s._reconnect_countdown <= 30.0,
+		"Reconnect backoff schedules within jitter bounds")
+	var old_cd := s._reconnect_countdown
+	s._schedule_reconnect()
+	_assert(s._reconnect_countdown == old_cd, "Duplicate _schedule_reconnect does not reset active countdown")
+	s._reconnect_scheduled = false
+
+	var http_calls: Array = []
+	s._request_executor = func(url: String, _h: PackedStringArray, _m: int, _b: String, cb: Callable) -> void:
+		http_calls.append({"url": url, "cb": cb})
+	s.auth_token = ""
+	s.connect_socket()
+	_assert(s._pending_ws_connect and http_calls.size() == 1, "WS reconnect refreshes empty token first")
+	http_calls[0]["cb"].call(HTTPRequest.RESULT_SUCCESS, 503, PackedStringArray(), "Unavailable".to_utf8_buffer())
+	_assert(http_calls.size() == 2 and s.refresh_token == "rt-jitter",
+		"Transient 503 preserves refresh_token before fallback")
+	http_calls[1]["cb"].call(HTTPRequest.RESULT_CANT_CONNECT, 0, PackedStringArray(), PackedByteArray())
+	_assert(s.refresh_token == "rt-jitter" and s._reconnect_scheduled and not s._pending_ws_connect,
+		"Transient network failure during WS refresh reschedules reconnect without wiping refresh_token")
+	table.queue_free()
+	s.queue_free()
+
+	# 3. Multi-chunk 200+ frame (220 frames) replay scrubbing, playback continuity & cancellation
+	var rp := ReplayPlayerScene.new()
+	root.add_child(rp)
+	var rs := _session()
+	rs.auth_token = "test"
+	rp.bind_services(rs, TcgI18n.new(), assets, cos)
+	rp._replays = [{"replayId": "r-220", "seatCount": 2}]
+	rp._on_replay_selected(0)
+	var base_frame_proj := _make_sample_projection("1v1", "demo-elements", cid)
+	var topo: Dictionary = base_frame_proj["topology"].duplicate(true)
+	base_frame_proj.erase("topology")
+	var make_chunk_frames := func(start_i: int, count: int) -> Array:
+		var arr := []
+		for k in range(count):
+			var idx := start_i + k
+			arr.append({
+				"stepIndex": idx,
+				"action": null if idx == 0 else {"seatIndex": idx % 2, "intent": {"kind": "pass"}},
+				"projection": base_frame_proj.duplicate(true),
+			})
+		return arr
+
+	# Chunk 0: 50 frames of 220
+	rs.reply(0, {"replayId": "r-220", "seatCount": 2, "totalFrames": 220, "startStep": 0, "nextStartStep": 50,
+		"truncated": true, "topology": topo, "frames": make_chunk_frames.call(0, 50)})
+	_assert(rp._frames.size() == 50 and "loading 50/220" in rp._status_label.text,
+		"220-frame replay loads chunk 0 (50/220) and is immediately playable")
+	rp.seek_step(49)
+	rp.toggle_play()
+	rp._process(1.0)
+	_assert(rp._playing and rp._current_index == 49,
+		"Playback stays active at chunk boundary while more chunks are loading")
+
+	# Chunks 1..3 (50 frames each) and final Chunk 4 (20 frames)
+	for c_idx in range(1, 5):
+		var start_s := c_idx * 50
+		var cnt := 50 if c_idx < 4 else 20
+		var is_trunc := c_idx < 4
+		rs.reply(c_idx, {"replayId": "r-220", "seatCount": 2, "totalFrames": 220, "startStep": start_s,
+			"nextStartStep": start_s + cnt, "truncated": is_trunc, "frames": make_chunk_frames.call(start_s, cnt)})
+	_assert(rp._frames.size() == 220 and rp._current_index == 49 and not rp._loading_chunks,
+		"All 5 chunks (220 frames) stitch cleanly while preserving scrubber step 49")
+	_assert(rp._frames[219].projection.get("topology") == topo and rs.requests.size() == 5,
+		"Final chunk frame 219 has topology attached and issued exactly 5 RPCs")
+	rp.seek_step(210)
+	_assert(rp._current_index == 210 and rp._status_label.text == "Step 210 / 219",
+		"Smooth scrubbing across 220-frame timeline updates status cleanly")
+
+	# Cancellation mid-stream on 220-frame replay
+	rp._on_replay_selected(0)
+	var cancel_req0 := rs.requests.size() - 1
+	rs.reply(cancel_req0, {"replayId": "r-220", "seatCount": 2, "totalFrames": 220, "startStep": 0, "nextStartStep": 50,
+		"truncated": true, "topology": topo, "frames": make_chunk_frames.call(0, 50)})
+	var cancel_req1 := rs.requests.size() - 1
+	rp.load_frames([{"projection": _make_sample_projection("1v1", "demo-elements", cid)}])
+	rs.reply(cancel_req1, {"replayId": "r-220", "seatCount": 2, "totalFrames": 220, "startStep": 50, "nextStartStep": 100,
+		"truncated": true, "frames": make_chunk_frames.call(50, 50)})
+	_assert(rp._frames.size() == 1 and not rp._loading_chunks,
+		"load_frames cancels in-flight 220-frame chunk stream cleanly")
+	# Forced-termination action renders reason without "P0 -> action"
+	rp.load_frames([{"action": {"seatIndex": -1, "terminate": {"reason": "timeout"}}, "projection": _make_sample_projection("1v1", "demo-elements", cid)}])
+	_assert(rp._action_label.text == "Match Terminated (timeout)",
+		"Forced-termination frame displays termination reason instead of P0 -> action")
+	# Stale rpc_error from superseded tcg_replay_frames request does not wipe newly selected replay
+	var real_s := TcgSession.new()
+	real_s.profile_path = PROFILE
+	real_s.base_http_url = "http://127.0.0.1:7350"
+	real_s.auth_token = "tok"
+	root.add_child(real_s)
+	var real_reqs: Array = []
+	real_s._request_executor = func(_u: String, _h: PackedStringArray, _m: int, _b: String, cb: Callable) -> void:
+		real_reqs.append(cb)
+	rp.bind_services(real_s, TcgI18n.new(), assets, cos)
+	rp._replays = [{"replayId": "r-old", "seatCount": 2}, {"replayId": "r-new", "seatCount": 2}]
+	rp._on_replay_selected(0)
+	rp._on_replay_selected(1)
+	real_reqs[1].call(HTTPRequest.RESULT_SUCCESS, 200, PackedStringArray(), _rpc_ok_raw({
+		"replayId": "r-new", "seatCount": 2, "totalFrames": 1, "startStep": 0, "nextStartStep": 1,
+		"truncated": false, "topology": topo, "frames": [{"projection": base_frame_proj.duplicate(true)}],
+	}))
+	real_reqs[0].call(HTTPRequest.RESULT_CANT_CONNECT, 0, PackedStringArray(), PackedByteArray())
+	_assert(rp._frames.size() == 1 and not ("Replay error" in rp._action_label.text),
+		"Stale tcg_replay_frames rpc_error from superseded request does not clear active replay")
+	rp.queue_free()
+	real_s.queue_free()
+	rs.queue_free()
+
+	# 4. LobbyScene dropdown clipping, immediate preset population & locale refresh (#386)
+	var l_vp := SubViewport.new()
+	l_vp.size = Vector2i(1280, 720)
+	root.add_child(l_vp)
+	var l_i18n := TcgI18n.new()
+	var l_sess := _session()
+	var lobby := LobbyScene.new()
+	l_vp.add_child(lobby)
+	lobby.bind_services(l_sess, l_i18n, assets)
+	var long_preset_name := "Very Long Synthetic Tournament Deck Preset Title Exceeding Seventy Characters For Width Clipping"
+	lobby._packs_summary = [{
+		"packId": "syn-pack",
+		"name": {"en": "Synthetic Pack EN", "ja": "合成パックJA", "zh": "合成扩展包ZH"},
+		"formats": [
+			{"formatId": "fmt-1", "name": {"en": "Standard EN", "ja": "標準JA", "zh": "标准赛制ZH"}},
+			{"formatId": "fmt-2", "name": {"en": "Blitz EN", "ja": "速攻JA", "zh": "快攻赛制ZH"}},
+		],
+		"presets": [
+			{"id": "p-a", "formatIds": ["fmt-1", "fmt-2"], "name": {"en": "[A] " + long_preset_name, "ja": "プリセットA", "zh": "预设甲"}},
+			{"id": "p-b", "formatIds": ["fmt-2"], "name": {"en": "Preset B EN", "ja": "プリセットB", "zh": "预设乙"}},
+		],
+	}]
+	lobby._pack_opt.add_item("Synthetic Pack EN")
+	lobby._on_pack_changed(0)
+	_assert(lobby._deck_opt.item_count == 1 and lobby._deck_opt.get_item_metadata(0).get("id") == "p-a",
+		"LobbyScene populates manifest presets in _deck_opt immediately before async tcg_deck_list replies")
+	_assert(lobby._pack_opt.clip_text and not lobby._pack_opt.fit_to_longest_item
+		and lobby._format_opt.clip_text and not lobby._format_opt.fit_to_longest_item
+		and lobby._deck_opt.clip_text and not lobby._deck_opt.fit_to_longest_item,
+		"LobbyScene dropdowns clip long labels instead of forcing column bloat")
+	lobby._format_opt.select(1)
+	lobby._on_format_changed(1)
+	lobby._deck_opt.select(1)
+	l_i18n.set_locale("zh")
+	lobby.refresh_locale()
+	_assert(lobby._pack_opt.get_item_text(0) == "合成扩展包ZH"
+		and lobby._format_opt.get_item_text(1) == "快攻赛制ZH"
+		and lobby._format_opt.selected == 1
+		and "预设乙" in lobby._deck_opt.get_item_text(1)
+		and lobby._deck_opt.selected == 1,
+		"LobbyScene refresh_locale translates pack/format/preset dropdowns while preserving selection")
+	l_i18n.set_locale("ja")
+	lobby.refresh_locale()
+	_assert(lobby._pack_opt.get_item_text(0) == "合成パックJA"
+		and lobby._format_opt.get_item_text(1) == "速攻JA"
+		and "プリセットB" in lobby._deck_opt.get_item_text(1),
+		"LobbyScene refresh_locale updates dropdown items cleanly on second locale switch")
+	lobby.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	await process_frame
+	await process_frame
+	var cols_hbox := lobby.get_child(0).get_child(0) as HBoxContainer
+	var c1_w := (cols_hbox.get_child(0) as Control).size.x
+	var c2_w := (cols_hbox.get_child(1) as Control).size.x
+	_assert(absf(c1_w - c2_w) <= 24.0,
+		"LobbyScene Col 1 stays balanced with Col 2 under long preset text at 1280x720 (%.1f vs %.1f)" % [c1_w, c2_w])
+	l_vp.queue_free()
+	l_sess.queue_free()
+
+	# 5. PromptOverlay null candidateMeta.label fallback & 16-candidate grid cap
+	var po := PromptOverlay.new()
+	root.add_child(po)
+	var p_i18n := TcgI18n.new()
+	var skip_prompt := {
+		"promptId": "p-skip",
+		"kind": "select_entities",
+		"min": 0,
+		"max": 1,
+		"candidateRefs": [{"entityId": "cand-1", "generation": 1}],
+		"candidateMeta": {"cand-1": {"label": null, "cardId": "SYN-C1"}},
+	}
+	po.show_prompt(skip_prompt, p_i18n, [], {"packId": "demo-elements"}, assets, true)
+	var po_cbs := po._options_box.get_children()
+	_assert(po._submit_btn.text == "Confirm (0 — Skip)" and po_cbs.size() == 1 and not ("<null>" in (po_cbs[0] as CheckBox).text) and "SYN-C1" in (po_cbs[0] as CheckBox).text,
+		"PromptOverlay guards null candidateMeta.label without '<null>' and shows skip label at 0 selected")
+	po.toggle_board_candidate({"entityId": "cand-1", "generation": 1})
+	_assert(po._submit_btn.text == "Confirm (1 / 0..1)",
+		"PromptOverlay updates submit button label when candidate selected after skip state")
+	var big_cands := []
+	for k in range(16):
+		big_cands.append({"entityId": "big-%d" % k, "generation": 1})
+	po.show_prompt({"promptId": "p-big", "kind": "select_entities", "min": 1, "max": 3, "candidateRefs": big_cands}, p_i18n, [], {}, assets, true)
+	_assert(po._submit_btn.text == "Confirm (0 / 1..3)" and po._submit_btn.disabled
+		and po._options_box.get_child_count() == 16 and po._scroll.custom_minimum_size.y == 220.0,
+		"PromptOverlay updates submit label on mandatory prompt and caps 16-candidate scroll height at 220px")
+	po.queue_free()

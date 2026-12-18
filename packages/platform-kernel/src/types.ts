@@ -139,13 +139,19 @@ export function applyFormatOverrides(
   catalog: CardCatalog,
   overrides?: Record<string, CardStatOverride>,
 ): CardCatalog {
-  if (!overrides || Object.keys(overrides).length === 0) return catalog;
-  const next = clone(catalog);
-  for (const cardId of Object.keys(overrides)) {
-    if (!hasOwn(next.cards, cardId) || !hasOwn(overrides, cardId)) continue;
-    const base = next.cards[cardId];
+  if (!overrides) return catalog;
+  const overrideIds = Object.keys(overrides);
+  if (overrideIds.length === 0) return catalog;
+  const cards: Record<string, CardMetadata> = { ...catalog.cards };
+  let changed = false;
+  for (let i = 0; i < overrideIds.length; i++) {
+    const cardId = overrideIds[i]!;
+    if (!hasOwn(cards, cardId)) continue;
+    const orig = cards[cardId];
     const patch = overrides[cardId];
-    if (!base || !patch) continue;
+    if (!orig || !patch) continue;
+    const base = clone(orig);
+    changed = true;
     if (patch.cost !== undefined) base.cost = patch.cost;
     if (patch.level !== undefined) base.level = patch.level;
     if (patch.colors !== undefined) base.colors = clone(patch.colors);
@@ -160,8 +166,11 @@ export function applyFormatOverrides(
       delete extra.sourceDigest;
       base.extra = { ...base.extra, ...extra };
     }
+    cards[cardId] = base;
   }
-  return next;
+  return changed
+    ? { packId: catalog.packId, packVersion: catalog.packVersion, cards }
+    : catalog;
 }
 
 export type DeckSectionSpec = {

@@ -233,9 +233,11 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     let proj: RecipientProjection;
     if (omitTopology) {
       const partial: Record<string, unknown> = {};
-      for (const k of Object.keys(raw)) {
-        if (k === "topology") continue;
-        partial[k] = clone((raw as Record<string, unknown>)[k]);
+      const src = raw as Record<string, unknown>;
+      for (const k in src) {
+        if (!Object.prototype.hasOwnProperty.call(src, k) || k === "topology")
+          continue;
+        partial[k] = clone(src[k]);
       }
       proj = partial as RecipientProjection;
     } else {
@@ -250,15 +252,13 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     } else if (proj.legalActions) {
       proj.legalActions.revision = this.revision;
     }
-    return {
-      ...proj,
-      protocolVersion: PLATFORM_PROTOCOL_VERSION,
-      matchId: this.matchId,
-      packId: this.packId,
-      packVersion: this.packVersion,
-      formatId: this.format.formatId,
-      revision: this.revision,
-    };
+    proj.protocolVersion = PLATFORM_PROTOCOL_VERSION;
+    proj.matchId = this.matchId;
+    proj.packId = this.packId;
+    proj.packVersion = this.packVersion;
+    proj.formatId = this.format.formatId;
+    proj.revision = this.revision;
+    return proj;
   }
 
   projectForUser(

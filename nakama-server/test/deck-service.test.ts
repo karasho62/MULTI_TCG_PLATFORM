@@ -515,6 +515,10 @@ describe("deck versions and paging", () => {
       () => deleteUserDeck(h.nk, "u", input.packId, ""),
       /INVALID_DECK_ID/,
     );
+    assert.throws(
+      () => deleteUserDeck(h.nk, "u", input.packId, deckId, ""),
+      /INVALID_VERSION/,
+    );
   });
   it("validates runtime payloads and skips incompatible presets", () => {
     const h = createMockNakama();
@@ -594,5 +598,41 @@ describe("deck versions and paging", () => {
     assert.equal(page.decks.length, 1);
     assert.equal(page.decks[0]?.deckId, "demo-target");
     assert.equal(page.cursor, undefined);
+  });
+
+  it("scans past >200 non-matching decks at limit=10 without returning empty cursor pages", () => {
+    const h = createMockNakama();
+    registerSecondaryPack(h, { packId: "aaa-bulk", withPreset: true });
+    const { ember } = getPresetDecks(h);
+
+    for (let i = 0; i < 250; i++) {
+      saveUserDeck(h.nk, "u-bulk", {
+        deckId: `bulk-${String(i).padStart(3, "0")}`,
+        packId: "aaa-bulk",
+        formatId: "alt-1v1",
+        deck: { sections: { main: ["ALT-1"] } },
+      });
+    }
+    saveUserDeck(h.nk, "u-bulk", {
+      deckId: "tail-demo",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      deck: ember,
+    });
+
+    const page = listUserDecksPage(h.nk, "u-bulk", {
+      packId: "demo-elements",
+      limit: 10,
+    });
+    assert.equal(page.decks.length, 1);
+    assert.equal(page.decks[0]?.deckId, "tail-demo");
+    assert.equal(page.cursor, undefined);
+
+    const missing = listUserDecksPage(h.nk, "u-bulk", {
+      packId: "nonexistent-pack",
+      limit: 10,
+    });
+    assert.equal(missing.decks.length, 0);
+    assert.equal(missing.cursor, undefined);
   });
 });

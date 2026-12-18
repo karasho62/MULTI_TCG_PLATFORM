@@ -71,6 +71,7 @@ type MatchRuntimeClosure = {
   botCooldownTicks: number;
   botConsecutiveRejects: number;
   botStepCounter: number;
+  lastBotIdleRevision: number;
   allowSpectators: boolean;
   authorizedSpectatorUserIds: Record<string, boolean>;
   pendingJoinRoles: Record<
@@ -104,12 +105,28 @@ function matchIdOf(ctx: nkruntime.Context): string {
   return ctx.matchId;
 }
 
+function buildClockJson(
+  closure: MatchRuntimeClosure,
+  nowMs: number,
+  logger: nkruntime.Logger,
+): string | null {
+  try {
+    return JSON.stringify(
+      closure.clocks.snapshot(closure.authority.getClockFacts(), nowMs),
+    );
+  } catch (error) {
+    logger.error("Clock snapshot failed: %s", String(error));
+    return null;
+  }
+}
+
 function sendProjectionTo(
   closure: MatchRuntimeClosure,
   dispatcher: nkruntime.MatchDispatcher,
   p: nkruntime.Presence,
   nowMs: number,
   logger: nkruntime.Logger,
+  clockJson?: string | null,
 ) {
   try {
     const proj = closure.spectatorSessionIds[p.sessionId]
@@ -125,7 +142,12 @@ function sendProjectionTo(
       null,
       true,
     );
-    sendClocks(closure, dispatcher, nowMs, logger, [p]);
+    if (clockJson !== undefined) {
+      if (clockJson !== null)
+        dispatcher.broadcastMessage(OP_CLOCKS, clockJson, [p], null, true);
+    } else {
+      sendClocks(closure, dispatcher, nowMs, logger, [p]);
+    }
   } catch (error) {
     logger.error("Projection failed: %s", String(error));
   }
@@ -138,18 +160,9 @@ function sendClocks(
   logger: nkruntime.Logger,
   targets: nkruntime.Presence[] | null,
 ) {
-  try {
-    dispatcher.broadcastMessage(
-      OP_CLOCKS,
-      JSON.stringify(
-        closure.clocks.snapshot(closure.authority.getClockFacts(), nowMs),
-      ),
-      targets,
-      null,
-      true,
-    );
-  } catch (error) {
-    logger.error("Clock snapshot failed: %s", String(error));
+  const clockJson = buildClockJson(closure, nowMs, logger);
+  if (clockJson !== null) {
+    dispatcher.broadcastMessage(OP_CLOCKS, clockJson, targets, null, true);
   }
 }
 
@@ -159,13 +172,17 @@ function broadcastProjections(
   nowMs: number,
   logger: nkruntime.Logger,
 ) {
-  for (const sid of Object.keys(closure.presences))
+  const sids = Object.keys(closure.presences);
+  if (!sids.length) return;
+  const clockJson = buildClockJson(closure, nowMs, logger);
+  for (const sid of sids)
     sendProjectionTo(
       closure,
       dispatcher,
       closure.presences[sid]!,
       nowMs,
       logger,
+      clockJson,
     );
 }
 
@@ -360,7 +377,10 @@ export const matchInit: nkruntime.MatchInitFunction = (
   }
 
   const nowMs = Date.now();
-  const clocks = new LifecycleClockManager(seatParams.length, nowMs);
+  const clocks = new LifecycleClockManager(
+    seatParams.map((s) => s.seatIndex),
+    nowMs,
+  );
   const botSeats = seatParams.filter((s) => s.isBot).map((s) => s.seatIndex);
   for (const bSeat of botSeats) clocks.markConnected(bSeat, nowMs);
 
@@ -418,6 +438,7 @@ export const matchInit: nkruntime.MatchInitFunction = (
     botCooldownTicks: 0,
     botConsecutiveRejects: 0,
     botStepCounter: 0,
+    lastBotIdleRevision: -1,
     replaySaved: false,
     closingTicks: 0,
     lastClockBroadcastMs: nowMs,
@@ -485,7 +506,6 @@ export const matchJoin: nkruntime.MatchJoinFunction = (
   if (!closure) return { state };
   const nowMs = Date.now();
 
-  closure.emptySinceMs = null;
   let seatJoined = false;
   for (const p of presences) {
     const pending = closure.pendingJoinRoles[p.sessionId];
@@ -507,6 +527,9 @@ export const matchJoin: nkruntime.MatchJoinFunction = (
     } else if (seat !== null) {
       closure.clocks.markConnected(seat, nowMs);
     }
+  }
+  if (seatJoined || closure.roomMode === "multiplayer") {
+    closure.emptySinceMs = null;
   }
   if (seatJoined) {
     syncClocks(closure, nowMs, logger);
@@ -557,7 +580,16 @@ export const matchLeave: nkruntime.MatchLeaveFunction = (
     }
   }
 
-  if (!Object.keys(closure.presences).length) closure.emptySinceMs = nowMs;
+  const hasNonSpectator = Object.keys(closure.presences).some(
+    (sid) => !closure.spectatorSessionIds[sid],
+  );
+  if (
+    !Object.keys(closure.presences).length ||
+    ((closure.roomMode === "hotseat" || closure.roomMode === "bot") &&
+      !hasNonSpectator)
+  ) {
+    closure.emptySinceMs ??= nowMs;
+  }
   if (seatLeft) broadcastProjections(closure, dispatcher, nowMs, logger);
   return { state };
 };
@@ -792,60 +824,71 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
       if (closure.botCooldownTicks > 0) {
         closure.botCooldownTicks--;
       } else {
-        for (const botSeat of closure.botSeats) {
-          const proj = closure.authority.project({
-            kind: "seat",
-            seatIndex: botSeat,
-          });
-          if (!proj.legalActions) continue;
-          if (
-            !proj.legalActions.prompt &&
-            proj.legalActions.actions.length === 0
-          ) {
-            continue;
-          }
-          const decision = chooseDefaultBotAction(
-            proj,
-            proj.legalActions,
-            `${closure.matchId}:bot:${closure.botStepCounter++}`,
-          );
-          if (!decision) continue;
-          const botSeatSeed = closure.authority.seed.seats.find(
-            (s) => s.seatIndex === botSeat,
-          );
-          if (!botSeatSeed) continue;
-          const out = closure.authority.dispatch(
-            botSeatSeed.playerId,
-            {
-              protocolVersion: PLATFORM_PROTOCOL_VERSION,
-              matchId: closure.matchId,
-              requestId: `bot-req-${closure.botStepCounter}`,
-              expectedRevision: closure.authority.getRevision(),
-              intent: decision.intent,
-            },
-            nowMs,
-          );
-          if (out.changed) {
-            stateChanged = true;
-            syncClocks(closure, nowMs, logger);
-            closure.botCooldownTicks = 4;
-            closure.botConsecutiveRejects = 0;
+        const currentRev = closure.authority.getRevision();
+        if (closure.lastBotIdleRevision !== currentRev) {
+          let botRejected = false;
+          for (const botSeat of closure.botSeats) {
+            const proj = closure.authority.project({
+              kind: "seat",
+              seatIndex: botSeat,
+            });
+            if (!proj.legalActions) continue;
+            if (
+              !proj.legalActions.prompt &&
+              proj.legalActions.actions.length === 0
+            ) {
+              continue;
+            }
+            const decision = chooseDefaultBotAction(
+              proj,
+              proj.legalActions,
+              `${closure.matchId}:bot:${closure.botStepCounter++}`,
+            );
+            if (!decision) continue;
+            const botSeatSeed = closure.authority.seed.seats.find(
+              (s) => s.seatIndex === botSeat,
+            );
+            if (!botSeatSeed) continue;
+            const out = closure.authority.dispatch(
+              botSeatSeed.playerId,
+              {
+                protocolVersion: PLATFORM_PROTOCOL_VERSION,
+                matchId: closure.matchId,
+                requestId: `bot-req-${closure.botStepCounter}`,
+                expectedRevision: currentRev,
+                intent: decision.intent,
+              },
+              nowMs,
+            );
+            if (out.changed) {
+              stateChanged = true;
+              syncClocks(closure, nowMs, logger);
+              closure.botCooldownTicks = 4;
+              closure.botConsecutiveRejects = 0;
+              closure.lastBotIdleRevision = -1;
+              break;
+            }
+            botRejected = true;
+            closure.botConsecutiveRejects++;
+            closure.botCooldownTicks = Math.min(
+              50,
+              5 * closure.botConsecutiveRejects,
+            );
+            logger.warn(
+              "Bot dispatch rejected in match %s seat %d (consecutive=%d, reason=%s, code=%s)",
+              closure.matchId,
+              botSeat,
+              closure.botConsecutiveRejects,
+              decision.reason,
+              out.receipt.result === "rejected"
+                ? out.receipt.code
+                : "UNCHANGED",
+            );
             break;
           }
-          closure.botConsecutiveRejects++;
-          closure.botCooldownTicks = Math.min(
-            50,
-            5 * closure.botConsecutiveRejects,
-          );
-          logger.warn(
-            "Bot dispatch rejected in match %s seat %d (consecutive=%d, reason=%s, code=%s)",
-            closure.matchId,
-            botSeat,
-            closure.botConsecutiveRejects,
-            decision.reason,
-            out.receipt.result === "rejected" ? out.receipt.code : "UNCHANGED",
-          );
-          break;
+          if (!stateChanged && !botRejected) {
+            closure.lastBotIdleRevision = currentRev;
+          }
         }
       }
     }

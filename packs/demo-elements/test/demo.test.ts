@@ -739,3 +739,18 @@ for (const [mode, count] of [
     }
   });
 }
+
+test("skipLegalActions omits legalActions without mutating subsequent full projections", () => {
+  for (const mode of ["1v1", "2v2"] as const) {
+    const { owner } = fixture(mode);
+    const auth = owner();
+    const skipped = auth.project(
+      { kind: "seat", seatIndex: 0 },
+      { skipLegalActions: true },
+    );
+    assert.equal(skipped.legalActions, null);
+    const full = auth.project({ kind: "seat", seatIndex: 0 });
+    assert.ok(full.legalActions !== null);
+    assert.ok(full.legalActions.actions.length > 0);
+  }
+});

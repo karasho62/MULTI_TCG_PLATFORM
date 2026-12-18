@@ -21,11 +21,12 @@ export type LoadedPack = {
   catalog: CardCatalog;
   module: GameModule<unknown, unknown>;
   clientPackJson: string;
+  clientPackRpcResponse: string;
   effectiveCatalogsByFormat: Record<string, CardCatalog>;
 };
 
 const packCache: Record<string, LoadedPack> = Object.create(null);
-const runtimeSdk = createRuntimeSdk();
+const runtimeSdk = Object.freeze(createRuntimeSdk());
 
 export function clearPackCacheForTests(): void {
   invalidatePackCache();
@@ -82,9 +83,15 @@ function readManifest(
     throw new Error(`INVALID_PACK_PATH:${packId}`);
   const manifest = JSON.parse(nk.fileRead(entry.manifestPath)) as PackManifest;
   if (
-    manifest?.packId !== packId ||
+    !manifest ||
+    typeof manifest !== "object" ||
+    Array.isArray(manifest) ||
+    manifest.packId !== packId ||
+    typeof manifest.packVersion !== "string" ||
     !manifest.packVersion ||
-    manifest.packVersion !== entry.packVersion
+    manifest.packVersion !== entry.packVersion ||
+    !Array.isArray(manifest.formats) ||
+    !Array.isArray(manifest.presets)
   )
     throw new Error(`INVALID_PACK_MANIFEST:${packId}`);
   checkVersion(manifest, expected);
@@ -116,6 +123,10 @@ export function loadPack(
     nk.fileRead(`${baseDir}/catalog.json`),
   ) as CardCatalog;
   const clientPackJson = nk.fileRead(`${baseDir}/client-pack.json`);
+  const clientPackRpcResponse = JSON.stringify({
+    ok: true,
+    value: JSON.parse(clientPackJson),
+  });
   const rulesSource = nk.fileRead(entry.rulesPath);
 
   const mod: { exports: unknown } = { exports: {} };
@@ -128,6 +139,7 @@ export function loadPack(
   const gameModule = exported?.default ?? exported;
   if (
     !gameModule ||
+    (typeof gameModule.packId === "string" && gameModule.packId !== packId) ||
     typeof gameModule.createInitialState !== "function" ||
     typeof gameModule.validateDeck !== "function" ||
     typeof gameModule.dispatch !== "function" ||
@@ -144,6 +156,7 @@ export function loadPack(
     catalog,
     module: gameModule,
     clientPackJson,
+    clientPackRpcResponse,
     effectiveCatalogsByFormat: Object.create(null),
   };
   packCache[packId] = loaded;
@@ -175,9 +188,16 @@ export function listInstalledPacksSummary(
   logger?: nkruntime.Logger,
 ) {
   const summaries = [];
+  const seen: Record<string, boolean> = Object.create(null);
   for (const entry of readPackIndex(nk)) {
     try {
-      summaries.push(summarize(readManifest(nk, entry)));
+      const manifest = readManifest(nk, entry);
+      if (seen[manifest.packId]) {
+        logger?.warn("Skipping duplicate pack %s", manifest.packId);
+        continue;
+      }
+      seen[manifest.packId] = true;
+      summaries.push(summarize(manifest));
     } catch (error) {
       logger?.warn(
         "Skipping invalid pack %s: %s",

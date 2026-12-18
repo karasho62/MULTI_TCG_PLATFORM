@@ -104,7 +104,7 @@ export function listUserDecksPage(
   const safeLimit = Math.max(1, Math.min(100, Math.floor(limit))) || 100;
   let nextCursor = options.cursor;
   const items: StoredDeck[] = [];
-  const maxPages = packId ? 20 : 1;
+  const maxPages = packId ? 100 : 1;
   for (let i = 0; i < maxPages; i++) {
     const result = nk.storageList(
       userId,
@@ -133,6 +133,11 @@ export function deleteUserDeck(
 ): { deleted: boolean } {
   if (!isIdentifier(packId, 64) || !isIdentifier(deckId, 80))
     throw new Error("INVALID_DECK_ID");
+  if (
+    expectedVersion !== undefined &&
+    (typeof expectedVersion !== "string" || !expectedVersion)
+  )
+    throw new Error("INVALID_VERSION");
   const key = {
     collection: DECK_COLLECTION,
     key: `${packId}__${deckId}`,

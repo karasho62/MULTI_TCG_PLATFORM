@@ -3,8 +3,8 @@
 Core platform terminology shared across the engine, SDK, server host, and Godot client. All terms are game-agnostic.
 
 - **Core Engine (`MULTI_TCG_PLATFORM`)**: The IP-free runtime kernel, composable SDK, Nakama server host, and Godot tabletop client. Contains zero commercial card-game rules, text, or artwork.
-- **Game Pack (External Module)**: A self-contained directory mounted into `/nakama/data/modules/packs/<packId>/` containing `manifest.json`, `board.json`, `cards/*.json`, `formats/*.json`, `locales/{en,ja,zh}.json`, and compiled `rules.es5.js`.
-- **Client Asset Pack**: Optional local visual/audio pack loaded by Godot from `user://asset-packs/<packId>/<setId>/` (card artwork, sleeves, playmats, SFX). Missing artwork falls back cleanly to programmatic `CardView` frames.
+- **Game Pack (External Module)**: A self-contained staged/mounted pack under `packs/<packId>/` (indexed by `packs/index.json`) containing `manifest.json`, `board.json`, `catalog.json`, `client-pack.json`, and compiled `rules.es5.js` (with formats declared in `manifest.json` and inline `LocalizedText` `en`/`ja`/`zh` strings).
+- **Client Asset Pack**: Optional local card-artwork directory loaded by Godot from `user://asset-packs/<assetNamespace>/<artKey>.{png,webp,jpg}` (`assetNamespace` defaults to `packId`; `artKey` defaults to `cardId`). Missing artwork falls back cleanly to programmatic `CardView` frames, while playmats/sleeves are programmatic (`TcgThemeFactory`) and SFX is procedural (`AnimationAudioBus`).
 - **Format Policy**: Rule parameters for a play environment—seat count, team composition, turn schedule (`alternating_seat`, `simultaneous_team`, `n_pattern_team`), room kind (`single_table` vs `team_series`), banlists, and optional stat/cost overrides for custom/rebalanced formats.
 - **Zone Topology & Visibility**: Declarative board definition assigning each zone an owner scope (`seat`, `team`, or `shared`) and visibility (`public`, `team`, `owner_only`, or `hidden`).
 - **Seat Ring**: Circular table topology supporting clockwise/counterclockwise turn flow, mid-match seat elimination, and immediate left/right neighbor adjacency queries.

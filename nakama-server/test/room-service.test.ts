@@ -148,6 +148,16 @@ describe("room-service: private rooms", () => {
     assert.deepEqual(updatedHost.seats[0]?.deck, tideDeck);
     assert.equal(updatedHost.seats[1]?.userId, null);
 
+    // Already-seated host attempting to join a different seatIndex is rejected
+    assert.throws(
+      () =>
+        joinPrivateRoom(harness.nk, "u0", "HostRenamed", {
+          roomCode: room.roomCode,
+          seatIndex: 1,
+        }),
+      /ALREADY_SEATED/,
+    );
+
     // Explicitly joining occupied seat 0 or out-of-range seat throws SEAT_UNAVAILABLE
     assert.throws(
       () =>

@@ -27,6 +27,8 @@ const FACTION_COLORS: Dictionary = {
 	"ivory": Color("#e2e8f0"),
 	"purple": Color("#7e22ce"),
 	"yellow": Color("#ca8a04"),
+	"black": Color("#1f2937"),
+	"brown": Color("#92400e"),
 	"colorless": Color("#475569"),
 }
 

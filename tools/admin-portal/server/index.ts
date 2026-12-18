@@ -36,7 +36,7 @@ import {
 import {
   getPackDetail,
   listPackSummaries,
-  loadPackCardRecords,
+  loadPackCardLazyEntries,
   resolveCardArtFile,
   updatePackBoard,
   updatePackCard,
@@ -529,7 +529,7 @@ export function createStudioApp(
         const offsetRaw = url.searchParams.get("offset");
         const limitRaw = url.searchParams.get("limit");
 
-        const records = loadPackCardRecords(pack).filter(({ card }) => {
+        const records = loadPackCardLazyEntries(pack).filter(({ card }) => {
           if (setId && card.setId !== setId) return false;
           if (cardType && card.cardType !== cardType) return false;
           if (color && !card.colors.includes(color)) return false;
@@ -565,7 +565,7 @@ export function createStudioApp(
               ? parsedOffset
               : 0;
           const limit =
-            Number.isFinite(parsedLimit) && parsedLimit > 0
+            Number.isFinite(parsedLimit) && parsedLimit >= 0
               ? Math.min(500, parsedLimit)
               : records.length;
           paged = records.slice(offset, offset + limit);
@@ -577,7 +577,11 @@ export function createStudioApp(
           ...(offsetRaw !== null || limitRaw !== null
             ? { offset, limit: paged.length }
             : {}),
-          cards: paged,
+          cards: paged.map((rec) => ({
+            card: rec.card,
+            cardFile: rec.cardFile,
+            sourceDigest: rec.getSourceDigest(),
+          })),
         });
         return;
       }
@@ -691,7 +695,25 @@ export function createStudioApp(
 
       // GET /api/packs/:packId/drafts
       if (method === "GET" && sub.length === 1 && sub[0] === "drafts") {
-        sendJson(res, 200, getDraftCardViews(pack));
+        const includeStoreDrafts =
+          url.searchParams.get("includeStoreDrafts") === "1" ||
+          url.searchParams.get("includeStoreDrafts") === "true";
+        const result = getDraftCardViews(pack);
+        sendJson(
+          res,
+          200,
+          includeStoreDrafts
+            ? result
+            : {
+                store: {
+                  schema: result.store.schema,
+                  packId: result.store.packId,
+                  updatedAt: result.store.updatedAt,
+                  revision: result.store.revision ?? 0,
+                },
+                cards: result.cards,
+              },
+        );
         return;
       }
 
@@ -1062,6 +1084,10 @@ export function createStudioApp(
         for (const stream of streams)
           if (!stream.destroyed && !stream.writableEnded) stream.end();
         jobManager.shutdown();
+        if (!server.listening) {
+          resolve();
+          return;
+        }
         server.close((err) => (err ? reject(err) : resolve()));
       });
     },

@@ -28,6 +28,7 @@ import {
   pruneModifiersByTurn,
   recordPriorityAction,
   recordPriorityPass,
+  removePrioritySeat,
   resumeContinuation,
   rollDiceDeterministic,
   SDK_API_VERSION,
@@ -346,9 +347,10 @@ test("advanceContinuation attaches candidateMeta when describeCandidate returns 
   assert.equal(resWithMeta.done, false);
   assert.equal(resWithMeta.prompt?.kind, "select_entities");
   if (resWithMeta.prompt?.kind === "select_entities") {
-    assert.deepEqual(resWithMeta.prompt.candidateMeta, {
-      "e-1": state.cards["e-1"],
-    });
+    assert.deepEqual(
+      resWithMeta.prompt.candidateMeta,
+      Object.assign(Object.create(null), { "e-1": state.cards["e-1"] }),
+    );
     assert.equal(
       "e-missing" in (resWithMeta.prompt.candidateMeta ?? {}),
       false,
@@ -383,6 +385,37 @@ test("advanceContinuation attaches candidateMeta when describeCandidate returns 
   assert.equal(resWithoutMeta.done, false);
   assert.equal(resWithoutMeta.prompt?.kind, "select_entities");
   assert.equal("candidateMeta" in resWithoutMeta.prompt!, false);
+
+  const protoFrame = createContinuationFrame({
+    frameId: "f-proto",
+    sourceRef: { entityId: "src-proto", generation: 0 },
+    controllerSeat: 0,
+    cardId: "DM-02",
+    abilityId: "look",
+    steps: [
+      fx.chooseEntities(
+        "picked",
+        0,
+        { en: "Pick" },
+        [{ entityId: "__proto__", generation: 0 }],
+        1,
+        1,
+      ),
+    ],
+  });
+  const protoRes = advanceContinuation(protoFrame, {
+    state: {},
+    allocatePromptId: () => "p-proto",
+    executeOp: () => null,
+    describeCandidate: (_s, ref) => ({ cardId: ref.entityId }),
+  });
+  assert.equal(protoRes.prompt?.kind, "select_entities");
+  if (protoRes.prompt?.kind === "select_entities") {
+    assert.equal(Object.getPrototypeOf(protoRes.prompt.candidateMeta), null);
+    assert.deepEqual(protoRes.prompt.candidateMeta?.["__proto__"], {
+      cardId: "__proto__",
+    });
+  }
 });
 
 test("RNG validates bounds even on fast paths and stops on counter exhaustion", () => {
@@ -633,6 +666,28 @@ test("Resolved and cancelled triggers are pruned once their enclosing frame pops
   assert.equal(resolvedIds.length, 60);
   assert.equal(resolvedIds[0], "trig-1");
   assert.equal(resolvedIds[59], "trig-119");
+
+  // Nested child frame prunes its own resolved/cancelled items without dropping parent items
+  const nested = createTriggerQueue();
+  const parent = enqueueTriggerBatch(nested, "parent-b", [
+    { ...observation, dedupKey: "p1" },
+    { ...observation, dedupKey: "p2" },
+  ]);
+  assert.equal(settleTriggerQueue(nested, seats, 0), null);
+  assert.equal(chooseTriggerOrder(nested, parent[0]!.id), parent[0]);
+  const child = enqueueTriggerBatch(nested, "child-b", [
+    { ...observation, dedupKey: "c1" },
+  ]);
+  assert.equal(settleTriggerQueue(nested, seats, 0), child[0]);
+  completeRunningTrigger(nested);
+  assert.equal(settleTriggerQueue(nested, seats, 0), parent[0]);
+  assert.equal(nested.frames.length, 1);
+  assert.equal(nested.items.length, 2);
+  completeRunningTrigger(nested);
+  assert.equal(settleTriggerQueue(nested, seats, 0), parent[1]);
+  completeRunningTrigger(nested);
+  assert.equal(settleTriggerQueue(nested, seats, 0), null);
+  assert.equal(nested.items.length, 0);
 });
 test("Priority actions cannot reopen empty or passed windows", () => {
   for (const participants of [[], seats]) {
@@ -813,12 +868,28 @@ test("Pack builder confines inputs, validates exports and emits portable ES5", a
     );
     write("board.json", {});
     await assert.rejects(build(), /cardZones/);
+    write("board.json", {
+      cardZones: [{ zoneId: "hand" }, { zoneId: "hand" }],
+    });
+    await assert.rejects(build(), /Duplicate zoneId/);
     write("board.json", { cardZones: [] });
+    await assert.rejects(
+      build({
+        formats: [{ formatId: "test", overrides: { MISSING: { cost: 1 } } }],
+      }),
+      /Unknown override card/,
+    );
+    await assert.rejects(
+      build({
+        presets: [{ id: "bad", deck: { sections: { main: ["MISSING"] } } }],
+      }),
+      /Unknown preset card/,
+    );
     write("cards.json", []);
-    await assert.rejects(build(), /Missing cards/);
+    await assert.rejects(build(), /Missing cards in cards\.json/);
     for (const key of ["cardId", "setId", "cardType", "name"]) {
       write("cards.json", [{ ...card, [key]: undefined }]);
-      await assert.rejects(build(), /Invalid card/);
+      await assert.rejects(build(), /Invalid card metadata in cards\.json/);
     }
     write("cards.json", { cards: [card] });
     await assert.rejects(
@@ -841,4 +912,109 @@ test("Pack builder confines inputs, validates exports and emits portable ES5", a
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("completeRunningTrigger prunes single-trigger sequential batches and StackKit removePrioritySeat updates priority cleanly", () => {
+  const seats = [
+    { seatIndex: 0, eliminated: false, playerId: "p0" },
+    { seatIndex: 1, eliminated: false, playerId: "p1" },
+    { seatIndex: 2, eliminated: false, playerId: "p2" },
+  ];
+  const queue = createTriggerQueue(["ordinary"]);
+  let peakItems = 0;
+  for (let i = 0; i < 200; i++) {
+    enqueueTriggerBatch(queue, `seq-${i}`, [
+      {
+        dedupKey: `k-${i}`,
+        tier: "ordinary",
+        controllerSeat: i % 3,
+        sourceRef: { entityId: `s-${i}`, generation: 0 },
+        cardId: "C-1",
+        abilityId: "ab",
+      },
+    ]);
+    const next = settleTriggerQueue(queue, seats, 0);
+    assert.ok(next !== null);
+    completeRunningTrigger(queue);
+    if (queue.items.length > peakItems) peakItems = queue.items.length;
+  }
+  assert.equal(peakItems, 0);
+  assert.equal(queue.frames.length, 0);
+  assert.equal(queue.items.length, 0);
+
+  // Also test nested empty parent frame pop + simultaneous batch with byId map
+  enqueueTriggerBatch(queue, "parent", [
+    {
+      dedupKey: "p1",
+      tier: "ordinary",
+      controllerSeat: 0,
+      sourceRef: { entityId: "s-p1", generation: 0 },
+      cardId: "C-1",
+      abilityId: "ab",
+    },
+  ]);
+  const parentItem = settleTriggerQueue(queue, seats, 0);
+  assert.ok(parentItem !== null);
+  enqueueTriggerBatch(queue, "child", [
+    {
+      dedupKey: "c1",
+      tier: "ordinary",
+      controllerSeat: 1,
+      sourceRef: { entityId: "s-c1", generation: 0 },
+      cardId: "C-1",
+      abilityId: "ab",
+    },
+  ]);
+  // Resolve child while parent frame is still open and waiting
+  const childItem = settleTriggerQueue(queue, seats, 0);
+  assert.equal(childItem?.batchId, "child");
+  completeRunningTrigger(queue);
+  assert.equal(queue.frames.length, 1);
+  completeRunningTrigger(queue);
+  assert.equal(queue.frames.length, 0);
+  assert.equal(queue.items.length, 0);
+
+  const win = openPriorityWindow({
+    windowId: "w-elim",
+    seats,
+    startSeat: 0,
+    includeStart: true,
+  });
+  assert.equal(currentPrioritySeat(win), 0);
+  assert.deepEqual(recordPriorityPass(win), { closed: false, nextSeat: 1 });
+  // Eliminating seat 0 (before currentIndex=1) keeps priority on seat 1.
+  assert.deepEqual(removePrioritySeat(win, 0), { closed: false, nextSeat: 1 });
+  assert.equal(currentPrioritySeat(win), 1);
+  // Eliminating current holder seat 1 advances to seat 2; if seat 2 then passes, closes.
+  assert.deepEqual(removePrioritySeat(win, 1), { closed: false, nextSeat: 2 });
+  assert.deepEqual(recordPriorityPass(win), { closed: true, nextSeat: null });
+  // Removing current holder when all remaining seats already passed closes immediately.
+  const winClose = openPriorityWindow({
+    windowId: "w-close",
+    seats: [
+      { seatIndex: 0, eliminated: false, playerId: "p0" },
+      { seatIndex: 1, eliminated: false, playerId: "p1" },
+    ],
+    startSeat: 0,
+    includeStart: true,
+  });
+  assert.deepEqual(recordPriorityPass(winClose), {
+    closed: false,
+    nextSeat: 1,
+  });
+  assert.deepEqual(removePrioritySeat(winClose, 1), {
+    closed: true,
+    nextSeat: null,
+  });
+  // Removing the last remaining seat from a fresh window closes it cleanly.
+  const winSolo = openPriorityWindow({
+    windowId: "w-solo",
+    seats: [{ seatIndex: 4, eliminated: false, playerId: "p4" }],
+    startSeat: 4,
+    includeStart: true,
+  });
+  assert.deepEqual(removePrioritySeat(winSolo, 4), {
+    closed: true,
+    nextSeat: null,
+  });
 });
