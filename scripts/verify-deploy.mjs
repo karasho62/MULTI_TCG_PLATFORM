@@ -16,7 +16,6 @@ import {
   rpc,
   withStartupRetry,
 } from "./nakama-smoke.mjs";
-import { verifyBackupHealth } from "./nas-backup.mjs";
 
 const DEFAULT_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -419,6 +418,7 @@ export async function runVerifyDeploy(options = {}) {
     options.maxBackupAgeHours !== null &&
     options.maxBackupAgeHours !== undefined
   ) {
+    const { verifyBackupHealth } = await import("./nas-backup.mjs");
     backupHealth = verifyBackupHealth({
       root,
       backupDir: options.backupDir || "backups",
@@ -447,7 +447,7 @@ const isMain =
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
-if (isMain) {
+async function main() {
   let opts;
   try {
     opts = parseVerifyArgs(process.argv.slice(2));
@@ -495,4 +495,11 @@ if (isMain) {
     console.error(`VERIFY_DEPLOY_FAILED: ${err?.message || err}`);
     process.exitCode = 1;
   }
+}
+
+if (isMain) {
+  main().catch((err) => {
+    console.error(`VERIFY_DEPLOY_FAILED: ${err?.message || err}`);
+    process.exitCode = 1;
+  });
 }

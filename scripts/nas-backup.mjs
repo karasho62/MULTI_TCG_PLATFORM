@@ -525,7 +525,7 @@ const isMain =
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
-if (isMain) {
+async function main() {
   let opts;
   try {
     opts = parseBackupArgs(process.argv.slice(2));
@@ -590,4 +590,11 @@ if (isMain) {
     console.error(`NAS_BACKUP_FAILED: ${err?.message || err}`);
     process.exitCode = 1;
   }
+}
+
+if (isMain) {
+  main().catch((err) => {
+    console.error(`NAS_BACKUP_FAILED: ${err?.message || err}`);
+    process.exitCode = 1;
+  });
 }
