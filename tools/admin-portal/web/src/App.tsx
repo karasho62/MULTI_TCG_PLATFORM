@@ -10,6 +10,7 @@ import { CardStudioTab } from "./components/CardStudioTab.js";
 import { DoctorTab } from "./components/DoctorTab.js";
 import { NakamaOpsTab } from "./components/NakamaOpsTab.js";
 import { PacksTab } from "./components/PacksTab.js";
+import { useDialogFocus } from "./useDialogFocus.js";
 
 type ActiveTab = "doctor" | "packs" | "studio" | "nakama";
 
@@ -97,7 +98,12 @@ export function App() {
   const [clearServerKey, setClearServerKey] = useState(false);
   const [clearLocalApiKey, setClearLocalApiKey] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
   const loadRef = useRef<AbortController | null>(null);
+  const mountDialogRef = useRef<HTMLDivElement | null>(null);
+  const mountInputRef = useRef<HTMLInputElement | null>(null);
+  const settingsDialogRef = useRef<HTMLDivElement | null>(null);
+  const settingsInputRef = useRef<HTMLInputElement | null>(null);
   const loadWorkspace = async () => {
     loadRef.current?.abort();
     const controller = new AbortController();
@@ -110,7 +116,7 @@ export function App() {
         studioApi.getSettings(signal),
         studioApi.getNakamaStatus(signal),
       ]);
-      if (signal.aborted) return;
+      if (!mountedRef.current || signal.aborted) return;
       const [list, config, status] = results;
       if (list.status === "fulfilled") {
         const { packs } = list.value;
@@ -125,28 +131,49 @@ export function App() {
       if (status.status === "fulfilled") setNakamaStatus(status.value);
       const errors = results.flatMap((result, i) =>
         result.status === "rejected" && !isAbortError(result.reason)
-          ? [["Packs", "Settings", "Nakama"][i] + ": " + String(result.reason)]
+          ? [
+              ["Packs", "Settings", "Nakama"][i] +
+                ": " +
+                (result.reason instanceof Error
+                  ? result.reason.message
+                  : String(result.reason)),
+            ]
           : [],
       );
       setWorkspaceError(errors.join(" · ") || null);
     } finally {
-      if (!signal.aborted) setWorkspaceLoading(false);
+      if (mountedRef.current && !signal.aborted) setWorkspaceLoading(false);
     }
   };
   useEffect(() => {
+    mountedRef.current = true;
     void loadWorkspace();
-    return () => loadRef.current?.abort();
-  }, []);
-  useEffect(() => {
-    if (!showMountModal && !showSettingsModal) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (showMountModal && !mounting) setShowMountModal(false);
-      else if (showSettingsModal && !savingSettings) closeSettings();
+    return () => {
+      mountedRef.current = false;
+      loadRef.current?.abort();
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [showMountModal, showSettingsModal, mounting, savingSettings]);
+  }, []);
+  const closeSettings = () => {
+    setNakamaServerKey("");
+    setLlmApiKey("");
+    setShowSettingsModal(false);
+  };
+  useDialogFocus({
+    open: showMountModal,
+    containerRef: mountDialogRef,
+    initialFocusRef: mountInputRef,
+    onEscape: () => {
+      if (!mounting) setShowMountModal(false);
+    },
+  });
+  useDialogFocus({
+    open: showSettingsModal,
+    containerRef: settingsDialogRef,
+    initialFocusRef: settingsInputRef,
+    onEscape: () => {
+      if (!savingSettings) closeSettings();
+    },
+  });
   const changeProvider = (next: LlmProviderKind) => {
     const [url, env] = defaults[llmProvider];
     if (!llmBaseUrl.trim() || llmBaseUrl === url)
@@ -154,11 +181,6 @@ export function App() {
     if (!llmApiKeyEnv.trim() || llmApiKeyEnv === env)
       setLlmApiKeyEnv(defaults[next][1]);
     setLlmProvider(next);
-  };
-  const closeSettings = () => {
-    setNakamaServerKey("");
-    setLlmApiKey("");
-    setShowSettingsModal(false);
   };
   const openSettings = () => {
     setClearServerKey(false);
@@ -211,6 +233,7 @@ export function App() {
             : {}),
         },
       });
+      if (!mountedRef.current) return;
       setSettings(updated);
       setLlmApiKey("");
       setNakamaServerKey("");
@@ -222,9 +245,13 @@ export function App() {
       });
       void loadWorkspace();
     } catch (err) {
-      setSettingsMsg({ kind: "error", text: String(err) });
+      if (!mountedRef.current) return;
+      setSettingsMsg({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
     } finally {
-      setSavingSettings(false);
+      if (mountedRef.current) setSavingSettings(false);
     }
   };
 
@@ -234,19 +261,24 @@ export function App() {
     setMounting(true);
     try {
       const mounted = await studioApi.mountPack(mountPath);
+      if (!mountedRef.current) return;
       setMountPath("");
       setShowMountModal(false);
       await loadWorkspace();
-      setActivePackId(mounted.summary.packId);
+      if (mountedRef.current) setActivePackId(mounted.summary.packId);
     } catch (err) {
+      if (!mountedRef.current) return;
       setMountError(err instanceof Error ? err.message : String(err));
     } finally {
-      setMounting(false);
+      if (mountedRef.current) setMounting(false);
     }
   };
 
   return (
     <div className="app-shell">
+      <a className="skip-link" href="#main-content">
+        Skip to main content
+      </a>
       <header className="topbar">
         <div className="brand">
           <span className="brand-mark">M</span>
@@ -283,6 +315,7 @@ export function App() {
           ).map(([id, label]) => (
             <button
               key={id}
+              type="button"
               id={`studio-tab-${id}`}
               role="tab"
               aria-selected={tab === id}
@@ -316,6 +349,7 @@ export function App() {
               ))}
             </select>
             <button
+              type="button"
               className="sm"
               onClick={() => {
                 setMountError(null);
@@ -326,30 +360,40 @@ export function App() {
             </button>
           </div>
 
-          <button className="sm" onClick={openSettings}>
+          <button type="button" className="sm" onClick={openSettings}>
             Settings
           </button>
 
           <button
+            type="button"
             className={`pill ${nakamaStatus?.online ? "ok" : "error"}`}
             onClick={() => setTab("nakama")}
+            aria-label={`Nakama status: ${nakamaStatus?.online ? "ONLINE" : "OFFLINE"}. View Live Nakama Operations`}
             title="View Live Nakama Operations"
           >
-            <span className="dot" />
+            <span className="dot" aria-hidden="true" />
             Nakama: {nakamaStatus?.online ? "ONLINE" : "OFFLINE"}
           </button>
         </div>
       </header>
 
-      <main className="main-content">
+      <main id="main-content" className="main-content" tabIndex={-1}>
         {workspaceError && (
           <div className="banner error row-between" role="alert">
             <span>{workspaceError}</span>
             <div className="row">
-              <button className="sm" onClick={() => void loadWorkspace()}>
+              <button
+                type="button"
+                className="sm"
+                onClick={() => void loadWorkspace()}
+              >
                 Retry
               </button>
-              <button className="sm" onClick={() => setWorkspaceError(null)}>
+              <button
+                type="button"
+                className="sm"
+                onClick={() => setWorkspaceError(null)}
+              >
                 Dismiss
               </button>
             </div>
@@ -360,6 +404,7 @@ export function App() {
             role="tabpanel"
             id={`studio-tabpanel-${tab}`}
             aria-labelledby={`studio-tab-${tab}`}
+            tabIndex={0}
           >
             {tab === "doctor" && (
               <DoctorTab
@@ -369,7 +414,7 @@ export function App() {
             )}
             {tab === "packs" && (
               <PacksTab
-                key={activePackId}
+                key={activePackId ?? "__none__"}
                 packs={packs}
                 activePackId={activePackId}
                 onSelectPack={(id) => setActivePackId(id)}
@@ -378,7 +423,7 @@ export function App() {
             )}
             {tab === "studio" && (
               <CardStudioTab
-                key={activePackId}
+                key={activePackId ?? "__none__"}
                 onPacksChanged={() => void loadWorkspace()}
                 packId={activePackId}
                 settings={settings}
@@ -401,70 +446,77 @@ export function App() {
           }}
         >
           <div
-            className="modal stack"
+            ref={mountDialogRef}
+            className="modal"
             role="dialog"
             aria-modal="true"
             aria-labelledby="mount-modal-title"
+            tabIndex={-1}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="row-between">
-              <h3 id="mount-modal-title" className="panel-title">
-                Mount External Game Pack
-              </h3>
-              <button
-                className="sm ghost"
-                disabled={mounting}
-                onClick={() => setShowMountModal(false)}
-              >
-                Close
-              </button>
-            </div>
-            <div className="muted">
-              Enter an absolute path (or path relative to repository root) to
-              any directory containing a valid{" "}
-              <span className="mono">manifest.json</span>. Mounted paths are
-              stored locally in gitignored{" "}
-              <span className="mono">.studio.local.json</span>.
-            </div>
-            {mountError && (
-              <div className="banner error" role="alert">
-                {mountError}
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleMountPack();
+              }}
+            >
+              <div className="row-between">
+                <h3 id="mount-modal-title" className="panel-title">
+                  Mount External Game Pack
+                </h3>
+                <button
+                  type="button"
+                  className="sm ghost"
+                  disabled={mounting}
+                  onClick={() => setShowMountModal(false)}
+                >
+                  Close
+                </button>
               </div>
-            )}
-            <div className="field">
-              <label htmlFor="mount-pack-path">
-                External Pack Directory Path
-              </label>
-              <input
-                id="mount-pack-path"
-                type="text"
-                autoFocus
-                disabled={mounting}
-                placeholder="../external-packs/my-pack"
-                value={mountPath}
-                onChange={(e) => setMountPath(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && mountPath.trim()) {
-                    void handleMountPack();
-                  }
-                }}
-              />
-            </div>
-            <div className="row-between">
-              <button
-                disabled={mounting}
-                onClick={() => setShowMountModal(false)}
-              >
-                Cancel
-              </button>
-              <button
-                className="primary"
-                disabled={mounting || !mountPath.trim()}
-                onClick={() => void handleMountPack()}
-              >
-                {mounting ? "Mounting..." : "Mount Pack"}
-              </button>
-            </div>
+              <div className="muted">
+                Enter an absolute path (or path relative to repository root) to
+                any directory containing a valid{" "}
+                <span className="mono">manifest.json</span>. Mounted paths are
+                stored locally in gitignored{" "}
+                <span className="mono">.studio.local.json</span>.
+              </div>
+              {mountError && (
+                <div className="banner error" role="alert">
+                  {mountError}
+                </div>
+              )}
+              <div className="field">
+                <label htmlFor="mount-pack-path">
+                  External Pack Directory Path
+                </label>
+                <input
+                  ref={mountInputRef}
+                  id="mount-pack-path"
+                  type="text"
+                  disabled={mounting}
+                  placeholder="../external-packs/my-pack"
+                  value={mountPath}
+                  onChange={(e) => setMountPath(e.target.value)}
+                />
+              </div>
+              <div className="row-between">
+                <button
+                  type="button"
+                  disabled={mounting}
+                  onClick={() => setShowMountModal(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="primary"
+                  disabled={mounting || !mountPath.trim()}
+                >
+                  {mounting ? "Mounting..." : "Mount Pack"}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
@@ -478,196 +530,216 @@ export function App() {
           }}
         >
           <div
-            className="modal stack"
+            ref={settingsDialogRef}
+            className="modal"
             role="dialog"
             aria-modal="true"
             aria-labelledby="settings-modal-title"
+            tabIndex={-1}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="row-between">
-              <h3 id="settings-modal-title" className="panel-title">
-                Local Studio Settings
-              </h3>
-              <button
-                className="sm ghost"
-                disabled={savingSettings}
-                onClick={closeSettings}
-              >
-                Close
-              </button>
-            </div>
-            {settingsMsg && (
-              <div className={`banner ${settingsMsg.kind}`}>
-                {settingsMsg.text}
-              </div>
-            )}
-
-            <div className="field">
-              <label htmlFor="settings-godot-dir">
-                Godot User Asset Packs Directory
-              </label>
-              <input
-                id="settings-godot-dir"
-                type="text"
-                value={godotAssetDir}
-                onChange={(e) => setGodotAssetDir(e.target.value)}
-              />
-            </div>
-
-            <div className="grid-2">
-              <div className="field">
-                <label htmlFor="settings-nakama-url">
-                  Nakama HTTP Endpoint
-                </label>
-                <input
-                  id="settings-nakama-url"
-                  type="text"
-                  value={nakamaUrl}
-                  onChange={(e) => setNakamaUrl(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="settings-nakama-console">
-                  Nakama Console URL
-                </label>
-                <input
-                  id="settings-nakama-console"
-                  type="text"
-                  value={nakamaConsoleUrl}
-                  onChange={(e) => setNakamaConsoleUrl(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div className="field">
-              <label htmlFor="settings-nakama-key">Nakama Server Key</label>
-              <input
-                id="settings-nakama-key"
-                type="password"
-                placeholder={
-                  settings?.nakama.hasServerKey
-                    ? "•••••••• (saved locally; leave blank to keep)"
-                    : "Enter Nakama server key"
-                }
-                disabled={clearServerKey}
-                value={nakamaServerKey}
-                onChange={(e) => setNakamaServerKey(e.target.value)}
-              />
-              <label>
-                <input
-                  type="checkbox"
-                  checked={clearServerKey}
-                  onChange={(e) => setClearServerKey(e.target.checked)}
-                />
-                Clear Nakama Key
-              </label>
-            </div>
-
-            <hr
-              style={{ border: "none", borderTop: "1px solid var(--border)" }}
-            />
-
-            <div className="row-between">
-              <strong>LLM Rules Authoring Provider</strong>
-              <span
-                className={`pill ${settings?.llm.hasEffectiveApiKey ? "ok" : "warn"}`}
-              >
-                {settings?.llm.hasEffectiveApiKey
-                  ? "API Key Active"
-                  : "API Key Missing"}
-              </span>
-            </div>
-
-            <div className="grid-2">
-              <div className="field">
-                <label htmlFor="settings-llm-provider">Provider</label>
-                <select
-                  id="settings-llm-provider"
-                  value={llmProvider}
-                  onChange={(e) =>
-                    changeProvider(e.target.value as LlmProviderKind)
-                  }
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleSaveSettings();
+              }}
+            >
+              <div className="row-between">
+                <h3 id="settings-modal-title" className="panel-title">
+                  Local Studio Settings
+                </h3>
+                <button
+                  type="button"
+                  className="sm ghost"
+                  disabled={savingSettings}
+                  onClick={closeSettings}
                 >
-                  <option value="openai-compatible">openai-compatible</option>
-                  <option value="gemini">gemini</option>
-                  <option value="anthropic">anthropic</option>
-                </select>
+                  Close
+                </button>
               </div>
-              <div className="field">
-                <label htmlFor="settings-llm-model">Model</label>
-                <input
-                  id="settings-llm-model"
-                  type="text"
-                  value={llmModel}
-                  onChange={(e) => setLlmModel(e.target.value)}
-                />
-              </div>
-            </div>
+              {settingsMsg && (
+                <div
+                  className={`banner ${settingsMsg.kind}`}
+                  role={settingsMsg.kind === "error" ? "alert" : "status"}
+                  aria-live="polite"
+                >
+                  {settingsMsg.text}
+                </div>
+              )}
 
-            <div className="field">
-              <label htmlFor="settings-llm-base-url">API Base URL</label>
-              <input
-                id="settings-llm-base-url"
-                type="text"
-                value={llmBaseUrl}
-                onChange={(e) => setLlmBaseUrl(e.target.value)}
-              />
-            </div>
-
-            <div className="grid-2">
               <div className="field">
-                <label htmlFor="settings-llm-key-env">
-                  API Key Environment Variable
+                <label htmlFor="settings-godot-dir">
+                  Godot User Asset Packs Directory
                 </label>
                 <input
-                  id="settings-llm-key-env"
+                  ref={settingsInputRef}
+                  id="settings-godot-dir"
                   type="text"
-                  placeholder="OPENAI_API_KEY"
-                  value={llmApiKeyEnv}
-                  onChange={(e) => setLlmApiKeyEnv(e.target.value)}
+                  value={godotAssetDir}
+                  onChange={(e) => setGodotAssetDir(e.target.value)}
                 />
-                {settings?.llm.hasLocalApiKey && (
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={clearLocalApiKey}
-                      onChange={(e) => setClearLocalApiKey(e.target.checked)}
-                    />
-                    Clear Saved Local LLM Key
+              </div>
+
+              <div className="grid-2">
+                <div className="field">
+                  <label htmlFor="settings-nakama-url">
+                    Nakama HTTP Endpoint
                   </label>
-                )}
+                  <input
+                    id="settings-nakama-url"
+                    type="text"
+                    value={nakamaUrl}
+                    onChange={(e) => setNakamaUrl(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="settings-nakama-console">
+                    Nakama Console URL
+                  </label>
+                  <input
+                    id="settings-nakama-console"
+                    type="text"
+                    value={nakamaConsoleUrl}
+                    onChange={(e) => setNakamaConsoleUrl(e.target.value)}
+                  />
+                </div>
               </div>
+
               <div className="field">
-                <label htmlFor="settings-llm-api-key">
-                  Local API Key Override (Optional)
-                </label>
+                <label htmlFor="settings-nakama-key">Nakama Server Key</label>
                 <input
-                  id="settings-llm-api-key"
+                  id="settings-nakama-key"
                   type="password"
                   placeholder={
-                    settings?.llm.hasLocalApiKey
-                      ? "•••••••• (saved locally)"
-                      : "Leave blank to use env var"
+                    settings?.nakama.hasServerKey
+                      ? "•••••••• (saved locally; leave blank to keep)"
+                      : "Enter Nakama server key"
                   }
-                  disabled={clearLocalApiKey}
-                  value={llmApiKey}
-                  onChange={(e) => setLlmApiKey(e.target.value)}
+                  disabled={clearServerKey}
+                  value={nakamaServerKey}
+                  onChange={(e) => setNakamaServerKey(e.target.value)}
+                />
+                <label className="row" style={{ gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={clearServerKey}
+                    onChange={(e) => setClearServerKey(e.target.checked)}
+                  />
+                  Clear Nakama Key
+                </label>
+              </div>
+
+              <hr
+                style={{ border: "none", borderTop: "1px solid var(--border)" }}
+              />
+
+              <div className="row-between">
+                <strong>LLM Rules Authoring Provider</strong>
+                <span
+                  className={`pill ${settings?.llm.hasEffectiveApiKey ? "ok" : "warn"}`}
+                >
+                  {settings?.llm.hasEffectiveApiKey
+                    ? "API Key Active"
+                    : "API Key Missing"}
+                </span>
+              </div>
+
+              <div className="grid-2">
+                <div className="field">
+                  <label htmlFor="settings-llm-provider">Provider</label>
+                  <select
+                    id="settings-llm-provider"
+                    value={llmProvider}
+                    onChange={(e) =>
+                      changeProvider(e.target.value as LlmProviderKind)
+                    }
+                  >
+                    <option value="openai-compatible">openai-compatible</option>
+                    <option value="gemini">gemini</option>
+                    <option value="anthropic">anthropic</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="settings-llm-model">Model</label>
+                  <input
+                    id="settings-llm-model"
+                    type="text"
+                    value={llmModel}
+                    onChange={(e) => setLlmModel(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="field">
+                <label htmlFor="settings-llm-base-url">API Base URL</label>
+                <input
+                  id="settings-llm-base-url"
+                  type="text"
+                  value={llmBaseUrl}
+                  onChange={(e) => setLlmBaseUrl(e.target.value)}
                 />
               </div>
-            </div>
 
-            <div className="row-between">
-              <button disabled={savingSettings} onClick={closeSettings}>
-                Close
-              </button>
-              <button
-                className="primary"
-                disabled={savingSettings}
-                onClick={() => void handleSaveSettings()}
-              >
-                {savingSettings ? "Saving..." : "Save Settings"}
-              </button>
-            </div>
+              <div className="grid-2">
+                <div className="field">
+                  <label htmlFor="settings-llm-key-env">
+                    API Key Environment Variable
+                  </label>
+                  <input
+                    id="settings-llm-key-env"
+                    type="text"
+                    placeholder="OPENAI_API_KEY"
+                    value={llmApiKeyEnv}
+                    onChange={(e) => setLlmApiKeyEnv(e.target.value)}
+                  />
+                  {settings?.llm.hasLocalApiKey && (
+                    <label className="row" style={{ gap: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={clearLocalApiKey}
+                        onChange={(e) => setClearLocalApiKey(e.target.checked)}
+                      />
+                      Clear Saved Local LLM Key
+                    </label>
+                  )}
+                </div>
+                <div className="field">
+                  <label htmlFor="settings-llm-api-key">
+                    Local API Key Override (Optional)
+                  </label>
+                  <input
+                    id="settings-llm-api-key"
+                    type="password"
+                    placeholder={
+                      settings?.llm.hasLocalApiKey
+                        ? "•••••••• (saved locally)"
+                        : "Leave blank to use env var"
+                    }
+                    disabled={clearLocalApiKey}
+                    value={llmApiKey}
+                    onChange={(e) => setLlmApiKey(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="row-between">
+                <button
+                  type="button"
+                  disabled={savingSettings}
+                  onClick={closeSettings}
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  className="primary"
+                  disabled={savingSettings}
+                >
+                  {savingSettings ? "Saving..." : "Save Settings"}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

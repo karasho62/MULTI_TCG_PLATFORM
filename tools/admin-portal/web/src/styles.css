@@ -76,13 +76,44 @@ button:hover:not(:disabled) {
   border-color: var(--border-strong);
 }
 
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 100;
+  background: var(--surface-3);
+  color: var(--text);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  padding: 6px 12px;
+  font-weight: 600;
+}
+
+.skip-link:focus {
+  left: 12px;
+  top: 10px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 button:focus-visible,
 a:focus-visible,
 tr.selectable:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible,
-summary:focus-visible {
+summary:focus-visible,
+[tabindex="0"]:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -93,13 +124,13 @@ button:disabled {
 }
 
 button.primary {
-  background: #0284c7;
-  border-color: #0ea5e9;
+  background: #0369a1;
+  border-color: #0284c7;
   color: #f8fafc;
 }
 
 button.primary:hover:not(:disabled) {
-  background: #0369a1;
+  background: #075985;
 }
 
 button.ok {
@@ -198,11 +229,13 @@ textarea.code {
 
 .nav-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   background: var(--bg);
   padding: 3px;
   border-radius: 8px;
   border: 1px solid var(--border);
+  max-width: 100%;
 }
 
 .nav-tab {
@@ -225,12 +258,15 @@ textarea.code {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .pack-picker {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .pack-picker select {
@@ -313,7 +349,7 @@ textarea.code {
 
 .grid-4 {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(230px, 100%), 1fr));
   gap: 10px;
 }
 
@@ -476,13 +512,45 @@ tr.selected td {
 }
 
 @media (max-width: 720px) {
+  .topbar {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .topbar-right {
+    margin-left: 0;
+    width: 100%;
+  }
+
+  .pack-picker {
+    width: 100%;
+  }
+
+  .pack-picker select {
+    min-width: 0;
+    flex: 1 1 160px;
+    max-width: 100%;
+  }
+
+  .main-content {
+    padding: 12px 12px 24px;
+  }
+
+  .panel {
+    padding: 12px;
+  }
+
+  .modal {
+    padding: 14px;
+  }
+
   .card-preview-layout {
     grid-template-columns: 1fr;
   }
 }
 
 .card-art-frame {
-  width: 205px;
+  width: min(205px, 100%);
   aspect-ratio: 63 / 88;
   border-radius: 10px;
   border: 1px solid var(--border-strong);
@@ -666,4 +734,11 @@ tr.selected td {
   overflow: auto;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button,
+  .dropzone {
+    transition: none;
+  }
 }

@@ -18,6 +18,7 @@ import {
   studioApi,
   subscribeToJobStream,
 } from "../api.js";
+import { useDialogFocus } from "../useDialogFocus.js";
 
 type Props = {
   packId: string | null;
@@ -107,8 +108,10 @@ export function CardStudioTab({
   const markDirty = (field: string) =>
     setDraftDirtyFields((prev) => new Set(prev).add(field));
   const [ackSourceChange, setAckSourceChange] = useState(false);
-  // Active Card Artwork fallback
-  const [artFailed, setArtFailed] = useState(false);
+  // Active Card Artwork fallback (keyed by packId:cardId to prevent stale flashes)
+  const [failedArtKey, setFailedArtKey] = useState<string | null>(null);
+  const [uploadingInbox, setUploadingInbox] = useState(false);
+  const [cancelingHook, setCancelingHook] = useState(false);
 
   // Localization Editor State
   const [locNameEn, setLocNameEn] = useState("");
@@ -148,8 +151,15 @@ export function CardStudioTab({
     kind: "ok" | "error" | "warn";
     text: string;
   } | null>(null);
+  const emitDialogRef = useRef<HTMLDivElement | null>(null);
+  const emitCloseRef = useRef<HTMLButtonElement | null>(null);
+  const importDialogRef = useRef<HTMLDivElement | null>(null);
+  const importSelectRef = useRef<HTMLSelectElement | null>(null);
 
-  const loadAll = async (targetPackId: string) => {
+  const loadAll = async (
+    targetPackId: string,
+    options?: { preserveBanner?: boolean },
+  ) => {
     if (activePackRef.current !== targetPackId) return;
     loadAbortRef.current?.abort();
     const controller = new AbortController();
@@ -163,7 +173,7 @@ export function CardStudioTab({
     setLoading(true);
     setLoadFailed(false);
     setBusy(true);
-    setBanner(null);
+    if (!options?.preserveBanner) setBanner(null);
     try {
       const [packDetail, draftData, inboxData, batchData] = await Promise.all([
         studioApi.getPackDetail(targetPackId, signal),
@@ -243,7 +253,9 @@ export function CardStudioTab({
     setImportError(null);
     setLlmDryRun(false);
     setLlmPreview(null);
-    setArtFailed(false);
+    setFailedArtKey(null);
+    setUploadingInbox(false);
+    setCancelingHook(false);
     setBanner(null);
     setLocDirty(false);
     setDraftDirtyFields(new Set());
@@ -260,20 +272,23 @@ export function CardStudioTab({
       cleanup();
     };
   }, [packId]);
-  useEffect(() => {
-    if (!emitResult && !showImportModal) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (showImportModal && !busy) {
+  useDialogFocus({
+    open: Boolean(emitResult),
+    containerRef: emitDialogRef,
+    initialFocusRef: emitCloseRef,
+    onEscape: () => setEmitResult(null),
+  });
+  useDialogFocus({
+    open: showImportModal,
+    containerRef: importDialogRef,
+    initialFocusRef: importSelectRef,
+    onEscape: () => {
+      if (!busy) {
         setShowImportModal(false);
         setImportError(null);
-      } else if (emitResult) {
-        setEmitResult(null);
       }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [emitResult, showImportModal, busy]);
+    },
+  });
   const activeCardView = useMemo(
     () => cards.find((c) => c.card.cardId === activeCardId) ?? null,
     [cards, activeCardId],
@@ -291,7 +306,7 @@ export function CardStudioTab({
       setDraftDirtyFields(new Set());
       setLocksDirty(false);
       setAckSourceChange(false);
-      setArtFailed(false);
+      setFailedArtKey(null);
       setCardTestResult(null);
       setLlmPreview(null);
     }
@@ -483,8 +498,10 @@ export function CardStudioTab({
 
   const handleFilesUpload = async (fileList: FileList | null) => {
     const targetPackId = packId;
-    if (!targetPackId || !fileList || fileList.length === 0) return;
+    if (!targetPackId || !fileList || fileList.length === 0 || uploadingInbox)
+      return;
     setBanner(null);
+    setUploadingInbox(true);
     try {
       let lastScan: InboxScanResult | null = null;
       for (const file of Array.from(fileList)) {
@@ -513,12 +530,17 @@ export function CardStudioTab({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      if (mountedRef.current && activePackRef.current === targetPackId) {
+        setUploadingInbox(false);
+      }
     }
   };
 
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragging(false);
+    if (busy || uploadingInbox) return;
     void handleFilesUpload(e.dataTransfer.files);
   };
 
@@ -527,7 +549,7 @@ export function CardStudioTab({
   useEffect(() => {
     if (!busy && reloadAfterHook && packId) {
       setReloadAfterHook(false);
-      void loadAll(packId);
+      void loadAll(packId, { preserveBanner: true });
     }
   }, [busy, reloadAfterHook, packId]);
   const isCurrentPack = (targetPackId: string | null) =>
@@ -750,16 +772,21 @@ export function CardStudioTab({
       }
     } catch (err) {
       if (isCurrentPack(targetPackId)) {
-        setBanner({ kind: "error", text: String(err) });
+        setBanner({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
       }
     } finally {
       try {
         if (isCurrentPack(targetPackId)) await refreshDraftsAndAudit();
       } catch (err) {
         if (isCurrentPack(targetPackId)) {
+          const msg = err instanceof Error ? err.message : String(err);
           setBanner((prev) => ({
             kind: "error",
-            text: (prev?.text ?? "") + " Refresh failed: " + String(err),
+            text:
+              (prev?.text ? prev.text + " · " : "") + "Refresh failed: " + msg,
           }));
         }
       }
@@ -956,21 +983,33 @@ export function CardStudioTab({
           ? "Art Extract Only"
           : "Optional Hooks Omitted";
 
+  const batchCount =
+    selectedIds.size || (activeCardId ? 1 : filteredCards.length);
+
   return (
     <div className="stack">
       {banner && (
         <div
           className={`banner ${banner.kind} row-between`}
           role={banner.kind === "error" ? "alert" : "status"}
+          aria-live={banner.kind === "error" ? "assertive" : "polite"}
         >
           <span>{banner.text}</span>
           <div className="row">
             {loadFailed && packId && (
-              <button className="sm" onClick={() => void loadAll(packId)}>
+              <button
+                type="button"
+                className="sm"
+                onClick={() => void loadAll(packId)}
+              >
                 Retry
               </button>
             )}
-            <button className="sm" onClick={() => setBanner(null)}>
+            <button
+              type="button"
+              className="sm"
+              onClick={() => setBanner(null)}
+            >
               Dismiss
             </button>
           </div>
@@ -983,13 +1022,15 @@ export function CardStudioTab({
             {trusted ? "Trusted" : "Untrusted"}
           </span>
           <button
+            type="button"
             disabled={busy}
             onClick={() =>
-              void perform(async () => {
+              void perform(async (targetPackId) => {
                 const { trust } = await studioApi.setPackTrust(
-                  packId,
+                  targetPackId,
                   !trusted,
                 );
+                if (!isCurrentPack(targetPackId)) return;
                 setDetail((prev) =>
                   prev
                     ? { ...prev, summary: { ...prev.summary, trust } }
@@ -1014,12 +1055,14 @@ export function CardStudioTab({
               Card Inbox ({inbox?.files.length ?? 0})
             </h3>
             <button
+              type="button"
               className="sm"
-              disabled={busy}
+              disabled={busy || uploadingInbox}
               onClick={() =>
-                void perform(async () =>
-                  setInbox(await studioApi.scanInbox(packId)),
-                )
+                void perform(async (targetPackId) => {
+                  const scanned = await studioApi.scanInbox(targetPackId);
+                  if (isCurrentPack(targetPackId)) setInbox(scanned);
+                })
               }
             >
               Scan
@@ -1029,18 +1072,27 @@ export function CardStudioTab({
             className={`dropzone ${dragging ? "dragging" : ""}`}
             onDragOver={(e) => {
               e.preventDefault();
-              setDragging(true);
+              if (!busy && !uploadingInbox) setDragging(true);
             }}
             onDragLeave={() => setDragging(false)}
             onDrop={onDrop}
           >
             <div style={{ marginBottom: 6 }}>
-              Drop JSON / PDF / image files into pack inbox
+              {uploadingInbox
+                ? "Uploading file(s) to pack inbox..."
+                : "Drop JSON / PDF / image files into pack inbox"}
             </div>
             <input
               type="file"
+              aria-label="Upload files to pack inbox"
               multiple
-              onChange={(e) => void handleFilesUpload(e.target.files)}
+              disabled={busy || uploadingInbox}
+              onChange={(e) => {
+                const files = e.target.files;
+                void handleFilesUpload(files).finally(() => {
+                  e.target.value = "";
+                });
+              }}
             />
           </div>
           <div style={{ maxHeight: 82, overflow: "auto", fontSize: 12 }}>
@@ -1105,6 +1157,7 @@ export function CardStudioTab({
           </div>
           <div className="row">
             <button
+              type="button"
               className="sm primary"
               disabled={hookBusy || !trusted || !fetchHook}
               title={
@@ -1119,6 +1172,7 @@ export function CardStudioTab({
               Fetch Set
             </button>
             <button
+              type="button"
               className="sm"
               disabled={
                 hookBusy ||
@@ -1140,6 +1194,7 @@ export function CardStudioTab({
               Check Updates
             </button>
             <button
+              type="button"
               className="sm"
               disabled={hookBusy || !trusted || !artExtractHook}
               title={
@@ -1160,23 +1215,32 @@ export function CardStudioTab({
                 <span className="mono">{hookJob.status}</span>
                 {hookJob.status === "running" && (
                   <button
+                    type="button"
                     className="sm danger"
+                    disabled={cancelingHook}
                     onClick={async () => {
+                      const targetPackId = packId;
+                      setCancelingHook(true);
                       try {
                         const cancelled = await studioApi.cancelJob(
                           hookJob.jobId,
                         );
-                        setHookJob(cancelled);
+                        if (isCurrentPack(targetPackId)) setHookJob(cancelled);
                       } catch (err) {
-                        setBanner({
-                          kind: "error",
-                          text:
-                            err instanceof Error ? err.message : String(err),
-                        });
+                        if (isCurrentPack(targetPackId)) {
+                          setBanner({
+                            kind: "error",
+                            text:
+                              err instanceof Error ? err.message : String(err),
+                          });
+                        }
+                      } finally {
+                        if (isCurrentPack(targetPackId))
+                          setCancelingHook(false);
                       }
                     }}
                   >
-                    Cancel Hook
+                    {cancelingHook ? "Cancelling..." : "Cancel Hook"}
                   </button>
                 )}
               </div>
@@ -1184,6 +1248,8 @@ export function CardStudioTab({
                 className="console"
                 style={{ maxHeight: 80 }}
                 role="log"
+                tabIndex={0}
+                aria-label="Hook Job Output"
                 aria-live="polite"
               >
                 {hookLog}
@@ -1196,6 +1262,7 @@ export function CardStudioTab({
           <div className="row-between">
             <h3 className="panel-title">Pack Audit Summary</h3>
             <button
+              type="button"
               className="sm"
               disabled={
                 busy || (Boolean(audit?.hasCustomAuditCommand) && !trusted)
@@ -1264,7 +1331,8 @@ export function CardStudioTab({
               {audit.staleDigestCards.length > 0 && (
                 <button
                   type="button"
-                  className="sm"
+                  className={`sm ${flagFilter === "stale" ? "primary" : ""}`}
+                  aria-pressed={flagFilter === "stale"}
                   style={{
                     borderRadius: 999,
                     padding: "2px 8px",
@@ -1282,7 +1350,8 @@ export function CardStudioTab({
               {audit.pendingProposalCards.length > 0 && (
                 <button
                   type="button"
-                  className="sm"
+                  className={`sm ${flagFilter === "proposals" ? "primary" : ""}`}
+                  aria-pressed={flagFilter === "proposals"}
                   style={{
                     borderRadius: 999,
                     padding: "2px 8px",
@@ -1310,7 +1379,9 @@ export function CardStudioTab({
               </span>
             </div>
           ) : (
-            <div className="muted">Loading audit...</div>
+            <div className="muted" role="status" aria-live="polite">
+              Loading audit...
+            </div>
           )}
         </div>
       </div>
@@ -1329,11 +1400,11 @@ export function CardStudioTab({
                 setQuery(e.target.value);
                 setPage(0);
               }}
-              style={{ flex: 2, minWidth: 160 }}
+              style={{ flex: "2 1 180px", minWidth: 160 }}
             />
             <select
               aria-label="Filter by Set"
-              style={{ width: 110 }}
+              style={{ flex: "1 1 105px", minWidth: 100 }}
               value={setFilter}
               onChange={(e) => {
                 setSetFilter(e.target.value);
@@ -1349,7 +1420,7 @@ export function CardStudioTab({
             </select>
             <select
               aria-label="Filter by Type"
-              style={{ width: 110 }}
+              style={{ flex: "1 1 105px", minWidth: 100 }}
               value={typeFilter}
               onChange={(e) => {
                 setTypeFilter(e.target.value);
@@ -1365,7 +1436,7 @@ export function CardStudioTab({
             </select>
             <select
               aria-label="Filter by Color"
-              style={{ width: 110 }}
+              style={{ flex: "1 1 105px", minWidth: 100 }}
               value={colorFilter}
               onChange={(e) => {
                 setColorFilter(e.target.value);
@@ -1381,7 +1452,7 @@ export function CardStudioTab({
             </select>
             <select
               aria-label="Filter by Review Status"
-              style={{ width: 125 }}
+              style={{ flex: "1 1 115px", minWidth: 110 }}
               value={statusFilter}
               onChange={(e) => {
                 setStatusFilter(e.target.value as "" | ReviewStatus);
@@ -1397,7 +1468,7 @@ export function CardStudioTab({
             </select>
             <select
               aria-label="Filter by Attention Flag"
-              style={{ width: 130 }}
+              style={{ flex: "1 1 120px", minWidth: 115 }}
               value={flagFilter}
               onChange={(e) => {
                 setFlagFilter(
@@ -1412,7 +1483,7 @@ export function CardStudioTab({
               <option value="locked">Locked Fields</option>
             </select>
             {hasActiveFilters && (
-              <button className="sm ghost" onClick={resetFilters}>
+              <button type="button" className="sm ghost" onClick={resetFilters}>
                 Reset
               </button>
             )}
@@ -1422,28 +1493,36 @@ export function CardStudioTab({
           <div className="row-between">
             <div className="row">
               <button
+                type="button"
                 className="sm primary"
-                disabled={busy || (Boolean(compileHook) && !trusted)}
+                disabled={
+                  busy || batchCount === 0 || (Boolean(compileHook) && !trusted)
+                }
                 title={
-                  compileHook && !trusted
-                    ? "Trust pack scripts to run hooks.compile"
-                    : compileHook
-                      ? `Uses hooks.compile (${compileHook.command})`
-                      : "Uses built-in deterministic compiler scaffold"
+                  batchCount === 0
+                    ? "No target cards available"
+                    : compileHook && !trusted
+                      ? "Trust pack scripts to run hooks.compile"
+                      : compileHook
+                        ? `Uses hooks.compile (${compileHook.command})`
+                        : "Uses built-in deterministic compiler scaffold"
                 }
                 onClick={() => void handleCompile()}
               >
                 {compileHook ? "Compile Hook" : "Deterministic Compile"} (
-                {selectedIds.size || (activeCardId ? 1 : filteredCards.length)})
+                {batchCount})
               </button>
               <button
+                type="button"
                 className="sm"
-                disabled={busy}
+                disabled={busy || batchCount === 0}
                 onClick={() => void handleLlmGenerate()}
                 title={
-                  settings?.llm.hasEffectiveApiKey
-                    ? `Using ${settings.llm.provider}/${settings.llm.model}`
-                    : "Configure LLM API key in Settings"
+                  batchCount === 0
+                    ? "No target cards available"
+                    : settings?.llm.hasEffectiveApiKey
+                      ? `Using ${settings.llm.provider}/${settings.llm.model}`
+                      : "Configure LLM API key in Settings"
                 }
               >
                 LLM Generate
@@ -1456,20 +1535,27 @@ export function CardStudioTab({
                 />
                 Dry-run
               </label>
-              <button className="sm ghost" onClick={onOpenSettings}>
+              <button
+                type="button"
+                className="sm ghost"
+                onClick={onOpenSettings}
+              >
                 LLM Settings
               </button>
             </div>
             <div className="row">
               <button
+                type="button"
                 className="sm"
-                disabled={busy}
+                disabled={busy || batchCount === 0}
                 onClick={() => void handleExportAgentBatch()}
               >
                 Export Agent Batch
               </button>
               <button
+                type="button"
                 className="sm"
+                disabled={busy}
                 onClick={() => {
                   setImportError(null);
                   setShowImportModal(true);
@@ -1478,15 +1564,17 @@ export function CardStudioTab({
                 Import Agent Batch
               </button>
               <button
+                type="button"
                 className="sm ok"
-                disabled={busy}
+                disabled={busy || batchCount === 0}
                 onClick={() => void handleBatchVerify()}
               >
                 Mark Verified
               </button>
               <button
+                type="button"
                 className="sm primary"
-                disabled={busy}
+                disabled={busy || cards.length === 0}
                 onClick={() => void handleEmitPackCode()}
                 title="Emit verified (or selected) drafts into authoring/generated-cards.ts"
               >
@@ -1509,6 +1597,7 @@ export function CardStudioTab({
             </span>
             <div className="row">
               <button
+                type="button"
                 className="sm ghost"
                 disabled={pagedCards.length === 0}
                 onClick={() =>
@@ -1522,6 +1611,7 @@ export function CardStudioTab({
                 Select Page ({pagedCards.length})
               </button>
               <button
+                type="button"
                 className="sm ghost"
                 disabled={filteredCards.length === 0}
                 onClick={() =>
@@ -1533,6 +1623,7 @@ export function CardStudioTab({
                 Select All Filtered ({filteredCards.length})
               </button>
               <button
+                type="button"
                 className="sm ghost"
                 disabled={selectedIds.size === 0}
                 onClick={() => setSelectedIds(new Set())}
@@ -1543,10 +1634,10 @@ export function CardStudioTab({
           </div>
 
           <div className="card-list-scroll">
-            <table>
+            <table aria-label="Pack Card Catalog">
               <thead>
                 <tr>
-                  <th style={{ width: 28 }}>
+                  <th scope="col" style={{ width: 28 }}>
                     <input
                       type="checkbox"
                       aria-label="Toggle Select Current Page"
@@ -1569,9 +1660,9 @@ export function CardStudioTab({
                       }}
                     />
                   </th>
-                  <th>Card</th>
-                  <th>Type / Color</th>
-                  <th>Status &amp; Flags</th>
+                  <th scope="col">Card</th>
+                  <th scope="col">Type / Color</th>
+                  <th scope="col">Status &amp; Flags</th>
                 </tr>
               </thead>
               <tbody>
@@ -1588,6 +1679,7 @@ export function CardStudioTab({
                       className={`selectable ${card.cardId === activeCardId ? "selected" : ""}`}
                       onClick={() => setActiveCardId(card.cardId)}
                       onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
                         if (e.key === "Enter" || e.key === " ") {
                           e.preventDefault();
                           setActiveCardId(card.cardId);
@@ -1668,7 +1760,12 @@ export function CardStudioTab({
                 })}
                 {loading && cards.length === 0 && (
                   <tr>
-                    <td colSpan={4} className="muted">
+                    <td
+                      colSpan={4}
+                      className="muted"
+                      role="status"
+                      aria-live="polite"
+                    >
                       Loading pack catalog and authoring drafts...
                     </td>
                   </tr>
@@ -1681,6 +1778,7 @@ export function CardStudioTab({
                         : "No cards match the current filter."}
                       {hasActiveFilters && (
                         <button
+                          type="button"
                           className="sm ghost"
                           style={{ marginLeft: 8 }}
                           onClick={resetFilters}
@@ -1702,6 +1800,7 @@ export function CardStudioTab({
           >
             <div className="row">
               <button
+                type="button"
                 className="sm"
                 disabled={safePage === 0}
                 onClick={() => setPage(0)}
@@ -1709,6 +1808,7 @@ export function CardStudioTab({
                 First
               </button>
               <button
+                type="button"
                 className="sm"
                 disabled={safePage === 0}
                 onClick={() => setPage(Math.max(0, safePage - 1))}
@@ -1719,6 +1819,7 @@ export function CardStudioTab({
                 Page {safePage + 1} / {totalPages}
               </span>
               <button
+                type="button"
                 className="sm"
                 disabled={safePage + 1 >= totalPages}
                 onClick={() => setPage(Math.min(totalPages - 1, safePage + 1))}
@@ -1726,6 +1827,7 @@ export function CardStudioTab({
                 Next
               </button>
               <button
+                type="button"
                 className="sm"
                 disabled={safePage + 1 >= totalPages}
                 onClick={() => setPage(totalPages - 1)}
@@ -1737,7 +1839,11 @@ export function CardStudioTab({
               {activeCardId &&
                 !pagedCards.some((c) => c.card.cardId === activeCardId) &&
                 filteredCards.some((c) => c.card.cardId === activeCardId) && (
-                  <button className="sm ghost" onClick={jumpToActiveCardPage}>
+                  <button
+                    type="button"
+                    className="sm ghost"
+                    onClick={jumpToActiveCardPage}
+                  >
                     Jump to Active
                   </button>
                 )}
@@ -1763,7 +1869,7 @@ export function CardStudioTab({
         {/* Right Pane: Side-by-Side Card Reviewer */}
         <div className="panel stack">
           {!activeCardView ? (
-            <div className="muted">
+            <div className="muted" role="status" aria-live="polite">
               {loading && cards.length === 0
                 ? "Loading card reviewer..."
                 : "Select a card from the list to inspect artwork, localization, and hybrid rules."}
@@ -1791,6 +1897,7 @@ export function CardStudioTab({
                   </div>
                 </div>
                 <button
+                  type="button"
                   className="sm"
                   disabled={busy || !trusted}
                   title={
@@ -1807,12 +1914,17 @@ export function CardStudioTab({
               {/* Art Preview (with crisp Text Card fallback) + Localization Editor */}
               <div className="card-preview-layout">
                 <div className="card-art-frame">
-                  {!artFailed ? (
+                  {failedArtKey !==
+                  `${packId}:${activeCardView.card.cardId}` ? (
                     <img
                       key={`${packId}:${activeCardView.card.cardId}`}
                       src={`/api/packs/${encodeURIComponent(packId)}/art/${encodeURIComponent(activeCardView.card.cardId)}`}
                       alt={activeCardView.card.name.en}
-                      onError={() => setArtFailed(true)}
+                      onError={() =>
+                        setFailedArtKey(
+                          `${packId}:${activeCardView.card.cardId}`,
+                        )
+                      }
                     />
                   ) : (
                     <div className="text-card-fallback">
@@ -1869,6 +1981,7 @@ export function CardStudioTab({
                       EN / JA / ZH Localization
                     </strong>
                     <button
+                      type="button"
                       className="sm"
                       disabled={
                         busy ||
@@ -1988,6 +2101,7 @@ export function CardStudioTab({
                           </span>
                           <div className="row">
                             <button
+                              type="button"
                               className="sm ok"
                               disabled={
                                 busy ||
@@ -2002,6 +2116,7 @@ export function CardStudioTab({
                               Accept Proposal
                             </button>
                             <button
+                              type="button"
                               className="sm danger"
                               disabled={
                                 busy ||
@@ -2104,10 +2219,12 @@ export function CardStudioTab({
               {/* Hybrid Rules Editor + manualOverrides Lock Toggles */}
               <div className="stack" style={{ gap: 8 }}>
                 <div className="row-between">
-                  <strong style={{ fontSize: 13 }}>
-                    Hybrid Rules Authoring
+                  <div className="row" style={{ gap: 10 }}>
+                    <strong style={{ fontSize: 13 }}>
+                      Hybrid Rules Authoring
+                    </strong>
                     {activeCardView.staleDigest && (
-                      <label>
+                      <label className="row" style={{ gap: 4, fontSize: 12 }}>
                         <input
                           type="checkbox"
                           disabled={busy}
@@ -2117,9 +2234,10 @@ export function CardStudioTab({
                         Acknowledge Source Change
                       </label>
                     )}
-                  </strong>
+                  </div>
                   <div className="row">
                     <button
+                      type="button"
                       className="sm"
                       disabled={busy || (Boolean(compileHook) && !trusted)}
                       title={
@@ -2136,6 +2254,7 @@ export function CardStudioTab({
                       Compile Card
                     </button>
                     <button
+                      type="button"
                       className="sm"
                       disabled={busy}
                       onClick={() =>
@@ -2145,6 +2264,7 @@ export function CardStudioTab({
                       LLM Draft Card
                     </button>
                     <button
+                      type="button"
                       className="sm primary"
                       disabled={
                         busy ||
@@ -2198,7 +2318,12 @@ export function CardStudioTab({
                   </div>
                 </div>
 
-                <div className="row" style={{ gap: 10 }}>
+                <div
+                  className="row"
+                  style={{ gap: 10 }}
+                  role="group"
+                  aria-label="Manual override field locks"
+                >
                   <span className="muted" style={{ fontSize: 12 }}>
                     manualOverrides Locks:
                   </span>
@@ -2275,7 +2400,14 @@ export function CardStudioTab({
                   <strong style={{ fontSize: 12.5 }}>
                     LLM Dry-Run Preview
                   </strong>
-                  <div className="console">{llmPreview}</div>
+                  <div
+                    className="console"
+                    tabIndex={0}
+                    role="region"
+                    aria-label="LLM Dry-Run Preview"
+                  >
+                    {llmPreview}
+                  </div>
                 </div>
               )}
 
@@ -2284,13 +2416,20 @@ export function CardStudioTab({
                   <div className="row-between">
                     <span className="mono">{cardTestResult.command}</span>
                     <span
+                      role="status"
+                      aria-live="polite"
                       className={`pill ${cardTestResult.passed ? "ok" : "error"}`}
                     >
                       {cardTestResult.passed ? "PASSED" : "FAILED"} (
                       {cardTestResult.durationMs}ms)
                     </span>
                   </div>
-                  <div className="console">
+                  <div
+                    className="console"
+                    tabIndex={0}
+                    role="region"
+                    aria-label="Card Test Output"
+                  >
                     {[cardTestResult.stdout, cardTestResult.stderr]
                       .filter(Boolean)
                       .join("\n") || "(no output)"}
@@ -2306,10 +2445,12 @@ export function CardStudioTab({
       {emitResult && (
         <div className="modal-backdrop" onClick={() => setEmitResult(null)}>
           <div
+            ref={emitDialogRef}
             className="modal stack"
             role="dialog"
             aria-modal="true"
             aria-labelledby="emit-modal-title"
+            tabIndex={-1}
             style={{ maxWidth: 720 }}
             onClick={(e) => e.stopPropagation()}
           >
@@ -2317,7 +2458,12 @@ export function CardStudioTab({
               <h3 id="emit-modal-title" className="panel-title">
                 Emitted Pack Code Artifact
               </h3>
-              <button className="sm ghost" onClick={() => setEmitResult(null)}>
+              <button
+                ref={emitCloseRef}
+                type="button"
+                className="sm ghost"
+                onClick={() => setEmitResult(null)}
+              >
                 Close
               </button>
             </div>
@@ -2328,7 +2474,13 @@ export function CardStudioTab({
               </span>
               <span className="muted mono">{emitResult.outputPath}</span>
             </div>
-            <div className="console" style={{ maxHeight: 400 }}>
+            <div
+              className="console"
+              tabIndex={0}
+              role="region"
+              aria-label="Emitted Pack Code Preview"
+              style={{ maxHeight: 400 }}
+            >
               {emitResult.preview}
             </div>
           </div>
@@ -2347,10 +2499,12 @@ export function CardStudioTab({
           }}
         >
           <div
+            ref={importDialogRef}
             className="modal stack"
             role="dialog"
             aria-modal="true"
             aria-labelledby="import-modal-title"
+            tabIndex={-1}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="row-between">
@@ -2358,6 +2512,7 @@ export function CardStudioTab({
                 Import Agent Collaboration Batch
               </h3>
               <button
+                type="button"
                 className="sm ghost"
                 disabled={busy}
                 onClick={() => {
@@ -2382,6 +2537,7 @@ export function CardStudioTab({
             <div className="field">
               <label htmlFor="import-batch-select">Existing Batch File</label>
               <select
+                ref={importSelectRef}
                 id="import-batch-select"
                 value={importBatchId}
                 onChange={(e) => {
@@ -2415,6 +2571,8 @@ export function CardStudioTab({
             </div>
             {importPreview && (
               <div
+                role="status"
+                aria-live="polite"
                 className={`banner ${importPreview.valid ? "info" : "warn"}`}
                 style={{ fontSize: 12 }}
               >
@@ -2425,6 +2583,7 @@ export function CardStudioTab({
             )}
             <div className="row-between">
               <button
+                type="button"
                 disabled={busy}
                 onClick={() => {
                   setShowImportModal(false);
@@ -2434,6 +2593,7 @@ export function CardStudioTab({
                 Cancel
               </button>
               <button
+                type="button"
                 className="primary"
                 disabled={
                   busy ||

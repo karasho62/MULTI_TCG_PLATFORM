@@ -29,13 +29,17 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
 
   const mountedRef = useRef(false);
   const loadRef = useRef<AbortController | null>(null);
+  const loadGenRef = useRef(0);
   const jobRef = useRef(activeJobId);
   jobRef.current = activeJobId;
   const loadDoctor = async () => {
     loadRef.current?.abort();
     const controller = new AbortController();
     loadRef.current = controller;
+    const gen = ++loadGenRef.current;
     const { signal } = controller;
+    const stale = () =>
+      !mountedRef.current || signal.aborted || gen !== loadGenRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -43,7 +47,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
         studioApi.getDoctor(signal),
         studioApi.listJobs(signal),
       ]);
-      if (signal.aborted) return;
+      if (stale()) return;
       setReport(doc);
       setJobs(jobList.jobs);
       if (!jobRef.current && jobList.jobs[0]) {
@@ -52,10 +56,10 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
         setStreamStatus(jobList.jobs[0].status);
       }
     } catch (err) {
-      if (signal.aborted || isAbortError(err)) return;
+      if (stale() || isAbortError(err)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (!signal.aborted) setLoading(false);
+      if (mountedRef.current && gen === loadGenRef.current) setLoading(false);
     }
   };
 
@@ -106,6 +110,9 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
 
   const triggerTask = async (task: string, packId?: string) => {
     if (taskBusy) return;
+    loadGenRef.current++;
+    loadRef.current?.abort();
+    setLoading(false);
     setError(null);
     setStartingTask(true);
     try {
@@ -148,10 +155,16 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
         <div className="banner error row-between" role="alert">
           <span>{error}</span>
           <div className="row">
-            <button className="sm" onClick={() => void loadDoctor()}>
-              Retry
-            </button>
-            <button className="sm" onClick={() => setError(null)}>
+            {!report && (
+              <button
+                type="button"
+                className="sm"
+                onClick={() => void loadDoctor()}
+              >
+                Retry
+              </button>
+            )}
+            <button type="button" className="sm" onClick={() => setError(null)}>
               Dismiss
             </button>
           </div>
@@ -171,7 +184,11 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
             </div>
           </div>
           <div className="row">
-            <button onClick={() => void loadDoctor()} disabled={loading}>
+            <button
+              type="button"
+              onClick={() => void loadDoctor()}
+              disabled={loading}
+            >
               {loading ? "Scanning..." : "Refresh Checks"}
             </button>
           </div>
@@ -222,8 +239,9 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
             external packs via <span className="mono">TCG_PACKS</span>).
           </span>
         </div>
-        <div className="row">
+        <div className="row" role="group" aria-label="Quick Platform Gates">
           <button
+            type="button"
             className="primary"
             disabled={taskBusy}
             onClick={() => void triggerTask("ci:fast")}
@@ -231,18 +249,21 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
             Run ci:fast
           </button>
           <button
+            type="button"
             disabled={taskBusy}
             onClick={() => void triggerTask("format:check")}
           >
             format:check
           </button>
           <button
+            type="button"
             disabled={taskBusy}
             onClick={() => void triggerTask("build:server")}
           >
             build:server
           </button>
           <button
+            type="button"
             className="ok"
             disabled={taskBusy}
             onClick={() => void triggerTask("stage:packs")}
@@ -250,12 +271,14 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
             stage:packs (All Built Packs)
           </button>
           <button
+            type="button"
             disabled={taskBusy}
             onClick={() => void triggerTask("test:godot")}
           >
             test:godot
           </button>
           <button
+            type="button"
             disabled={taskBusy}
             onClick={() => void triggerTask("test:nakama-smoke")}
           >
@@ -263,6 +286,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
           </button>
           {activeJobId && streamStatus === "running" && (
             <button
+              type="button"
               className="danger"
               disabled={cancelingJob}
               onClick={() => void handleCancelActiveJob()}
@@ -283,16 +307,16 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
           )}
         </div>
         <div className="table-wrap">
-          <table>
+          <table aria-label="Pack Contract Compatibility Matrix">
             <thead>
               <tr>
-                <th>Pack</th>
-                <th>Source</th>
-                <th>engineCompat</th>
-                <th>dist/ Status</th>
-                <th>.local-packs</th>
-                <th>Diagnostics</th>
-                <th>Pack Gates</th>
+                <th scope="col">Pack</th>
+                <th scope="col">Source</th>
+                <th scope="col">engineCompat</th>
+                <th scope="col">dist/ Status</th>
+                <th scope="col">.local-packs</th>
+                <th scope="col">Diagnostics</th>
+                <th scope="col">Pack Gates</th>
               </tr>
             </thead>
             <tbody>
@@ -301,40 +325,52 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                   <td>
                     <div style={{ fontWeight: 600 }}>{p.packId}</div>
                     <div className="muted mono">v{p.packVersion}</div>
-                    <span className={p.trust.trusted ? "pill ok" : "pill warn"}>
-                      {p.trust.trusted ? "Trusted" : "Untrusted"}
-                    </span>
-                    <button
-                      className="sm"
-                      aria-label={`${p.trust.trusted ? "Revoke trust for" : "Trust scripts for"} ${p.packId}`}
-                      disabled={trustingPackId === p.packId}
-                      onClick={async (e) => {
-                        e.stopPropagation();
-                        setTrustingPackId(p.packId);
-                        try {
-                          await studioApi.setPackTrust(
-                            p.packId,
-                            !p.trust.trusted,
-                          );
-                          if (mountedRef.current) {
-                            onPacksChanged();
-                            void loadDoctor();
+                    <div className="row" style={{ gap: 6, marginTop: 4 }}>
+                      <span
+                        className={p.trust.trusted ? "pill ok" : "pill warn"}
+                      >
+                        {p.trust.trusted ? "Trusted" : "Untrusted"}
+                      </span>
+                      <button
+                        type="button"
+                        className="sm"
+                        aria-label={`${p.trust.trusted ? "Revoke trust for" : "Trust scripts for"} ${p.packId}`}
+                        disabled={trustingPackId !== null}
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          setTrustingPackId(p.packId);
+                          try {
+                            await studioApi.setPackTrust(
+                              p.packId,
+                              !p.trust.trusted,
+                            );
+                            if (mountedRef.current) {
+                              onPacksChanged();
+                              void loadDoctor();
+                            }
+                          } catch (err) {
+                            if (mountedRef.current)
+                              setError(
+                                err instanceof Error
+                                  ? err.message
+                                  : String(err),
+                              );
+                          } finally {
+                            if (mountedRef.current) setTrustingPackId(null);
                           }
-                        } catch (err) {
-                          if (mountedRef.current) setError(String(err));
-                        } finally {
-                          if (mountedRef.current) setTrustingPackId(null);
-                        }
-                      }}
-                    >
-                      {trustingPackId === p.packId
-                        ? "Updating..."
-                        : p.trust.trusted
-                          ? "Revoke Trust"
-                          : "Trust Pack Scripts"}
-                    </button>
+                        }}
+                      >
+                        {trustingPackId === p.packId
+                          ? "Updating..."
+                          : p.trust.trusted
+                            ? "Revoke Trust"
+                            : "Trust Pack Scripts"}
+                      </button>
+                    </div>
                     {p.studioConfigError && (
-                      <div className="banner warn">{p.studioConfigError}</div>
+                      <div className="banner warn" style={{ marginTop: 6 }}>
+                        {p.studioConfigError}
+                      </div>
                     )}
                   </td>
                   <td>
@@ -427,6 +463,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                   <td>
                     <div className="row">
                       <button
+                        type="button"
                         className="sm"
                         aria-label={`Run typecheck for ${p.packId}`}
                         disabled={!p.trust.trusted || taskBusy}
@@ -444,6 +481,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                         typecheck
                       </button>
                       <button
+                        type="button"
                         className="sm"
                         aria-label={`Run test for ${p.packId}`}
                         disabled={!p.trust.trusted || taskBusy}
@@ -459,6 +497,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                         test
                       </button>
                       <button
+                        type="button"
                         className="sm"
                         aria-label={`Run build for ${p.packId}`}
                         disabled={!p.trust.trusted || taskBusy}
@@ -496,6 +535,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
             <h3 className="panel-title">Live Job Console</h3>
             {activeJobId && streamStatus === "running" && (
               <button
+                type="button"
                 className="sm danger"
                 disabled={cancelingJob}
                 onClick={() => void handleCancelActiveJob()}
@@ -522,7 +562,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
           <div className="row">
             <select
               aria-label="Job History"
-              style={{ width: 280 }}
+              style={{ width: "min(280px, 100%)" }}
               value={activeJobId ?? ""}
               onChange={(e) => {
                 const id = e.target.value || null;
@@ -555,6 +595,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
           className="console"
           ref={consoleRef}
           role="log"
+          tabIndex={0}
           aria-label="Live Job Output Console"
           aria-live="polite"
         >
