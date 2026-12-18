@@ -264,14 +264,18 @@ export function connectSocket(
         `WebSocket connect timeout after ${connectTimeoutMs}ms at ${config.wsBase}`,
       );
       if (!opened && ws.readyState < WebSocket.CLOSED) {
-        lastConnectError = timeoutErr;
+        if (!lastConnectError) lastConnectError = timeoutErr;
         try {
           if (ws.readyState < WebSocket.CLOSING) ws.close();
         } catch {
           /* ignore close errors */
         }
-        closeFallbackTimer = setTimeout(() => fail(timeoutErr), 100);
-        closeFallbackTimer.unref?.();
+        if (closeFallbackTimer === null) {
+          closeFallbackTimer = setTimeout(
+            () => fail(lastConnectError ?? timeoutErr),
+            50,
+          );
+        }
         return;
       }
       fail(timeoutErr);
@@ -284,10 +288,16 @@ export function connectSocket(
         `WebSocket error at ${config.wsBase}${suffix}`,
         ev?.error ? { cause: ev.error } : undefined,
       );
-      // During initial handshake, wait for the paired close event so undici
-      // finishes tearing down the socket before the caller continues.
+      // During initial handshake, wait briefly for the paired close event so undici
+      // finishes tearing down the socket without stalling if onclose is omitted.
       if (!opened) {
         if (!lastConnectError) lastConnectError = err;
+        if (closeFallbackTimer === null) {
+          closeFallbackTimer = setTimeout(
+            () => fail(lastConnectError ?? err),
+            25,
+          );
+        }
         return;
       }
       fail(err);
