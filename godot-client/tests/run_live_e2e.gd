@@ -509,6 +509,7 @@ func _run_suite() -> void:
 					"formatId": fid,
 					"roomMode": "hotseat",
 					"seatCount": ffa_seats,
+					"allowSpectators": true,
 				})
 				_assert(bool(hs_ffa["ok"]), "Created %dP FFA Hotseat room for '%s' (%s)" % [ffa_seats, pid, fid])
 				if bool(hs_ffa["ok"]) and hs_ffa["value"] is Dictionary:

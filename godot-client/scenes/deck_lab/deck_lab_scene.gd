@@ -1147,7 +1147,8 @@ func _on_paste_json_pressed() -> void:
 func _update_json_preview() -> void:
 	if _json_preview_lbl == null or _json_edit == null:
 		return
-	var parsed: Variant = JSON.parse_string(_json_edit.text)
+	var raw_txt := _json_edit.text.strip_edges()
+	var parsed: Variant = JSON.parse_string(raw_txt) if raw_txt != "" else null
 	if parsed is Dictionary and parsed.get("sections") is Dictionary:
 		var sec_dict: Dictionary = parsed["sections"]
 		var total_cards := 0

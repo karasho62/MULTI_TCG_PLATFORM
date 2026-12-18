@@ -701,6 +701,8 @@ func _process(delta: float) -> void:
 		_handle_ws_frame(_ws.get_packet().get_string_from_utf8())
 
 func _handle_ws_frame(raw: String) -> void:
+	if raw.strip_edges() == "":
+		return
 	var parsed := TcgUtils.as_dict(JSON.parse_string(raw))
 	if parsed.get("error") is Dictionary:
 		var err_d: Dictionary = parsed["error"]
