@@ -162,3 +162,122 @@ exit 0
   assert.notEqual(timeoutRes.status, 0);
   assert.match(timeoutRes.stderr, /timed out/);
 });
+
+test("resolveNakamaHttpUrl and GODOT_LOG_FILE enforce bounds, symlink safety, and timeout flushing", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "godot-wave8-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const proj = makeFakeProject(path.join(tmp, "proj"));
+  const classCache = path.join(proj, ".godot", "global_script_class_cache.cfg");
+  const uidCache = path.join(proj, ".godot", "uid_cache.bin");
+  fs.writeFileSync(classCache, "list=[]\n");
+  fs.writeFileSync(uidCache, "uid");
+  const nowSec = Math.floor(Date.now() / 1000);
+  fs.utimesSync(path.join(proj, "project.godot"), nowSec - 20, nowSec - 20);
+  fs.utimesSync(path.join(proj, "main.gd"), nowSec - 20, nowSec - 20);
+  fs.utimesSync(classCache, nowSec - 5, nowSec - 5);
+  fs.utimesSync(uidCache, nowSec - 5, nowSec - 5);
+
+  const stubBin = path.join(tmp, "godot-stub");
+  makeStubExecutable(
+    stubBin,
+    `
+case "$*" in
+  *"--version"*)
+    echo "4.3.stable.official.77dcf97d8"
+    exit 0
+    ;;
+esac
+echo "NAKAMA_URL=$NAKAMA_HTTP_URL"
+if [ "$GODOT_STUB_MODE" = "timeout_after_print" ]; then
+  sleep 2
+  exit 0
+fi
+echo "Passed assertions: 3, Failed: 0"
+echo "=== ALL OK ==="
+exit 0
+`,
+  );
+
+  const logOut = path.join(tmp, "logs", "godot.log");
+  const portRun = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { resolveNakamaHttpUrl, runGodotScript } from ${JSON.stringify(RUNNER_URL)};
+       if (resolveNakamaHttpUrl({ NAKAMA_HTTP_URL: "http://127.0.0.1:9999", NAKAMA_HTTP_PORT: "7350" }) !== "http://127.0.0.1:9999") throw new Error("precedence mismatch");
+       runGodotScript({ scriptResPath: "res://tests/run.gd", expectedBanner: "=== ALL OK ===", suiteName: "TestSuite", projectDir: ${JSON.stringify(proj)} });`,
+    ],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GODOT_BIN: stubBin,
+        NAKAMA_HTTP_PORT: "41234",
+        GODOT_LOG_FILE: logOut,
+      },
+    },
+  );
+  assert.equal(portRun.status, 0, portRun.stderr);
+  assert.match(portRun.stdout, /NAKAMA_URL=http:\/\/127\.0\.0\.1:41234/);
+  assert.match(fs.readFileSync(logOut, "utf8"), /Passed assertions: 3/);
+
+  const badPort = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { runGodotScript } from ${JSON.stringify(RUNNER_URL)};
+       runGodotScript({ scriptResPath: "res://tests/run.gd", expectedBanner: "=== ALL OK ===", suiteName: "TestSuite", projectDir: ${JSON.stringify(proj)} });`,
+    ],
+    {
+      encoding: "utf8",
+      env: { ...process.env, GODOT_BIN: stubBin, NAKAMA_HTTP_PORT: "70000" },
+    },
+  );
+  assert.notEqual(badPort.status, 0);
+  assert.match(badPort.stderr, /Invalid NAKAMA_HTTP_PORT/);
+
+  const symTarget = path.join(tmp, "real.log");
+  const symLog = path.join(tmp, "sym.log");
+  fs.writeFileSync(symTarget, "");
+  fs.symlinkSync(symTarget, symLog);
+  const symRun = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { runGodotScript } from ${JSON.stringify(RUNNER_URL)};
+       runGodotScript({ scriptResPath: "res://tests/run.gd", expectedBanner: "=== ALL OK ===", suiteName: "TestSuite", projectDir: ${JSON.stringify(proj)} });`,
+    ],
+    {
+      encoding: "utf8",
+      env: { ...process.env, GODOT_BIN: stubBin, GODOT_LOG_FILE: symLog },
+    },
+  );
+  assert.notEqual(symRun.status, 0);
+  assert.match(symRun.stderr, /must not be a symlink/);
+
+  const timeoutLog = path.join(tmp, "logs", "timeout.log");
+  const timeoutFlush = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { runGodotScript } from ${JSON.stringify(RUNNER_URL)};
+       runGodotScript({ scriptResPath: "res://tests/run.gd", expectedBanner: "=== ALL OK ===", suiteName: "TestSuite", timeoutMs: 150, projectDir: ${JSON.stringify(proj)} });`,
+    ],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GODOT_BIN: stubBin,
+        GODOT_STUB_MODE: "timeout_after_print",
+        GODOT_LOG_FILE: timeoutLog,
+      },
+    },
+  );
+  assert.notEqual(timeoutFlush.status, 0);
+  assert.match(fs.readFileSync(timeoutLog, "utf8"), /timed out/);
+});

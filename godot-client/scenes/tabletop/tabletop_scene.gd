@@ -23,6 +23,7 @@ var _wait_banner: PanelContainer
 var _wait_label: Label
 var _pending_hotseat_seat: int = -1
 var _last_projection: Dictionary = {}
+var _pre_prompt_card_ref_key: String = ""
 
 func _init() -> void:
 	size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -114,6 +115,7 @@ func _build_ui() -> void:
 	_arrow = TargetingArrow.new()
 	add_child(_arrow)
 	_surface.targeting_started.connect(_arrow.begin_arrow)
+	_surface.targeting_moved.connect(_arrow.update_target)
 	_surface.targeting_ended.connect(_arrow.clear_arrow)
 
 	_fx_bus = AnimationAudioBus.new()
@@ -225,6 +227,7 @@ func _set_locked(locked: bool) -> void:
 func reset_for_match() -> void:
 	_pending_hotseat_seat = -1
 	_last_projection = {}
+	_pre_prompt_card_ref_key = ""
 	if _arrow != null:
 		_arrow.clear_arrow()
 	_surface.clear_board()
@@ -238,6 +241,7 @@ func _on_hotseat_switch_pending(target_seat: int) -> void:
 	_pending_hotseat_seat = target_seat
 	_set_locked(true)
 	_last_projection = {}
+	_pre_prompt_card_ref_key = ""
 	if _arrow != null:
 		_arrow.clear_arrow()
 	_inspector.clear_inspection()
@@ -268,8 +272,21 @@ func apply_projection(projection: Dictionary) -> void:
 		prompt = {}
 	if not prompt.is_empty() and _arrow != null:
 		_arrow.clear_arrow()
+	var was_prompt_visible := _prompt_overlay.visible
+	if not was_prompt_visible and not prompt.is_empty():
+		var vp := get_viewport()
+		var owner := vp.gui_get_focus_owner() if vp != null else null
+		if owner is CardView and _surface.is_ancestor_of(owner):
+			_pre_prompt_card_ref_key = TcgUtils.ref_key((owner as CardView).entity.get("ref"))
+		else:
+			_pre_prompt_card_ref_key = ""
 	_prompt_overlay.show_prompt(prompt, i18n, [], _last_projection, assets, cosmetics.smart_auto_pay if cosmetics != null else true)
 	_rerender()
+	if was_prompt_visible and not _prompt_overlay.visible:
+		var restore_key := _pre_prompt_card_ref_key
+		_pre_prompt_card_ref_key = ""
+		if restore_key != "":
+			_surface.restore_card_focus(restore_key)
 
 func _rerender() -> void:
 	if _last_projection.is_empty():
@@ -308,8 +325,8 @@ func _update_waiting_banner() -> void:
 	var has_actions := not TcgUtils.as_array(legal.get("actions")).is_empty()
 	var waiting := is_seat and not is_game_over and not has_prompt and not has_actions
 	_wait_banner.visible = waiting
-	if waiting and i18n != null:
-		_wait_label.text = i18n.tr_key("table.waiting_opponent")
+	if waiting:
+		_wait_label.text = _tr("table.waiting_opponent", "Waiting for opponent / bot…")
 
 func refresh_locale() -> void:
 	_inspector.refresh_locale()

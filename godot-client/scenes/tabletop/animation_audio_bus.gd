@@ -4,7 +4,13 @@ extends Control
 ## Non-blocking Tween toast banners (Burst / Link / Turn Start / Damage) +
 ## lightweight procedural tabletop SFX with mute toggle.
 
-var cosmetics: CosmeticsManager
+var cosmetics: CosmeticsManager:
+	set(val):
+		if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+			cosmetics.cosmetics_changed.disconnect(_on_cosmetics_changed)
+		cosmetics = val
+		if cosmetics != null:
+			cosmetics.cosmetics_changed.connect(_on_cosmetics_changed)
 var _banner_tween: Tween
 var _banner: PanelContainer
 var _banner_label: Label
@@ -36,6 +42,9 @@ func _init() -> void:
 	add_child(_sfx_player)
 
 func _notification(what: int) -> void:
+	if what == NOTIFICATION_EXIT_TREE:
+		if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+			cosmetics.cosmetics_changed.disconnect(_on_cosmetics_changed)
 	if what == NOTIFICATION_EXIT_TREE or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree()):
 		if _banner_tween != null and _banner_tween.is_valid():
 			_banner_tween.kill()
@@ -43,6 +52,17 @@ func _notification(what: int) -> void:
 		if _banner != null:
 			_banner.visible = false
 			_banner.modulate = Color.WHITE
+
+func _on_cosmetics_changed() -> void:
+	if cosmetics != null and cosmetics.reduced_motion and _banner != null and _banner.visible:
+		if _banner_tween != null and _banner_tween.is_valid():
+			_banner_tween.kill()
+		_banner_tween = null
+		_banner.modulate = Color.WHITE
+		if is_inside_tree():
+			_banner_tween = create_tween()
+			_banner_tween.tween_interval(0.9)
+			_banner_tween.tween_callback(func() -> void: _banner.visible = false)
 
 func show_banner(text: String, accent: Color = TcgThemeFactory.BORDER_ACCENT) -> void:
 	_banner_label.text = text

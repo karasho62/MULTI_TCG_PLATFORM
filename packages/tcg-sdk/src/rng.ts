@@ -40,6 +40,26 @@ export function createRngState(
   return { seed, domain, counter };
 }
 
+function makePreimagePrefix(seed: string, domain: string): string {
+  return JSON.stringify(["tcg-sdk-rng-v1", seed, domain]).slice(0, -1) + ",";
+}
+
+function nextBoundedUintUnchecked(
+  preimagePrefix: string,
+  bound: number,
+  counterStart: number,
+): { value: number; nextCounter: number } {
+  if (bound === 1) return { value: 0, nextCounter: counterStart };
+  const ceiling = Math.floor(MAX_BOUND / bound) * bound;
+  let counter = counterStart;
+  for (;;) {
+    if (counter >= MAX_SAFE_INT) throw new RangeError("RNG counter exhausted");
+    const hex = sha256(preimagePrefix + String(counter++) + "]");
+    const val = parseInt(hex.slice(0, 8), 16);
+    if (val < ceiling) return { value: val % bound, nextCounter: counter };
+  }
+}
+
 /**
  * Deterministic SHA-256 counter stream with rejection sampling (zero modulo bias).
  */
@@ -53,17 +73,11 @@ export function nextBoundedUint(
   checkString(domain, "domain");
   checkInteger(bound, 1, MAX_BOUND, "bound");
   checkInteger(counterStart, 0, MAX_SAFE_INT - 1, "counterStart");
-  if (bound === 1) return { value: 0, nextCounter: counterStart };
-  const ceiling = Math.floor(MAX_BOUND / bound) * bound;
-  let counter = counterStart;
-  for (;;) {
-    if (counter >= MAX_SAFE_INT) throw new RangeError("RNG counter exhausted");
-    const hex = sha256(
-      JSON.stringify(["tcg-sdk-rng-v1", seed, domain, counter++]),
-    );
-    const val = parseInt(hex.slice(0, 8), 16);
-    if (val < ceiling) return { value: val % bound, nextCounter: counter };
-  }
+  return nextBoundedUintUnchecked(
+    makePreimagePrefix(seed, domain),
+    bound,
+    counterStart,
+  );
 }
 
 export function nextRngUint(
@@ -108,17 +122,22 @@ export function shuffleWithRng<T>(
   if (!Array.isArray(items)) {
     throw new TypeError("Invalid items: expected array");
   }
-  let cur = createRngState(state?.seed, state?.domain, state?.counter);
+  const cur = createRngState(state?.seed, state?.domain, state?.counter);
   const out = items.slice();
+  const preimagePrefix = makePreimagePrefix(cur.seed, cur.domain);
+  let counter = cur.counter;
   for (let i = out.length - 1; i > 0; i--) {
-    const pick = nextRngUint(cur, i + 1);
-    cur = pick.state;
+    const pick = nextBoundedUintUnchecked(preimagePrefix, i + 1, counter);
+    counter = pick.nextCounter;
     const j = pick.value;
     const tmp = out[i]!;
     out[i] = out[j]!;
     out[j] = tmp;
   }
-  return { value: out, state: cur };
+  return {
+    value: out,
+    state: { seed: cur.seed, domain: cur.domain, counter },
+  };
 }
 
 export function rollDiceWithRng(
@@ -128,14 +147,19 @@ export function rollDiceWithRng(
 ): { value: number[]; state: RngStreamState } {
   checkInteger(sides, 1, MAX_BOUND, "sides");
   checkInteger(count, 0, 100000, "count");
-  let cur = createRngState(state?.seed, state?.domain, state?.counter);
-  const results: number[] = [];
+  const cur = createRngState(state?.seed, state?.domain, state?.counter);
+  const preimagePrefix = makePreimagePrefix(cur.seed, cur.domain);
+  let counter = cur.counter;
+  const results: number[] = new Array(count);
   for (let i = 0; i < count; i++) {
-    const pick = nextRngUint(cur, sides);
-    cur = pick.state;
-    results.push(pick.value + 1);
+    const pick = nextBoundedUintUnchecked(preimagePrefix, sides, counter);
+    counter = pick.nextCounter;
+    results[i] = pick.value + 1;
   }
-  return { value: results, state: cur };
+  return {
+    value: results,
+    state: { seed: cur.seed, domain: cur.domain, counter },
+  };
 }
 
 export function shuffleDeterministic<T>(

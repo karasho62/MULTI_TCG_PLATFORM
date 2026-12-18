@@ -426,6 +426,7 @@ type CatalogLocation = {
   fullPath: string;
   fileIndex: number;
   index: number;
+  globalIndex: number;
 };
 
 export type LazyCardEntry = {
@@ -709,6 +710,7 @@ function getOrBuildCatalogIndex(pack: DiscoveredPack): CatalogIndexEntry {
     if (sig === "missing") continue;
     const cached = getCachedCardFile(full);
     const cards = cached.envelope.cards;
+    const baseOffset = totalCards;
     totalCards += cards.length;
     for (let i = 0; i < cards.length; i++) {
       const id = cards[i]?.cardId;
@@ -718,6 +720,7 @@ function getOrBuildCatalogIndex(pack: DiscoveredPack): CatalogIndexEntry {
           fullPath: full,
           fileIndex,
           index: i,
+          globalIndex: baseOffset + i,
         });
       }
     }
@@ -947,20 +950,14 @@ export function filterPackCardLazyEntries(
     q3 = queryMaskScratch[3]!;
   }
   const out: LazyCardEntry[] = [];
+  const masks = searchData?.masks;
+  const texts = searchData?.texts;
+  const hasFacetFilters = setId !== "" || cardType !== "" || color !== "";
 
   for (let i = 0; i < entries.length; i++) {
-    const rec = entries[i]!;
-    const { card } = rec;
-    if (setId && card.setId !== setId) continue;
-    if (cardType && card.cardType !== cardType) continue;
-    if (color) {
-      const colors = Array.isArray(card.colors) ? card.colors : [];
-      if (!colors.includes(color)) continue;
-    }
-    if (searchData) {
+    if (masks && texts) {
       if (useTriMask) {
         const base = i * 4;
-        const masks = searchData.masks;
         if (
           (masks[base]! & q0) !== q0 ||
           (masks[base + 1]! & q1) !== q1 ||
@@ -970,7 +967,17 @@ export function filterPackCardLazyEntries(
           continue;
         }
       }
-      if (!searchData.texts[i]!.includes(q)) continue;
+      if (!texts[i]!.includes(q)) continue;
+    }
+    const rec = entries[i]!;
+    if (hasFacetFilters) {
+      const { card } = rec;
+      if (setId && card.setId !== setId) continue;
+      if (cardType && card.cardType !== cardType) continue;
+      if (color) {
+        const colors = Array.isArray(card.colors) ? card.colors : [];
+        if (!colors.includes(color)) continue;
+      }
     }
     out.push(rec);
   }
@@ -1027,19 +1034,33 @@ function getLatestMtimeMs(pathsToCheck: string[]): number {
   return latest;
 }
 
+const DIST_REQUIRED_FILES = [
+  "manifest.json",
+  "board.json",
+  "catalog.json",
+  "rules.es5.js",
+  "client-pack.json",
+] as const;
+
 export function computeDistFreshness(
   pack: DiscoveredPack,
   manifest: PackManifest,
 ): { hasDist: boolean; distFreshness: DistFreshness } {
-  const distManifest = resolveInsideDir(pack.packDir, "dist", "manifest.json");
-  const distRules = resolveInsideDir(pack.packDir, "dist", "rules.es5.js");
-  if (!fs.existsSync(distManifest) || !fs.existsSync(distRules)) {
+  const distMtimes: Array<number | null> = DIST_REQUIRED_FILES.map((file) => {
+    try {
+      return fs.statSync(resolveInsideDir(pack.packDir, "dist", file)).mtimeMs;
+    } catch {
+      return null;
+    }
+  });
+  const presentMtimes = distMtimes.filter((m): m is number => m !== null);
+  if (presentMtimes.length === 0) {
     return { hasDist: false, distFreshness: "missing" };
   }
-  const distTime = Math.min(
-    fs.statSync(distManifest).mtimeMs,
-    fs.statSync(distRules).mtimeMs,
-  );
+  if (presentMtimes.length < DIST_REQUIRED_FILES.length) {
+    return { hasDist: true, distFreshness: "stale" };
+  }
+  const distTime = Math.min(...presentMtimes);
   const directPaths = [
     pack.manifestPath,
     resolveInsideDir(pack.packDir, manifest.boardFile),
@@ -1251,10 +1272,23 @@ export function getPackDetail(
   pack: DiscoveredPack,
   registry: WorkspaceRegistry,
 ): PackDetail {
-  const preReadManifest = readPackManifest(pack);
-  const board = readPackBoard(pack, preReadManifest);
-  const indexEntry = getOrBuildCatalogIndex(pack);
-  const manifest = indexEntry.manifest;
+  let manifest!: PackManifest;
+  let board!: ReturnType<typeof readPackBoard>;
+  let indexEntry!: CatalogIndexEntry;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const sigBefore = statSignature(pack.manifestPath);
+    const preReadManifest = readPackManifest(pack);
+    board = readPackBoard(pack, preReadManifest);
+    indexEntry = getOrBuildCatalogIndex(pack);
+    manifest = indexEntry.manifest;
+    const sigAfter = statSignature(pack.manifestPath);
+    if (sigBefore === sigAfter && indexEntry.manifestSig === sigBefore) {
+      break;
+    }
+    if (attempt < 2) {
+      catalogIndexCache.delete(packLockKey(pack.packDir));
+    }
+  }
   const summary = buildPackSummary(pack, registry, {
     manifest,
     cardCount: indexEntry.totalCards,
@@ -1939,6 +1973,7 @@ export async function updatePackCard(
       atomicWriteFileSync(writePath, serialized);
 
       const nextDigest = computeCardSourceDigest(updated);
+      const cacheKey = packLockKey(pack.packDir);
       try {
         const st = fs.statSync(writePath);
         const nextDigests = cached.digests ? cached.digests.slice() : undefined;
@@ -1961,11 +1996,84 @@ export async function updatePackCard(
         if (full !== writePath) cardFileCache.delete(full);
         cardFileCache.delete(writePath);
         cardFileCache.set(writePath, patchedEntry);
+
+        const nextSig = `${st.dev}:${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+        const existingIndex = catalogIndexCache.get(cacheKey);
+        if (
+          existingIndex &&
+          located &&
+          located.relFile === relFile &&
+          existingIndex.resolvedCardFiles[located.fileIndex] === full
+        ) {
+          existingIndex.fileSigs[located.fileIndex] = nextSig;
+          if (existingIndex.catalog) {
+            existingIndex.catalog.cards[updated.cardId] = updated;
+          }
+          if (
+            existingIndex.lazyEntries &&
+            located.globalIndex < existingIndex.lazyEntries.length
+          ) {
+            existingIndex.lazyEntries[located.globalIndex] = {
+              card: updated,
+              cardFile: relFile,
+              getSourceDigest: () => resolveDigestAt(patchedEntry, idx),
+              getSearchText: () => resolveSearchHaystackAt(patchedEntry, idx),
+            };
+          }
+          if (
+            existingIndex.searchIndex &&
+            located.globalIndex < existingIndex.searchIndex.texts.length
+          ) {
+            const text = resolveSearchHaystackAt(patchedEntry, idx);
+            existingIndex.searchIndex.texts[located.globalIndex] = text;
+            fillThreeGramMask(
+              text,
+              existingIndex.searchIndex.masks,
+              located.globalIndex * 4,
+            );
+          }
+          if (
+            patch.setId !== undefined ||
+            patch.cardType !== undefined ||
+            patch.colors !== undefined
+          ) {
+            const setIds = new Set<string>();
+            const cardTypes = new Set<string>();
+            const colors = new Set<string>();
+            for (const cardFilePath of existingIndex.resolvedCardFiles) {
+              if (!fs.existsSync(cardFilePath)) continue;
+              const facets = resolveCardFileFacets(
+                getCachedCardFile(cardFilePath),
+              );
+              for (const s of facets.setIds) setIds.add(s);
+              for (const t of facets.cardTypes) cardTypes.add(t);
+              for (const c of facets.colors) colors.add(c);
+            }
+            existingIndex.sets = Array.from(setIds).sort();
+            existingIndex.cardTypes = Array.from(cardTypes).sort();
+            existingIndex.colors = Array.from(colors).sort();
+          }
+          if (
+            patch.setId !== undefined ||
+            patch.cardType !== undefined ||
+            patch.colors !== undefined ||
+            patch.cost !== undefined ||
+            patch.level !== undefined ||
+            patch.traits !== undefined ||
+            patch.stats !== undefined ||
+            patch.keywords !== undefined
+          ) {
+            existingIndex.effectiveCatalogByFormat.clear();
+            delete existingIndex.presetValidations;
+          }
+        } else {
+          catalogIndexCache.delete(cacheKey);
+        }
       } catch {
         cardFileCache.delete(full);
         cardFileCache.delete(writePath);
+        catalogIndexCache.delete(cacheKey);
       }
-      catalogIndexCache.delete(packLockKey(pack.packDir));
 
       return {
         card: updated,
@@ -1990,6 +2098,8 @@ const IMAGE_EXTENSIONS: ReadonlyArray<{ ext: string; mime: string }> = [
 
 function isRegularFile(filePath: string): boolean {
   try {
+    const lst = fs.lstatSync(filePath);
+    if (lst.isSymbolicLink()) return false;
     return fs.statSync(filePath).isFile();
   } catch {
     return false;
@@ -2058,7 +2168,12 @@ export function resolveCardArtFile(
     manifest.packId;
 
   const baseDir = path.resolve(settings.godotAssetDir);
-  const namespaceDir = resolveInsideDir(baseDir, assetNamespace);
+  let namespaceDir: string;
+  try {
+    namespaceDir = resolveInsideDir(baseDir, assetNamespace);
+  } catch {
+    return null;
+  }
 
   const candidateBases: { rootDir: string; candidate: string }[] = [];
   const tryPush = (dir: string, ...segs: string[]): void => {

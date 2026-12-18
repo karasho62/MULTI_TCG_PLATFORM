@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { NakamaStatusReport } from "../../../server/studio-types.js";
 import { isAbortError, isSafeHttpUrl, studioApi } from "../api.js";
+import { useI18n } from "../i18n.js";
 import { ErrorBanner, type BannerState } from "./ErrorBanner.js";
 import { JsonPreviewPanel } from "./JsonPreviewPanel.js";
 
@@ -10,10 +11,12 @@ type Props = {
 };
 
 export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
+  const { t } = useI18n();
   const [status, setStatus] = useState<NakamaStatusReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [errorBanner, setErrorBanner] = useState<BannerState | null>(null);
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
   const [focusedReplayId, setFocusedReplayId] = useState<string | null>(null);
   const replayRowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
 
@@ -75,7 +78,16 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
     }
     try {
       const result = await studioApi.listNakamaReplays(signal);
-      if (mountedRef.current && !signal.aborted) setReplays(result.replays);
+      if (mountedRef.current && !signal.aborted) {
+        setReplays(result.replays);
+        if (fromAction) {
+          setStatusAnnouncement(
+            t("nakama.announced.replays_reloaded", {
+              count: result.replays.length,
+            }),
+          );
+        }
+      }
     } catch (err) {
       if (mountedRef.current && !signal.aborted && !isAbortError(err)) {
         setErrorBanner({
@@ -102,6 +114,9 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       if (!mountedRef.current || signal.aborted) return;
       setStatus(s);
       onStatusUpdatedRef.current(s);
+      setStatusAnnouncement(
+        t("nakama.announced.refreshed", { count: s.packCount }),
+      );
       if (s.online && s.packs.length > 0) {
         const chosen = s.packs.find((p) => p.packId === packId) ?? s.packs[0]!;
         setPackId(chosen.packId);
@@ -196,20 +211,25 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
 
   const handleLookupRoom = () => {
     if (!lookupRoomCode.trim()) return;
+    const code = lookupRoomCode.trim();
     return runAction(async (signal) => {
-      const res = await studioApi.getNakamaRoom(lookupRoomCode.trim(), signal);
-      if (mountedRef.current && !signal.aborted) setRoomResult(res);
+      const res = await studioApi.getNakamaRoom(code, signal);
+      if (mountedRef.current && !signal.aborted) {
+        setRoomResult(res);
+        setStatusAnnouncement(t("nakama.announced.loaded_room", { code }));
+      }
     });
   };
 
   const handleLookupSeries = () => {
     if (!lookupSeriesCode.trim()) return;
+    const code = lookupSeriesCode.trim();
     return runAction(async (signal) => {
-      const res = await studioApi.getNakamaSeries(
-        lookupSeriesCode.trim(),
-        signal,
-      );
-      if (mountedRef.current && !signal.aborted) setSeriesResult(res);
+      const res = await studioApi.getNakamaSeries(code, signal);
+      if (mountedRef.current && !signal.aborted) {
+        setSeriesResult(res);
+        setStatusAnnouncement(t("nakama.announced.loaded_series", { code }));
+      }
     });
   };
 
@@ -220,6 +240,9 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       if (mountedRef.current && !signal.aborted) {
         setInspectedPackId(targetPackId);
         setInspectedPack(data);
+        setStatusAnnouncement(
+          t("nakama.announced.loaded_pack", { packId: targetPackId }),
+        );
       }
     });
   };
@@ -228,7 +251,12 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
     if (!replayId) return;
     return runAction(async (signal) => {
       const data = await studioApi.getNakamaReplay(replayId, signal);
-      if (mountedRef.current && !signal.aborted) setSelectedReplay(data);
+      if (mountedRef.current && !signal.aborted) {
+        setSelectedReplay(data);
+        setStatusAnnouncement(
+          t("nakama.announced.loaded_replay", { replayId }),
+        );
+      }
     });
   };
 
@@ -237,6 +265,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       await navigator.clipboard.writeText(val);
       if (!mountedRef.current) return;
       setCopiedText(val);
+      setStatusAnnouncement(t("nakama.announced.copied"));
       if (copyTimerRef.current !== null)
         window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
@@ -265,6 +294,14 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
 
   return (
     <div className="stack">
+      <div
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {statusAnnouncement}
+      </div>
       {errorBanner && (
         <ErrorBanner
           banner={errorBanner}
@@ -299,10 +336,12 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
               ))}
             <button
               type="button"
-              onClick={() => void refreshStatus()}
-              disabled={loading}
+              aria-disabled={loading}
+              onClick={() => {
+                if (!loading) void refreshStatus();
+              }}
             >
-              {loading ? "Checking..." : "Refresh"}
+              {loading ? "Checking..." : t("common.refresh")}
             </button>
           </div>
         </div>
@@ -531,8 +570,14 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
             />
             <button
               type="button"
-              disabled={actionBusy || !status?.online || !lookupRoomCode.trim()}
-              onClick={() => void handleLookupRoom()}
+              aria-disabled={
+                actionBusy || !status?.online || !lookupRoomCode.trim()
+              }
+              onClick={() => {
+                if (!actionBusy && status?.online && lookupRoomCode.trim()) {
+                  void handleLookupRoom();
+                }
+              }}
             >
               Inspect Room
             </button>
@@ -560,10 +605,14 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
             />
             <button
               type="button"
-              disabled={
+              aria-disabled={
                 actionBusy || !status?.online || !lookupSeriesCode.trim()
               }
-              onClick={() => void handleLookupSeries()}
+              onClick={() => {
+                if (!actionBusy && status?.online && lookupSeriesCode.trim()) {
+                  void handleLookupSeries();
+                }
+              }}
             >
               Inspect Series
             </button>
@@ -588,19 +637,27 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
             </div>
           </div>
           <div className="row" role="group" aria-label="Mounted Nakama Packs">
-            {(status?.packs ?? []).map((p) => (
-              <button
-                key={p.packId}
-                type="button"
-                className={`sm ${inspectedPackId === p.packId ? "primary" : ""}`}
-                aria-pressed={inspectedPackId === p.packId}
-                aria-label={`Inspect pack ${p.packId}`}
-                disabled={actionBusy || loading || !status?.online}
-                onClick={() => void handleInspectPack(p.packId)}
-              >
-                Inspect {p.packId}
-              </button>
-            ))}
+            {(status?.packs ?? []).length === 0 ? (
+              <span className="muted">{t("nakama.no_packs")}</span>
+            ) : (
+              (status?.packs ?? []).map((p) => (
+                <button
+                  key={p.packId}
+                  type="button"
+                  className={`sm ${inspectedPackId === p.packId ? "primary" : ""}`}
+                  aria-pressed={inspectedPackId === p.packId}
+                  aria-label={`Inspect pack ${p.packId}`}
+                  aria-disabled={actionBusy || loading || !status?.online}
+                  onClick={() => {
+                    if (!actionBusy && !loading && status?.online) {
+                      void handleInspectPack(p.packId);
+                    }
+                  }}
+                >
+                  Inspect {p.packId}
+                </button>
+              ))
+            )}
           </div>
         </div>
         <JsonPreviewPanel data={inspectedPack} label="Mounted Pack JSON" />
@@ -614,8 +671,12 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
           <button
             type="button"
             className="sm"
-            disabled={actionBusy || loading || !status?.online}
-            onClick={() => void reloadReplays(true)}
+            aria-disabled={actionBusy || loading || !status?.online}
+            onClick={() => {
+              if (!actionBusy && !loading && status?.online) {
+                void reloadReplays(true);
+              }
+            }}
           >
             Reload Replays
           </button>

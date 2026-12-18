@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { preflightDir } from "./stage-packs.mjs";
 
 const DEFAULT_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -184,6 +185,57 @@ function stripMarkdownCode(markdown) {
   return withoutFences.replace(/`[^`\n]*`/g, "");
 }
 
+function slugifyHeading(rawHeading) {
+  const plain = rawHeading
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/<[^>]+>/g, "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N} _-]/gu, "")
+    .replace(/ /g, "-");
+  return plain;
+}
+
+function collectMarkdownHeadingSlugs(markdown) {
+  const withoutFences = markdown.replace(
+    /^(```|~~~)[^\n]*\n[\s\S]*?^\1[ \t]*$/gm,
+    "",
+  );
+  const slugs = new Set(["top"]);
+  const counts = new Map();
+  for (const line of withoutFences.split(/\r?\n/)) {
+    const m = line.match(/^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/);
+    if (!m) continue;
+    const base = slugifyHeading(m[1]);
+    if (!base) continue;
+    const seen = counts.get(base) ?? 0;
+    counts.set(base, seen + 1);
+    slugs.add(seen === 0 ? base : `${base}-${seen}`);
+  }
+  return slugs;
+}
+
+function isDocScopePath(rel) {
+  return (
+    rel === "README.md" ||
+    rel === "CONTEXT.md" ||
+    rel === "CHANGELOG.md" ||
+    rel.startsWith("docs/")
+  );
+}
+
+function extractMarkdownLinks(stripped) {
+  const links = [];
+  for (const match of stripped.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) {
+    links.push(match[1].trim());
+  }
+  for (const match of stripped.matchAll(/^\s*\[[^\]]+\]:\s*(\S+)/gm)) {
+    links.push(match[1].trim().replace(/^<|>$/g, ""));
+  }
+  return links;
+}
+
 function extractUrls(text) {
   const urls = [];
   for (const match of text.matchAll(/https?:\/\/[^\s)"'`<>\\]+/g)) {
@@ -300,16 +352,215 @@ function checkApiCompatibility(root, baseRef) {
   return violations;
 }
 
+const CONVENTIONAL_COMMIT_RE =
+  /^(?:Merge .+|Revert .+|(?:feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert|merge)(?:\([a-z0-9._/,-]+\))?!?:\s+\S.*)$/;
+const SAFE_STAGE_PACK_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const STRICT_SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
+
+function scanPlainTextHygiene(checkName, label, text, hashes, violations) {
+  for (const rawUrl of extractUrls(text)) {
+    if (!isAllowedUrl(rawUrl)) {
+      violations.push({
+        check: checkName,
+        file: label,
+        detail: `Unapproved external URL: ${rawUrl}`,
+      });
+    }
+  }
+  if (hashes.size > 0) {
+    for (const digest of scanTextForHashes(text, hashes)) {
+      violations.push({
+        check: checkName,
+        file: label,
+        detail: `Matched salted hygiene digest ${digest}`,
+      });
+    }
+  }
+}
+
+function checkCommitHistory(root, baseRef, hashes) {
+  const violations = [];
+  const logRes = git(
+    root,
+    [
+      "log",
+      "--format=%H%x1f%s%x1f%b%x1e",
+      baseRef ? `${baseRef}..HEAD` : "-n",
+      ...(baseRef ? [] : ["20"]),
+    ],
+    true,
+  );
+  if (logRes.status !== 0) {
+    throw new Error(
+      `Failed to read git commit log${baseRef ? ` (${baseRef}..HEAD)` : ""}: ${(logRes.stderr || "").trim()}`,
+    );
+  }
+  const records = (logRes.stdout || "")
+    .split("\x1e")
+    .map((r) => r.trim())
+    .filter(Boolean);
+  for (const rec of records) {
+    const [sha = "", subject = "", body = ""] = rec.split("\x1f");
+    const shortSha = sha.slice(0, 8) || "commit";
+    if (subject && !CONVENTIONAL_COMMIT_RE.test(subject)) {
+      violations.push({
+        check: "commit-hygiene",
+        file: `commit:${shortSha}`,
+        detail: "Commit subject does not follow Conventional Commits format",
+      });
+    }
+    scanPlainTextHygiene(
+      "commit-hygiene",
+      `commit:${shortSha}`,
+      `${subject}\n${body}`,
+      hashes,
+      violations,
+    );
+  }
+  return violations;
+}
+
+function checkStagedPacksDir(root, relOrAbsDir, hashes) {
+  const violations = [];
+  const targetDir = path.resolve(root, relOrAbsDir || ".local-packs");
+  const dirLabel =
+    path.relative(root, targetDir).replace(/\\/g, "/") || ".local-packs";
+  const rootStat = fs.lstatSync(targetDir, { throwIfNoEntry: false });
+  if (!rootStat) {
+    violations.push({
+      check: "stage-schema",
+      file: dirLabel,
+      detail: `Staged pack directory not found: ${dirLabel}`,
+    });
+    return violations;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    violations.push({
+      check: "stage-schema",
+      file: dirLabel,
+      detail: `Staged pack path must be a real directory: ${dirLabel}`,
+    });
+    return violations;
+  }
+
+  const indexPath = path.join(targetDir, "index.json");
+  const indexStat = fs.lstatSync(indexPath, { throwIfNoEntry: false });
+  if (!indexStat || indexStat.isSymbolicLink() || !indexStat.isFile()) {
+    violations.push({
+      check: "stage-schema",
+      file: `${dirLabel}/index.json`,
+      detail: "Missing regular index.json in staged directory",
+    });
+    return violations;
+  }
+
+  let index;
+  try {
+    index = JSON.parse(fs.readFileSync(indexPath, "utf8"));
+  } catch (err) {
+    violations.push({
+      check: "stage-schema",
+      file: `${dirLabel}/index.json`,
+      detail: `Invalid JSON: ${err.message}`,
+    });
+    return violations;
+  }
+  if (index?.schema !== "tcg-packs-index-1" || !Array.isArray(index?.packs)) {
+    violations.push({
+      check: "stage-schema",
+      file: `${dirLabel}/index.json`,
+      detail:
+        'Expected schema "tcg-packs-index-1" with an array of staged packs',
+    });
+    return violations;
+  }
+
+  const seenIds = new Set();
+  for (const entry of index.packs) {
+    const packId = entry?.packId;
+    const packVersion = entry?.packVersion;
+    if (typeof packId !== "string" || !SAFE_STAGE_PACK_ID.test(packId)) {
+      violations.push({
+        check: "stage-schema",
+        file: `${dirLabel}/index.json`,
+        detail: `Invalid staged packId "${String(packId)}"`,
+      });
+      continue;
+    }
+    if (seenIds.has(packId)) {
+      violations.push({
+        check: "stage-schema",
+        file: `${dirLabel}/index.json`,
+        detail: `Duplicate staged packId "${packId}"`,
+      });
+      continue;
+    }
+    seenIds.add(packId);
+    if (
+      typeof packVersion !== "string" ||
+      !STRICT_SEMVER_RE.test(packVersion)
+    ) {
+      violations.push({
+        check: "stage-schema",
+        file: `${dirLabel}/${packId}/manifest.json`,
+        detail: `Invalid staged packVersion "${String(packVersion)}"`,
+      });
+    }
+    const packDir = path.join(targetDir, packId);
+    try {
+      const manifest = preflightDir(packDir);
+      if (manifest.packId !== packId || manifest.packVersion !== packVersion) {
+        violations.push({
+          check: "stage-schema",
+          file: `${dirLabel}/${packId}/manifest.json`,
+          detail: `Index metadata (${packId}@${packVersion}) disagrees with manifest.json (${manifest.packId}@${manifest.packVersion})`,
+        });
+      }
+    } catch (err) {
+      violations.push({
+        check: "stage-schema",
+        file: `${dirLabel}/${packId}`,
+        detail: err.message,
+      });
+      continue;
+    }
+    for (const fileName of [
+      "manifest.json",
+      "board.json",
+      "catalog.json",
+      "client-pack.json",
+      "rules.es5.js",
+    ]) {
+      const fAbs = path.join(packDir, fileName);
+      const txt = fs.readFileSync(fAbs, "utf8");
+      scanPlainTextHygiene(
+        "stage-schema",
+        `${dirLabel}/${packId}/${fileName}`,
+        txt,
+        hashes,
+        violations,
+      );
+    }
+  }
+  return violations;
+}
+
 export function runHygieneCheck(options = {}) {
   const root = path.resolve(options.root || DEFAULT_ROOT);
   const includeUntracked = options.includeUntracked === true;
   const baseRef = options.base || null;
+  const linksScope = options.linksScope === "docs" ? "docs" : "all";
+  const checkLinks = options.checkLinks !== false;
+  const checkCommits = options.checkCommits === true;
+  const checkStageSchema = options.checkStageSchema ?? null;
   const blocklistPath =
     options.blocklist || process.env.TCG_HYGIENE_BLOCKLIST || null;
 
   const { hashes } = loadBlocklistHashes(blocklistPath);
   const files = listFiles(root, includeUntracked);
   const violations = [];
+  const headingCache = new Map();
   let checkedLinks = 0;
   let checkedUrls = 0;
 
@@ -387,15 +638,23 @@ export function runHygieneCheck(options = {}) {
       }
     }
 
-    if (ext === ".md") {
+    if (
+      ext === ".md" &&
+      checkLinks &&
+      (linksScope === "all" || isDocScopePath(rel))
+    ) {
       const stripped = stripMarkdownCode(text);
       const mdDir = path.dirname(rel);
-      for (const match of stripped.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) {
-        const rawHref = match[1].trim();
+      for (const rawHref of extractMarkdownLinks(stripped)) {
         const withoutTitle = rawHref.split(/\s+/)[0] || "";
-        const target = withoutTitle.split("#")[0].split("?")[0];
-        if (!target || /^[a-z][a-z0-9+.-]*:/i.test(target)) continue;
-        const resolvedAbs = path.resolve(root, mdDir, target);
+        const hashIdx = withoutTitle.indexOf("#");
+        const targetWithQuery =
+          hashIdx >= 0 ? withoutTitle.slice(0, hashIdx) : withoutTitle;
+        const rawFrag = hashIdx >= 0 ? withoutTitle.slice(hashIdx + 1) : "";
+        const target = targetWithQuery.split("?")[0];
+        if (/^[a-z][a-z0-9+.-]*:/i.test(target)) continue;
+        if (!target && !rawFrag) continue;
+        const resolvedAbs = target ? path.resolve(root, mdDir, target) : abs;
         const relFromRoot = path
           .relative(root, resolvedAbs)
           .replace(/\\/g, "/");
@@ -410,6 +669,35 @@ export function runHygieneCheck(options = {}) {
             file: rel,
             detail: `Broken or case-mismatched relative link: ${rawHref}`,
           });
+          continue;
+        }
+        if (rawFrag && path.extname(relFromRoot).toLowerCase() === ".md") {
+          let decodedFrag;
+          try {
+            decodedFrag = decodeURIComponent(rawFrag).toLowerCase();
+          } catch {
+            violations.push({
+              check: "markdown-links",
+              file: rel,
+              detail: `Malformed URI fragment in link: ${rawHref}`,
+            });
+            continue;
+          }
+          if (!headingCache.has(relFromRoot)) {
+            const targetText = fs.readFileSync(resolvedAbs, "utf8");
+            headingCache.set(
+              relFromRoot,
+              collectMarkdownHeadingSlugs(targetText),
+            );
+          }
+          const headings = headingCache.get(relFromRoot);
+          if (!headings.has(decodedFrag)) {
+            violations.push({
+              check: "markdown-links",
+              file: rel,
+              detail: `Missing markdown heading anchor '#${rawFrag}' in ${relFromRoot}`,
+            });
+          }
         }
       }
     }
@@ -436,6 +724,34 @@ export function runHygieneCheck(options = {}) {
     violations.push(...checkApiCompatibility(root, baseRef));
   }
 
+  if (checkCommits) {
+    violations.push(...checkCommitHistory(root, baseRef, hashes));
+  }
+  if (options.commitMsgFile) {
+    const msgText = fs.readFileSync(
+      path.resolve(root, options.commitMsgFile),
+      "utf8",
+    );
+    const firstLine = msgText.split(/\r?\n/)[0] || "";
+    if (!firstLine.trim() || !CONVENTIONAL_COMMIT_RE.test(firstLine.trim())) {
+      violations.push({
+        check: "commit-hygiene",
+        file: options.commitMsgFile,
+        detail: "Commit message title does not follow Conventional Commits",
+      });
+    }
+    scanPlainTextHygiene(
+      "commit-hygiene",
+      options.commitMsgFile,
+      msgText,
+      hashes,
+      violations,
+    );
+  }
+  if (checkStageSchema !== null) {
+    violations.push(...checkStagedPacksDir(root, checkStageSchema, hashes));
+  }
+
   return {
     ok: violations.length === 0,
     filesScanned: files.length,
@@ -453,13 +769,52 @@ function parseCliArgs(argv) {
     base: null,
     root: null,
     blocklist: null,
+    linksScope: "all",
+    checkLinks: true,
+    checkCommits: false,
+    commitMsgFile: null,
+    checkStageSchema: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--json") opts.json = true;
     else if (arg === "--include-untracked") opts.includeUntracked = true;
-    else if (arg === "--base" || arg === "--root" || arg === "--blocklist") {
+    else if (arg === "--check-links") opts.checkLinks = true;
+    else if (arg === "--check-commits") opts.checkCommits = true;
+    else if (arg === "--check-stage-schema") {
+      const next = argv[i + 1];
+      if (next && !next.startsWith("-")) {
+        opts.checkStageSchema = next;
+        i++;
+      } else {
+        opts.checkStageSchema = ".local-packs";
+      }
+    } else if (arg.startsWith("--check-stage-schema=")) {
+      opts.checkStageSchema = arg.slice(21) || ".local-packs";
+    } else if (arg === "--links-scope") {
+      const val = argv[++i];
+      if (val !== "docs" && val !== "all") {
+        throw new Error(
+          `Invalid --links-scope '${String(val)}': expected docs or all`,
+        );
+      }
+      opts.linksScope = val;
+    } else if (arg.startsWith("--links-scope=")) {
+      const val = arg.slice(14);
+      if (val !== "docs" && val !== "all") {
+        throw new Error(`Invalid --links-scope '${val}': expected docs or all`);
+      }
+      opts.linksScope = val;
+    } else if (arg === "--commit-msg-file") {
+      const val = argv[++i];
+      if (!val || val.startsWith("-")) {
+        throw new Error("Missing value for --commit-msg-file");
+      }
+      opts.commitMsgFile = val;
+    } else if (arg.startsWith("--commit-msg-file=")) {
+      opts.commitMsgFile = arg.slice(18);
+    } else if (arg === "--base" || arg === "--root" || arg === "--blocklist") {
       const val = argv[++i];
       if (!val || val.startsWith("-")) {
         throw new Error(`Missing value for ${arg}`);
@@ -487,8 +842,8 @@ if (isMain) {
   }
   if (opts.help) {
     console.log(
-      "Usage: node scripts/check-ip-hygiene.mjs [--base <ref>] [--include-untracked] [--blocklist <path>] [--root <dir>] [--json] [--help]\n" +
-        "Runs allowlist-first binary/URL/pack gates, case-exact markdown relative link checks, salted blocklist checks, and optional base-diff API compatibility checks.",
+      "Usage: node scripts/check-ip-hygiene.mjs [--base <ref>] [--include-untracked] [--check-links] [--links-scope <docs|all>] [--check-commits] [--commit-msg-file <path>] [--check-stage-schema [dir]] [--blocklist <path>] [--root <dir>] [--json] [--help]\n" +
+        "Runs allowlist-first binary/URL/pack gates, case-exact markdown relative link & heading-anchor checks, salted blocklist checks, optional staged-pack schema validation, and optional base-diff API/commit checks.",
     );
     process.exit(0);
   }

@@ -5,25 +5,50 @@ import {
   isSafeNonNegativeInt,
 } from "./json.js";
 import { clone, contentDigest } from "./facilities.js";
+import type { AuthorityErrorCode } from "./authority.js";
 
-export type DiagnosticError = {
-  code: string;
+export type DeckValidationErrorCode =
+  | "INVALID_DECK"
+  | "MISSING_SECTION"
+  | "SECTION_SIZE_INVALID"
+  | "INVALID_CARD_ID"
+  | "UNKNOWN_CARD"
+  | "DISALLOWED_CARD_TYPE"
+  | "BANNED_CARD"
+  | "COPY_LIMIT_EXCEEDED"
+  | "COLOR_COUNT_INVALID";
+
+export type ReplayErrorCode =
+  "INVALID_REPLAY_PARAMS" | "REPLAY_MISMATCH" | "REPLAY_DIVERGENCE";
+
+export type SeatRingErrorCode = "INVALID_SEAT_RING";
+
+export type KernelErrorCode =
+  | AuthorityErrorCode
+  | DeckValidationErrorCode
+  | ReplayErrorCode
+  | SeatRingErrorCode;
+
+export type DiagnosticError<TCode extends string = string> = {
+  code: TCode;
   message: string;
   path?: string;
 };
 
-export type Outcome<T> =
-  { ok: true; value: T } | { ok: false; errors: DiagnosticError[] };
+export type Outcome<T, TCode extends string = string> =
+  { ok: true; value: T } | { ok: false; errors: DiagnosticError<TCode>[] };
 
-export function ok<T>(value: T): Outcome<T> {
+export function ok<T, TCode extends string = string>(
+  value: T,
+): Outcome<T, TCode> {
   return { ok: true, value };
 }
 
-export function fail(
-  code: string,
+export function fail<TCode extends string = string>(
+  code: TCode,
   message: string,
   path?: string,
-): Outcome<never> {
+): Outcome<never, TCode> {
   return {
     ok: false,
     errors:

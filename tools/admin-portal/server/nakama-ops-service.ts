@@ -10,6 +10,7 @@ import type {
   NakamaConnectionConfig,
   NakamaPackSummary,
   NakamaStatusReport,
+  StudioErrorCode,
 } from "./studio-types.js";
 import type { WorkspaceRegistry } from "./workspace-registry.js";
 
@@ -281,7 +282,7 @@ export async function getNakamaStatus(
 
 function validateNakamaIdentifier(
   raw: string,
-  code: string,
+  code: StudioErrorCode,
   label: string,
 ): string {
   const trimmed = typeof raw === "string" ? raw.trim() : "";

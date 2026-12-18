@@ -10,6 +10,7 @@ signal entity_clicked(entity: Dictionary, meta: Dictionary)
 signal action_triggered(intent: Dictionary)
 signal team_target_clicked(team_id: String)
 signal targeting_started(from_global: Vector2, color: Color)
+signal targeting_moved(target_global: Vector2)
 signal targeting_ended()
 
 func render_projection(

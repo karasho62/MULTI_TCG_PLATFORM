@@ -2,6 +2,7 @@ import {
   AuthorityOwner,
   createRejectedReceipt,
   isPlainObject,
+  isSafeNonNegativeInt,
   LifecycleClockManager,
   chooseDefaultBotAction,
   PLATFORM_PROTOCOL_VERSION,
@@ -69,6 +70,9 @@ type MatchRuntimeClosure = {
   clocks: LifecycleClockManager;
   presences: Record<string, nkruntime.Presence>;
   spectatorSessionIds: Record<string, boolean>;
+  cacheTopologySessions: Record<string, boolean>;
+  topologyDeliveredSessions: Record<string, boolean>;
+  seatByIndex: Record<number, MatchSeed["seats"][number]>;
   hotseatViewSeat: number;
   botCooldownTicks: number;
   botConsecutiveRejects: number;
@@ -78,7 +82,7 @@ type MatchRuntimeClosure = {
   authorizedSpectatorUserIds: Record<string, boolean>;
   pendingJoinRoles: Record<
     string,
-    { role: "seat" | "spectator"; expiresAtMs: number }
+    { role: "seat" | "spectator"; expiresAtMs: number; cacheTopology?: boolean }
   >;
   createdAtMs: number;
   emptySinceMs: number | null;
@@ -132,9 +136,8 @@ function resolveViewerForPresence(
   if (
     closure.roomMode === "hotseat" &&
     p.userId === closure.hostUserId &&
-    closure.authority.seed.seats.some(
-      (s) => s.seatIndex === closure.hotseatViewSeat,
-    )
+    isSafeNonNegativeInt(closure.hotseatViewSeat) &&
+    Boolean(closure.seatByIndex[closure.hotseatViewSeat])
   ) {
     return { kind: "seat" as const, seatIndex: closure.hotseatViewSeat };
   }
@@ -154,9 +157,16 @@ function sendProjectionTo(
   omitTopology?: boolean,
 ) {
   try {
+    const shouldOmit =
+      omitTopology !== undefined
+        ? omitTopology
+        : Boolean(
+            closure.cacheTopologySessions[p.sessionId] &&
+            closure.topologyDeliveredSessions[p.sessionId],
+          );
     const proj = closure.authority.project(
       resolveViewerForPresence(closure, p),
-      omitTopology
+      shouldOmit
         ? { skipClone: true, omitTopology: true }
         : { skipClone: true },
     );
@@ -167,6 +177,9 @@ function sendProjectionTo(
       null,
       true,
     );
+    if (!shouldOmit && closure.cacheTopologySessions[p.sessionId]) {
+      closure.topologyDeliveredSessions[p.sessionId] = true;
+    }
     if (clockJson !== undefined) {
       if (clockJson !== null)
         dispatcher.broadcastMessage(OP_CLOCKS, clockJson, [p], null, true);
@@ -257,10 +270,7 @@ function syncClocks(
   try {
     const facts = closure.authority.getClockFacts();
     if (closure.clocks.getPhase() === "waiting_for_players") {
-      if (
-        !closure.clocks.snapshot(facts, nowMs).seats.every((s) => s.connected)
-      )
-        return;
+      if (!closure.clocks.areAllSeatsConnected()) return;
       closure.clocks.setPhase("playing", nowMs);
       closure.botCooldownTicks = 4;
     }
@@ -439,6 +449,13 @@ export const matchInit: nkruntime.MatchInitFunction = (
   for (const seat of seatParams)
     if (!seat.isBot && seat.userId.indexOf("hotseat-seat-") !== 0)
       authorizedSpectatorUserIds[seat.userId] = true;
+  const seatByIndex: Record<number, MatchSeed["seats"][number]> =
+    Object.create(null);
+  for (const s of created.value.seed.seats) {
+    if (isSafeNonNegativeInt(s.seatIndex)) {
+      seatByIndex[s.seatIndex] = s;
+    }
+  }
   closures[matchId] = {
     allowSpectators: safeParams.allowSpectators === true,
     authorizedSpectatorUserIds,
@@ -479,6 +496,9 @@ export const matchInit: nkruntime.MatchInitFunction = (
     clocks,
     presences: Object.create(null),
     spectatorSessionIds: Object.create(null),
+    cacheTopologySessions: Object.create(null),
+    topologyDeliveredSessions: Object.create(null),
+    seatByIndex,
     hotseatViewSeat: seatParams[0]?.seatIndex ?? 0,
     botCooldownTicks: 0,
     botConsecutiveRejects: 0,
@@ -496,6 +516,16 @@ export const matchInit: nkruntime.MatchInitFunction = (
   };
 };
 
+export type NakamaMatchJoinRejectCode =
+  "MATCH_GONE" | "MATCH_CLOSING" | "SPECTATORS_NOT_ALLOWED" | "NOT_MEMBER";
+
+function rejectJoin(
+  state: nkruntime.MatchState,
+  rejectMessage: NakamaMatchJoinRejectCode,
+) {
+  return { state, accept: false, rejectMessage };
+}
+
 export const matchJoinAttempt: nkruntime.MatchJoinAttemptFunction = (
   ctx,
   _logger,
@@ -507,7 +537,7 @@ export const matchJoinAttempt: nkruntime.MatchJoinAttemptFunction = (
   metadata,
 ) => {
   const closure = closures[matchIdOf(ctx)];
-  if (!closure) return { state, accept: false, rejectMessage: "MATCH_GONE" };
+  if (!closure) return rejectJoin(state, "MATCH_GONE");
 
   const nowMs = Date.now();
   for (const sid of Object.keys(closure.pendingJoinRoles))
@@ -516,8 +546,10 @@ export const matchJoinAttempt: nkruntime.MatchJoinAttemptFunction = (
   if (
     closure.clocks.getPhase() === "closing" ||
     closure.authority.getGameOver()
-  )
-    return { state, accept: false, rejectMessage: "MATCH_CLOSING" };
+  ) {
+    delete closure.pendingJoinRoles[presence.sessionId];
+    return rejectJoin(state, "MATCH_CLOSING");
+  }
   const spectate = metadata?.spectator === "true";
   const seated = closure.authority.getSeatForUser(presence.userId) !== null;
   const host = presence.userId === closure.hostUserId;
@@ -527,13 +559,18 @@ export const matchJoinAttempt: nkruntime.MatchJoinAttemptFunction = (
       !closure.authorizedSpectatorUserIds[presence.userId] &&
       !seated &&
       !host
-    )
-      return { state, accept: false, rejectMessage: "SPECTATORS_NOT_ALLOWED" };
-  } else if (!seated && !(closure.roomMode === "hotseat" && host))
-    return { state, accept: false, rejectMessage: "NOT_MEMBER" };
+    ) {
+      delete closure.pendingJoinRoles[presence.sessionId];
+      return rejectJoin(state, "SPECTATORS_NOT_ALLOWED");
+    }
+  } else if (!seated && !(closure.roomMode === "hotseat" && host)) {
+    delete closure.pendingJoinRoles[presence.sessionId];
+    return rejectJoin(state, "NOT_MEMBER");
+  }
   closure.pendingJoinRoles[presence.sessionId] = {
     role: spectate ? "spectator" : "seat",
     expiresAtMs: nowMs + PENDING_JOIN_TTL_MS,
+    cacheTopology: metadata?.cacheTopology === "true",
   };
   return { state, accept: true };
 };
@@ -556,6 +593,12 @@ export const matchJoin: nkruntime.MatchJoinFunction = (
     const pending = closure.pendingJoinRoles[p.sessionId];
     delete closure.pendingJoinRoles[p.sessionId];
     closure.presences[p.sessionId] = p;
+    if (pending?.cacheTopology) {
+      closure.cacheTopologySessions[p.sessionId] = true;
+    } else {
+      delete closure.cacheTopologySessions[p.sessionId];
+    }
+    delete closure.topologyDeliveredSessions[p.sessionId];
     const seat = closure.authority.getSeatForUser(p.userId);
     const isHotseatOwner =
       closure.roomMode === "hotseat" && p.userId === closure.hostUserId;
@@ -608,6 +651,8 @@ export const matchLeave: nkruntime.MatchLeaveFunction = (
     delete closure.pendingJoinRoles[p.sessionId];
     delete closure.presences[p.sessionId];
     delete closure.spectatorSessionIds[p.sessionId];
+    delete closure.cacheTopologySessions[p.sessionId];
+    delete closure.topologyDeliveredSessions[p.sessionId];
     if (!wasPresent || wasSpectator) continue;
     seatLeft = true;
     const seat = closure.authority.getSeatForUser(p.userId);
@@ -688,7 +733,13 @@ function advanceClocks(
     let failed = false;
     for (const { seatIndex } of expiries) {
       if (authority.getGameOver()) break;
-      const seatSeed = all.find((s) => s.seatIndex === seatIndex);
+      if (closure.eliminatedSeats[seatIndex]) {
+        clocks.markConnected(seatIndex, nowMs);
+        continue;
+      }
+      const seatSeed = isSafeNonNegativeInt(seatIndex)
+        ? closure.seatByIndex[seatIndex]
+        : undefined;
       if (!seatSeed) {
         failed = true;
         break;
@@ -807,7 +858,7 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
     }
     if (msg.opCode === OP_SYNC) {
       let seatViewChanged = false;
-      let omitTopology = false;
+      let omitTopology: boolean | undefined;
       let sinceRevision: number | undefined;
       try {
         const raw = msg.data?.byteLength ? nk.binaryToString(msg.data) : "";
@@ -819,18 +870,15 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
             sender.userId === closure.hostUserId
           ) {
             const seat = parsed.hotseatViewSeat;
-            if (
-              typeof seat === "number" &&
-              Number.isInteger(seat) &&
-              closure.authority.seed.seats.some((s) => s.seatIndex === seat)
-            ) {
+            if (isSafeNonNegativeInt(seat) && closure.seatByIndex[seat]) {
               if (closure.hotseatViewSeat !== seat) {
                 closure.hotseatViewSeat = seat;
                 seatViewChanged = true;
               }
             }
           }
-          if (parsed.omitTopology === true) omitTopology = true;
+          if (typeof parsed.omitTopology === "boolean")
+            omitTopology = parsed.omitTopology;
           if (
             typeof parsed.sinceRevision === "number" &&
             Number.isInteger(parsed.sinceRevision) &&
@@ -845,7 +893,8 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
       if (
         sinceRevision !== undefined &&
         sinceRevision === closure.authority.getRevision() &&
-        !seatViewChanged
+        !seatViewChanged &&
+        omitTopology !== false
       ) {
         sendClocks(closure, dispatcher, nowMs, logger, [sender]);
       } else {
@@ -928,9 +977,9 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
               `${closure.matchId}:bot:${closure.botStepCounter++}`,
             );
             if (!decision) continue;
-            const botSeatSeed = closure.authority.seed.seats.find(
-              (s) => s.seatIndex === botSeat,
-            );
+            const botSeatSeed = isSafeNonNegativeInt(botSeat)
+              ? closure.seatByIndex[botSeat]
+              : undefined;
             if (!botSeatSeed) continue;
             const out = closure.authority.dispatch(
               botSeatSeed.playerId,

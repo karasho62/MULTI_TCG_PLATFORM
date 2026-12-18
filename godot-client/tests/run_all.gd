@@ -9,12 +9,17 @@ const PROFILE := "user://test_profile.cfg"
 class TestSession extends TcgSession:
 	var requests := []
 	var sent := []
+	var ws_sent := []
 
 	func call_rpc(rpc_id: String, payload: Dictionary, callback: Callable) -> void:
 		requests.append({"id": rpc_id, "payload": payload.duplicate(true), "callback": callback})
 
 	func _send_match_data(opcode: int, payload: Dictionary) -> bool:
 		sent.append({"opcode": opcode, "payload": payload})
+		return true
+
+	func _send_ws(msg: Dictionary) -> bool:
+		ws_sent.append(msg.duplicate(true))
 		return true
 
 	func reply(index: int, data: Variant) -> void:
@@ -76,6 +81,7 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 	_test_wave5_i18n_and_hotseat(assets)
 	await _test_wave6_i18n_and_session(assets)
 	await _test_wave7_ux_focus_and_lifecycle(assets)
+	await _test_wave8_a11y_topology_and_motion(assets)
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -3404,4 +3410,329 @@ func _test_wave7_ux_focus_and_lifecycle(assets: PackAssetLoader) -> void:
 	app7.queue_free()
 
 	ux_vp.queue_free()
+	await process_frame
+
+func _make_vp(w: int = 1280, h: int = 720) -> SubViewport:
+	var vp := SubViewport.new()
+	vp.size = Vector2i(w, h)
+	vp.gui_disable_input = false
+	root.add_child(vp)
+	return vp
+
+func _push_action(vp: Viewport, action_name: String) -> void:
+	for down in [true, false]:
+		var ev := InputEventAction.new()
+		ev.action = action_name
+		ev.pressed = down
+		vp.push_input(ev)
+
+func _push_joy_button(vp: Viewport, button_idx: int) -> void:
+	var ev := InputEventJoypadButton.new()
+	ev.button_index = button_idx
+	ev.pressed = true
+	vp.push_input(ev)
+	var rel := InputEventJoypadButton.new()
+	rel.button_index = button_idx
+	rel.pressed = false
+	vp.push_input(rel)
+
+func _test_wave8_a11y_topology_and_motion(assets: PackAssetLoader) -> void:
+	var cid: String = assets.list_cards("demo-elements")[0].cardId
+
+	# 1. TcgSession topology cache, metadata.cacheTopology, hotseat OP_SYNC sinceRevision omission, and cold resync
+	var ts := _session()
+	ts.active_match_id = "topo-m1"
+	ts.is_hotseat_mode = true
+	ts._send_join()
+	_assert(not ts.ws_sent.is_empty() and TcgUtils.as_dict(ts.ws_sent.back().get("match_join")).get("metadata") == {"cacheTopology": "true"},
+		"TcgSession._send_join sends metadata.cacheTopology = 'true'")
+	ts.is_spectating = true
+	ts._send_join()
+	_assert(TcgUtils.as_dict(ts.ws_sent.back().get("match_join")).get("metadata") == {"cacheTopology": "true", "spectator": "true"},
+		"TcgSession._send_join merges spectator and cacheTopology metadata")
+	ts.is_spectating = false
+
+	var base_proj := _make_sample_projection("1v1", "demo-elements", cid)
+	base_proj["matchId"] = "topo-m1"
+	base_proj["revision"] = 5
+	ts._handle_ws_frame(_ws_proj_frame("topo-m1", base_proj))
+	_assert(not ts._cached_match_topology.is_empty(), "TcgSession caches topology from first OP_PROJECTION")
+	var omitted_proj := base_proj.duplicate(true)
+	omitted_proj.erase("topology")
+	omitted_proj["revision"] = 6
+	ts._handle_ws_frame(_ws_proj_frame("topo-m1", omitted_proj))
+	var expected_topo: Dictionary = JSON.parse_string(JSON.stringify(base_proj["topology"]))
+	_assert(TcgUtils.as_dict(ts.last_projection.get("topology")) == expected_topo,
+		"TcgSession injects _cached_match_topology onto OP_PROJECTION frames omitting topology")
+
+	ts.sent.clear()
+	ts.request_sync()
+	_assert(ts.sent.size() == 1 and ts.sent[0].payload.get("sinceRevision") == 6 and ts.sent[0].payload.get("omitTopology") == true,
+		"Regular request_sync sends sinceRevision and omitTopology: true when topology cached")
+	ts.sent.clear()
+	ts.request_sync(1)
+	_assert(ts.sent.size() == 1 and not ts.sent[0].payload.has("sinceRevision") and ts.sent[0].payload.get("hotseatViewSeat") == 1 and ts.sent[0].payload.get("omitTopology") == true,
+		"Hotseat switch request_sync omits sinceRevision while preserving omitTopology: true")
+	ts.sent.clear()
+	ts.request_sync()
+	_assert(ts.sent.size() == 1 and not ts.sent[0].payload.has("sinceRevision") and ts.sent[0].payload.get("hotseatViewSeat") == 1,
+		"Pending hotseat sync omits sinceRevision")
+
+	# Reconnect preserves _cached_match_topology; hotseat reconnect OP_SYNC omits sinceRevision
+	ts._cached_match_topology.clear()
+	ts._cold_topology_resync_sent = false
+	ts._topology_cache_negotiated = true
+	ts._ws_connected = true
+	ts.sent.clear()
+	ts._handle_ws_frame(_ws_proj_frame("topo-m1", omitted_proj))
+	_assert(ts.sent.size() == 1 and ts.sent[0].payload.get("omitTopology") == false,
+		"Cold topology cache triggers one-shot OP_SYNC omitTopology: false recovery when negotiated & connected")
+	ts._handle_ws_frame(_ws_proj_frame("topo-m1", omitted_proj))
+	_assert(ts.sent.size() == 1, "Cold topology cache recovery does not loop on second omitted-topology frame")
+	ts.leave_match()
+	_assert(ts._cached_match_topology.is_empty() and not ts._topology_cache_negotiated and not ts._cold_topology_resync_sent,
+		"leave_match clears topology cache state cleanly")
+	var mock_ts := _session()
+	mock_ts.active_match_id = "mock-m"
+	mock_ts._ws_connected = true
+	mock_ts._handle_ws_frame(_ws_proj_frame("mock-m", {"matchId": "mock-m", "revision": 1, "viewer": {"kind": "seat", "seatIndex": 0}, "legalActions": {}}))
+	_assert(mock_ts.sent.is_empty(), "Minimal mock projections without topology_cache_negotiated emit no OP_SYNC")
+	ts.queue_free()
+	mock_ts.queue_free()
+
+	# 2. SubViewport UX tests: PromptOverlay ui_cancel & focus restore, TableSurface ui_cancel & ref_key retention
+	var vp := _make_vp(1280, 720)
+	var i18n := TcgI18n.new()
+	var cos := CosmeticsManager.new()
+	cos.settings_path = SETTINGS
+	cos.reduced_motion = false
+	cos.sfx_muted = false
+	var tbl := TabletopScene.new()
+	var tbl_sess := _session()
+	tbl_sess.join_match("w8-m")
+	tbl.bind_services(tbl_sess, i18n, assets, cos)
+	vp.add_child(tbl)
+	var proj := _make_sample_projection("1v1", "demo-elements", cid)
+	proj["matchId"] = "w8-m"
+	proj["revision"] = 1
+	proj["zones"][2]["count"] = 1
+	proj["zones"][2]["entities"] = [{"ref": {"entityId": "u-0", "generation": 1}, "cardId": cid, "ownerSeat": 0, "orientation": "active", "stats": {"ap": 3, "hp": 3}, "counters": {}, "attachments": []}]
+	proj["zones"][3]["count"] = 1
+	proj["zones"][3]["entities"] = [{"ref": {"entityId": "u-1", "generation": 1}, "cardId": cid, "ownerSeat": 1, "orientation": "active", "stats": {"ap": 2, "hp": 2}, "counters": {}, "attachments": []}]
+	proj["zones"][4]["entities"] = [{"ref": {"entityId": "h-0", "generation": 1}, "cardId": cid, "hidden": false, "ownerSeat": 0}]
+	proj["legalActions"] = {
+		"actions": [
+			{"intentKind": "play_unit", "sourceRef": {"entityId": "h-0", "generation": 1}, "validTargetRefs": [{"entityId": "u-0", "generation": 1}]},
+			{"intentKind": "activate", "sourceRef": {"entityId": "u-0", "generation": 1}, "validTargetRefs": [{"entityId": "u-1", "generation": 1}]},
+		],
+	}
+	tbl.apply_projection(proj)
+	await process_frame
+	await process_frame
+
+	# Focus u-0 -> rebuild at revision 2 keeping u-0 -> retains focus on new CardView u-0
+	var cv_u0 := tbl._surface.get_card_view("u-0#1")
+	_assert(cv_u0 != null, "CardTableSurface.get_card_view finds u-0#1")
+	cv_u0.grab_focus()
+	await process_frame
+	_assert(vp.gui_get_focus_owner() == cv_u0, "CardView u-0#1 acquires focus")
+	var proj_rev2 := proj.duplicate(true)
+	proj_rev2["revision"] = 2
+	tbl.apply_projection(proj_rev2)
+	await process_frame
+	var rebuilt_u0 := tbl._surface.get_card_view("u-0#1")
+	_assert(rebuilt_u0 != null and vp.gui_get_focus_owner() == rebuilt_u0 and rebuilt_u0 != cv_u0,
+		"CardTableSurface._rebuild_board_ui preserves focus onto rebuilt CardView by ref_key")
+
+	# Remove u-0 -> focus falls back without nulling out or overwriting inspector
+	var proj_no_u0 := proj_rev2.duplicate(true)
+	proj_no_u0["revision"] = 3
+	proj_no_u0["zones"][2]["entities"] = []
+	tbl.apply_projection(proj_no_u0)
+	await process_frame
+	_assert(vp.gui_get_focus_owner() != null and tbl._surface.is_ancestor_of(vp.gui_get_focus_owner()),
+		"CardTableSurface focus falls back cleanly inside surface when focused card leaves board")
+
+	# Re-render u-0, test target selection ui_cancel + PromptOverlay ui_cancel & focus restore
+	proj_rev2["revision"] = 4
+	tbl.apply_projection(proj_rev2)
+	await process_frame
+	tbl._surface.get_card_view("u-0#1").grab_focus()
+	await process_frame
+	tbl._surface.begin_action_target_selection(proj_rev2["legalActions"]["actions"][1])
+	await process_frame
+	_assert(tbl._surface._targeting_active and tbl._arrow.active, "Targeting activates arrow & target mode")
+	_push_action(vp, "ui_cancel")
+	await process_frame
+	_assert(not tbl._surface._targeting_active and tbl._surface._pending_targeted_action.is_empty() and not tbl._arrow.active and vp.gui_get_focus_owner() is CardView,
+		"ui_cancel cancels target selection & restores CardView focus")
+
+	var cancel_prompt_proj := proj_rev2.duplicate(true)
+	cancel_prompt_proj["revision"] = 5
+	cancel_prompt_proj["legalActions"] = {
+		"actions": [],
+		"prompt": {"promptId": "p-cancel", "kind": "choose_option", "cancelable": true, "options": [{"id": "opt1", "label": "Opt 1"}]},
+	}
+	tbl.apply_projection(cancel_prompt_proj)
+	await process_frame
+	await process_frame
+	tbl_sess.sent.clear()
+	_push_action(vp, "ui_cancel")
+	await process_frame
+	_assert(tbl_sess.sent.size() == 1 and tbl_sess.sent[0].payload.intent.get("cancelled") == true,
+		"PromptOverlay ui_cancel emits prompt_cancelled & sends cancelled: true")
+	tbl.apply_projection(proj_rev2)
+	await process_frame
+	_assert(vp.gui_get_focus_owner() is CardView, "Pre-prompt CardView focus restored when PromptOverlay closes")
+
+	# !allowManualOverride pay_cost skips disabled checkboxes and focuses _submit_btn
+	var locked_pay := proj_rev2.duplicate(true)
+	locked_pay["revision"] = 6
+	locked_pay["legalActions"] = {
+		"actions": [],
+		"prompt": {"promptId": "p-locked", "kind": "pay_cost", "amount": 1, "allowManualOverride": false, "poolRefs": [{"entityId": "u-0", "generation": 1}], "suggestedRefs": [{"entityId": "u-0", "generation": 1}]},
+	}
+	tbl.apply_projection(locked_pay)
+	await process_frame
+	await process_frame
+	_assert(vp.gui_get_focus_owner() == tbl._prompt_overlay._submit_btn,
+		"PromptOverlay skips disabled !allowManualOverride CheckBox and focuses _submit_btn")
+
+	# square_cards_mode shrinks hand strip to 112px
+	_assert(tbl._surface._hand_scroll.custom_minimum_size.y == 184, "Standard hand scroll height is 184")
+	cos.set_square_cards(true)
+	tbl._rerender()
+	_assert(tbl._surface._hand_scroll.custom_minimum_size.y == 112, "square_cards_mode shrinks hand scroll height to 112")
+	cos.set_square_cards(false)
+	tbl.apply_projection(proj_rev2)
+	await process_frame
+
+	# 3. reduced_motion tween bypass & mid-animation snap on CardView and AnimationAudioBus
+	var snap_cv := tbl._surface.get_card_view("u-0#1")
+	snap_cv._on_hover_enter()
+	_assert(snap_cv._hover_tween != null, "CardView creates hover tween when reduced_motion is false")
+	cos.set_reduced_motion(true)
+	_assert(snap_cv.scale == Vector2.ONE and snap_cv._hover_tween == null,
+		"Enabling reduced_motion mid-hover snaps CardView scale to ONE and kills _hover_tween")
+	snap_cv.grab_focus()
+	_assert(snap_cv.scale == Vector2.ONE and snap_cv._hover_tween == null,
+		"CardView skips creating hover tween when reduced_motion is true")
+
+	var bus := tbl._fx_bus
+	cos.set_reduced_motion(false)
+	bus.show_banner("FADE TEST")
+	_assert(bus._banner.visible and bus._banner.modulate.a < 1.0, "AnimationAudioBus fades from alpha 0 when reduced_motion is false")
+	cos.set_reduced_motion(true)
+	_assert(is_equal_approx(bus._banner.modulate.a, 1.0), "Toggling reduced_motion mid-fade snaps banner alpha to 1.0")
+	bus.hide()
+	_assert(not bus._banner.visible and bus._banner_tween == null, "Hiding AnimationAudioBus kills _banner_tween")
+	cos.set_reduced_motion(false)
+
+	# 4. AppShell LB/RB shoulder nav, quick mute, error dismiss focus restore & runtime en->ja->zh->en
+	vp.remove_child(tbl)
+	tbl.queue_free()
+	tbl_sess.queue_free()
+	var shell := AppShell.new()
+	shell.settings_path_override = SETTINGS
+	shell.profile_path_override = PROFILE
+	vp.add_child(shell)
+	await process_frame
+	for expected_page in ["tabletop", "deck_lab", "replays", "cosmetics", "lobby"]:
+		_push_joy_button(vp, JOY_BUTTON_RIGHT_SHOULDER)
+		await process_frame
+		var owner := vp.gui_get_focus_owner()
+		var expected_ctrl: Control = shell._pages[expected_page]
+		_assert(shell._active_page_id == expected_page and owner != null and (expected_ctrl.is_ancestor_of(owner) or owner == shell._nav_buttons[expected_page]),
+			"RB tab_next switches to %s with live visible focus" % expected_page)
+	_push_joy_button(vp, JOY_BUTTON_LEFT_SHOULDER)
+	await process_frame
+	_assert(shell._active_page_id == "cosmetics", "LB tab_prev wraps lobby -> cosmetics")
+
+	shell._mute_btn.pressed.emit()
+	_assert(shell.cosmetics.sfx_muted and shell._mute_btn.text == shell.i18n.tr_key("app.unmute_sfx"),
+		"AppShell quick-mute button toggles sfx_muted and label")
+	shell._mute_btn.pressed.emit()
+
+	shell.cosmetics_scene._reload_btn.grab_focus()
+	await process_frame
+	shell._show_error("Sample error")
+	_assert(shell._error_bar.visible, "AppShell shows error bar")
+	shell._dismiss_error_btn.grab_focus()
+	await process_frame
+	_push_action(vp, "ui_cancel")
+	await process_frame
+	_assert(not shell._error_bar.visible and vp.gui_get_focus_owner() == shell.cosmetics_scene._reload_btn,
+		"Dismissing AppShell error bar via ui_cancel restores pre-error focus")
+
+	# Runtime en -> ja -> zh -> en parity check across CosmeticsScene & LobbyScene
+	for loc in ["en", "ja", "zh", "en"]:
+		shell.set_language(loc)
+		await process_frame
+		_assert(shell.cosmetics_scene._reduced_motion_check.text == shell.i18n.tr_key("cosmetics.reduced_motion")
+			and shell.lobby_scene._col1_lbl.text == shell.i18n.tr_key("lobby.col_server"),
+			"Runtime locale %s updates CosmeticsScene and LobbyScene text" % loc)
+
+	# LobbyScene _series_req_token & scoped RPC error check
+	var lsess := _session()
+	shell.lobby_scene.bind_services(lsess, shell.i18n, shell.assets)
+	shell.lobby_scene._selected_pack_id = "demo-elements"
+	shell.lobby_scene._series_code_edit.text = "OLD1"
+	shell.lobby_scene._on_inspect_series()
+	shell.lobby_scene._series_code_edit.text = "NEW2"
+	shell.lobby_scene._on_inspect_series()
+	lsess.reply(0, {"seriesCode": "OLD1", "status": "open", "boardCount": 2, "scoreA": 0, "scoreB": 0, "boards": []})
+	lsess.reply(1, {"seriesCode": "NEW2", "status": "active", "boardCount": 3, "scoreA": 1, "scoreB": 0, "boards": []})
+	_assert(shell.lobby_scene._series_code_edit.text == "NEW2", "LobbyScene _series_req_token ignores stale series response")
+	shell.lobby_scene._room_info_state = "left"
+	shell.lobby_scene._update_room_info_label()
+	lsess.rpc_error.emit("tcg_deck_list", "ignored-in-room-box")
+	_assert(shell.lobby_scene._room_info_state == "left", "LobbyScene ignores non-room RPC errors in room status box")
+	lsess.queue_free()
+
+	# 5. ReplayPlayerScene non-destructive chunk N > 0 error handling
+	var rps8 := _session()
+	var rp8 := ReplayPlayerScene.new()
+	vp.add_child(rp8)
+	rp8.bind_services(rps8, shell.i18n, shell.assets, shell.cosmetics)
+	var chunk0 := [{"projection": base_proj, "action": null}, {"projection": proj_rev2, "action": null}]
+	rp8._frames = chunk0.duplicate()
+	rp8._loading_chunks = true
+	rp8._current_index = 1
+	rp8._render_current_frame()
+	rps8.rpc_error.emit("tcg_replay_frames", "chunk timeout")
+	var rp_u0 := rp8._surface.get_card_view("u-0#1")
+	_assert(rp8._frames.size() == 2 and not rp8._loading_chunks and "chunk timeout" in rp8._action_label.text and rp_u0 != null,
+		"ReplayPlayerScene chunk N>0 RPC error keeps loaded frames & board intact")
+	rp8._frames = [{"projection": proj.duplicate(true), "action": null}, {"projection": proj_rev2.duplicate(true), "action": null}]
+	rp8.seek_step(0)
+	await process_frame
+	rp8._surface.get_card_view("u-0#1").grab_focus()
+	await process_frame
+	rp8.step_forward()
+	await process_frame
+	_assert(vp.gui_get_focus_owner() == rp8._surface.get_card_view("u-0#1"),
+		"ReplayPlayerScene preserves CardView focus across frame step via TcgUtils.ref_key")
+	vp.remove_child(rp8)
+	rp8.queue_free()
+	rps8.queue_free()
+
+	# 6. TcgThemeFactory style helpers check
+	var le := LineEdit.new()
+	TcgThemeFactory.style_input(le)
+	var ob := OptionButton.new()
+	TcgThemeFactory.style_option(ob)
+	var il := ItemList.new()
+	TcgThemeFactory.style_list(il)
+	var cb := CheckButton.new()
+	TcgThemeFactory.style_check(cb)
+	_assert(le.has_theme_stylebox_override("focus") and ob.has_theme_stylebox_override("focus") and il.has_theme_stylebox_override("focus") and cb.has_theme_stylebox_override("focus"),
+		"TcgThemeFactory style_{input,option,list,check} apply focus StyleBoxes")
+	le.queue_free()
+	ob.queue_free()
+	il.queue_free()
+	cb.queue_free()
+
+	vp.remove_child(shell)
+	shell.queue_free()
+	vp.queue_free()
 	await process_frame

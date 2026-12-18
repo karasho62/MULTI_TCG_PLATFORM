@@ -1,0 +1,148 @@
+import { describe, expect, it, vi } from "vitest";
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { StudioApiError } from "../api.js";
+import { ErrorBanner } from "../components/ErrorBanner.js";
+import { ERROR_MESSAGES, I18nProvider } from "../i18n.js";
+
+describe("ErrorBanner", () => {
+  it("renders ok/warn banners as status and error banners as alert", async () => {
+    const user = userEvent.setup();
+    const onDismiss = vi.fn();
+    const { rerender } = render(
+      <I18nProvider initialLocale="en">
+        <ErrorBanner
+          banner={{ kind: "ok", text: "Saved changes." }}
+          onDismiss={onDismiss}
+        />
+      </I18nProvider>,
+    );
+
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent("Saved changes.");
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <I18nProvider initialLocale="en">
+        <ErrorBanner
+          banner={{ kind: "error", text: "Something failed" }}
+          onDismiss={onDismiss}
+        />
+      </I18nProvider>,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("Something failed");
+  });
+
+  it("localizes StudioApiError messages and truncates details to 8 items", () => {
+    const details = Array.from({ length: 10 }, (_, idx) => ({
+      field: `field_${idx}`,
+      message: `Detail ${idx}`,
+    }));
+    const err = new StudioApiError({
+      status: 400,
+      code: "VALIDATION_ERROR",
+      message: "Raw validation error",
+      details,
+    });
+
+    render(
+      <I18nProvider initialLocale="ja">
+        <ErrorBanner
+          banner={{ kind: "error", text: "fallback", error: err }}
+          onDismiss={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(
+      `[VALIDATION_ERROR] ${ERROR_MESSAGES.VALIDATION_ERROR.ja}`,
+    );
+    const items = screen.getAllByRole("listitem");
+    expect(items).toHaveLength(8);
+    expect(items[0]).toHaveTextContent("field_0: Detail 0");
+  });
+
+  it("renders conflict, untrusted, LLM, and retry recovery actions", async () => {
+    const user = userEvent.setup();
+    const onDismiss = vi.fn();
+    const onReloadDrafts = vi.fn();
+    const onTrustPack = vi.fn();
+    const onOpenSettings = vi.fn();
+    const onRetry = vi.fn();
+
+    const { rerender, unmount } = render(
+      <I18nProvider initialLocale="en">
+        <ErrorBanner
+          banner={{
+            kind: "error",
+            text: "conflict",
+            error: new StudioApiError({
+              status: 409,
+              code: "REVISION_CONFLICT",
+              message: "conflict",
+            }),
+          }}
+          onDismiss={onDismiss}
+          onReloadDrafts={onReloadDrafts}
+        />
+      </I18nProvider>,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "Reload Latest Drafts" }),
+    );
+    expect(onReloadDrafts).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <I18nProvider initialLocale="en">
+        <ErrorBanner
+          banner={{
+            kind: "error",
+            text: "untrusted",
+            error: new StudioApiError({
+              status: 403,
+              code: "PACK_NOT_TRUSTED",
+              message: "untrusted",
+            }),
+          }}
+          onDismiss={onDismiss}
+          onTrustPack={onTrustPack}
+        />
+      </I18nProvider>,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Trust Pack Scripts" }),
+    );
+    expect(onTrustPack).toHaveBeenCalledTimes(1);
+
+    unmount();
+    render(
+      <I18nProvider initialLocale="zh">
+        <ErrorBanner
+          banner={{
+            kind: "error",
+            text: "nakama",
+            error: new StudioApiError({
+              status: 502,
+              code: "NAKAMA_UNREACHABLE",
+              message: "unreachable",
+            }),
+          }}
+          onDismiss={onDismiss}
+          onOpenSettings={onOpenSettings}
+          onRetry={onRetry}
+        />
+      </I18nProvider>,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      `[NAKAMA_UNREACHABLE] ${ERROR_MESSAGES.NAKAMA_UNREACHABLE.zh}`,
+    );
+    await user.click(screen.getByRole("button", { name: "打开设置" }));
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+});

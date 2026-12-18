@@ -1,16 +1,21 @@
 import {
   memo,
   useCallback,
+  useEffect,
   useMemo,
+  useRef,
+  useState,
   type KeyboardEvent,
   type RefObject,
 } from "react";
+import type { LocaleCode } from "@tcg/platform-kernel";
 import type {
   DraftCardView,
   PackDetail,
   PublicStudioSettings,
   ReviewStatus,
 } from "../../../../server/studio-types.js";
+import { useI18n } from "../../i18n.js";
 import { CardCatalogRow } from "./CardCatalogRow.js";
 
 const ALL_STATUSES: ReviewStatus[] = [
@@ -42,6 +47,7 @@ type Props = {
   hasActiveFilters: boolean;
   selectedIds: Set<string>;
   activeCardId: string | null;
+  previewLocale: LocaleCode;
   batchCount: number;
   llmDryRun: boolean;
   importTriggerRef: RefObject<HTMLButtonElement | null>;
@@ -96,6 +102,7 @@ export const CardCatalogPane = memo(function CardCatalogPane({
   hasActiveFilters,
   selectedIds,
   activeCardId,
+  previewLocale,
   batchCount,
   llmDryRun,
   importTriggerRef,
@@ -124,7 +131,11 @@ export const CardCatalogPane = memo(function CardCatalogPane({
   onBatchVerify,
   onEmitPackCode,
 }: Props) {
+  const { t } = useI18n();
   const compileHook = detail?.summary.studioConfig?.hooks?.compile;
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const rowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
+  const [focusedCardId, setFocusedCardId] = useState<string | null>(null);
 
   const allPageSelected = useMemo(
     () =>
@@ -132,6 +143,23 @@ export const CardCatalogPane = memo(function CardCatalogPane({
       pagedCards.every((c) => selectedIds.has(c.card.cardId)),
     [pagedCards, selectedIds],
   );
+  const somePageSelected = useMemo(
+    () => pagedCards.some((c) => selectedIds.has(c.card.cardId)),
+    [pagedCards, selectedIds],
+  );
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = somePageSelected && !allPageSelected;
+    }
+  }, [somePageSelected, allPageSelected]);
+
+  const effectiveFocusedCardId =
+    focusedCardId && pagedCards.some((c) => c.card.cardId === focusedCardId)
+      ? focusedCardId
+      : activeCardId && pagedCards.some((c) => c.card.cardId === activeCardId)
+        ? activeCardId
+        : (pagedCards[0]?.card.cardId ?? null);
 
   const handleRowKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTableRowElement>, rowIdx: number, cardId: string) => {
@@ -139,14 +167,23 @@ export const CardCatalogPane = memo(function CardCatalogPane({
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
         onSelectCard(cardId);
-      } else if (e.key === "ArrowDown" && rowIdx + 1 < pagedCards.length) {
-        e.preventDefault();
-        onSelectCard(pagedCards[rowIdx + 1]!.card.cardId);
-        (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+        return;
+      }
+      let nextIdx = -1;
+      if (e.key === "ArrowDown" && rowIdx + 1 < pagedCards.length) {
+        nextIdx = rowIdx + 1;
       } else if (e.key === "ArrowUp" && rowIdx > 0) {
+        nextIdx = rowIdx - 1;
+      } else if (e.key === "Home" && pagedCards.length > 0) {
+        nextIdx = 0;
+      } else if (e.key === "End" && pagedCards.length > 0) {
+        nextIdx = pagedCards.length - 1;
+      }
+      if (nextIdx >= 0 && pagedCards[nextIdx]) {
         e.preventDefault();
-        onSelectCard(pagedCards[rowIdx - 1]!.card.cardId);
-        (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+        const nextId = pagedCards[nextIdx]!.card.cardId;
+        setFocusedCardId(nextId);
+        rowRefs.current[nextIdx]?.focus();
       }
     },
     [pagedCards, onSelectCard],
@@ -263,6 +300,7 @@ export const CardCatalogPane = memo(function CardCatalogPane({
             {batchCount})
           </button>
           <button
+            id="catalog-llm-generate-btn"
             type="button"
             className="sm"
             disabled={busy || batchCount === 0}
@@ -280,10 +318,11 @@ export const CardCatalogPane = memo(function CardCatalogPane({
           <label className="row" style={{ gap: 4, fontSize: 11.5 }}>
             <input
               type="checkbox"
+              aria-describedby="catalog-llm-generate-btn"
               checked={llmDryRun}
               onChange={(e) => onLlmDryRunChange(e.target.checked)}
             />
-            Dry-run
+            {t("studio.dry_run_label")}
           </label>
           <button type="button" className="sm ghost" onClick={onOpenSettings}>
             LLM Settings
@@ -365,14 +404,33 @@ export const CardCatalogPane = memo(function CardCatalogPane({
         </div>
       </div>
 
+      <div className="sr-only" role="status" aria-live="polite">
+        {loading
+          ? t("common.loading")
+          : t("studio.results_announced", {
+              shown: pagedCards.length,
+              filtered: filteredTotalCount,
+              page: page + 1,
+              totalPages,
+            })}
+      </div>
+
       <div className="card-list-scroll">
         <table aria-label="Pack Card Catalog">
           <thead>
             <tr>
               <th scope="col" style={{ width: 28 }}>
                 <input
+                  ref={selectAllRef}
                   type="checkbox"
                   aria-label="Toggle Select Current Page"
+                  aria-checked={
+                    allPageSelected
+                      ? "true"
+                      : somePageSelected
+                        ? "mixed"
+                        : "false"
+                  }
                   disabled={pagedCards.length === 0}
                   checked={allPageSelected}
                   onChange={(e) => onToggleSelectPage(e.target.checked)}
@@ -391,6 +449,12 @@ export const CardCatalogPane = memo(function CardCatalogPane({
                 rowIdx={rowIdx}
                 isActive={view.card.cardId === activeCardId}
                 isSelected={selectedIds.has(view.card.cardId)}
+                isTabbable={view.card.cardId === effectiveFocusedCardId}
+                previewLocale={previewLocale}
+                rowRef={(el) => {
+                  rowRefs.current[rowIdx] = el;
+                }}
+                onFocusRow={setFocusedCardId}
                 onSelect={onSelectCard}
                 onToggleSelect={onToggleSelectCard}
                 onRowKeyDown={handleRowKeyDown}
@@ -476,7 +540,7 @@ export const CardCatalogPane = memo(function CardCatalogPane({
         <div className="row">
           <select
             aria-label="Cards per page"
-            style={{ width: 100 }}
+            style={{ width: "auto", minWidth: 100 }}
             value={pageSize}
             onChange={(e) => onPageSizeChange(Number(e.target.value))}
           >

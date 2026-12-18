@@ -19,14 +19,19 @@ This repository contains **only the generic game-agnostic engine** plus one orig
 # 1. Install workspace dependencies
 npm install
 
-# 2. Check formatting, typecheck, test, build server & stage packs
+# 2. Check formatting, IP hygiene, typecheck, test, build server & stage packs
 npm run format:check
+npm run check:hygiene
 npm run ci:fast
 
 # (Optional) Stage one or more local external packs alongside demo-elements (comma-separated):
-TCG_PACKS=../external-packs/<pack-a>/dist,../external-packs/<pack-b>/dist npm run stage:packs
+TCG_PACKS=../external-packs/<pack-a>/dist,../external-packs/<pack-b>/dist npm run stage:packs -- --out .local-packs
 
-# 3. Start Postgres + Nakama 3.34
+# (Optional) Validate script unit tests & performance benchmark gates
+node --check scripts/*.mjs scripts/test/*.mjs && npm run test:scripts
+PERF_BUDGET_MULTIPLIER=1.5 node scripts/run-perf-bench.mjs --require-all
+
+# 3. Start Postgres + Nakama 3.34 (supports NAKAMA_HTTP_PORT=0 for ephemeral binding)
 docker compose up -d --wait
 
 # 4. Run live Nakama smoke test
@@ -36,11 +41,30 @@ npm run test:nakama-smoke
 GODOT_BIN=~/.local/bin/godot43 npm run test:godot
 GODOT_BIN=~/.local/bin/godot43 npm run test:godot-live
 
-# 6. Launch Pack Studio & Ops Dashboard
+# 6. Launch Pack Studio & Ops Dashboard (http://127.0.0.1:4173)
 npm run studio
 ```
+
+## Ports & Environment
+
+| Service / Endpoint | Default Port | Key Environment Variables |
+| --- | --- | --- |
+| Nakama gRPC | `7349` | `NAKAMA_BIND_HOST`, `NAKAMA_GRPC_PORT` |
+| Nakama HTTP / WebSocket | `7350` | `NAKAMA_BIND_HOST`, `NAKAMA_HTTP_PORT`, `NAKAMA_HTTP_URL`, `NAKAMA_SERVER_KEY`, `NAKAMA_HTTP_TIMEOUT_MS`, `NAKAMA_WS_TIMEOUT_MS` |
+| Nakama Console | `7351` | `NAKAMA_BIND_HOST`, `NAKAMA_CONSOLE_PORT`, `NAKAMA_CONSOLE_URL`, `NAKAMA_CONSOLE_USER`, `NAKAMA_CONSOLE_PASSWORD` |
+| Pack Studio Server & Web UI | `4173` | `STUDIO_PORT`, `STUDIO_LLM_PROVIDER`, `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_MODEL`, `STUDIO_LLM_API_KEY`, `GODOT_BIN` |
+
+## CI Pipeline
+
+`.github/workflows/ci.yml` executes a 3-job DAG on pull requests and `main` pushes:
+1. **`fast-checks`**: formatting (`npm run format:check`), IP hygiene & link/commit/API-compat gates (`scripts/check-ip-hygiene.mjs`), workspace typecheck/tests/builds (`npm run ci:fast`), staged pack schema validation (`--check-stage-schema .local-packs`), `< 1.5 MB` Nakama ES5 bundle check, script unit tests (`npm run test:scripts`), Docker Compose validation, and performance benchmark gates (`scripts/run-perf-bench.mjs --require-all`).
+2. **`godot-headless`** (downloads built runtime artifact from `fast-checks`): headless Godot 4.3 unit, i18n, and presentation suite (`npm run test:godot`).
+3. **`live-docker-e2e`** (runs after `fast-checks` and `godot-headless`): isolated Postgres + Nakama 3.34 container stack with ephemeral host port resolution, `npm run test:nakama-smoke`, and `npm run test:godot-live`.
 
 ## Documentation
 
 - [Domain Glossary (`CONTEXT.md`)](CONTEXT.md)
+- [Changelog (`CHANGELOG.md`)](CHANGELOG.md)
 - [ADR-0001: IP-Free Pack Studio, Hybrid Card Authoring, and Runtime Upgrade Contracts](docs/adr/0001-pack-studio-and-upgrade-contracts.md)
+- [ADR-0002: Bounded Replay Chunking, Delta Projections, and Payload Budgets](docs/adr/0002-bounded-replay-chunking-and-payload-budgets.md)
+- [ADR-0003: Room Lifecycle CAS Launch and Clock State Machine](docs/adr/0003-room-lifecycle-cas-and-clock-state-machine.md)

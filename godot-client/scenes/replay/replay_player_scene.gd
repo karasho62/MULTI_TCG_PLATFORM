@@ -93,6 +93,7 @@ func _build_ui() -> void:
 
 	_replay_list = ItemList.new()
 	_replay_list.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	TcgThemeFactory.style_list(_replay_list)
 	_replay_list.item_selected.connect(_on_replay_selected)
 	left_v.add_child(_replay_list)
 
@@ -108,6 +109,7 @@ func _build_ui() -> void:
 	_viewer_opt.fit_to_longest_item = false
 	_viewer_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_viewer_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	TcgThemeFactory.style_option(_viewer_opt)
 	_rebuild_viewer_options(4)
 	_viewer_opt.item_selected.connect(func(_idx: int) -> void:
 		if _active_replay_id != "":
@@ -137,24 +139,36 @@ func _build_ui() -> void:
 
 	_step_back_btn = Button.new()
 	_step_back_btn.text = "◀ Rewind"
+	_step_back_btn.clip_text = true
+	_step_back_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_step_back_btn.custom_minimum_size = Vector2(90, 0)
 	TcgThemeFactory.style_button(_step_back_btn, false)
 	_step_back_btn.pressed.connect(step_back)
 	row.add_child(_step_back_btn)
 
 	_play_btn = Button.new()
 	_play_btn.text = "Play"
+	_play_btn.clip_text = true
+	_play_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_play_btn.custom_minimum_size = Vector2(72, 0)
 	TcgThemeFactory.style_button(_play_btn, true)
 	_play_btn.pressed.connect(toggle_play)
 	row.add_child(_play_btn)
 
 	_step_fwd_btn = Button.new()
 	_step_fwd_btn.text = "Next ▶"
+	_step_fwd_btn.clip_text = true
+	_step_fwd_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_step_fwd_btn.custom_minimum_size = Vector2(90, 0)
 	TcgThemeFactory.style_button(_step_fwd_btn, false)
 	_step_fwd_btn.pressed.connect(step_forward)
 	row.add_child(_step_fwd_btn)
 
 	_speed_btn = Button.new()
 	_speed_btn.text = "1.0x"
+	_speed_btn.clip_text = true
+	_speed_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_speed_btn.custom_minimum_size = Vector2(56, 0)
 	TcgThemeFactory.style_button(_speed_btn, false)
 	_speed_btn.pressed.connect(_toggle_speed)
 	row.add_child(_speed_btn)
@@ -174,6 +188,8 @@ func _build_ui() -> void:
 	_action_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
 	_action_label.clip_text = true
 	_action_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_action_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_action_label.max_lines_visible = 2
 	_action_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_action_label.tooltip_text = _action_label.text
 	_action_label.add_theme_color_override("font_color", Color("#93c5fd"))
@@ -191,6 +207,15 @@ func _build_ui() -> void:
 	ctrl_v.add_child(_scrubber)
 	controls.add_child(ctrl_v)
 	center_v.add_child(controls)
+	_replay_list.focus_neighbor_right = _replay_list.get_path_to(_step_back_btn)
+	_viewer_opt.focus_neighbor_right = _viewer_opt.get_path_to(_scrubber)
+	_step_back_btn.focus_neighbor_left = _step_back_btn.get_path_to(_replay_list)
+	_step_back_btn.focus_neighbor_bottom = _step_back_btn.get_path_to(_scrubber)
+	_play_btn.focus_neighbor_bottom = _play_btn.get_path_to(_scrubber)
+	_step_fwd_btn.focus_neighbor_bottom = _step_fwd_btn.get_path_to(_scrubber)
+	_speed_btn.focus_neighbor_bottom = _speed_btn.get_path_to(_scrubber)
+	_scrubber.focus_neighbor_top = _scrubber.get_path_to(_play_btn)
+	_scrubber.focus_neighbor_left = _scrubber.get_path_to(_viewer_opt)
 	_update_transport_controls()
 
 	_surface = CardTableSurface.new()
@@ -228,6 +253,7 @@ func _tr(key: String, fallback: String) -> String:
 	return i18n.tr_key(key) if i18n != null else fallback
 
 func _refresh_action_label() -> void:
+	var action_col := Color("#93c5fd")
 	match _action_state:
 		"select_prompt":
 			_action_label.text = _tr("replay.select_prompt", "Select a replay to inspect")
@@ -237,12 +263,16 @@ func _refresh_action_label() -> void:
 			_action_label.text = _tr("replay.loading", "Loading replay frames...")
 		"error":
 			_action_label.text = _tr("replay.error_fmt", "Replay error: %s") % str(_action_arg)
+			action_col = Color("#fca5a5")
 		"err_invalid_list":
 			_action_label.text = _tr("replay.error_fmt", "Replay error: %s") % _tr("replay.err_invalid_list", "Invalid replay list")
+			action_col = Color("#fca5a5")
 		"err_invalid_frames":
 			_action_label.text = _tr("replay.error_fmt", "Replay error: %s") % _tr("replay.err_invalid_frames", "Invalid frames")
+			action_col = Color("#fca5a5")
 		_:
 			_action_label.text = str(_action_arg) if _action_arg != null else ""
+	_action_label.add_theme_color_override("font_color", action_col)
 	_action_label.tooltip_text = _action_label.text
 
 func _rebuild_replay_list() -> void:
@@ -290,7 +320,16 @@ func _on_rpc_error(id: String, msg: String) -> void:
 	elif id == "tcg_replay_frames":
 		if session != null and session.last_error_req_id > 0 and _expected_frames_req_id != 0 and session.last_error_req_id != _expected_frames_req_id:
 			return
-		_clear_replay_view_state("error", msg)
+		if _frames.is_empty() or not _loading_chunks:
+			_clear_replay_view_state("error", msg)
+		else:
+			_loading_chunks = false
+			_load_seq += 1
+			_action_state = "error"
+			_action_arg = msg
+			_refresh_action_label()
+			_update_status_label()
+			_update_transport_controls()
 
 func _rebuild_viewer_options(count: int) -> void:
 	_viewer_seat_count = maxi(count, 0)
@@ -359,7 +398,16 @@ func _fetch_replay_chunk(replay_id: String, viewer_seat: int, start_step: int, s
 			if seq != _load_seq:
 				return
 			if not (val is Dictionary and val.get("frames") is Array):
-				_clear_replay_view_state("err_invalid_frames")
+				if start_step > 0 and not _frames.is_empty():
+					_loading_chunks = false
+					_load_seq += 1
+					_action_state = "err_invalid_frames"
+					_action_arg = ""
+					_refresh_action_label()
+					_update_status_label()
+					_update_transport_controls()
+				else:
+					_clear_replay_view_state("err_invalid_frames")
 				return
 			if start_step == 0:
 				_rebuild_viewer_options(TcgUtils.as_int(val.get("seatCount"), 4))
@@ -495,10 +543,7 @@ func _unhandled_input(event: InputEvent) -> void:
 	_handle_shortcut_key(event)
 
 func _handle_shortcut_key(event: InputEvent) -> void:
-	if not is_visible_in_tree() or _frames.is_empty() or not (event is InputEventKey):
-		return
-	var key := event as InputEventKey
-	if not key.pressed or key.echo:
+	if not is_visible_in_tree() or _frames.is_empty():
 		return
 	var vp := get_viewport()
 	if vp != null:
@@ -508,20 +553,53 @@ func _handle_shortcut_key(event: InputEvent) -> void:
 		if focus_owner != null:
 			if focus_owner is LineEdit or focus_owner is TextEdit or focus_owner is SpinBox or focus_owner is OptionButton or focus_owner is ItemList or focus_owner.get_parent() is SpinBox:
 				return
-			if focus_owner is Range and key.keycode in [KEY_LEFT, KEY_RIGHT, KEY_HOME, KEY_END]:
+			if event is InputEventKey and focus_owner is Range and (event as InputEventKey).keycode in [KEY_LEFT, KEY_RIGHT, KEY_HOME, KEY_END]:
 				return
 			var p: Node = focus_owner
 			while p != null:
 				if p is Popup or p is AcceptDialog:
 					return
 				p = p.get_parent()
+	if event is InputEventJoypadButton:
+		var jb := event as InputEventJoypadButton
+		if not jb.pressed:
+			return
+		match jb.button_index:
+			JOY_BUTTON_Y:
+				toggle_play()
+			JOY_BUTTON_LEFT_SHOULDER:
+				if Input.is_key_pressed(KEY_SHIFT):
+					seek_step(_current_index - 10)
+				else:
+					step_back()
+			JOY_BUTTON_RIGHT_SHOULDER:
+				if Input.is_key_pressed(KEY_SHIFT):
+					seek_step(_current_index + 10)
+				else:
+					step_forward()
+			_:
+				return
+		if vp != null:
+			vp.set_input_as_handled()
+		return
+	if not (event is InputEventKey):
+		return
+	var key := event as InputEventKey
+	if not key.pressed or key.echo:
+		return
 	match key.keycode:
 		KEY_SPACE:
 			toggle_play()
 		KEY_LEFT:
-			step_back()
+			if key.shift_pressed:
+				seek_step(_current_index - 10)
+			else:
+				step_back()
 		KEY_RIGHT:
-			step_forward()
+			if key.shift_pressed:
+				seek_step(_current_index + 10)
+			else:
+				step_forward()
 		KEY_HOME:
 			seek_step(0)
 		KEY_END:
@@ -536,8 +614,7 @@ func toggle_play() -> void:
 		return
 	_playing = not _playing
 	_accum = 0.0
-	if i18n != null:
-		_play_btn.text = i18n.tr_key("replay.pause") if _playing else i18n.tr_key("replay.play")
+	_play_btn.text = i18n.tr_key("replay.pause" if _playing else "replay.play") if i18n != null else ("Pause" if _playing else "Play")
 
 func _toggle_speed() -> void:
 	_playback_speed = 2.0 if _playback_speed < 1.5 else 1.0
@@ -560,23 +637,29 @@ func _process(delta: float) -> void:
 			step_forward()
 		elif not _loading_chunks:
 			_playing = false
-			if i18n != null:
-				_play_btn.text = i18n.tr_key("replay.play")
+			_play_btn.text = i18n.tr_key("replay.play") if i18n != null else "Play"
 
 func _render_current_frame() -> void:
 	if _frames.is_empty() or i18n == null or assets == null or cosmetics == null:
 		return
+	var vp := get_viewport()
+	var focused_card := vp.gui_get_focus_owner() as CardView if vp != null else null
+	var focus_key := ""
+	if focused_card != null and _surface.is_ancestor_of(focused_card):
+		focus_key = TcgUtils.ref_key(focused_card.entity.get("ref"))
 	_render_count += 1
 	var frame: Dictionary = _frames[_current_index]
 	var proj := TcgUtils.as_dict(frame.get("projection"))
 	_update_status_label()
 	_update_transport_controls()
 	var act: Variant = frame.get("action")
+	var action_col := Color("#93c5fd")
 	if act is Dictionary:
 		if act.get("terminate") is Dictionary:
 			var term := TcgUtils.as_dict(act.get("terminate"))
 			var reason := TcgUtils.as_nonempty_string(term.get("reason"))
 			_action_label.text = (_tr("replay.terminated_reason", "Match Terminated (%s)") % reason) if reason != "" else _tr("replay.terminated", "Match Terminated")
+			action_col = Color("#fde68a")
 		else:
 			var seat_idx := TcgUtils.as_int(act.get("seatIndex", 0), -1)
 			var intent: Variant = act.get("intent")
@@ -584,10 +667,15 @@ func _render_current_frame() -> void:
 			_action_label.text = (_tr("replay.system_action", "System -> %s") % kind) if seat_idx < 0 else (_tr("replay.seat_action", "P%d -> %s") % [seat_idx + 1, kind])
 	else:
 		_action_label.text = _tr("replay.initial_state", "Initial Match State")
+	_action_label.add_theme_color_override("font_color", action_col)
 	_action_label.tooltip_text = _action_label.text
 
 	_surface.render_projection(proj, i18n, assets, cosmetics, [], {})
 	_inspector.update_match_state(proj, false, 0)
+	if focus_key != "":
+		var restored := _surface.get_card_view(focus_key)
+		if restored != null and restored.is_visible_in_tree():
+			restored.grab_focus()
 
 func _on_entity_hovered(entity: Dictionary, meta: Dictionary) -> void:
 	if _frames.is_empty():

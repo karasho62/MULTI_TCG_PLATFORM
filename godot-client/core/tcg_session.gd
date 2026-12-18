@@ -62,6 +62,9 @@ var _proactive_refresh_cooldown_until: int = 0
 var _force_refresh_before_ws: bool = false
 var _pending_rpcs: Array = []
 var _human_prompt_seats: Dictionary = {}
+var _cached_match_topology: Dictionary = {}
+var _topology_cache_negotiated: bool = false
+var _cold_topology_resync_sent: bool = false
 var _pending_ws_connect: bool = false
 var _request_executor: Callable = Callable()
 var last_error_req_id: int = 0
@@ -434,12 +437,17 @@ func request_sync(switch_hotseat_seat: int = -1) -> void:
 	if active_match_id == "":
 		return
 	var payload: Dictionary = {}
+	var switching_hotseat := is_hotseat_mode and (switch_hotseat_seat >= 0 or pending_hotseat_seat >= 0)
 	if switch_hotseat_seat >= 0 and is_hotseat_mode:
 		pending_hotseat_seat = switch_hotseat_seat
 		payload["hotseatViewSeat"] = switch_hotseat_seat
 		hotseat_switch_pending.emit(switch_hotseat_seat)
 	elif is_hotseat_mode and pending_hotseat_seat >= 0:
 		payload["hotseatViewSeat"] = pending_hotseat_seat
+	if not switching_hotseat and last_projection_revision >= 0:
+		payload["sinceRevision"] = last_projection_revision
+	if not _cached_match_topology.is_empty():
+		payload["omitTopology"] = true
 	_send_match_data(OP_SYNC, payload)
 
 func _send_match_data(opcode: int, payload: Dictionary) -> bool:
@@ -521,6 +529,9 @@ func join_match(match_id: String, spectate: bool = false, hotseat: bool = false)
 		has_received_human_prompt = false
 		awaiting_opening_opponent = false
 		_human_prompt_seats.clear()
+		_cached_match_topology.clear()
+		_topology_cache_negotiated = false
+		_cold_topology_resync_sent = false
 	active_match_id = match_id
 	is_spectating = spectate
 	is_hotseat_mode = hotseat
@@ -531,9 +542,11 @@ func join_match(match_id: String, spectate: bool = false, hotseat: bool = false)
 		_send_join()
 
 func _send_join() -> void:
-	var join_req := {"match_id": active_match_id}
+	var meta := {"cacheTopology": "true"}
 	if is_spectating:
-		join_req["metadata"] = {"spectator": "true"}
+		meta["spectator"] = "true"
+	var join_req := {"match_id": active_match_id, "metadata": meta}
+	_topology_cache_negotiated = true
 	_send_ws({"cid": str(_cid_counter), "match_join": join_req})
 	_cid_counter += 1
 
@@ -558,6 +571,9 @@ func _reset_match() -> void:
 	has_received_human_prompt = false
 	awaiting_opening_opponent = false
 	_human_prompt_seats.clear()
+	_cached_match_topology.clear()
+	_topology_cache_negotiated = false
+	_cold_topology_resync_sent = false
 	if had_match:
 		match_changed.emit("", false, false)
 
@@ -620,10 +636,15 @@ func _process(delta: float) -> void:
 		if active_match_id != "" and previous_cid == _cid_counter:
 			_send_join()
 			if is_hotseat_mode:
+				var sync_payload: Dictionary = {}
 				if pending_hotseat_seat >= 0:
-					_send_match_data(OP_SYNC, {"hotseatViewSeat": pending_hotseat_seat})
+					sync_payload["hotseatViewSeat"] = pending_hotseat_seat
 				elif hotseat_view_seat > 0:
-					_send_match_data(OP_SYNC, {"hotseatViewSeat": hotseat_view_seat})
+					sync_payload["hotseatViewSeat"] = hotseat_view_seat
+				if not sync_payload.is_empty():
+					if not _cached_match_topology.is_empty():
+						sync_payload["omitTopology"] = true
+					_send_match_data(OP_SYNC, sync_payload)
 	while _ws_connected and _ws.get_available_packet_count() > 0:
 		_handle_ws_frame(_ws.get_packet().get_string_from_utf8())
 
@@ -669,6 +690,21 @@ func _handle_ws_frame(raw: String) -> void:
 				return
 			if has_rev and rev >= 0:
 				last_projection_revision = rev
+			var topo: Variant = body_dict.get("topology")
+			if topo is Dictionary and not (topo as Dictionary).is_empty():
+				_cached_match_topology = (topo as Dictionary).duplicate(true)
+				_cold_topology_resync_sent = false
+			elif not _cached_match_topology.is_empty():
+				body_dict["topology"] = _cached_match_topology
+			elif _topology_cache_negotiated and not _cold_topology_resync_sent and active_match_id != "" and _ws_connected:
+				_cold_topology_resync_sent = true
+				var resync_payload: Dictionary = {"omitTopology": false}
+				if is_hotseat_mode:
+					if pending_hotseat_seat >= 0:
+						resync_payload["hotseatViewSeat"] = pending_hotseat_seat
+					elif hotseat_view_seat > 0:
+						resync_payload["hotseatViewSeat"] = hotseat_view_seat
+				_send_match_data(OP_SYNC, resync_payload)
 			last_projection = body_dict
 			var viewer := TcgUtils.as_dict(body_dict.get("viewer"))
 			if is_hotseat_mode:

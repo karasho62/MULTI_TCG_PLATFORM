@@ -162,12 +162,12 @@ async function fetchLlmText(
         );
       }
       if (err.code === "REQUEST_ABORTED") {
-        throw new StudioError(499, "LLM_ABORTED", "LLM API request aborted");
+        throw new StudioError(408, "LLM_ABORTED", "LLM API request aborted");
       }
       throw err;
     }
     if (signal?.aborted) {
-      throw new StudioError(499, "LLM_ABORTED", "LLM API request aborted");
+      throw new StudioError(408, "LLM_ABORTED", "LLM API request aborted");
     }
     if (
       err instanceof Error &&

@@ -414,6 +414,8 @@ export type JobRecord = {
   startedAt: string;
   finishedAt?: string;
   output: string;
+  outputOffset?: number;
+  tailStartOffset?: number;
 };
 
 // --- Nakama Live Ops ---
@@ -451,9 +453,90 @@ export type NakamaStatusReport = {
 
 // --- API Error Envelope ---
 
+export type StudioErrorCode =
+  | "ART_NOT_FOUND"
+  | "AUDIT_COMMAND_UNCONFIGURED"
+  | "BATCH_NOT_FOUND"
+  | "BOARD_NOT_FOUND"
+  | "CARD_IDS_REQUIRED"
+  | "CARD_NOT_FOUND"
+  | "CSRF_ORIGIN_REJECTED"
+  | "DUPLICATE_FORMAT"
+  | "DUPLICATE_PRESET"
+  | "DUPLICATE_ZONE_ID"
+  | "EMPTY_BATCH"
+  | "FORMAT_NOT_FOUND"
+  | "HOOK_OPTION_UNSUPPORTED"
+  | "HOOK_UNCONFIGURED"
+  | "INBOX_FILE_NOT_FOUND"
+  | "INTERNAL_ERROR"
+  | "INVALID_API_KEY_ENV"
+  | "INVALID_AUTHORING_STORE"
+  | "INVALID_BATCH_PAYLOAD"
+  | "INVALID_BOARD"
+  | "INVALID_CARD_FILE"
+  | "INVALID_CARD_ID"
+  | "INVALID_COMMAND"
+  | "INVALID_COMPILER_OUTPUT"
+  | "INVALID_FILENAME"
+  | "INVALID_HOST"
+  | "INVALID_JSON"
+  | "INVALID_JSON_OBJECT"
+  | "INVALID_MANIFEST"
+  | "INVALID_PACK_ID"
+  | "INVALID_PACK_PATH"
+  | "INVALID_PATH_ENCODING"
+  | "INVALID_REPLAY_ID"
+  | "INVALID_ROOM_CODE"
+  | "INVALID_SERIES_CODE"
+  | "INVALID_SET_ID"
+  | "INVALID_STUDIO_CONFIG"
+  | "INVALID_TRUST"
+  | "INVALID_URL"
+  | "JOB_CONCURRENCY_LIMIT"
+  | "JOB_NOT_FOUND"
+  | "LLM_ABORTED"
+  | "LLM_EMPTY_RESPONSE"
+  | "LLM_INVALID_JSON"
+  | "LLM_NETWORK_ERROR"
+  | "LLM_NOT_CONFIGURED"
+  | "LLM_TIMEOUT"
+  | "LLM_UPSTREAM_ERROR"
+  | "MANIFEST_NOT_FOUND"
+  | "MISSING_CONTENT"
+  | "NAKAMA_AUTH_FAILED"
+  | "NAKAMA_AUTH_INVALID"
+  | "NAKAMA_RPC_ERROR"
+  | "NAKAMA_RPC_HTTP_ERROR"
+  | "NAKAMA_RPC_MALFORMED"
+  | "NAKAMA_TIMEOUT"
+  | "NAKAMA_UNREACHABLE"
+  | "NOT_FOUND"
+  | "NO_EMITTABLE_DRAFTS"
+  | "PACK_ID_REQUIRED"
+  | "PACK_NOT_FOUND"
+  | "PACK_NOT_TRUSTED"
+  | "PATH_TRAVERSAL"
+  | "PAYLOAD_TOO_LARGE"
+  | "PROPOSAL_NOT_FOUND"
+  | "REQUEST_ABORTED"
+  | "REVISION_CONFLICT"
+  | "SHUTDOWN"
+  | "UNKNOWN_FORMAT"
+  | "UNKNOWN_TASK"
+  | "UNSAFE_COMMAND"
+  | "UNSUPPORTED_AUTHORING_SCHEMA"
+  | "UNSUPPORTED_MEDIA_TYPE"
+  | "UNSUPPORTED_SET"
+  | "UPLOAD_FAILED"
+  | "UPSTREAM_READ_FAILED"
+  | "UPSTREAM_TIMEOUT"
+  | "UPSTREAM_TOO_LARGE"
+  | "VALIDATION_ERROR";
+
 export type ApiErrorBody = {
   error: {
-    code: string;
+    code: StudioErrorCode;
     message: string;
     details?: Array<{ field?: string; message: string; code?: string }>;
   };

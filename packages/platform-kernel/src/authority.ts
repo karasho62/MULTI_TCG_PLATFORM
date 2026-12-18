@@ -1,6 +1,11 @@
 import { validateSeatRing } from "./seat-ring.js";
 import { canonicalJson, clone, utf8ByteLength } from "./facilities.js";
-import { isIdentifier, isPlainObject } from "./json.js";
+import {
+  hasOwn,
+  isIdentifier,
+  isPlainObject,
+  isSafeNonNegativeInt,
+} from "./json.js";
 import {
   PLATFORM_PROTOCOL_VERSION,
   type ClockFacts,
@@ -117,6 +122,78 @@ export type AuthorityCheckpoint<TState = unknown> = {
   state: TState;
 };
 
+const STANDARD_PROJECTION_KEYS: Record<string, true> = {
+  protocolVersion: true,
+  matchId: true,
+  packId: true,
+  packVersion: true,
+  formatId: true,
+  revision: true,
+  turnNumber: true,
+  phase: true,
+  viewer: true,
+  seats: true,
+  teams: true,
+  turn: true,
+  topology: true,
+  zones: true,
+  combat: true,
+  trackPositions: true,
+  recentEvents: true,
+  legalActions: true,
+  gameOver: true,
+};
+
+function copyProjectionOmitTopology(
+  raw: RecipientProjection,
+  skipClone: boolean,
+): RecipientProjection {
+  const out = {
+    protocolVersion: raw.protocolVersion,
+    matchId: raw.matchId,
+    packId: raw.packId,
+    packVersion: raw.packVersion,
+    formatId: raw.formatId,
+    revision: raw.revision,
+    turnNumber: raw.turnNumber,
+    phase: raw.phase,
+    viewer: skipClone ? raw.viewer : clone(raw.viewer),
+    seats: skipClone ? raw.seats : clone(raw.seats),
+    ...(raw.teams !== undefined
+      ? { teams: skipClone ? raw.teams : clone(raw.teams) }
+      : {}),
+    turn: skipClone ? raw.turn : clone(raw.turn),
+    zones: skipClone ? raw.zones : clone(raw.zones),
+    combat: skipClone ? raw.combat : clone(raw.combat),
+    ...(raw.trackPositions !== undefined
+      ? {
+          trackPositions: skipClone
+            ? raw.trackPositions
+            : clone(raw.trackPositions),
+        }
+      : {}),
+    recentEvents: skipClone ? raw.recentEvents : clone(raw.recentEvents),
+    legalActions: skipClone ? raw.legalActions : clone(raw.legalActions),
+    gameOver: skipClone ? raw.gameOver : clone(raw.gameOver),
+  } as Record<string, unknown>;
+  const rawRec = raw as unknown as Record<string, unknown>;
+  for (const k in rawRec) {
+    if (!hasOwn(rawRec, k) || hasOwn(STANDARD_PROJECTION_KEYS, k)) continue;
+    const v = skipClone ? rawRec[k] : clone(rawRec[k]);
+    if (k === "__proto__") {
+      Object.defineProperty(out, k, {
+        value: v,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      out[k] = v;
+    }
+  }
+  return out as unknown as RecipientProjection;
+}
+
 type LedgerEntry = {
   canonicalRequest: string;
   receipt: AuthorityReceipt;
@@ -214,6 +291,26 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     }
     const ring = validateSeatRing(config.seed.seats, config.format.teams);
     if (!ring.ok) return ring;
+    if (
+      isSafeNonNegativeInt(config.format.seatCount) &&
+      config.format.seatCount > 0
+    ) {
+      const minSeats =
+        config.format.minSeats !== undefined
+          ? config.format.minSeats
+          : config.format.seatCount;
+      if (
+        !isSafeNonNegativeInt(minSeats) ||
+        minSeats > config.format.seatCount ||
+        config.seed.seats.length < minSeats ||
+        config.seed.seats.length > config.format.seatCount
+      ) {
+        return fail(
+          "INVALID_REQUEST",
+          `Seed seats (${config.seed.seats.length}) outside format bounds [${minSeats}..${config.format.seatCount}]`,
+        );
+      }
+    }
     const seatSet: Record<number, boolean> = Object.create(null);
     for (let i = 0; i < config.seed.seats.length; i++) {
       seatSet[config.seed.seats[i]!.seatIndex] = true;
@@ -261,6 +358,19 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     config: AuthorityConfig<TState, TIntent>,
     checkpoint: AuthorityCheckpoint<TState>,
   ): Outcome<AuthorityOwner<TState, TIntent>> {
+    if (
+      !isPlainObject(checkpoint) ||
+      !isSafeNonNegativeInt(checkpoint.revision) ||
+      !isSafeNonNegativeInt(checkpoint.eventSeq) ||
+      checkpoint.state === undefined ||
+      (checkpoint.gameOver !== null &&
+        (!isPlainObject(checkpoint.gameOver) ||
+          typeof checkpoint.gameOver.reason !== "string" ||
+          !Array.isArray(checkpoint.gameOver.winningSeats) ||
+          !Array.isArray(checkpoint.gameOver.losingSeats)))
+    ) {
+      return fail("INVALID_REQUEST", "Invalid authority checkpoint");
+    }
     const validated = AuthorityOwner.validateConfig(config);
     if (!validated.ok) return validated;
     const initialState = config.trustedPureModule
@@ -345,46 +455,10 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     if (skipLegalActions) ctx.skipLegalActions = true;
     const raw = this.module.projectForSeat(this.state, viewer, ctx);
     let proj: RecipientProjection;
-    if (skipClone) {
-      if (omitTopology) {
-        const partial: Record<string, unknown> = {};
-        const src = raw as Record<string, unknown>;
-        for (const k in src) {
-          if (!Object.prototype.hasOwnProperty.call(src, k) || k === "topology")
-            continue;
-          if (k === "__proto__") {
-            Object.defineProperty(partial, k, {
-              value: src[k],
-              enumerable: true,
-              writable: true,
-              configurable: true,
-            });
-          } else {
-            partial[k] = src[k];
-          }
-        }
-        proj = partial as RecipientProjection;
-      } else {
-        proj = { ...raw };
-      }
-    } else if (omitTopology) {
-      const partial: Record<string, unknown> = {};
-      const src = raw as Record<string, unknown>;
-      for (const k in src) {
-        if (!Object.prototype.hasOwnProperty.call(src, k) || k === "topology")
-          continue;
-        if (k === "__proto__") {
-          Object.defineProperty(partial, k, {
-            value: clone(src[k]),
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
-        } else {
-          partial[k] = clone(src[k]);
-        }
-      }
-      proj = partial as RecipientProjection;
+    if (omitTopology) {
+      proj = copyProjectionOmitTopology(raw, skipClone);
+    } else if (skipClone) {
+      proj = { ...raw };
     } else {
       proj = clone(raw);
     }

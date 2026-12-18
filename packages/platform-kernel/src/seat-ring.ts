@@ -1,6 +1,7 @@
-import { fail, ok, type Outcome } from "./types.js";
+import { fail, ok, type Outcome, type SeatRingErrorCode } from "./types.js";
 import { isSafeNonNegativeInt } from "./json.js";
 import type {
+  FormatPolicy,
   SeatStatus,
   TeamConfig,
   TurnDirection,
@@ -68,15 +69,34 @@ export function adjacentActiveSeats(
   seats: readonly SeatStatus[],
   seatIndex: number,
 ): number[] {
-  const active = seats.filter((s) => !s.eliminated);
-  if (active.length <= 1) return [];
-  const pos = seatPosition(active, seatIndex);
-  if (pos < 0) return [];
-  if (active.length === 2) {
-    return [active[(pos + 1) % 2]!.seatIndex];
+  let activeCount = 0;
+  let firstActive = -1;
+  let secondActive = -1;
+  let lastActive = -1;
+  let prevBeforeTarget = -1;
+  let afterTarget = -1;
+  let foundTarget = false;
+  for (let i = 0; i < seats.length; i++) {
+    const s = seats[i]!;
+    if (s.eliminated) continue;
+    activeCount++;
+    if (firstActive < 0) firstActive = s.seatIndex;
+    else if (secondActive < 0) secondActive = s.seatIndex;
+    if (foundTarget && afterTarget < 0) {
+      afterTarget = s.seatIndex;
+    }
+    if (!foundTarget && s.seatIndex === seatIndex) {
+      foundTarget = true;
+      prevBeforeTarget = lastActive;
+    }
+    lastActive = s.seatIndex;
   }
-  const right = active[(pos + 1) % active.length]!.seatIndex;
-  const left = active[(pos - 1 + active.length) % active.length]!.seatIndex;
+  if (!foundTarget || activeCount <= 1) return [];
+  if (activeCount === 2) {
+    return [seatIndex === firstActive ? secondActive : firstActive];
+  }
+  const left = prevBeforeTarget >= 0 ? prevBeforeTarget : lastActive;
+  const right = afterTarget >= 0 ? afterTarget : firstActive;
   return left === right ? [right] : [left, right];
 }
 
@@ -95,12 +115,14 @@ export function orderedPriorityRing(
   if (start < 0) return [];
   const step = direction === "clockwise" ? 1 : -1;
   const out: number[] = [];
+  const seen: Record<number, boolean> = Object.create(null);
   const firstOffset = includeStart ? 0 : 1;
   for (let i = firstOffset; i < n + firstOffset; i++) {
     if (out.length >= n) break;
     const idx = (start + i * step + n * 2) % n;
     const seat = seats[idx];
-    if (seat && !seat.eliminated && out.indexOf(seat.seatIndex) < 0) {
+    if (seat && !seat.eliminated && !seen[seat.seatIndex]) {
+      seen[seat.seatIndex] = true;
       out.push(seat.seatIndex);
     }
   }
@@ -127,6 +149,18 @@ export function buildNPatternOrder(teams: readonly TeamConfig[]): number[] {
   return order;
 }
 
+function buildSeatMap(
+  seats: readonly SeatStatus[],
+): Record<number, SeatStatus> | null {
+  if (seats.length <= 8) return null;
+  const map: Record<number, SeatStatus> = Object.create(null);
+  for (let i = 0; i < seats.length; i++) {
+    const s = seats[i]!;
+    map[s.seatIndex] = s;
+  }
+  return map;
+}
+
 export function nextTurnSeats(params: {
   seats: readonly SeatStatus[];
   teams?: readonly TeamConfig[];
@@ -137,6 +171,7 @@ export function nextTurnSeats(params: {
   const { seats, teams, schedule, currentActiveSeats, direction } = params;
 
   if (schedule === "simultaneous_team" && teams && teams.length > 0) {
+    const seatMap = buildSeatMap(seats);
     let currentTeamIdx = -1;
     for (let i = 0; i < teams.length; i++) {
       const teamSeats = teams[i]!.seats;
@@ -163,7 +198,7 @@ export function nextTurnSeats(params: {
       const alive: number[] = [];
       for (let j = 0; j < team.seats.length; j++) {
         const s = team.seats[j]!;
-        const st = findSeatByIndex(seats, s);
+        const st = seatMap ? seatMap[s] : findSeatByIndex(seats, s);
         if (st !== undefined && !st.eliminated) alive.push(s);
       }
       if (alive.length > 0) {
@@ -176,6 +211,7 @@ export function nextTurnSeats(params: {
   if (schedule === "n_pattern_team") {
     const order = buildNPatternOrder(teams ?? []);
     if (!order.length) return { activeSeats: [] };
+    const seatMap = buildSeatMap(seats);
     const step = direction === "clockwise" ? 1 : -1;
     const hasCurr = currentActiveSeats.length > 0;
     const pos = hasCurr ? order.indexOf(currentActiveSeats[0]!) : -1;
@@ -188,7 +224,9 @@ export function nextTurnSeats(params: {
     ) {
       const candidate =
         order[(basePos + offset * step + order.length * 2) % order.length]!;
-      const st = findSeatByIndex(seats, candidate);
+      const st = seatMap
+        ? seatMap[candidate]
+        : findSeatByIndex(seats, candidate);
       if (st && !st.eliminated) {
         const team = teamOfSeat(teams, candidate);
         return team
@@ -229,7 +267,7 @@ function findSeatByIndex(seats: readonly SeatStatus[], index: number) {
 export function validateSeatRing(
   seats: readonly { seatIndex: number }[],
   teams?: readonly TeamConfig[],
-): Outcome<true> {
+): Outcome<true, SeatRingErrorCode> {
   if (!seats.length) return fail("INVALID_SEAT_RING", "Empty ring");
   const assigned: Record<number, boolean> = Object.create(null);
   for (const seat of seats) {
@@ -264,6 +302,44 @@ export function validateSeatRing(
           "All seats must be assigned to a team",
         );
       }
+    }
+  }
+  return ok(true);
+}
+
+/**
+ * Validates that a format policy's roomKind, parallelBoards, turnSchedule, and teams
+ * are consistent with the supplied seat ring.
+ */
+export function validateFormatSeatRing(
+  policy: Pick<
+    FormatPolicy,
+    "roomKind" | "seatCount" | "parallelBoards" | "turnSchedule" | "teams"
+  >,
+  seats: readonly { seatIndex: number }[],
+): Outcome<true, SeatRingErrorCode> {
+  const ring = validateSeatRing(seats, policy.teams);
+  if (!ring.ok) return ring;
+  if (
+    policy.turnSchedule !== "alternating_seat" &&
+    (!policy.teams || policy.teams.length === 0)
+  ) {
+    return fail(
+      "INVALID_SEAT_RING",
+      `turnSchedule '${policy.turnSchedule}' requires team configuration`,
+    );
+  }
+  if (policy.roomKind === "team_series") {
+    if (
+      !isSafeNonNegativeInt(policy.parallelBoards) ||
+      policy.parallelBoards <= 0 ||
+      policy.parallelBoards * 2 !== policy.seatCount ||
+      seats.length !== policy.seatCount
+    ) {
+      return fail(
+        "INVALID_SEAT_RING",
+        "team_series requires parallelBoards * 2 === seatCount matching seats",
+      );
     }
   }
   return ok(true);

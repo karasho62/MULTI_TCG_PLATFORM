@@ -822,7 +822,10 @@ export function subscribeToJobStream(
       try {
         const data: unknown = JSON.parse((ev as MessageEvent<string>).data);
         if (isObj(data) && typeof data.chunk === "string") {
-          receivedChars += data.chunk.length;
+          receivedChars =
+            typeof data.offset === "number"
+              ? data.offset
+              : receivedChars + data.chunk.length;
           reconnectAttempts = 0;
           pendingChunks.push(data.chunk);
           scheduleFlush();

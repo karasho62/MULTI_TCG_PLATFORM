@@ -95,12 +95,88 @@ export function needsGodotImport(projectDir = GODOT_PROJECT) {
   return hasNewerProjectInput(projectDir, thresholdMs);
 }
 
+export function resolveNakamaHttpUrl(env = process.env) {
+  const rawUrl =
+    typeof env.NAKAMA_HTTP_URL === "string" ? env.NAKAMA_HTTP_URL.trim() : "";
+  if (rawUrl) {
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch (err) {
+      throw new Error(`Invalid NAKAMA_HTTP_URL "${rawUrl}": ${err.message}`, {
+        cause: err,
+      });
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(
+        `Invalid NAKAMA_HTTP_URL protocol "${parsed.protocol}": expected http: or https:`,
+      );
+    }
+    return rawUrl;
+  }
+  if (
+    env.NAKAMA_HTTP_PORT !== undefined &&
+    String(env.NAKAMA_HTTP_PORT).trim() !== ""
+  ) {
+    const rawPort = String(env.NAKAMA_HTTP_PORT).trim();
+    if (!/^\d+$/.test(rawPort)) {
+      throw new Error(
+        `Invalid NAKAMA_HTTP_PORT "${rawPort}": expected integer in 1..65535`,
+      );
+    }
+    const port = Number(rawPort);
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+      throw new Error(
+        `Invalid NAKAMA_HTTP_PORT "${rawPort}": port must be between 1 and 65535`,
+      );
+    }
+    return `http://127.0.0.1:${port}`;
+  }
+  return null;
+}
+
+function validateSafeLogFilePath(rawPath) {
+  const trimmed = typeof rawPath === "string" ? rawPath.trim() : "";
+  if (!trimmed) return null;
+  const resolved = path.resolve(trimmed);
+  const existing = fs.lstatSync(resolved, { throwIfNoEntry: false });
+  if (existing) {
+    if (existing.isSymbolicLink()) {
+      throw new Error(`GODOT_LOG_FILE must not be a symlink: ${resolved}`);
+    }
+    if (existing.isDirectory()) {
+      throw new Error(`GODOT_LOG_FILE points to a directory: ${resolved}`);
+    }
+  }
+  let dir = path.dirname(resolved);
+  const root = path.parse(dir).root;
+  while (dir && dir !== root) {
+    const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (st) {
+      if (st.isSymbolicLink()) {
+        throw new Error(
+          `GODOT_LOG_FILE parent directory must not be a symlink: ${dir}`,
+        );
+      }
+      if (!st.isDirectory()) {
+        throw new Error(
+          `GODOT_LOG_FILE parent path is not a directory: ${dir}`,
+        );
+      }
+      break;
+    }
+    dir = path.dirname(dir);
+  }
+  return resolved;
+}
+
 export function runGodotScript({
   scriptResPath,
   expectedBanner,
   suiteName,
   timeoutMs = 120_000,
   projectDir = GODOT_PROJECT,
+  env = process.env,
 }) {
   if (
     typeof scriptResPath !== "string" ||
@@ -115,6 +191,15 @@ export function runGodotScript({
   }
   if (!fs.existsSync(projectDir)) {
     console.error(`Godot project directory not found: ${projectDir}`);
+    process.exit(1);
+  }
+  let nakamaUrl = null;
+  let logFile = null;
+  try {
+    nakamaUrl = resolveNakamaHttpUrl(env);
+    logFile = validateSafeLogFilePath(env.GODOT_LOG_FILE);
+  } catch (err) {
+    console.error(err?.message || String(err));
     process.exit(1);
   }
   const found = findGodotBinary();
@@ -161,21 +246,50 @@ export function runGodotScript({
     console.log("Skipping Godot --import (.godot cache is up to date)");
   }
 
+  const childEnv = nakamaUrl ? { ...env, NAKAMA_HTTP_URL: nakamaUrl } : env;
   const run = spawnSync(
     found.bin,
     ["--headless", "--path", projectDir, "--script", scriptResPath],
-    { encoding: "utf8", timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 },
+    {
+      encoding: "utf8",
+      timeout: timeoutMs,
+      maxBuffer: 10 * 1024 * 1024,
+      env: childEnv,
+    },
   );
 
-  process.stdout.write(run.stdout || "");
-  process.stderr.write(run.stderr || "");
+  const stdoutText = run.stdout || "";
+  const stderrText = run.stderr || "";
+  process.stdout.write(stdoutText);
+  process.stderr.write(stderrText);
 
+  let execErrorLine = "";
   if (run.error || run.signal) {
     const reason =
       run.error?.code === "ETIMEDOUT"
         ? `timed out after ${Math.round(timeoutMs / 1000)}s`
         : run.error?.message || `terminated by signal ${run.signal}`;
-    console.error(`${suiteName} execution error: ${reason}`);
+    execErrorLine = `${suiteName} execution error: ${reason}`;
+    console.error(execErrorLine);
+  }
+  if (logFile) {
+    try {
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      const postStat = fs.lstatSync(logFile, { throwIfNoEntry: false });
+      if (postStat?.isSymbolicLink() || postStat?.isDirectory()) {
+        throw new Error(`Unsafe GODOT_LOG_FILE target: ${logFile}`);
+      }
+      const chunks = [];
+      if (stdoutText) chunks.push(stdoutText);
+      if (stderrText) chunks.push(stderrText);
+      if (execErrorLine) chunks.push(execErrorLine + "\n");
+      fs.writeFileSync(logFile, chunks.join(""), { encoding: "utf8" });
+    } catch (err) {
+      console.error(
+        `Failed to write GODOT_LOG_FILE (${logFile}): ${err?.message || err}`,
+      );
+      process.exit(1);
+    }
   }
   const combined = `${run.stdout || ""}\n${run.stderr || ""}`;
   const summaryMatch = combined.match(

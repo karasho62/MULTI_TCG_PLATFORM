@@ -2,7 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
-import { buildGamePack } from "../src/pack-builder.js";
+import * as acorn from "acorn";
+import {
+  buildGamePack,
+  validateEs5RuntimeStdlib,
+} from "../src/pack-builder.js";
 import { generateSyntheticStressPack } from "./stress-pack.js";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -2228,4 +2232,192 @@ test("Wave 7: ContinuationStack and ResourceShieldKit large-pool Map paths valid
   );
   assert.equal(resumeContinuation(frame, "p-large", pick20), true);
   assert.deepEqual(frame.bindings.picks, pick20);
+});
+
+test("Wave 8: ES5 stdlib AST guard rejects unguarded ES6+ globals/methods and allows guarded or shadowed ES5 code", async () => {
+  const parseAndValidate = (code: string) => {
+    const ast = acorn.parse(code, {
+      ecmaVersion: 5,
+      sourceType: "script",
+      locations: true,
+    });
+    validateEs5RuntimeStdlib(ast);
+  };
+
+  // Unguarded ES6+ globals
+  for (const snippet of [
+    "var s = new Set();",
+    "var m = new Map();",
+    "var w = new WeakMap();",
+    "var p = Promise.resolve(1);",
+    "var sym = Symbol('x');",
+    "var px = new Proxy({}, {});",
+    "var rf = Reflect.ownKeys({});",
+    "var bi = BigInt(1);",
+    "var gt = globalThis;",
+    "var u8 = new Uint8Array(4);",
+    "var sc = structuredClone({});",
+    "var x = !Set;",
+    "var y = Set || [];",
+    "var z = typeof Set === 'function' ? [] : new Set();",
+    "var r = typeof Set !== 'function' ? new Set() : [];",
+  ]) {
+    assert.throws(
+      () => parseAndValidate(snippet),
+      /incompatible with Nakama Goja ES5/,
+      `Expected rejection for: ${snippet}`,
+    );
+  }
+
+  // Unguarded ES6+ static methods & computed/aliased forms
+  for (const snippet of [
+    "var a = Object.assign({}, {});",
+    "var b = Object['assign']({}, {});",
+    "var c = Object.assign; c({}, {});",
+    "var d = Object.entries({});",
+    "var e = Object.values({});",
+    "var f = Object.hasOwn({}, 'a');",
+    "var g = Array.from({ length: 2 });",
+    "var h = Number.isInteger(1);",
+    "var i = Number.isFinite(1);",
+    "var j = Math.trunc(1.5);",
+    "var k = String.fromCodePoint(65);",
+    "var l = Array.prototype.at.call([1], 0);",
+  ]) {
+    assert.throws(
+      () => parseAndValidate(snippet),
+      /incompatible with Nakama Goja ES5/,
+      `Expected rejection for: ${snippet}`,
+    );
+  }
+
+  // Unguarded ES6+ prototype/instance methods
+  for (const snippet of [
+    "var a = [1, 2].includes(1);",
+    "var b = [[1]].flat();",
+    "var c = [1].flatMap(function(x) { return [x]; });",
+    "var d = 'a'.padStart(3, '0');",
+    "var e = 'aba'.replaceAll('a', 'b');",
+    "var f = [1, 2].toReversed();",
+    "var g = [1, 2].findLast(function(x) { return x > 0; });",
+  ]) {
+    assert.throws(
+      () => parseAndValidate(snippet),
+      /incompatible with Nakama Goja ES5/,
+      `Expected rejection for: ${snippet}`,
+    );
+  }
+
+  // Reassigned guard variable must NOT remain trusted
+  assert.throws(
+    () =>
+      parseAndValidate(
+        "var okSet = typeof Set === 'function'; okSet = true; if (okSet) new Set();",
+      ),
+    /incompatible with Nakama Goja ES5/,
+  );
+
+  // Guarded, shadowed, and standard ES5 patterns are allowed
+  for (const snippet of [
+    "var a = typeof Set === 'function' ? new Set() : null;",
+    "var b = typeof Map === 'function' && new Map();",
+    "function f1() { if (typeof WeakMap !== 'function') return null; return new WeakMap(); }",
+    "function f2() { var canSet = typeof Set === 'function'; if (canSet) return new Set(); return []; }",
+    "function f3(arr) { return typeof arr.includes === 'function' && arr.includes(1); }",
+    "var assignFallback = Object.assign || function(t) { return t; };",
+    "var symIter = typeof Symbol === 'function' && Symbol.iterator;",
+    "function shadowed(Set, Math) { return [new Set(), Math.trunc(1.2)]; }",
+    "function localVar() { var Map = function() {}; return new Map(); }",
+    "var obj = { Set: 1, assign: 2 }; obj.Set; obj.assign;",
+    "var hex = { at: function(q, r) { return q + r; } }; hex.at(1, 2);",
+    "var es5 = Object.keys(Object.create(null)).concat([1, 2].slice(0)).indexOf('a');",
+  ]) {
+    assert.doesNotThrow(
+      () => parseAndValidate(snippet),
+      `Expected allow for: ${snippet}`,
+    );
+  }
+
+  // End-to-end buildGamePack checks
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-es5-guard-"));
+  try {
+    const packDir = path.join(root, "pack");
+    const outDir = path.join(root, "dist");
+    generateSyntheticStressPack({
+      packDir,
+      packId: "es5-guard-pack",
+      cardCount: 4,
+      shardCount: 1,
+      overrideCount: 0,
+      banlistCount: 0,
+      writeRules: false,
+    });
+    const baseExport = `
+      packId: "es5-guard-pack",
+      validateDeck() { return { ok: true, value: true }; },
+      createInitialState() { return { ok: true, value: {} }; },
+      projectForSeat() { return {}; },
+      queryLegalActions() { return { seatIndex: 0, revision: 0, actions: [], prompt: null, canConcede: false }; },
+      extractClockFacts() { return { terminal: false, turnNumber: 1, turnOwnerSeats: [0], decisionSeats: [], turnClockRunning: true, decisionClockRunning: false }; }
+    `;
+
+    // Unguarded Map in rules.ts fails buildGamePack
+    fs.writeFileSync(
+      path.join(packDir, "rules.ts"),
+      `export default { ${baseExport}, dispatch(s: unknown) { const m = new Map(); return { ok: true, value: { state: s, events: [m.size], gameOver: null } }; } };`,
+    );
+    await assert.rejects(
+      buildGamePack({ packDir, outDir }),
+      /unguarded ES6\+ global 'Map'/,
+    );
+
+    // Unguarded Math.trunc in rules.ts fails buildGamePack
+    fs.writeFileSync(
+      path.join(packDir, "rules.ts"),
+      `export default { ${baseExport}, dispatch(s: unknown) { return { ok: true, value: { state: s, events: [Math.trunc(1.8)], gameOver: null } }; } };`,
+    );
+    await assert.rejects(
+      buildGamePack({ packDir, outDir }),
+      /unguarded ES6\+ API 'Math\.trunc'/,
+    );
+
+    // Unguarded Array.prototype.includes fails buildGamePack
+    fs.writeFileSync(
+      path.join(packDir, "rules.ts"),
+      `export default { ${baseExport}, dispatch(s: unknown) { return { ok: true, value: { state: s, events: [[1, 2].includes(1)], gameOver: null } }; } };`,
+    );
+    await assert.rejects(
+      buildGamePack({ packDir, outDir }),
+      /unguarded ES6\+ method '\.includes\(\)'/,
+    );
+
+    // Guarded Set + Object spread compiles cleanly and runs without ES6 globals
+    fs.writeFileSync(
+      path.join(packDir, "rules.ts"),
+      `export default { ${baseExport}, dispatch(s: Record<string, unknown>) { const hasSet = typeof Set === "function"; const count = hasSet ? new Set([1, 2]).size : 2; return { ok: true, value: { state: { ...s, count }, events: [], gameOver: null } }; } };`,
+    );
+    const built = await buildGamePack({ packDir, outDir });
+    assert.equal(built.packId, "es5-guard-pack");
+    const compiled = fs.readFileSync(path.join(outDir, "rules.es5.js"), "utf8");
+    const mod = {
+      exports: {} as {
+        default?: {
+          dispatch: (s: Record<string, unknown>) => {
+            ok: boolean;
+            value: { state: { count: number } };
+          };
+        };
+      },
+    };
+    vm.runInNewContext(
+      "Set=undefined;Map=undefined;WeakMap=undefined;Promise=undefined;Object.assign=undefined;\n" +
+        compiled,
+      { module: mod, exports: mod.exports, sdk: createRuntimeSdk() },
+    );
+    const res = mod.exports.default!.dispatch({ a: 1 });
+    assert.equal(res.ok, true);
+    assert.equal(res.value.state.count, 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

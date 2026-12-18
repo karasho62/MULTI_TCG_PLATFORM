@@ -1,4 +1,5 @@
 import { getApiErrorInfo } from "../api.js";
+import { useI18n } from "../i18n.js";
 
 export type BannerState = {
   kind: "ok" | "error" | "warn";
@@ -16,9 +17,8 @@ type Props = {
 };
 
 /**
- * Renders status/error banners with structured StudioApiError detail lists and
- * targeted recovery actions (409 conflict reload, 403 trust, 400 LLM settings,
- * and 502/504/network retry).
+ * Renders status/error banners with structured StudioApiError detail lists,
+ * localized error summaries, and targeted recovery actions.
  */
 export function ErrorBanner({
   banner,
@@ -28,6 +28,7 @@ export function ErrorBanner({
   onTrustPack,
   onOpenSettings,
 }: Props) {
+  const { t, tError } = useI18n();
   const info =
     banner.kind === "error" && banner.error !== undefined
       ? getApiErrorInfo(banner.error)
@@ -47,44 +48,42 @@ export function ErrorBanner({
       info.code.startsWith("NAKAMA_") ||
       info.code.startsWith("LLM_"));
 
+  const displayText =
+    info?.code && info.code !== "CLIENT_ERROR" && info.code !== "HTTP_ERROR"
+      ? `[${info.code}] ${tError(info.code, banner.text)}`
+      : banner.text;
+
   return (
     <div
       className={`banner ${banner.kind} stack`}
       style={{ gap: 6 }}
       role={banner.kind === "error" ? "alert" : "status"}
-      aria-live={banner.kind === "error" ? "assertive" : "polite"}
     >
       <div className="row-between">
-        <span>
-          {info?.code &&
-          info.code !== "CLIENT_ERROR" &&
-          info.code !== "HTTP_ERROR"
-            ? `[${info.code}] ${banner.text}`
-            : banner.text}
-        </span>
+        <span>{displayText}</span>
         <div className="row">
           {isConflict && onReloadDrafts && (
             <button type="button" className="sm" onClick={onReloadDrafts}>
-              Reload Latest Drafts
+              {t("err.cta.reload_drafts")}
             </button>
           )}
           {isUntrusted && onTrustPack && (
             <button type="button" className="sm" onClick={onTrustPack}>
-              Trust Pack Scripts
+              {t("err.cta.trust_pack")}
             </button>
           )}
           {(isLlmConfig || isUpstreamOrRetryable) && onOpenSettings && (
             <button type="button" className="sm" onClick={onOpenSettings}>
-              Open Settings
+              {t("err.cta.open_settings")}
             </button>
           )}
           {(onRetry || isUpstreamOrRetryable) && onRetry && (
             <button type="button" className="sm" onClick={onRetry}>
-              Retry
+              {t("common.retry")}
             </button>
           )}
           <button type="button" className="sm" onClick={onDismiss}>
-            Dismiss
+            {t("common.dismiss")}
           </button>
         </div>
       </div>

@@ -5,6 +5,7 @@ import type {
   JobRecord,
 } from "../../../server/studio-types.js";
 import { isAbortError, studioApi } from "../api.js";
+import { useI18n } from "../i18n.js";
 import { useJobStream } from "../useJobStream.js";
 import { ErrorBanner, type BannerState } from "./ErrorBanner.js";
 
@@ -242,36 +243,50 @@ const LiveJobConsole = memo(function LiveJobConsole({
     onError: onStreamError,
   });
 
+  const { t } = useI18n();
   const displayStatus = status ?? activeJob?.status ?? null;
 
   return (
     <div className="panel">
       <div className="panel-header">
         <div className="row">
-          <h3 className="panel-title">Live Job Console</h3>
+          <h3 className="panel-title">{t("doctor.live_console")}</h3>
           {activeJobId && displayStatus === "running" && (
             <button
               type="button"
               className="sm danger"
-              disabled={cancelingJob}
-              onClick={onCancelJob}
+              aria-disabled={cancelingJob}
+              onClick={() => {
+                if (cancelingJob) return;
+                onCancelJob();
+                scrollRef.current?.focus();
+              }}
             >
               {cancelingJob ? "Cancelling..." : "Cancel Job"}
             </button>
           )}
           {reconnectingAttempt > 0 && (
             <span className="pill warn">
-              Reconnecting ({reconnectingAttempt}/3)...
+              {t("common.stream.reconnecting", {
+                attempt: reconnectingAttempt,
+              })}
             </span>
           )}
           {streamError && (
             <button type="button" className="sm" onClick={reconnect}>
-              Reconnect Stream
+              {t("common.stream.reconnect")}
             </button>
           )}
           {!isAtBottom && output && (
-            <button type="button" className="sm ghost" onClick={jumpToLatest}>
-              Jump to Latest
+            <button
+              type="button"
+              className="sm ghost"
+              onClick={() => {
+                jumpToLatest();
+                scrollRef.current?.focus();
+              }}
+            >
+              {t("common.stream.jump_latest")}
             </button>
           )}
           {displayStatus && (
@@ -322,7 +337,7 @@ const LiveJobConsole = memo(function LiveJobConsole({
         ref={scrollRef}
         onScroll={handleScroll}
         role="log"
-        tabIndex={0}
+        tabIndex={output ? 0 : -1}
         aria-label="Live Job Output Console"
         aria-live="off"
         aria-busy={displayStatus === "running"}
@@ -339,6 +354,7 @@ export function DoctorTab({
   onPacksChanged,
   onOpenSettings,
 }: Props) {
+  const { t } = useI18n();
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
@@ -347,8 +363,10 @@ export function DoctorTab({
   const [cancelingJob, setCancelingJob] = useState(false);
   const [trustingPackId, setTrustingPackId] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<BannerState | null>(null);
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
 
   const mountedRef = useRef(false);
+  const hasLoadedRef = useRef(false);
   const loadRef = useRef<AbortController | null>(null);
   const loadGenRef = useRef(0);
   const jobRef = useRef(activeJobId);
@@ -374,6 +392,15 @@ export function DoctorTab({
       if (stale()) return;
       setReport(doc);
       setJobs(jobList.jobs);
+      if (hasLoadedRef.current) {
+        setStatusAnnouncement(
+          t("doctor.checks_refreshed", {
+            checks: doc.checks.length,
+            packs: doc.packs.length,
+          }),
+        );
+      }
+      hasLoadedRef.current = true;
       if (!jobRef.current && jobList.jobs[0]) {
         setActiveJobId(jobList.jobs[0].jobId);
       }
@@ -387,7 +414,7 @@ export function DoctorTab({
     } finally {
       if (mountedRef.current && gen === loadGenRef.current) setLoading(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -458,6 +485,12 @@ export function DoctorTab({
       try {
         await studioApi.setPackTrust(targetPackId, trusted);
         if (mountedRef.current) {
+          setStatusAnnouncement(
+            t("doctor.trust_updated", {
+              packId: targetPackId,
+              state: trusted ? t("common.trusted") : t("common.untrusted"),
+            }),
+          );
           onPacksChangedRef.current();
           void loadDoctor();
         }
@@ -505,6 +538,14 @@ export function DoctorTab({
 
   return (
     <div className="stack">
+      <div
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {statusAnnouncement}
+      </div>
       {errorBanner && (
         <ErrorBanner
           banner={errorBanner}
@@ -517,9 +558,7 @@ export function DoctorTab({
       <div className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">
-              Platform Upgrade &amp; Health Doctor
-            </h2>
+            <h2 className="panel-title">{t("doctor.title")}</h2>
             <div className="muted">
               Verifies Node/Docker/Godot environment, protocol/SDK contracts,
               Nakama ES5 bundle budget, and every discovered pack&apos;s{" "}
@@ -529,10 +568,12 @@ export function DoctorTab({
           <div className="row">
             <button
               type="button"
-              onClick={() => void loadDoctor()}
-              disabled={loading}
+              aria-disabled={loading}
+              onClick={() => {
+                if (!loading) void loadDoctor();
+              }}
             >
-              {loading ? "Scanning..." : "Refresh Checks"}
+              {loading ? t("doctor.scanning") : t("doctor.refresh")}
             </button>
           </div>
         </div>

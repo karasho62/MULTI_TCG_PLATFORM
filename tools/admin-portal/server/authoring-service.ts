@@ -224,13 +224,33 @@ function getInboxDir(pack: DiscoveredPack): string {
   return resolveInsideDir(pack.packDir, rel);
 }
 
+const cachedAuthoringDirs = new Map<
+  string,
+  { rel: string; authoringDir: string; draftsPath: string }
+>();
+
 function getAuthoringDir(pack: DiscoveredPack): string {
   const rel = pack.studioConfig?.authoringDir?.trim() || "authoring";
-  return resolveInsideDir(pack.packDir, rel);
+  const cached = cachedAuthoringDirs.get(pack.packDir);
+  if (cached && cached.rel === rel) {
+    return cached.authoringDir;
+  }
+  const authoringDir = resolveInsideDir(pack.packDir, rel);
+  const draftsPath = resolveInsideDir(authoringDir, "drafts.json");
+  cachedAuthoringDirs.set(pack.packDir, { rel, authoringDir, draftsPath });
+  return authoringDir;
 }
 
 function getDraftsFilePath(pack: DiscoveredPack): string {
-  return resolveInsideDir(getAuthoringDir(pack), "drafts.json");
+  const rel = pack.studioConfig?.authoringDir?.trim() || "authoring";
+  const cached = cachedAuthoringDirs.get(pack.packDir);
+  if (cached && cached.rel === rel) {
+    return cached.draftsPath;
+  }
+  const authoringDir = resolveInsideDir(pack.packDir, rel);
+  const draftsPath = resolveInsideDir(authoringDir, "drafts.json");
+  cachedAuthoringDirs.set(pack.packDir, { rel, authoringDir, draftsPath });
+  return draftsPath;
 }
 
 function getAgentBatchesDir(pack: DiscoveredPack): string {
@@ -243,6 +263,22 @@ function revisionOf(value: unknown) {
     : 0;
 }
 
+const DRAFT_BUCKET_COUNT = 32;
+
+function draftBucketIndex(cardId: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < cardId.length; i++) {
+    h ^= cardId.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h & (DRAFT_BUCKET_COUNT - 1);
+}
+
+type DraftBucketCache = {
+  draftById: Map<string, AuthoringCardDraft>;
+  json: string;
+};
+
 type CachedAuthoringStore = {
   dev: number;
   ino: number;
@@ -250,7 +286,8 @@ type CachedAuthoringStore = {
   ctimeMs: number;
   size: number;
   store: AuthoringStore;
-  draftJsonById?: Map<string, { draft: AuthoringCardDraft; json: string }>;
+  draftCount?: number;
+  buckets?: DraftBucketCache[];
 };
 
 const MAX_AUTHORING_STORE_CACHE = 32;
@@ -283,6 +320,43 @@ function cloneAuthoringDraft(draft: AuthoringCardDraft): AuthoringCardDraft {
 }
 
 export function loadAuthoringStore(pack: DiscoveredPack): AuthoringStore {
+  return loadAuthoringStoreInternal(pack, false);
+}
+
+export function loadAuthoringStoreReadOnly(
+  pack: DiscoveredPack,
+): AuthoringStore {
+  return loadAuthoringStoreInternal(pack, true);
+}
+
+function authoringStatMatches(
+  cached: CachedAuthoringStore | undefined,
+  stat: fs.Stats,
+): cached is CachedAuthoringStore {
+  return Boolean(
+    cached &&
+    cached.dev === stat.dev &&
+    cached.ino === stat.ino &&
+    cached.mtimeMs === stat.mtimeMs &&
+    cached.ctimeMs === stat.ctimeMs &&
+    cached.size === stat.size,
+  );
+}
+
+function emptyAuthoringStore(pack: DiscoveredPack): AuthoringStore {
+  return {
+    schema: AUTHORING_STORE_SCHEMA,
+    packId: pack.packId,
+    updatedAt: new Date().toISOString(),
+    drafts: {},
+    revision: 0,
+  };
+}
+
+function loadAuthoringStoreInternal(
+  pack: DiscoveredPack,
+  readOnly: boolean,
+): AuthoringStore {
   const filePath = getDraftsFilePath(pack);
   let stat: fs.Stats | undefined;
   try {
@@ -293,29 +367,18 @@ export function loadAuthoringStore(pack: DiscoveredPack): AuthoringStore {
   }
   if (!stat) {
     authoringStoreCache.delete(filePath);
-    return {
-      schema: AUTHORING_STORE_SCHEMA,
-      packId: pack.packId,
-      updatedAt: new Date().toISOString(),
-      drafts: {},
-      revision: 0,
-    };
+    return emptyAuthoringStore(pack);
   }
   const cached = authoringStoreCache.get(filePath);
-  if (
-    cached &&
-    cached.dev === stat.dev &&
-    cached.ino === stat.ino &&
-    cached.mtimeMs === stat.mtimeMs &&
-    cached.ctimeMs === stat.ctimeMs &&
-    cached.size === stat.size
-  ) {
+  if (authoringStatMatches(cached, stat)) {
     authoringStoreCache.delete(filePath);
     authoringStoreCache.set(filePath, cached);
-    return {
-      ...cached.store,
-      drafts: { ...cached.store.drafts },
-    };
+    return readOnly
+      ? cached.store
+      : {
+          ...cached.store,
+          drafts: { ...cached.store.drafts },
+        };
   }
 
   let raw: Partial<AuthoringStore>;
@@ -367,21 +430,92 @@ export function loadAuthoringStore(pack: DiscoveredPack): AuthoringStore {
     mtimeMs: stat.mtimeMs,
     ctimeMs: stat.ctimeMs,
     size: stat.size,
-    store: {
-      ...loaded,
-      drafts: { ...loaded.drafts },
-    },
+    store: loaded,
   });
   if (authoringStoreCache.size > MAX_AUTHORING_STORE_CACHE) {
     const oldestKey = authoringStoreCache.keys().next().value;
     if (oldestKey !== undefined) authoringStoreCache.delete(oldestKey);
   }
-  return loaded;
+  return readOnly
+    ? loaded
+    : {
+        ...loaded,
+        drafts: { ...loaded.drafts },
+      };
 }
 
-export function saveAuthoringStore(
+function buildAuthoringDraftBuckets(
+  drafts: Record<string, AuthoringCardDraft>,
+  prevBuckets: DraftBucketCache[] | undefined,
+): { buckets: DraftBucketCache[]; serializedDrafts: string } {
+  const dirty = new Uint8Array(DRAFT_BUCKET_COUNT);
+  const bucketIds: Array<string[] | undefined> = new Array(DRAFT_BUCKET_COUNT);
+  const counts = new Int32Array(DRAFT_BUCKET_COUNT);
+
+  if (prevBuckets && prevBuckets.length === DRAFT_BUCKET_COUNT) {
+    for (const id in drafts) {
+      if (!Object.prototype.hasOwnProperty.call(drafts, id)) continue;
+      const b = draftBucketIndex(id);
+      counts[b]!++;
+      if (prevBuckets[b]!.draftById.get(id) !== drafts[id]) {
+        dirty[b] = 1;
+      }
+    }
+    for (let b = 0; b < DRAFT_BUCKET_COUNT; b++) {
+      if (counts[b] !== prevBuckets[b]!.draftById.size) {
+        dirty[b] = 1;
+      }
+    }
+  } else {
+    dirty.fill(1);
+  }
+
+  let anyDirty = false;
+  for (let b = 0; b < DRAFT_BUCKET_COUNT; b++) {
+    if (dirty[b]) {
+      bucketIds[b] = [];
+      anyDirty = true;
+    }
+  }
+  if (anyDirty) {
+    for (const id in drafts) {
+      if (!Object.prototype.hasOwnProperty.call(drafts, id)) continue;
+      const b = draftBucketIndex(id);
+      if (dirty[b]) {
+        bucketIds[b]!.push(id);
+      }
+    }
+  }
+
+  const nextBuckets = new Array<DraftBucketCache>(DRAFT_BUCKET_COUNT);
+  const nonEmpty: string[] = [];
+  for (let b = 0; b < DRAFT_BUCKET_COUNT; b++) {
+    if (!dirty[b] && prevBuckets) {
+      const reused = prevBuckets[b]!;
+      nextBuckets[b] = reused;
+      if (reused.json) nonEmpty.push(reused.json);
+      continue;
+    }
+    const ids = bucketIds[b]!;
+    const map = new Map<string, AuthoringCardDraft>();
+    const parts = new Array<string>(ids.length);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i]!;
+      const draft = drafts[id]!;
+      map.set(id, draft);
+      parts[i] = `${JSON.stringify(id)}:${JSON.stringify(draft)}`;
+    }
+    const json = parts.join(",");
+    nextBuckets[b] = { draftById: map, json };
+    if (json) nonEmpty.push(json);
+  }
+  return { buckets: nextBuckets, serializedDrafts: nonEmpty.join(",") };
+}
+
+function persistAuthoringStore(
   pack: DiscoveredPack,
   store: AuthoringStore,
+  cloneForCache: boolean,
 ): AuthoringStore {
   const filePath = resolveInsideDirForWrite(
     getAuthoringDir(pack),
@@ -396,30 +530,12 @@ export function saveAuthoringStore(
   };
   const draftCount = Object.keys(next.drafts).length;
   let serialized: string;
-  let nextJsonById:
-    Map<string, { draft: AuthoringCardDraft; json: string }> | undefined;
+  let nextBuckets: DraftBucketCache[] | undefined;
   if (draftCount > 500) {
-    const prevCache = authoringStoreCache.get(filePath)?.draftJsonById;
-    const nextMap = new Map<
-      string,
-      { draft: AuthoringCardDraft; json: string }
-    >();
-    const draftParts: string[] = [];
-    for (const id in next.drafts) {
-      if (!Object.prototype.hasOwnProperty.call(next.drafts, id)) continue;
-      const draft = next.drafts[id]!;
-      const prev = prevCache?.get(id);
-      if (prev && prev.draft === draft) {
-        nextMap.set(id, prev);
-        draftParts.push(prev.json);
-      } else {
-        const pairJson = `${JSON.stringify(id)}:${JSON.stringify(draft)}`;
-        nextMap.set(id, { draft, json: pairJson });
-        draftParts.push(pairJson);
-      }
-    }
-    nextJsonById = nextMap;
-    serialized = `{"schema":${JSON.stringify(next.schema)},"revision":${next.revision},"packId":${JSON.stringify(next.packId)},"updatedAt":${JSON.stringify(next.updatedAt)},"drafts":{${draftParts.join(",")}}}\n`;
+    const prevBuckets = authoringStoreCache.get(filePath)?.buckets;
+    const built = buildAuthoringDraftBuckets(next.drafts, prevBuckets);
+    nextBuckets = built.buckets;
+    serialized = `{"schema":${JSON.stringify(next.schema)},"revision":${next.revision},"packId":${JSON.stringify(next.packId)},"updatedAt":${JSON.stringify(next.updatedAt)},"drafts":{${built.serializedDrafts}}}\n`;
   } else {
     serialized = JSON.stringify(next, null, 2) + "\n";
   }
@@ -435,11 +551,14 @@ export function saveAuthoringStore(
       mtimeMs: st.mtimeMs,
       ctimeMs: st.ctimeMs,
       size: st.size,
-      store: {
-        ...next,
-        drafts: { ...next.drafts },
-      },
-      ...(nextJsonById ? { draftJsonById: nextJsonById } : {}),
+      store: cloneForCache
+        ? {
+            ...next,
+            drafts: { ...next.drafts },
+          }
+        : next,
+      draftCount,
+      ...(nextBuckets ? { buckets: nextBuckets } : {}),
     });
     if (authoringStoreCache.size > MAX_AUTHORING_STORE_CACHE) {
       const oldestKey = authoringStoreCache.keys().next().value;
@@ -449,6 +568,85 @@ export function saveAuthoringStore(
     authoringStoreCache.delete(filePath);
   }
   return next;
+}
+
+function persistSingleCardDraft(
+  pack: DiscoveredPack,
+  store: AuthoringStore,
+  cardId: string,
+  draft: AuthoringCardDraft,
+): AuthoringStore {
+  const filePath = resolveInsideDirForWrite(
+    getAuthoringDir(pack),
+    "drafts.json",
+  );
+  const cached = authoringStoreCache.get(filePath);
+  if (
+    cached &&
+    cached.store === store &&
+    cached.buckets &&
+    cached.buckets.length === DRAFT_BUCKET_COUNT &&
+    (cached.draftCount ?? 0) > 500
+  ) {
+    const nextRevision = revisionOf(store.revision) + 1;
+    const updatedAt = new Date().toISOString();
+    const b = draftBucketIndex(cardId);
+    const prevBucket = cached.buckets[b]!;
+    const isNew = !prevBucket.draftById.has(cardId);
+    const nextCount = isNew ? cached.draftCount! + 1 : cached.draftCount!;
+    const nextMap = new Map(prevBucket.draftById);
+    nextMap.set(cardId, draft);
+    const parts = new Array<string>(nextMap.size);
+    let idx = 0;
+    for (const [id, item] of nextMap) {
+      parts[idx++] = `${JSON.stringify(id)}:${JSON.stringify(item)}`;
+    }
+    const bucketJson = parts.join(",");
+    const nonEmpty: string[] = [];
+    for (let i = 0; i < DRAFT_BUCKET_COUNT; i++) {
+      const j = i === b ? bucketJson : cached.buckets[i]!.json;
+      if (j) nonEmpty.push(j);
+    }
+    const serialized = `{"schema":${JSON.stringify(AUTHORING_STORE_SCHEMA)},"revision":${nextRevision},"packId":${JSON.stringify(pack.packId)},"updatedAt":${JSON.stringify(updatedAt)},"drafts":{${nonEmpty.join(",")}}}\n`;
+    atomicWriteFileSync(filePath, serialized, { fsync: false });
+    store.drafts[cardId] = draft;
+    store.revision = nextRevision;
+    store.updatedAt = updatedAt;
+    cached.buckets[b] = { draftById: nextMap, json: bucketJson };
+    cached.draftCount = nextCount;
+    try {
+      const st = fs.statSync(filePath);
+      cached.dev = st.dev;
+      cached.ino = st.ino;
+      cached.mtimeMs = st.mtimeMs;
+      cached.ctimeMs = st.ctimeMs;
+      cached.size = st.size;
+      authoringStoreCache.delete(filePath);
+      authoringStoreCache.set(filePath, cached);
+    } catch {
+      authoringStoreCache.delete(filePath);
+    }
+    return store;
+  }
+
+  return persistAuthoringStore(
+    pack,
+    {
+      ...store,
+      drafts: {
+        ...store.drafts,
+        [cardId]: draft,
+      },
+    },
+    false,
+  );
+}
+
+export function saveAuthoringStore(
+  pack: DiscoveredPack,
+  store: AuthoringStore,
+): AuthoringStore {
+  return persistAuthoringStore(pack, store, true);
 }
 
 export type DraftCardFlagFilter =
@@ -481,27 +679,47 @@ export function getDraftCardViewsPaged(
   offset?: number;
   limit?: number;
 } {
-  const manifest = options?.preloadedManifest ?? readPackManifest(pack);
-  const store = loadAuthoringStore(pack);
-
+  const draftsPath = getDraftsFilePath(pack);
+  let manifest!: PackManifest;
+  let store!: AuthoringStore;
+  let lazyEntries!: ReturnType<typeof loadPackCardLazyEntries>;
   const q = (options?.q ?? "").trim().toLowerCase();
   const setId = (options?.setId ?? "").trim();
   const cardType = (options?.cardType ?? "").trim();
   const color = (options?.color ?? "").trim();
   const statusFilter = options?.status;
   const flag = options?.flag;
-
   const hasCardFilters =
     q !== "" || setId !== "" || cardType !== "" || color !== "";
-  const lazyEntries = hasCardFilters
-    ? filterPackCardLazyEntries(pack, {
-        preloadedManifest: manifest,
-        ...(q ? { q } : {}),
-        ...(setId ? { setId } : {}),
-        ...(cardType ? { cardType } : {}),
-        ...(color ? { color } : {}),
-      })
-    : loadPackCardLazyEntries(pack, manifest);
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const mStatBefore = fs.statSync(pack.manifestPath, {
+      throwIfNoEntry: false,
+    });
+    const dStatBefore = fs.statSync(draftsPath, { throwIfNoEntry: false });
+    manifest = options?.preloadedManifest ?? readPackManifest(pack);
+    store = loadAuthoringStoreReadOnly(pack);
+    lazyEntries = hasCardFilters
+      ? filterPackCardLazyEntries(pack, {
+          preloadedManifest: manifest,
+          ...(q ? { q } : {}),
+          ...(setId ? { setId } : {}),
+          ...(cardType ? { cardType } : {}),
+          ...(color ? { color } : {}),
+        })
+      : loadPackCardLazyEntries(pack, manifest);
+    const mStatAfter = fs.statSync(pack.manifestPath, {
+      throwIfNoEntry: false,
+    });
+    const dStatAfter = fs.statSync(draftsPath, { throwIfNoEntry: false });
+    const sameM =
+      mStatBefore?.mtimeMs === mStatAfter?.mtimeMs &&
+      mStatBefore?.size === mStatAfter?.size;
+    const sameD =
+      dStatBefore?.mtimeMs === dStatAfter?.mtimeMs &&
+      dStatBefore?.size === dStatAfter?.size;
+    if (sameM && sameD) break;
+  }
 
   const totalCards = hasCardFilters
     ? loadPackCardLazyEntries(pack, manifest).length
@@ -607,7 +825,7 @@ export async function upsertCardDraft(
     }
     const cardDigest = computeCardSourceDigest(card);
 
-    const store = loadAuthoringStore(pack);
+    const store = loadAuthoringStoreReadOnly(pack);
     if (
       input.expectedRevision !== undefined &&
       input.expectedRevision !== (store.revision ?? 0)
@@ -746,8 +964,7 @@ export async function upsertCardDraft(
       draft.lastGeneratedAt = now;
     }
 
-    store.drafts[cardId] = draft;
-    const saved = saveAuthoringStore(pack, store);
+    const saved = persistSingleCardDraft(pack, store, cardId, draft);
     return {
       ...draft,
       revision: saved.revision ?? 0,

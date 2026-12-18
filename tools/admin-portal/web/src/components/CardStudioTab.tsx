@@ -19,7 +19,9 @@ import type {
   PublicStudioSettings,
   ReviewStatus,
 } from "../../../server/studio-types.js";
+import type { LocaleCode } from "@tcg/platform-kernel";
 import { isAbortError, studioApi, type DraftsQueryParams } from "../api.js";
+import { useI18n } from "../i18n.js";
 import { useDebouncedValue } from "../useDebouncedValue.js";
 import { useDialogFocus } from "../useDialogFocus.js";
 import { ErrorBanner, type BannerState } from "./ErrorBanner.js";
@@ -54,6 +56,11 @@ export function CardStudioTab({
   onPacksChanged,
   onOpenSettings,
 }: Props) {
+  const { locale, t } = useI18n();
+  const [previewLocaleOverride, setPreviewLocaleOverride] =
+    useState<LocaleCode | null>(null);
+  const previewLocale = previewLocaleOverride ?? locale;
+  const [validationFocusNonce, setValidationFocusNonce] = useState(0);
   const [detail, setDetail] = useState<PackDetail | null>(null);
   const [cards, setCards] = useState<DraftCardView[]>([]);
   const [totalCardsCount, setTotalCardsCount] = useState(0);
@@ -920,6 +927,7 @@ export function CardStudioTab({
     if (!locNameEn.trim()) {
       const msg = "Name (EN) is required before saving card metadata.";
       setLocNameError(msg);
+      setValidationFocusNonce((n) => n + 1);
       setBanner({ kind: "error", text: msg });
       return;
     }
@@ -1002,6 +1010,7 @@ export function CardStudioTab({
             const msg =
               parseErr instanceof Error ? parseErr.message : String(parseErr);
             setSpecJsonError(msg);
+            setValidationFocusNonce((n) => n + 1);
             throw parseErr;
           }
           if (
@@ -1011,6 +1020,7 @@ export function CardStudioTab({
           ) {
             const msg = "Declarative Spec JSON must be an object";
             setSpecJsonError(msg);
+            setValidationFocusNonce((n) => n + 1);
             throw new Error(msg);
           }
           setSpecJsonError(null);
@@ -1342,7 +1352,9 @@ export function CardStudioTab({
         </div>
       )}
       {detail?.summary.studioConfigError && (
-        <div className="banner warn">{detail.summary.studioConfigError}</div>
+        <div className="banner warn" role="alert">
+          {detail.summary.studioConfigError}
+        </div>
       )}
       {/* Top Workflow Bar: Inbox + Plugin Hooks + Audit Badges */}
       <div className="grid-3">
@@ -1449,7 +1461,7 @@ export function CardStudioTab({
                 onChange={(e) => setFetchWithArt(e.target.checked)}
                 disabled={!fetchHook || fetchHook.supportsWithArt === false}
               />
-              withArt
+              {t("studio.with_art_label")}
             </label>
           </div>
           <div className="row">
@@ -1559,6 +1571,8 @@ export function CardStudioTab({
                   </summary>
                   <div
                     className="console"
+                    role="region"
+                    aria-label={t("studio.audit_json_region")}
                     tabIndex={0}
                     style={{ maxHeight: 160, marginTop: 4 }}
                   >
@@ -1588,45 +1602,57 @@ export function CardStudioTab({
               <span className="pill">
                 Unparsed: {audit.draftCounts.unparsed}
               </span>
-              {audit.staleDigestCards.length > 0 && (
-                <button
-                  type="button"
-                  className={`sm ${flagFilter === "stale" ? "primary" : ""}`}
-                  aria-pressed={flagFilter === "stale"}
-                  style={{
-                    borderRadius: 999,
-                    padding: "2px 8px",
-                    fontSize: 11.5,
-                  }}
-                  onClick={() => {
-                    setFlagFilter((prev) => (prev === "stale" ? "" : "stale"));
-                    setPage(0);
-                  }}
-                  title="Filter catalog to stale-digest cards"
+              {(audit.staleDigestCards.length > 0 ||
+                audit.pendingProposalCards.length > 0) && (
+                <div
+                  className="row"
+                  role="group"
+                  aria-label={t("studio.attention_filters")}
+                  style={{ gap: 6 }}
                 >
-                  Stale Digest: {audit.staleDigestCards.length}
-                </button>
-              )}
-              {audit.pendingProposalCards.length > 0 && (
-                <button
-                  type="button"
-                  className={`sm ${flagFilter === "proposals" ? "primary" : ""}`}
-                  aria-pressed={flagFilter === "proposals"}
-                  style={{
-                    borderRadius: 999,
-                    padding: "2px 8px",
-                    fontSize: 11.5,
-                  }}
-                  onClick={() => {
-                    setFlagFilter((prev) =>
-                      prev === "proposals" ? "" : "proposals",
-                    );
-                    setPage(0);
-                  }}
-                  title="Filter catalog to cards with pending proposals"
-                >
-                  Proposals: {audit.pendingProposalCards.length}
-                </button>
+                  {audit.staleDigestCards.length > 0 && (
+                    <button
+                      type="button"
+                      className={`sm ${flagFilter === "stale" ? "primary" : ""}`}
+                      aria-pressed={flagFilter === "stale"}
+                      style={{
+                        borderRadius: 999,
+                        padding: "2px 8px",
+                        fontSize: 11.5,
+                      }}
+                      onClick={() => {
+                        setFlagFilter((prev) =>
+                          prev === "stale" ? "" : "stale",
+                        );
+                        setPage(0);
+                      }}
+                      title="Filter catalog to stale-digest cards"
+                    >
+                      Stale Digest: {audit.staleDigestCards.length}
+                    </button>
+                  )}
+                  {audit.pendingProposalCards.length > 0 && (
+                    <button
+                      type="button"
+                      className={`sm ${flagFilter === "proposals" ? "primary" : ""}`}
+                      aria-pressed={flagFilter === "proposals"}
+                      style={{
+                        borderRadius: 999,
+                        padding: "2px 8px",
+                        fontSize: 11.5,
+                      }}
+                      onClick={() => {
+                        setFlagFilter((prev) =>
+                          prev === "proposals" ? "" : "proposals",
+                        );
+                        setPage(0);
+                      }}
+                      title="Filter catalog to cards with pending proposals"
+                    >
+                      Proposals: {audit.pendingProposalCards.length}
+                    </button>
+                  )}
+                </div>
               )}
               <span
                 className={`pill ${audit.illegalPresets.length > 0 ? "error" : "ok"}`}
@@ -1669,6 +1695,7 @@ export function CardStudioTab({
           hasActiveFilters={hasActiveFilters}
           selectedIds={selectedIds}
           activeCardId={activeCardId}
+          previewLocale={previewLocale}
           batchCount={batchCount}
           llmDryRun={llmDryRun}
           importTriggerRef={importTriggerRef}
@@ -1727,6 +1754,9 @@ export function CardStudioTab({
           hasAnyCards={totalCardsCount > 0}
           trusted={trusted}
           busy={busy}
+          previewLocale={previewLocale}
+          onPreviewLocaleChange={setPreviewLocaleOverride}
+          validationFocusNonce={validationFocusNonce}
           failedArtKey={failedArtKey}
           onArtError={setFailedArtKey}
           locNameEn={locNameEn}
@@ -1777,9 +1807,9 @@ export function CardStudioTab({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="row-between">
-              <h3 id="emit-modal-title" className="panel-title">
-                Emitted Pack Code Artifact
-              </h3>
+              <h2 id="emit-modal-title" className="panel-title">
+                {t("studio.emit_modal.title")}
+              </h2>
               <button
                 ref={emitCloseRef}
                 type="button"

@@ -8,8 +8,10 @@ import type {
 import { studioApi, isAbortError } from "./api.js";
 import { CardStudioTab } from "./components/CardStudioTab.js";
 import { DoctorTab } from "./components/DoctorTab.js";
+import { ErrorBanner, type BannerState } from "./components/ErrorBanner.js";
 import { NakamaOpsTab } from "./components/NakamaOpsTab.js";
 import { PacksTab } from "./components/PacksTab.js";
+import { SUPPORTED_UI_LOCALES, useI18n } from "./i18n.js";
 import { useDialogFocus } from "./useDialogFocus.js";
 
 type ActiveTab = "doctor" | "packs" | "studio" | "nakama";
@@ -63,6 +65,7 @@ class StudioErrorBoundary extends Component<
 }
 
 export function App() {
+  const { locale, setLocale, t } = useI18n();
   const [tab, setTab] = useState<ActiveTab>("doctor");
   const [packs, setPacks] = useState<PackSummary[]>([]);
   const [activePackId, setActivePackId] = useState<string | null>(null);
@@ -70,11 +73,12 @@ export function App() {
   const [nakamaStatus, setNakamaStatus] = useState<NakamaStatusReport | null>(
     null,
   );
+  const [shellAnnouncement, setShellAnnouncement] = useState("");
 
   // Mount External Pack Modal
   const [showMountModal, setShowMountModal] = useState(false);
   const [mountPath, setMountPath] = useState("");
-  const [mountError, setMountError] = useState<string | null>(null);
+  const [mountError, setMountError] = useState<BannerState | null>(null);
   const [mounting, setMounting] = useState(false);
 
   // Studio Settings Modal
@@ -91,13 +95,12 @@ export function App() {
   const [llmModel, setLlmModel] = useState("");
   const [llmApiKeyEnv, setLlmApiKeyEnv] = useState("");
   const [llmApiKey, setLlmApiKey] = useState("");
-  const [settingsMsg, setSettingsMsg] = useState<{
-    kind: "ok" | "error";
-    text: string;
-  } | null>(null);
+  const [settingsMsg, setSettingsMsg] = useState<BannerState | null>(null);
   const [clearServerKey, setClearServerKey] = useState(false);
   const [clearLocalApiKey, setClearLocalApiKey] = useState(false);
-  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [workspaceError, setWorkspaceError] = useState<BannerState | null>(
+    null,
+  );
   const mountedRef = useRef(true);
   const loadRef = useRef<AbortController | null>(null);
   const mountDialogRef = useRef<HTMLDivElement | null>(null);
@@ -131,18 +134,31 @@ export function App() {
       }
       if (config.status === "fulfilled") setSettings(config.value);
       if (status.status === "fulfilled") setNakamaStatus(status.value);
-      const errors = results.flatMap((result, i) =>
+      const rejected = results.flatMap((result, i) =>
         result.status === "rejected" && !isAbortError(result.reason)
           ? [
-              ["Packs", "Settings", "Nakama"][i] +
-                ": " +
-                (result.reason instanceof Error
-                  ? result.reason.message
-                  : String(result.reason)),
+              {
+                label: ["Packs", "Settings", "Nakama"][i] ?? "Studio",
+                reason: result.reason,
+              },
             ]
           : [],
       );
-      setWorkspaceError(errors.join(" · ") || null);
+      if (rejected.length > 0) {
+        const text = rejected
+          .map(
+            (r) =>
+              `${r.label}: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`,
+          )
+          .join(" · ");
+        setWorkspaceError({
+          kind: "error",
+          text,
+          ...(rejected.length === 1 ? { error: rejected[0]!.reason } : {}),
+        });
+      } else {
+        setWorkspaceError(null);
+      }
     } finally {
       if (mountedRef.current && !signal.aborted) setWorkspaceLoading(false);
     }
@@ -245,7 +261,7 @@ export function App() {
       setClearLocalApiKey(false);
       setSettingsMsg({
         kind: "ok",
-        text: "Settings saved to .studio.local.json.",
+        text: t("app.settings_modal.saved"),
       });
       void loadWorkspace();
     } catch (err) {
@@ -253,7 +269,9 @@ export function App() {
       setSettingsMsg({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
+        error: err,
       });
+      settingsInputRef.current?.focus();
     } finally {
       if (mountedRef.current) setSavingSettings(false);
     }
@@ -269,86 +287,119 @@ export function App() {
       setMountPath("");
       setShowMountModal(false);
       await loadWorkspace();
-      if (mountedRef.current) setActivePackId(mounted.summary.packId);
+      if (mountedRef.current) {
+        setActivePackId(mounted.summary.packId);
+        setShellAnnouncement(
+          t("app.mount_success", { packId: mounted.summary.packId }),
+        );
+      }
     } catch (err) {
       if (!mountedRef.current) return;
-      setMountError(err instanceof Error ? err.message : String(err));
+      setMountError({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+        error: err,
+      });
+      mountInputRef.current?.focus();
     } finally {
       if (mountedRef.current) setMounting(false);
     }
   };
 
+  const modalOpen = showMountModal || showSettingsModal;
+
   return (
     <div className="app-shell">
       <a className="skip-link" href="#main-content">
-        Skip to main content
+        {t("app.skip_to_main")}
       </a>
-      <header className="topbar">
+      <div
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {shellAnnouncement}
+      </div>
+      <header
+        className="topbar"
+        inert={modalOpen}
+        aria-hidden={modalOpen || undefined}
+      >
         <div className="brand">
           <span className="brand-mark">M</span>
-          <span>Multi-TCG Pack Studio</span>
+          <span>{t("app.brand")}</span>
         </div>
 
-        <nav
-          className="nav-tabs"
-          role="tablist"
-          aria-label="Studio Sections"
-          onKeyDown={(e) => {
-            const idx = TAB_ORDER.indexOf(tab);
-            let nextIdx = -1;
-            if (e.key === "ArrowRight") nextIdx = (idx + 1) % TAB_ORDER.length;
-            else if (e.key === "ArrowLeft")
-              nextIdx = (idx - 1 + TAB_ORDER.length) % TAB_ORDER.length;
-            else if (e.key === "Home") nextIdx = 0;
-            else if (e.key === "End") nextIdx = TAB_ORDER.length - 1;
-            if (nextIdx >= 0) {
-              e.preventDefault();
-              const nextTab = TAB_ORDER[nextIdx]!;
-              setTab(nextTab);
-              document.getElementById(`studio-tab-${nextTab}`)?.focus();
-            }
-          }}
-        >
-          {(
-            [
-              ["doctor", "Upgrade Doctor"],
-              ["packs", "Packs & Formats"],
-              ["studio", "Card Studio & Inbox"],
-              ["nakama", "Live Nakama Ops"],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              id={`studio-tab-${id}`}
-              role="tab"
-              aria-selected={tab === id}
-              aria-controls={`studio-tabpanel-${id}`}
-              tabIndex={tab === id ? 0 : -1}
-              className={`nav-tab ${tab === id ? "active" : ""}`}
-              onClick={() => setTab(id)}
-            >
-              {label}
-            </button>
-          ))}
+        <nav aria-label={t("app.nav_landmark")}>
+          <div
+            className="nav-tabs"
+            role="tablist"
+            aria-label={t("app.nav_tablist")}
+            onKeyDown={(e) => {
+              const idx = TAB_ORDER.indexOf(tab);
+              let nextIdx = -1;
+              if (e.key === "ArrowRight")
+                nextIdx = (idx + 1) % TAB_ORDER.length;
+              else if (e.key === "ArrowLeft")
+                nextIdx = (idx - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+              else if (e.key === "Home") nextIdx = 0;
+              else if (e.key === "End") nextIdx = TAB_ORDER.length - 1;
+              if (nextIdx >= 0) {
+                e.preventDefault();
+                const nextTab = TAB_ORDER[nextIdx]!;
+                setTab(nextTab);
+                document.getElementById(`studio-tab-${nextTab}`)?.focus();
+              }
+            }}
+          >
+            {(
+              [
+                ["doctor", t("app.tab.doctor")],
+                ["packs", t("app.tab.packs")],
+                ["studio", t("app.tab.studio")],
+                ["nakama", t("app.tab.nakama")],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                id={`studio-tab-${id}`}
+                role="tab"
+                aria-selected={tab === id}
+                aria-controls={`studio-tabpanel-${id}`}
+                tabIndex={tab === id ? 0 : -1}
+                className={`nav-tab ${tab === id ? "active" : ""}`}
+                onClick={() => setTab(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </nav>
 
         <div className="topbar-right">
           <div className="pack-picker">
             <select
-              aria-label="Active Pack"
+              aria-label={t("app.active_pack_label")}
               disabled={workspaceLoading && packs.length === 0}
               value={activePackId ?? ""}
               onChange={(e) => setActivePackId(e.target.value || null)}
             >
               {packs.length === 0 && (
                 <option value="">
-                  {workspaceLoading ? "Loading packs..." : "No packs found"}
+                  {workspaceLoading
+                    ? t("app.loading_packs")
+                    : t("app.no_packs")}
                 </option>
               )}
               {packs.map((p) => (
                 <option key={p.packId} value={p.packId}>
-                  {p.packId} ({p.cardCount} cards · {p.source})
+                  {t("app.pack_option", {
+                    packId: p.packId,
+                    count: p.cardCount,
+                    source: p.source,
+                  })}
                 </option>
               ))}
             </select>
@@ -361,9 +412,22 @@ export function App() {
                 setShowMountModal(true);
               }}
             >
-              + Mount External Pack
+              {t("app.mount_button")}
             </button>
           </div>
+
+          <select
+            aria-label={t("app.locale_label")}
+            className="locale-select"
+            value={locale}
+            onChange={(e) => setLocale(e.target.value as "en" | "ja" | "zh")}
+          >
+            {SUPPORTED_UI_LOCALES.map((item) => (
+              <option key={item.code} value={item.code}>
+                {item.label}
+              </option>
+            ))}
+          </select>
 
           <button
             ref={settingsBtnRef}
@@ -371,50 +435,52 @@ export function App() {
             className="sm"
             onClick={openSettings}
           >
-            Settings
+            {t("app.settings_button")}
           </button>
 
           <button
             type="button"
             className={`pill ${nakamaStatus?.online ? "ok" : "error"}`}
             onClick={() => setTab("nakama")}
-            aria-label={`Nakama status: ${nakamaStatus?.online ? "ONLINE" : "OFFLINE"}. View Live Nakama Operations`}
-            title="View Live Nakama Operations"
+            aria-label={t("app.nakama_pill_aria", {
+              state: nakamaStatus?.online
+                ? t("common.online")
+                : t("common.offline"),
+            })}
+            title={t("app.tab.nakama")}
           >
             <span className="dot" aria-hidden="true" />
-            Nakama: {nakamaStatus?.online ? "ONLINE" : "OFFLINE"}
+            {t("app.nakama_pill", {
+              state: nakamaStatus?.online
+                ? t("common.online")
+                : t("common.offline"),
+            })}
           </button>
         </div>
       </header>
 
-      <main id="main-content" className="main-content" tabIndex={-1}>
+      <main
+        id="main-content"
+        className="main-content"
+        tabIndex={-1}
+        inert={modalOpen}
+        aria-hidden={modalOpen || undefined}
+      >
+        <h1 className="sr-only">{t("app.brand")}</h1>
         {workspaceError && (
-          <div className="banner error row-between" role="alert">
-            <span>{workspaceError}</span>
-            <div className="row">
-              <button
-                type="button"
-                className="sm"
-                onClick={() => void loadWorkspace()}
-              >
-                Retry
-              </button>
-              <button
-                type="button"
-                className="sm"
-                onClick={() => setWorkspaceError(null)}
-              >
-                Dismiss
-              </button>
-            </div>
-          </div>
+          <ErrorBanner
+            banner={workspaceError}
+            onDismiss={() => setWorkspaceError(null)}
+            onRetry={() => void loadWorkspace()}
+            onOpenSettings={openSettings}
+          />
         )}
         <StudioErrorBoundary resetKey={`${tab}:${activePackId ?? ""}`}>
           <div
             role="tabpanel"
             id={`studio-tabpanel-${tab}`}
             aria-labelledby={`studio-tab-${tab}`}
-            tabIndex={0}
+            tabIndex={-1}
           >
             {tab === "doctor" && (
               <DoctorTab
@@ -477,16 +543,18 @@ export function App() {
               }}
             >
               <div className="row-between">
-                <h3 id="mount-modal-title" className="panel-title">
-                  Mount External Game Pack
-                </h3>
+                <h2 id="mount-modal-title" className="panel-title">
+                  {t("app.mount_modal.title")}
+                </h2>
                 <button
                   type="button"
                   className="sm ghost"
-                  disabled={mounting}
-                  onClick={() => setShowMountModal(false)}
+                  aria-disabled={mounting}
+                  onClick={() => {
+                    if (!mounting) setShowMountModal(false);
+                  }}
                 >
-                  Close
+                  {t("common.close")}
                 </button>
               </div>
               <div className="muted">
@@ -497,19 +565,20 @@ export function App() {
                 <span className="mono">.studio.local.json</span>.
               </div>
               {mountError && (
-                <div className="banner error" role="alert">
-                  {mountError}
-                </div>
+                <ErrorBanner
+                  banner={mountError}
+                  onDismiss={() => setMountError(null)}
+                />
               )}
               <div className="field">
                 <label htmlFor="mount-pack-path">
-                  External Pack Directory Path
+                  {t("app.mount_modal.path_label")}
                 </label>
                 <input
                   ref={mountInputRef}
                   id="mount-pack-path"
                   type="text"
-                  disabled={mounting}
+                  readOnly={mounting}
                   placeholder="../external-packs/my-pack"
                   value={mountPath}
                   onChange={(e) => setMountPath(e.target.value)}
@@ -518,17 +587,21 @@ export function App() {
               <div className="row-between">
                 <button
                   type="button"
-                  disabled={mounting}
-                  onClick={() => setShowMountModal(false)}
+                  aria-disabled={mounting}
+                  onClick={() => {
+                    if (!mounting) setShowMountModal(false);
+                  }}
                 >
-                  Cancel
+                  {t("common.cancel")}
                 </button>
                 <button
                   type="submit"
                   className="primary"
-                  disabled={mounting || !mountPath.trim()}
+                  aria-disabled={mounting || !mountPath.trim()}
                 >
-                  {mounting ? "Mounting..." : "Mount Pack"}
+                  {mounting
+                    ? t("app.mount_modal.submitting")
+                    : t("app.mount_modal.submit")}
                 </button>
               </div>
             </form>
@@ -561,31 +634,49 @@ export function App() {
               }}
             >
               <div className="row-between">
-                <h3 id="settings-modal-title" className="panel-title">
-                  Local Studio Settings
-                </h3>
+                <h2 id="settings-modal-title" className="panel-title">
+                  {t("app.settings_modal.title")}
+                </h2>
                 <button
                   type="button"
                   className="sm ghost"
-                  disabled={savingSettings}
-                  onClick={closeSettings}
+                  aria-disabled={savingSettings}
+                  onClick={() => {
+                    if (!savingSettings) closeSettings();
+                  }}
                 >
-                  Close
+                  {t("common.close")}
                 </button>
               </div>
               {settingsMsg && (
-                <div
-                  className={`banner ${settingsMsg.kind}`}
-                  role={settingsMsg.kind === "error" ? "alert" : "status"}
-                  aria-live="polite"
-                >
-                  {settingsMsg.text}
-                </div>
+                <ErrorBanner
+                  banner={settingsMsg}
+                  onDismiss={() => setSettingsMsg(null)}
+                />
               )}
 
               <div className="field">
+                <label htmlFor="settings-ui-locale">
+                  {t("app.locale_label")}
+                </label>
+                <select
+                  id="settings-ui-locale"
+                  value={locale}
+                  onChange={(e) =>
+                    setLocale(e.target.value as "en" | "ja" | "zh")
+                  }
+                >
+                  {SUPPORTED_UI_LOCALES.map((item) => (
+                    <option key={item.code} value={item.code}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="field">
                 <label htmlFor="settings-godot-dir">
-                  Godot User Asset Packs Directory
+                  {t("app.settings_modal.godot_dir")}
                 </label>
                 <input
                   ref={settingsInputRef}
@@ -741,17 +832,21 @@ export function App() {
               <div className="row-between">
                 <button
                   type="button"
-                  disabled={savingSettings}
-                  onClick={closeSettings}
+                  aria-disabled={savingSettings}
+                  onClick={() => {
+                    if (!savingSettings) closeSettings();
+                  }}
                 >
-                  Close
+                  {t("common.close")}
                 </button>
                 <button
                   type="submit"
                   className="primary"
-                  disabled={savingSettings}
+                  aria-disabled={savingSettings}
                 >
-                  {savingSettings ? "Saving..." : "Save Settings"}
+                  {savingSettings
+                    ? t("app.settings_modal.saving")
+                    : t("app.settings_modal.save")}
                 </button>
               </div>
             </form>

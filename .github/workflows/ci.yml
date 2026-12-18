@@ -2,8 +2,13 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -24,16 +29,18 @@ jobs:
         run: npm ci
       - name: Check code formatting
         run: npm run format:check
-      - name: Check IP hygiene, markdown links, and API compatibility
+      - name: Check IP hygiene, markdown links, commits, and API compatibility
         shell: bash
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            node scripts/check-ip-hygiene.mjs --base "origin/${{ github.base_ref }}"
+            node scripts/check-ip-hygiene.mjs --base "origin/${{ github.base_ref }}" --check-commits
           else
             npm run check:hygiene
           fi
       - name: Typecheck, unit tests, and bundle build
         run: npm run ci:fast
+      - name: Validate staged pack schema and ES5 bundle
+        run: node scripts/check-ip-hygiene.mjs --check-stage-schema .local-packs
       - name: Assert core Nakama bundle stays under 1.5 MB
         run: |
           SIZE=$(wc -c < nakama-server/dist/index.js)
@@ -45,7 +52,7 @@ jobs:
           npm run test:scripts
           docker compose config --quiet
       - name: Run performance benchmark gates
-        run: PERF_BUDGET_MULTIPLIER=1.5 npm run bench
+        run: PERF_BUDGET_MULTIPLIER=1.5 node scripts/run-perf-bench.mjs --require-all
       - name: Upload Nakama runtime and staged packs
         uses: actions/upload-artifact@v4
         with:
@@ -80,14 +87,16 @@ jobs:
         if: steps.godot-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          release=https://github.com/godotengine/godot-builds/releases/download/4.3-stable
+          primary=https://github.com/godotengine/godot-builds/releases/download/4.3-stable
+          fallback=https://github.com/godotengine/godot/releases/download/4.3-stable
           zip=Godot_v4.3-stable_linux.x86_64.zip
           (
             cd /tmp
-            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o "$zip" "$release/$zip"
-            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o SHA512-SUMS.txt "$release/SHA512-SUMS.txt"
+            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o "$zip" "$primary/$zip" || curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o "$zip" "$fallback/$zip"
+            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o SHA512-SUMS.txt "$primary/SHA512-SUMS.txt" || curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o SHA512-SUMS.txt "$fallback/SHA512-SUMS.txt"
             awk -v zip="$zip" '$2 == zip || $2 == "*" zip {print}' SHA512-SUMS.txt | sha512sum -c -
             unzip -qo "$zip" -d godot-4.3-stable
+            chmod +x godot-4.3-stable/Godot_v4.3-stable_linux.x86_64
             rm -f "$zip" SHA512-SUMS.txt
           )
       - name: Run Godot headless client tests
@@ -116,27 +125,57 @@ jobs:
         if: steps.godot-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          release=https://github.com/godotengine/godot-builds/releases/download/4.3-stable
+          primary=https://github.com/godotengine/godot-builds/releases/download/4.3-stable
+          fallback=https://github.com/godotengine/godot/releases/download/4.3-stable
           zip=Godot_v4.3-stable_linux.x86_64.zip
           (
             cd /tmp
-            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o "$zip" "$release/$zip"
-            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o SHA512-SUMS.txt "$release/SHA512-SUMS.txt"
+            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o "$zip" "$primary/$zip" || curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o "$zip" "$fallback/$zip"
+            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o SHA512-SUMS.txt "$primary/SHA512-SUMS.txt" || curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o SHA512-SUMS.txt "$fallback/SHA512-SUMS.txt"
             awk -v zip="$zip" '$2 == zip || $2 == "*" zip {print}' SHA512-SUMS.txt | sha512sum -c -
             unzip -qo "$zip" -d godot-4.3-stable
+            chmod +x godot-4.3-stable/Godot_v4.3-stable_linux.x86_64
             rm -f "$zip" SHA512-SUMS.txt
           )
-      - name: Live Nakama Docker smoke test (demo-elements)
+      - name: Boot isolated Nakama Docker stack and run live smoke suite
+        env:
+          COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          NAKAMA_HTTP_PORT: "0"
+          NAKAMA_CONSOLE_PORT: "0"
+          NAKAMA_GRPC_PORT: "0"
         run: |
-          docker compose up -d --wait
-          npm run test:nakama-smoke
+          mkdir -p .ci-diagnostics
+          docker compose up -d --wait --wait-timeout 90
+          NAKAMA_ADDR="$(docker compose port nakama 7350 | head -n 1 | sed -e 's/^0\.0\.0\.0:/127.0.0.1:/' -e 's/^\[::\]:/127.0.0.1:/')"
+          test -n "$NAKAMA_ADDR"
+          NAKAMA_URL="http://${NAKAMA_ADDR}"
+          echo "NAKAMA_HTTP_URL=${NAKAMA_URL}" >> "$GITHUB_ENV"
+          NAKAMA_HTTP_URL="$NAKAMA_URL" npm run test:nakama-smoke
       - name: Run Godot live E2E suite
+        env:
+          COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          GODOT_LOG_FILE: .ci-diagnostics/godot-live-e2e.log
         run: GODOT_BIN=/tmp/godot-4.3-stable/Godot_v4.3-stable_linux.x86_64 npm run test:godot-live
-      - name: Capture Docker logs on failure
+      - name: Collect Docker and Godot failure diagnostics
         if: failure()
+        env:
+          COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          docker compose ps
-          docker compose logs --tail=120 nakama postgres
+          mkdir -p .ci-diagnostics
+          docker compose ps -a > .ci-diagnostics/compose-ps.txt || true
+          docker compose logs --no-color --timestamps nakama postgres > .ci-diagnostics/compose-logs.txt || true
+          cat .ci-diagnostics/compose-ps.txt || true
+          tail -n 120 .ci-diagnostics/compose-logs.txt || true
+      - name: Upload live E2E diagnostics artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-docker-e2e-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          path: .ci-diagnostics/
+          if-no-files-found: ignore
       - name: Tear down Docker stack
         if: always()
-        run: docker compose down -v
+        env:
+          COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
+        run: docker compose down -v --remove-orphans

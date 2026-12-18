@@ -5,7 +5,12 @@ import {
   type AuthorityConfig,
   type ReplayActionRecord,
 } from "./authority.js";
-import { isDeepStrictEqual, clone } from "./facilities.js";
+import {
+  canonicalJson,
+  clone,
+  isDeepStrictEqual,
+  sha256,
+} from "./facilities.js";
 import { isPlainObject } from "./json.js";
 import type { GameModule } from "./game-module.js";
 import type {
@@ -57,29 +62,50 @@ type InternalReplayCheckpoint = {
   seed: MatchSeed;
   overrides: FormatPolicy["overrides"];
   catalogAlreadyOverridden: boolean;
-  actionsPrefix: ReplayActionRecord[];
+  actionsPrefixDigest: string;
   completedActions: number;
   authority: AuthorityCheckpoint;
 };
 
-function actionsPrefixMatches(
-  prefix: ReplayActionRecord[],
-  actions: ReplayActionRecord[],
-  count: number,
-): boolean {
-  if (prefix.length !== count || actions.length < count) return false;
-  for (let i = 0; i < count; i++) {
-    const a = prefix[i];
-    const b = actions[i];
-    if (a !== b && !isDeepStrictEqual(a, b)) return false;
+const ACTION_DIGEST_CACHE =
+  typeof WeakMap === "function"
+    ? new WeakMap<ReplayActionRecord, string>()
+    : null;
+
+function digestReplayAction(action: ReplayActionRecord): string {
+  if (ACTION_DIGEST_CACHE) {
+    const cached = ACTION_DIGEST_CACHE.get(action);
+    if (cached !== undefined) return cached;
   }
-  return true;
+  const d = sha256(canonicalJson(action));
+  if (ACTION_DIGEST_CACHE) ACTION_DIGEST_CACHE.set(action, d);
+  return d;
+}
+
+function computeActionsPrefixDigest(
+  actions: readonly ReplayActionRecord[],
+  count: number,
+): string {
+  if (count <= 0) return "0:";
+  const hashes: string[] = new Array(count);
+  for (let i = 0; i < count; i++) {
+    hashes[i] = digestReplayAction(actions[i]!);
+  }
+  return sha256(`${count}:${hashes.join(",")}`);
 }
 
 const CHECKPOINT_STORE =
   typeof WeakMap === "function"
     ? new WeakMap<ReplayCheckpoint, InternalReplayCheckpoint>()
     : null;
+
+/** Explicitly drops cached checkpoint state once a caller finishes chunked replay. */
+export function disposeReplayCheckpoint(
+  checkpoint: ReplayCheckpoint | undefined,
+): boolean {
+  if (!checkpoint || !CHECKPOINT_STORE) return false;
+  return CHECKPOINT_STORE.delete(checkpoint);
+}
 
 export type ReplayTimelineChunk = {
   totalFrames: number;
@@ -248,11 +274,12 @@ export function buildReplayTimelineChunk<TState, TIntent>(
       : internalCheckpoint.completedActions <= startStep) &&
     isDeepStrictEqual(internalCheckpoint.seed, replay.seed) &&
     isDeepStrictEqual(internalCheckpoint.overrides, format.overrides) &&
-    actionsPrefixMatches(
-      internalCheckpoint.actionsPrefix,
-      replay.actions,
-      internalCheckpoint.completedActions,
-    )
+    replay.actions.length >= internalCheckpoint.completedActions &&
+    internalCheckpoint.actionsPrefixDigest ===
+      computeActionsPrefixDigest(
+        replay.actions,
+        internalCheckpoint.completedActions,
+      )
   ) {
     const restored = AuthorityOwner.restoreFromCheckpoint(
       authConfig,
@@ -291,7 +318,10 @@ export function buildReplayTimelineChunk<TState, TIntent>(
       seed: clone(replay.seed),
       overrides: clone(format.overrides),
       catalogAlreadyOverridden,
-      actionsPrefix: replay.actions.slice(0, completedActions),
+      actionsPrefixDigest: computeActionsPrefixDigest(
+        replay.actions,
+        completedActions,
+      ),
       completedActions,
       authority: owner!.exportCheckpoint(),
     });

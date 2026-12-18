@@ -114,3 +114,71 @@ test("runHygieneCheck --base flags removed public API exports", (t) => {
   assert.equal(res.violations[0].check, "api-compat");
   assert.match(res.violations[0].detail, /KEEP_ME/);
 });
+
+test("runHygieneCheck validates heading fragments, duplicate slugs, malformed %, commits, and staged schemas", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hygiene-wave8-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const git = initTempGitRepo(tmp);
+  fs.mkdirSync(path.join(tmp, "docs"), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmp, "docs", "guide.md"),
+    "# Guide\n\n## `API` Section\n\n## Duplicate\n\n## Duplicate\n",
+  );
+  fs.writeFileSync(
+    path.join(tmp, "README.md"),
+    "# Home\n\n- [api](docs/guide.md#api-section)\n- [dup](docs/guide.md#duplicate-1)\n- [ref][r1]\n\n[r1]: docs/guide.md#top\n",
+  );
+  git(["add", "."]);
+  git(["commit", "-m", "docs: add initial guide"]);
+  git(["commit", "--allow-empty", "-m", "feat(sdk,demo): multi-scope subject"]);
+  git([
+    "commit",
+    "--allow-empty",
+    "-m",
+    "Merge pull request #26 from org/feat",
+  ]);
+  git(["commit", "--allow-empty", "-m", 'Revert "feat(sdk,demo): rollback"']);
+
+  const ok = runHygieneCheck({ root: tmp, checkCommits: true });
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.equal(ok.checkedLinks, 3);
+
+  fs.writeFileSync(
+    path.join(tmp, "README.md"),
+    "# Home\n\n[bad-frag](docs/guide.md#no-such-heading) [bad-pct](docs/guide.md#%ZZ)\n",
+  );
+  git(["add", "."]);
+  git(["commit", "-m", "not conventional commit"]);
+
+  const badLinksAndCommit = runHygieneCheck({
+    root: tmp,
+    checkCommits: true,
+    base: "HEAD~1",
+  });
+  assert.equal(badLinksAndCommit.ok, false);
+  const linkViolations = badLinksAndCommit.violations.filter(
+    (v) => v.check === "markdown-links",
+  );
+  assert.equal(linkViolations.length, 2);
+  assert.equal(
+    badLinksAndCommit.violations.some((v) => v.check === "commit-hygiene"),
+    true,
+  );
+
+  // Isolated staged schema check without requiring --include-untracked
+  const staged = path.join(tmp, ".local-packs");
+  fs.mkdirSync(path.join(staged, "bad_id"), { recursive: true });
+  fs.writeFileSync(
+    path.join(staged, "index.json"),
+    JSON.stringify({ schema: "wrong-schema", packs: [] }),
+  );
+  const badStage = runHygieneCheck({
+    root: tmp,
+    checkStageSchema: ".local-packs",
+  });
+  assert.equal(
+    badStage.violations.some((v) => v.check === "stage-schema"),
+    true,
+  );
+});

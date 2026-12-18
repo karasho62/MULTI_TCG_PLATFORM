@@ -28,7 +28,8 @@ import {
   JobManager,
   StudioError,
   isPlainObject,
-  resolveInsideDir,
+  packLockKey,
+  resolveInsideDirReal,
 } from "./command-utils.js";
 import { runDoctorReport, runDoctorTask } from "./doctor-service.js";
 import {
@@ -61,6 +62,7 @@ import {
 } from "./workspace-registry.js";
 
 const MAX_JSON_BODY_BYTES = 25 * 1024 * 1024; // 25 MB to support inbox file drops
+const MAX_DEFAULT_JSON_BODY_BYTES = 1024 * 1024; // 1 MB default for general JSON mutations
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 function assertLocalhostHost(
   req: http.IncomingMessage,
@@ -193,6 +195,7 @@ function assertLocalhostMutationSafety(
 
 async function readJsonBody(
   req: http.IncomingMessage,
+  maxBytes = MAX_DEFAULT_JSON_BODY_BYTES,
 ): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -200,11 +203,15 @@ async function readJsonBody(
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > MAX_JSON_BODY_BYTES) {
+    if (total > maxBytes) {
+      const limitLabel =
+        maxBytes >= 1024 * 1024
+          ? `${Math.round(maxBytes / (1024 * 1024))} MB`
+          : `${maxBytes} bytes`;
       throw new StudioError(
         413,
         "PAYLOAD_TOO_LARGE",
-        "Request payload exceeds 25 MB limit",
+        `Request payload exceeds ${limitLabel} limit`,
       );
     }
     chunks.push(buf);
@@ -250,6 +257,28 @@ function decodeSegment(raw: string): string {
   }
 }
 
+function streamFileResponse(
+  res: http.ServerResponse,
+  filePath: string,
+  headers: Record<string, string>,
+  fallbackMessage: string,
+): void {
+  res.writeHead(200, headers);
+  const stream = fs.createReadStream(filePath);
+  stream.on("error", () => {
+    if (!res.headersSent) {
+      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(fallbackMessage);
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  });
+  res.once("close", () => {
+    if (!stream.destroyed) stream.destroy();
+  });
+  stream.pipe(res);
+}
+
 function serveStaticFile(
   res: http.ServerResponse,
   webDistDir: string,
@@ -261,31 +290,40 @@ function serveStaticFile(
   const cleanRel = pathname.replace(/^\/+/, "");
   let targetPath: string;
   try {
-    targetPath = cleanRel
-      ? resolveInsideDir(webDistDir, cleanRel)
-      : path.join(webDistDir, "index.html");
+    targetPath = resolveInsideDirReal(webDistDir, cleanRel || "index.html");
   } catch {
     return false;
   }
 
-  if (!fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
+  let fileToServe = targetPath;
+  let st = fs.lstatSync(fileToServe, { throwIfNoEntry: false });
+  if (!st || st.isDirectory()) {
     // SPA history fallback
-    const indexPath = path.join(webDistDir, "index.html");
-    if (!fs.existsSync(indexPath)) return false;
-    const html = fs.readFileSync(indexPath);
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    res.end(html);
-    return true;
+    try {
+      fileToServe = resolveInsideDirReal(webDistDir, "index.html");
+    } catch {
+      return false;
+    }
+    st = fs.lstatSync(fileToServe, { throwIfNoEntry: false });
+  }
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    return false;
   }
 
-  const ext = path.extname(targetPath).toLowerCase();
+  const ext = path.extname(fileToServe).toLowerCase();
   const mime = STATIC_MIME_TYPES[ext] ?? "application/octet-stream";
-  const content = fs.readFileSync(targetPath);
-  res.writeHead(200, {
-    "Content-Type": mime,
-    "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=3600",
-  });
-  res.end(content);
+  const etag = `"${Math.trunc(st.mtimeMs).toString(36)}-${st.size.toString(36)}"`;
+  streamFileResponse(
+    res,
+    fileToServe,
+    {
+      "Content-Type": mime,
+      "Content-Length": String(st.size),
+      ETag: etag,
+      "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=3600",
+    },
+    "Static read error",
+  );
   return true;
 }
 
@@ -309,6 +347,24 @@ export function createStudioApp(
 ): StudioAppHandle {
   const registry = new WorkspaceRegistry(options);
   const jobManager = new JobManager();
+  const assertNoFetchRunning = (packDir: string): void => {
+    const key = packLockKey(packDir);
+    const active = jobManager
+      .listJobs()
+      .find(
+        (j) =>
+          j.status === "running" &&
+          j.task === "hook:fetch" &&
+          packLockKey(j.cwd) === key,
+      );
+    if (active) {
+      throw new StudioError(
+        409,
+        "REVISION_CONFLICT",
+        `Cannot modify pack while fetch job '${active.jobId}' is running`,
+      );
+    }
+  };
   let boundPort: number | null = null;
   const streams = new Set<http.ServerResponse>();
   const webDistDir = path.resolve(
@@ -450,21 +506,32 @@ export function createStudioApp(
         Connection: "keep-alive",
       });
 
-      const snapshotOffset = job.output.length;
-      const resumed = resumeOffset > 0;
-      const snapshotOutput = !resumed
-        ? job.output
-        : resumeOffset <= snapshotOffset
-          ? job.output.slice(resumeOffset)
-          : "";
+      const totalOffset = job.outputOffset ?? job.output.length;
+      const tailStart = job.tailStartOffset ?? 0;
+      let snapshotOutput: string;
+      let resumed: boolean;
+      if (resumeOffset <= 0) {
+        snapshotOutput = job.output;
+        resumed = false;
+      } else if (resumeOffset >= totalOffset) {
+        snapshotOutput = "";
+        resumed = true;
+      } else if (resumeOffset >= tailStart) {
+        const unread = totalOffset - resumeOffset;
+        snapshotOutput = job.output.slice(job.output.length - unread);
+        resumed = true;
+      } else {
+        snapshotOutput = job.output;
+        resumed = false;
+      }
 
       writeEvent(
-        `id: ${snapshotOffset}\nevent: snapshot\ndata: ${JSON.stringify({
+        `id: ${totalOffset}\nevent: snapshot\ndata: ${JSON.stringify({
           jobId: job.jobId,
           status: job.status,
           exitCode: job.exitCode,
           output: snapshotOutput,
-          offset: snapshotOffset,
+          offset: totalOffset,
           resumed,
         })}\n\n`,
       );
@@ -666,6 +733,7 @@ export function createStudioApp(
       // PUT /api/packs/:packId/cards/:cardId
       if (method === "PUT" && sub.length === 2 && sub[0] === "cards") {
         const cardId = sub[1]!;
+        assertNoFetchRunning(pack.packDir);
         const body = await readJsonBody(req);
         const updated = await updatePackCard(pack, cardId, body);
         sendJson(res, 200, updated);
@@ -683,12 +751,26 @@ export function createStudioApp(
             `No local artwork found for card '${cardId}'`,
           );
         }
-        const bytes = fs.readFileSync(found.filePath);
-        res.writeHead(200, {
-          "Content-Type": found.mimeType,
-          "Cache-Control": "no-cache",
-        });
-        res.end(bytes);
+        const st = fs.lstatSync(found.filePath, { throwIfNoEntry: false });
+        if (!st || st.isSymbolicLink() || !st.isFile()) {
+          throw new StudioError(
+            404,
+            "ART_NOT_FOUND",
+            `No local artwork found for card '${cardId}'`,
+          );
+        }
+        const etag = `"${Math.trunc(st.mtimeMs).toString(36)}-${st.size.toString(36)}"`;
+        streamFileResponse(
+          res,
+          found.filePath,
+          {
+            "Content-Type": found.mimeType,
+            "Content-Length": String(st.size),
+            ETag: etag,
+            "Cache-Control": "no-cache",
+          },
+          "Art read error",
+        );
         return;
       }
 
@@ -707,7 +789,7 @@ export function createStudioApp(
         sub[0] === "inbox" &&
         sub[1] === "upload"
       ) {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, MAX_JSON_BODY_BYTES);
         const filename = typeof body.filename === "string" ? body.filename : "";
         const uploadInput: {
           filename: string;
@@ -938,6 +1020,7 @@ export function createStudioApp(
       // PUT /api/packs/:packId/drafts/:cardId
       if (method === "PUT" && sub.length === 2 && sub[0] === "drafts") {
         const cardId = sub[1]!;
+        assertNoFetchRunning(pack.packDir);
         const body = await readJsonBody(req);
         const draft = await upsertCardDraft(
           pack,
@@ -1009,6 +1092,13 @@ export function createStudioApp(
         const body = await readJsonBody(req);
         const cardIds =
           body.cardIds !== undefined ? validateCardIdArray(body.cardIds) : [];
+        if (cardIds.length < 1 || cardIds.length > 50) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "cardIds must contain between 1 and 50 card IDs",
+          );
+        }
         if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") {
           throw new StudioError(
             422,
@@ -1024,6 +1114,16 @@ export function createStudioApp(
             422,
             "VALIDATION_ERROR",
             "instructions must be a string",
+          );
+        }
+        if (
+          typeof body.instructions === "string" &&
+          body.instructions.length > 4_000
+        ) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "instructions must not exceed 4000 characters",
           );
         }
         const ac = new AbortController();

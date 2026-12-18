@@ -47,12 +47,17 @@ function isClosed(window: PriorityWindowState): boolean {
   );
 }
 
+function truncInt(n: number): number {
+  if (typeof n !== "number" || !isFinite(n)) return 0;
+  return n < 0 ? Math.ceil(n) : Math.floor(n);
+}
+
 export function currentPrioritySeat(
   window: PriorityWindowState,
 ): number | null {
   if (isClosed(window)) return null;
   const len = window.order.length;
-  const idx = ((Math.trunc(window.currentIndex) % len) + len) % len;
+  const idx = ((truncInt(window.currentIndex) % len) + len) % len;
   return window.order[idx] ?? null;
 }
 
@@ -66,7 +71,7 @@ export function recordPriorityPass(window: PriorityWindowState): {
     return { closed: true, nextSeat: null };
   }
   const len = window.order.length;
-  const curIdx = ((Math.trunc(window.currentIndex) % len) + len) % len;
+  const curIdx = ((truncInt(window.currentIndex) % len) + len) % len;
   window.currentIndex = (curIdx + 1) % len;
   return { closed: false, nextSeat: currentPrioritySeat(window) };
 }
@@ -79,7 +84,7 @@ export function recordPriorityAction(window: PriorityWindowState): {
     return { nextSeat: null };
   }
   const len = window.order.length;
-  const curIdx = ((Math.trunc(window.currentIndex) % len) + len) % len;
+  const curIdx = ((truncInt(window.currentIndex) % len) + len) % len;
   window.consecutivePasses = 0;
   window.currentIndex = (curIdx + 1) % len;
   return { nextSeat: currentPrioritySeat(window) };
@@ -103,7 +108,7 @@ export function removePrioritySeat(
     return { closed: false, nextSeat: currentPrioritySeat(window) };
   }
   const oldLen = window.order.length;
-  const curIdx = ((Math.trunc(window.currentIndex) % oldLen) + oldLen) % oldLen;
+  const curIdx = ((truncInt(window.currentIndex) % oldLen) + oldLen) % oldLen;
   const backDist = (curIdx - idx + oldLen) % oldLen;
   if (backDist >= 1 && backDist <= window.consecutivePasses) {
     window.consecutivePasses = Math.max(0, window.consecutivePasses - 1);

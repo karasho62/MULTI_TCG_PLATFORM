@@ -90,6 +90,7 @@ func _build_ui() -> void:
 	_search_edit = LineEdit.new()
 	_search_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_search_edit.placeholder_text = "Search card name, ID, trait, or effect text (EN/JA/ZH)..."
+	TcgThemeFactory.style_input(_search_edit)
 	_search_timer.one_shot = true
 	_search_timer.wait_time = 0.15
 	_search_timer.timeout.connect(_reset_catalog)
@@ -102,6 +103,7 @@ func _build_ui() -> void:
 	_color_opt.fit_to_longest_item = false
 	_color_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_color_opt.custom_minimum_size = Vector2(92, 0)
+	TcgThemeFactory.style_option(_color_opt)
 	_color_opt.add_item("All Colors")
 	_color_opt.item_selected.connect(func(_i: int) -> void: _reset_catalog())
 	filter_bar.add_child(_color_opt)
@@ -111,6 +113,7 @@ func _build_ui() -> void:
 	_type_opt.fit_to_longest_item = false
 	_type_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_type_opt.custom_minimum_size = Vector2(92, 0)
+	TcgThemeFactory.style_option(_type_opt)
 	_type_opt.add_item("All Types")
 	_type_opt.item_selected.connect(func(_i: int) -> void: _reset_catalog())
 	filter_bar.add_child(_type_opt)
@@ -120,6 +123,7 @@ func _build_ui() -> void:
 	_section_opt.fit_to_longest_item = false
 	_section_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_section_opt.custom_minimum_size = Vector2(92, 0)
+	TcgThemeFactory.style_option(_section_opt)
 	_section_opt.item_selected.connect(_on_section_changed)
 	filter_bar.add_child(_section_opt)
 
@@ -139,6 +143,8 @@ func _build_ui() -> void:
 	_catalog_scroll = ScrollContainer.new()
 	_catalog_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_catalog_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_catalog_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_catalog_scroll.follow_focus = true
 	_catalog_scroll.resized.connect(_update_catalog_columns)
 	_catalog_grid = GridContainer.new()
 	_catalog_grid.columns = 4
@@ -150,6 +156,10 @@ func _build_ui() -> void:
 	# Middle: Current Deck List + Curve + Actions
 	var deck_panel := PanelContainer.new()
 	deck_panel.custom_minimum_size = Vector2(310, 0)
+	resized.connect(func() -> void:
+		if size.x > 0.0:
+			deck_panel.custom_minimum_size = Vector2(260, 0) if size.x < 1200.0 else Vector2(310, 0)
+	)
 	deck_panel.add_theme_stylebox_override(
 		"panel",
 		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL, TcgThemeFactory.BORDER_SUBTLE, 8, 1, 10),
@@ -171,12 +181,14 @@ func _build_ui() -> void:
 	_format_opt.fit_to_longest_item = false
 	_format_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_format_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	TcgThemeFactory.style_option(_format_opt)
 	_format_opt.item_selected.connect(_on_format_changed)
 	dv.add_child(_format_opt)
 
 	_deck_name_edit = LineEdit.new()
 	_deck_name_edit.text = "New Custom Deck"
 	_deck_name_edit.placeholder_text = "Deck Name"
+	TcgThemeFactory.style_input(_deck_name_edit)
 	dv.add_child(_deck_name_edit)
 	_deck_name_edit.text_changed.connect(func(_name: String): _mark_dirty())
 
@@ -194,7 +206,10 @@ func _build_ui() -> void:
 	dv.add_child(_curve_label)
 
 	var dscroll := ScrollContainer.new()
+	dscroll.custom_minimum_size = Vector2(0, 180)
 	dscroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	dscroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	dscroll.follow_focus = true
 	_deck_list_box = VBoxContainer.new()
 	_deck_list_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_deck_list_box.add_theme_constant_override("separation", 4)
@@ -214,11 +229,17 @@ func _build_ui() -> void:
 
 	var clear_btn := Button.new()
 	clear_btn.text = "Clear"
+	clear_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	clear_btn.clip_text = true
+	clear_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(clear_btn, false)
 	clear_btn.pressed.connect(_clear_deck)
 	_clear_btn = clear_btn
 	save_row.add_child(clear_btn)
 	_delete_btn.text = "Delete Deck"
+	_delete_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_delete_btn.clip_text = true
+	_delete_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_delete_btn.disabled = true
 	TcgThemeFactory.style_button(_delete_btn, false)
 	_delete_btn.pressed.connect(delete_current_deck)
@@ -276,7 +297,8 @@ func _build_ui() -> void:
 	dv.add_child(saved_lbl)
 
 	_saved_list = ItemList.new()
-	_saved_list.custom_minimum_size = Vector2(0, 95)
+	_saved_list.custom_minimum_size = Vector2(0, 72)
+	TcgThemeFactory.style_list(_saved_list)
 	_saved_list.item_selected.connect(_on_saved_deck_selected)
 	dv.add_child(_saved_list)
 
@@ -296,6 +318,7 @@ func _build_ui() -> void:
 	_json_edit.custom_minimum_size = Vector2(480, 280)
 	_json_dialog.add_child(_json_edit)
 	_json_dialog.confirmed.connect(_on_json_dialog_confirmed)
+	_json_dialog.canceled.connect(_restore_json_opener_focus)
 	add_child(_json_dialog)
 
 func bind_services(
@@ -399,7 +422,8 @@ func _refresh_status_label() -> void:
 		"saved_legal":
 			_status_label.text = _tr("deck.saved_status", "Saved [%s] — %s") % [_status_args[0], _tr("deck.legal", "LEGAL")]
 		"saved_draft":
-			_status_label.text = "%s: %s" % [_tr("deck.draft", "DRAFT / INCOMPLETE"), _status_args[0]]
+			var detail_msg := str(_status_args[0]) if not _status_args.is_empty() and str(_status_args[0]) != "" else _tr("deck.incomplete", "Incomplete")
+			_status_label.text = "%s: %s" % [_tr("deck.draft", "DRAFT / INCOMPLETE"), detail_msg]
 		"loaded_draft":
 			_status_label.text = _tr("deck.saved_draft_status", "Saved — %s") % _tr("deck.draft", "DRAFT / INCOMPLETE")
 		"deleted":
@@ -781,6 +805,8 @@ func _render_deck_list() -> void:
 
 			var minus_btn := Button.new()
 			minus_btn.text = "-"
+			minus_btn.custom_minimum_size = Vector2(32, 32)
+			minus_btn.tooltip_text = _tr("deck.card_remove_fmt", "Remove 1 %s") % title
 			TcgThemeFactory.style_button(minus_btn, false)
 			var cap_cid := str(cid)
 			var cap_sec := str(sec_id)
@@ -789,6 +815,8 @@ func _render_deck_list() -> void:
 
 			var plus_btn := Button.new()
 			plus_btn.text = "+"
+			plus_btn.custom_minimum_size = Vector2(32, 32)
+			plus_btn.tooltip_text = _tr("deck.card_add_fmt", "Add 1 %s") % title
 			TcgThemeFactory.style_button(plus_btn, false)
 			plus_btn.pressed.connect(func() -> void: add_card_to_deck(cap_cid, cap_sec))
 			row.add_child(plus_btn)
@@ -828,7 +856,7 @@ func save_current_deck() -> void:
 				_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
 			else:
 				var errs := TcgUtils.as_array(val.get("validationErrors"))
-				var first_msg := TcgUtils.as_string(TcgUtils.as_dict(errs[0]).get("message"), _tr("deck.incomplete", "Incomplete")) if errs.size() > 0 else _tr("deck.incomplete", "Incomplete")
+				var first_msg := TcgUtils.as_string(TcgUtils.as_dict(errs[0]).get("message")) if errs.size() > 0 else ""
 				_status_state = "saved_draft"
 				_status_args = [first_msg]
 				_refresh_status_label()
@@ -850,7 +878,9 @@ func refresh_saved_decks() -> void:
 		for d in _saved_decks:
 			if d is Dictionary:
 				var tag := "✓" if TcgUtils.as_bool(d.get("legal", false)) else "✎"
-				_saved_list.add_item("%s %s [%s]" % [tag, str(d.get("name", "")), str(d.get("formatId", ""))])
+				var item_label := "%s %s [%s]" % [tag, str(d.get("name", "")), str(d.get("formatId", ""))]
+				var idx := _saved_list.add_item(item_label)
+				_saved_list.set_item_tooltip(idx, item_label)
 	)
 
 func _on_saved_deck_selected(idx: int) -> void:
@@ -891,21 +921,40 @@ func delete_current_deck() -> void:
 		refresh_saved_decks()
 	)
 
+var _json_opener: Control = null
+
+func _capture_json_opener() -> void:
+	var vp := get_viewport()
+	var owner := vp.gui_get_focus_owner() if vp != null else null
+	if owner != null and is_instance_valid(owner):
+		_json_opener = owner
+
+func _restore_json_opener_focus() -> void:
+	var target: Control = _json_opener
+	_json_opener = null
+	if target != null and is_instance_valid(target) and target.is_visible_in_tree() and target.focus_mode != Control.FOCUS_NONE:
+		target.grab_focus()
+
 func _open_export_dialog() -> void:
+	_capture_json_opener()
 	_json_mode = "export"
 	_json_dialog.title = _tr("deck.export_title", "Export Deck JSON (Copy)")
 	_json_edit.text = export_deck_json()
 	_json_dialog.popup_centered()
+	_json_edit.grab_focus.call_deferred()
 
 func _open_import_dialog() -> void:
+	_capture_json_opener()
 	_json_mode = "import"
 	_json_dialog.title = _tr("deck.import_title", "Import Deck JSON (Paste & Confirm)")
 	_json_edit.text = ""
 	_json_dialog.popup_centered()
+	_json_edit.grab_focus.call_deferred()
 
 func _on_json_dialog_confirmed() -> void:
 	if _json_mode == "import" or _json_dialog.title.begins_with("Import"):
 		import_deck_json(_json_edit.text)
+	_restore_json_opener_focus()
 
 func _launch_test(mode: String) -> void:
 	if _pack_id == "" or _format_id == "":

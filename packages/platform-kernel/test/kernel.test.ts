@@ -8,8 +8,13 @@ import {
   validateBoundedJsonValue,
   parseWireIntentEnvelope,
   validateSeatRing,
+  validateFormatSeatRing,
+  disposeReplayCheckpoint,
+  validateParsedJsonBounds,
   chooseDefaultBotAction,
   MAX_REJECTED_LEDGER_RECORDS,
+  type DiagnosticError,
+  type KernelErrorCode,
   type ReplayFrame,
   type ReplayRecord,
   type WireIntentEnvelope,
@@ -3316,4 +3321,157 @@ test("Wave 7: buildReplayTimelineChunk ReplayCheckpoint resume matches full repl
   const cyclic: Record<string, unknown> = {};
   cyclic.self = cyclic;
   assert.throws(() => canonicalJson(cyclic), TypeError);
+});
+
+test("Wave 8: KernelErrorCode typing, validateFormatSeatRing, areAllSeatsConnected, restoreFromCheckpoint validation, disposeReplayCheckpoint, and deep json bounds", () => {
+  // KernelErrorCode covers DeckValidationErrorCode, ReplayErrorCode, SeatRingErrorCode, and AuthorityErrorCode
+  const deckErrCode: KernelErrorCode = "UNKNOWN_CARD";
+  const replayErrCode: KernelErrorCode = "REPLAY_DIVERGENCE";
+  const ringErrCode: KernelErrorCode = "INVALID_SEAT_RING";
+  const authErrCode: KernelErrorCode = "STALE_REVISION";
+  const diag: DiagnosticError<KernelErrorCode> = {
+    code: deckErrCode,
+    message: "ok",
+  };
+  assert.equal(diag.code, "UNKNOWN_CARD");
+  assert.ok([replayErrCode, ringErrCode, authErrCode].length === 3);
+
+  const ringSeats = [0, 1, 2, 3].map((seatIndex) => ({ seatIndex }));
+  const teams2v2: TeamConfig[] = [
+    { teamId: "A", seats: [0, 2], leaderSeat: 0 },
+    { teamId: "B", seats: [1, 3], leaderSeat: 1 },
+  ];
+  assert.equal(
+    validateFormatSeatRing(
+      {
+        roomKind: "team_series",
+        seatCount: 4,
+        parallelBoards: 2,
+        turnSchedule: "simultaneous_team",
+        teams: teams2v2,
+      },
+      ringSeats,
+    ).ok,
+    true,
+  );
+  const badSeries = validateFormatSeatRing(
+    {
+      roomKind: "team_series",
+      seatCount: 4,
+      parallelBoards: 1,
+      turnSchedule: "simultaneous_team",
+      teams: teams2v2,
+    },
+    ringSeats,
+  );
+  assert.equal(badSeries.ok, false);
+  if (!badSeries.ok) {
+    const code: KernelErrorCode = badSeries.errors[0]!.code;
+    assert.equal(code, "INVALID_SEAT_RING");
+  }
+  const missingTeams = validateFormatSeatRing(
+    {
+      roomKind: "single_table",
+      seatCount: 4,
+      turnSchedule: "n_pattern_team",
+    },
+    ringSeats,
+  );
+  assert.equal(missingTeams.ok, false);
+
+  // Sparse LifecycleClockManager & areAllSeatsConnected()
+  const clocks = new LifecycleClockManager([10, 42], 1000);
+  assert.equal(clocks.areAllSeatsConnected(), false);
+  clocks.markConnected(10, 1050);
+  assert.equal(clocks.areAllSeatsConnected(), false);
+  clocks.markConnected(42, 1100);
+  assert.equal(clocks.areAllSeatsConnected(), true);
+  clocks.markDisconnected(99, 1150);
+  assert.equal(clocks.areAllSeatsConnected(), true);
+  const emptyClocks = new LifecycleClockManager(0, 1000);
+  assert.equal(emptyClocks.areAllSeatsConnected(), true);
+
+  // restoreFromCheckpoint validation & seatCount bounds
+  const cfg = scenario();
+  const badCp1 = AuthorityOwner.restoreFromCheckpoint(cfg, {
+    revision: -1,
+    eventSeq: 0,
+    gameOver: null,
+    state: {} as never,
+  });
+  assert.equal(badCp1.ok, false);
+  const badCp2 = AuthorityOwner.restoreFromCheckpoint(cfg, {
+    revision: 0,
+    eventSeq: 0,
+    gameOver: { reason: 123 } as never,
+    state: {} as never,
+  });
+  assert.equal(badCp2.ok, false);
+  const badSeatBounds = AuthorityOwner.create({
+    ...cfg,
+    format: { ...cfg.format, seatCount: 4 },
+  });
+  assert.equal(badSeatBounds.ok, false);
+
+  // disposeReplayCheckpoint clears WeakMap entry cleanly
+  const auth = start(cfg);
+  for (let i = 0; i < 4; i++) {
+    auth.dispatch("u0", {
+      ...request(`disp-${i}`, i, i % 2),
+      intent: { kind: "end" },
+    });
+  }
+  const rep = replayOf(auth);
+  let creates = 0;
+  const mod = {
+    ...cfg.module,
+    createInitialState: (
+      ...args: Parameters<typeof cfg.module.createInitialState>
+    ) => {
+      creates++;
+      return cfg.module.createInitialState(...args);
+    },
+  };
+  const c0 = buildReplayTimelineChunk({
+    ...cfg,
+    module: mod,
+    replay: rep,
+    viewer: spectator,
+    startStep: 0,
+    maxFrames: 2,
+  });
+  assert.ok(c0.ok && c0.value.checkpoint);
+  assert.equal(disposeReplayCheckpoint(c0.value.checkpoint), true);
+  assert.equal(disposeReplayCheckpoint(c0.value.checkpoint), false);
+  const c1 = buildReplayTimelineChunk({
+    ...cfg,
+    module: mod,
+    replay: rep,
+    viewer: spectator,
+    startStep: 2,
+    maxFrames: 3,
+    checkpoint: c0.value.checkpoint,
+  });
+  assert.ok(c1.ok);
+  assert.equal(creates, 2);
+
+  // Deep non-cyclic DAG > 8 levels triggers Set promotion safely; cyclic fails
+  const leaf = { ok: true };
+  let deepDag: Record<string, unknown> = leaf;
+  for (let d = 0; d < 12; d++) deepDag = { a: deepDag, b: deepDag };
+  assert.equal(validateBoundedJsonValue(deepDag).ok, true);
+  const deepCyclic: Record<string, unknown> = { next: null };
+  let cur: Record<string, unknown> = deepCyclic;
+  for (let d = 0; d < 12; d++) {
+    const nxt: Record<string, unknown> = {};
+    cur.next = nxt;
+    cur = nxt;
+  }
+  cur.next = deepCyclic;
+  assert.deepEqual(validateBoundedJsonValue(deepCyclic), {
+    ok: false,
+    code: "INVALID_JSON",
+  });
+  assert.equal(validateParsedJsonBounds({ x: [1, true, "ok"] }), null);
+  assert.equal(validateParsedJsonBounds({ bad: Number.NaN }), "INVALID_JSON");
 });

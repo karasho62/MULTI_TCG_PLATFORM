@@ -30,6 +30,7 @@ var _options_box: VBoxContainer
 var _submit_btn: Button
 var _prompt: Dictionary = {}
 var _selected_refs: Array = []
+var _pre_prompt_focus: Control = null
 
 func _init() -> void:
 	visible = false
@@ -122,12 +123,23 @@ func show_prompt(
 		_options_box.remove_child(c)
 		c.queue_free()
 
+	var was_visible := visible
 	if prompt.is_empty():
 		_title.text = ""
 		_hint_label.text = ""
 		visible = false
+		if was_visible:
+			var restore: Control = _pre_prompt_focus
+			_pre_prompt_focus = null
+			if restore != null and is_instance_valid(restore) and restore.is_visible_in_tree() and restore.focus_mode != Control.FOCUS_NONE and not (restore is BaseButton and (restore as BaseButton).disabled):
+				restore.grab_focus()
 		return
 
+	if not was_visible and is_inside_tree():
+		var vp := get_viewport()
+		var owner := vp.gui_get_focus_owner() if vp != null else null
+		if owner != null and is_instance_valid(owner) and not is_ancestor_of(owner):
+			_pre_prompt_focus = owner
 	visible = true
 	_title.text = i18n.resolve_text(prompt.get("label", prompt.get("title", i18n.tr_key("prompt.choose_action"))))
 	_cancel_btn.text = i18n.tr_key("table.cancel")
@@ -139,6 +151,7 @@ func show_prompt(
 			var btn := Button.new()
 			btn.text = i18n.resolve_text(opt.get("label", opt.get("id", "")))
 			btn.clip_text = true
+			btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 			btn.tooltip_text = btn.text
 			TcgThemeFactory.style_button(btn, true)
 			var opt_id := TcgUtils.as_string(opt.get("id", ""))
@@ -230,6 +243,8 @@ func show_prompt(
 			var cb := CheckBox.new()
 			cb.text = "%s%s%s%s%s" % [order_prefix, zone_prefix, display_name, stats_suffix, orient_suffix]
 			cb.clip_text = true
+			cb.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+			TcgThemeFactory.style_check(cb)
 			cb.set_meta("ref", cand)
 			cb.set_meta("base_text", cb.text)
 			cb.disabled = not _allow_manual or _max_n <= 0
@@ -270,20 +285,25 @@ func _focus_default_control(expected_pid: String) -> void:
 		return
 	if TcgUtils.as_nonempty_string(_prompt.get("promptId")) != expected_pid:
 		return
-	if _options_box.get_child_count() > 0:
-		var first_ctrl := _options_box.get_child(0) as Control
-		if first_ctrl != null and first_ctrl.visible:
-			first_ctrl.grab_focus()
-	elif _submit_btn.visible and not _submit_btn.disabled:
+	for child in _options_box.get_children():
+		var ctrl := child as Control
+		if ctrl != null and ctrl.visible and ctrl.focus_mode != Control.FOCUS_NONE:
+			if not (ctrl is BaseButton and (ctrl as BaseButton).disabled):
+				ctrl.grab_focus()
+				return
+	if _submit_btn.visible and not _submit_btn.disabled:
 		_submit_btn.grab_focus()
 	elif _cancel_btn.visible:
 		_cancel_btn.grab_focus()
 
 func _input(event: InputEvent) -> void:
-	if not visible or not is_visible_in_tree() or not _cancel_btn.visible or not (event is InputEventKey):
+	if not visible or not is_visible_in_tree() or not _cancel_btn.visible:
 		return
-	var key := event as InputEventKey
-	if key.pressed and not key.echo and key.keycode == KEY_ESCAPE:
+	var is_cancel := event.is_action_pressed("ui_cancel") and not event.is_echo()
+	if not is_cancel and event is InputEventKey:
+		var key := event as InputEventKey
+		is_cancel = key.pressed and not key.echo and key.keycode == KEY_ESCAPE
+	if is_cancel:
 		prompt_cancelled.emit(TcgUtils.as_nonempty_string(_prompt.get("promptId")))
 		var vp := get_viewport()
 		if vp != null:

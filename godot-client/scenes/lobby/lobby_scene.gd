@@ -21,6 +21,8 @@ var _waiting_room_mode := ""
 var _leave_room_btn := Button.new()
 var _pack_req_token := 0
 var _deck_req_token := 0
+var _series_req_token := 0
+var _hotseat_btn: Button
 var _series_board_count_opt := OptionButton.new()
 var _series_team_opt := OptionButton.new()
 var _series_board_idx_opt := OptionButton.new()
@@ -87,12 +89,14 @@ func _build_ui() -> void:
 	_endpoint_edit = LineEdit.new()
 	_endpoint_edit.text = "http://127.0.0.1:7350"
 	_endpoint_edit.placeholder_text = "Nakama Endpoint URL"
+	TcgThemeFactory.style_input(_endpoint_edit)
 	_endpoint_edit.text_submitted.connect(func(_t: String) -> void: _on_connect())
 	v1.add_child(_endpoint_edit)
 
 	_key_edit = LineEdit.new()
 	_key_edit.text = "defaultkey"
 	_key_edit.placeholder_text = "Server Key"
+	TcgThemeFactory.style_input(_key_edit)
 	_key_edit.text_submitted.connect(func(_t: String) -> void: _on_connect())
 	v1.add_child(_key_edit)
 
@@ -137,6 +141,7 @@ func _build_ui() -> void:
 	hotseat_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(hotseat_btn, true)
 	hotseat_btn.pressed.connect(func() -> void: _create_room("hotseat"))
+	_hotseat_btn = hotseat_btn
 	v2.add_child(hotseat_btn)
 
 	var bot_btn := Button.new()
@@ -163,10 +168,14 @@ func _build_ui() -> void:
 	_room_code_edit = LineEdit.new()
 	_room_code_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_room_code_edit.placeholder_text = "Enter 6-char room code..."
+	TcgThemeFactory.style_input(_room_code_edit)
 	_room_code_edit.text_submitted.connect(func(_t: String) -> void: _on_join_room())
 	join_row.add_child(_room_code_edit)
 	var join_btn := Button.new()
 	join_btn.text = "Join"
+	join_btn.custom_minimum_size = Vector2(76, 0)
+	join_btn.clip_text = true
+	join_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(join_btn, false)
 	join_btn.pressed.connect(_on_join_room)
 	join_row.add_child(join_btn)
@@ -176,16 +185,21 @@ func _build_ui() -> void:
 	_spectate_match_edit = LineEdit.new()
 	_spectate_match_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_spectate_match_edit.placeholder_text = "Match ID to spectate..."
-	spec_row.add_child(_spectate_match_edit)
-	var spec_btn := Button.new()
-	spec_btn.text = "Spectate"
-	TcgThemeFactory.style_button(spec_btn, false)
-	spec_btn.pressed.connect(func() -> void:
+	TcgThemeFactory.style_input(_spectate_match_edit)
+	var do_spectate := func() -> void:
 		var mid := _spectate_match_edit.text.strip_edges()
 		if mid != "":
 			series_banner_updated.emit("")
 			enter_match.emit(mid, true, false, "")
-	)
+	_spectate_match_edit.text_submitted.connect(func(_t: String) -> void: do_spectate.call())
+	spec_row.add_child(_spectate_match_edit)
+	var spec_btn := Button.new()
+	spec_btn.text = "Spectate"
+	spec_btn.custom_minimum_size = Vector2(88, 0)
+	spec_btn.clip_text = true
+	spec_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	TcgThemeFactory.style_button(spec_btn, false)
+	spec_btn.pressed.connect(do_spectate)
 	spec_row.add_child(spec_btn)
 	v2.add_child(spec_row)
 
@@ -219,6 +233,7 @@ func _build_ui() -> void:
 	_series_board_count_opt.fit_to_longest_item = false
 	_series_board_count_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_series_board_count_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	TcgThemeFactory.style_option(_series_board_count_opt)
 	for count in [2, 3]:
 		_series_board_count_opt.add_item("%don%d (%d Boards)" % [count, count, count])
 		_series_board_count_opt.set_item_metadata(count - 2, count)
@@ -237,10 +252,14 @@ func _build_ui() -> void:
 	_series_code_edit = LineEdit.new()
 	_series_code_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_series_code_edit.placeholder_text = "Series code..."
+	TcgThemeFactory.style_input(_series_code_edit)
 	_series_code_edit.text_submitted.connect(func(_t: String) -> void: _on_inspect_series())
 	s_row.add_child(_series_code_edit)
 	var s_check_btn := Button.new()
 	s_check_btn.text = "Inspect"
+	s_check_btn.custom_minimum_size = Vector2(76, 0)
+	s_check_btn.clip_text = true
+	s_check_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(s_check_btn, false)
 	s_check_btn.pressed.connect(_on_inspect_series)
 	s_row.add_child(s_check_btn)
@@ -255,6 +274,7 @@ func _build_ui() -> void:
 	_series_team_opt.fit_to_longest_item = false
 	_series_team_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_series_team_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	TcgThemeFactory.style_option(_series_team_opt)
 	for team in ["A", "B"]:
 		_series_team_opt.add_item("Team " + team)
 		_series_team_opt.set_item_metadata(_series_team_opt.item_count - 1, team)
@@ -262,6 +282,7 @@ func _build_ui() -> void:
 	_series_board_idx_opt.fit_to_longest_item = false
 	_series_board_idx_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_series_board_idx_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	TcgThemeFactory.style_option(_series_board_idx_opt)
 	for idx in range(3):
 		_series_board_idx_opt.add_item("Board %d" % (idx + 1))
 		_series_board_idx_opt.set_item_metadata(idx, idx)
@@ -283,6 +304,11 @@ func _build_ui() -> void:
 		"team_series": create_s_btn, "leave_room": _leave_room_btn, "join_series": _join_series_btn,
 		"inspect_series": _inspect_series_btn,
 	}
+	_endpoint_edit.focus_neighbor_right = _endpoint_edit.get_path_to(_hotseat_btn)
+	_connect_btn.focus_neighbor_right = _connect_btn.get_path_to(_hotseat_btn)
+	_hotseat_btn.focus_neighbor_left = _hotseat_btn.get_path_to(_connect_btn)
+	_hotseat_btn.focus_neighbor_right = _hotseat_btn.get_path_to(_series_board_count_opt)
+	_series_board_count_opt.focus_neighbor_left = _series_board_count_opt.get_path_to(_hotseat_btn)
 
 func _tr(key: String, fallback: String) -> String:
 	return i18n.tr_key(key) if i18n != null else fallback
@@ -359,6 +385,7 @@ func _make_dropdown() -> OptionButton:
 	opt.fit_to_longest_item = false
 	opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	TcgThemeFactory.style_option(opt)
 	return opt
 
 func _refresh_dropdown_locales() -> void:
@@ -429,6 +456,7 @@ func _make_card_panel(title: String) -> PanelContainer:
 	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.follow_focus = true
 	var v := VBoxContainer.new()
 	v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	v.add_theme_constant_override("separation", 10)
@@ -498,10 +526,11 @@ func _on_auth_failed(reason: String) -> void:
 	_update_status_label()
 
 func _on_session_rpc_error(rpc_id: String, msg: String) -> void:
-	_room_info_state = "rpc_error"
-	_room_info_args = [rpc_id, msg]
-	_update_room_info_label()
-	if rpc_id == "tcg_series_status":
+	if rpc_id in ["tcg_room_create", "tcg_room_join", "tcg_room_status", "tcg_room_leave", "tcg_room_rematch"]:
+		_room_info_state = "rpc_error"
+		_room_info_args = [rpc_id, msg]
+		_update_room_info_label()
+	elif rpc_id in ["tcg_series_status", "tcg_series_create", "tcg_series_join"]:
 		_last_series_val = {}
 		_series_error_args = [rpc_id, msg]
 		_series_info_label.text = _tr("lobby.series_not_member", "[%s] %s — Join Team Series first if you are not yet a member.") % _series_error_args
@@ -704,24 +733,39 @@ func _resolve_series_format_id(board_count: int) -> String:
 func _on_create_series() -> void:
 	if _selected_pack_id == "":
 		return
+	_series_req_token += 1
+	var token := _series_req_token
 	var board_count := TcgUtils.as_int(_series_board_count_opt.get_selected_metadata(), 3)
 	var req := {"packId": _selected_pack_id, "formatId": _resolve_series_format_id(board_count),
 		"boardCount": board_count}
 	req.merge(_selected_deck_payload())
-	session.call_rpc("tcg_series_create", req, _on_series_response)
+	session.call_rpc("tcg_series_create", req, func(val: Variant) -> void:
+		if token == _series_req_token:
+			_on_series_response(val)
+	)
 
 func _on_join_series() -> void:
 	var code := _series_code_edit.text.strip_edges().to_upper()
 	if code != "":
+		_series_req_token += 1
+		var token := _series_req_token
 		var req := {"seriesCode": code, "team": _series_team_opt.get_selected_metadata(),
 			"boardIndex": _series_board_idx_opt.get_selected_metadata()}
 		req.merge(_selected_deck_payload())
-		session.call_rpc("tcg_series_join", req, _on_series_response)
+		session.call_rpc("tcg_series_join", req, func(val: Variant) -> void:
+			if token == _series_req_token:
+				_on_series_response(val)
+		)
 
 func _on_inspect_series() -> void:
 	var code := _series_code_edit.text.strip_edges().to_upper()
 	if code != "":
-		session.call_rpc("tcg_series_status", {"seriesCode": code}, _on_series_response)
+		_series_req_token += 1
+		var token := _series_req_token
+		session.call_rpc("tcg_series_status", {"seriesCode": code}, func(val: Variant) -> void:
+			if token == _series_req_token:
+				_on_series_response(val)
+		)
 
 func _on_series_response(val: Variant) -> void:
 	if val is Dictionary:
@@ -763,6 +807,9 @@ func _render_series_status(val: Dictionary) -> void:
 			var spectate := session == null or session.user_id == "" or session.user_id not in [a, b]
 			var btn := Button.new()
 			btn.text = _tr("lobby.spectate_short", "Spectate") if spectate else _tr("lobby.join_short", "Join")
+			btn.custom_minimum_size = Vector2(76, 0)
+			btn.clip_text = true
+			btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 			TcgThemeFactory.style_button(btn, false)
 			btn.pressed.connect(func() -> void:
 				enter_match.emit(mid, spectate, false, "")

@@ -1,4 +1,5 @@
-import { memo, useMemo } from "react";
+import { memo, useEffect, useMemo, useRef } from "react";
+import { resolveLocalizedText, type LocaleCode } from "@tcg/platform-kernel";
 import type {
   AuthoringProposal,
   CardTestResult,
@@ -6,6 +7,22 @@ import type {
   PackDetail,
   ReviewStatus,
 } from "../../../../server/studio-types.js";
+import { SUPPORTED_UI_LOCALES, useI18n } from "../../i18n.js";
+
+function focusFieldSafely(el: HTMLElement | null) {
+  if (!el) return;
+  el.focus();
+  if (typeof el.scrollIntoView === "function") {
+    const reduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({
+      block: "nearest",
+      behavior: reduced ? "auto" : "smooth",
+    });
+  }
+}
 
 const ALL_STATUSES: ReviewStatus[] = [
   "unparsed",
@@ -41,6 +58,7 @@ const PendingProposalsList = memo(function PendingProposalsList({
   disabled,
   onResolve,
 }: ProposalListProps) {
+  const { t } = useI18n();
   const currentSpecJson = useMemo(
     () => JSON.stringify(currentSpec ?? null, null, 2),
     [currentSpec],
@@ -114,6 +132,8 @@ const PendingProposalsList = memo(function PendingProposalsList({
                 </div>
                 <div
                   className="console"
+                  role="region"
+                  aria-label={`${t("studio.proposals_region")} — Current Spec`}
                   tabIndex={0}
                   style={{ maxHeight: 120 }}
                 >
@@ -126,6 +146,8 @@ const PendingProposalsList = memo(function PendingProposalsList({
                 </div>
                 <div
                   className="console"
+                  role="region"
+                  aria-label={`${t("studio.proposals_region")} — Proposed Spec`}
                   tabIndex={0}
                   style={{ maxHeight: 120 }}
                 >
@@ -142,6 +164,8 @@ const PendingProposalsList = memo(function PendingProposalsList({
                 </div>
                 <div
                   className="console"
+                  role="region"
+                  aria-label={`${t("studio.proposals_region")} — Current Script`}
                   tabIndex={0}
                   style={{ maxHeight: 120 }}
                 >
@@ -154,6 +178,8 @@ const PendingProposalsList = memo(function PendingProposalsList({
                 </div>
                 <div
                   className="console"
+                  role="region"
+                  aria-label={`${t("studio.proposals_region")} — Proposed Script`}
                   tabIndex={0}
                   style={{ maxHeight: 120 }}
                 >
@@ -176,6 +202,9 @@ type Props = {
   hasAnyCards: boolean;
   trusted: boolean;
   busy: boolean;
+  previewLocale: LocaleCode;
+  onPreviewLocaleChange: (locale: LocaleCode) => void;
+  validationFocusNonce?: number;
   failedArtKey: string | null;
   onArtError: (artKey: string) => void;
   locNameEn: string;
@@ -226,6 +255,9 @@ export const CardReviewerPane = memo(function CardReviewerPane({
   hasAnyCards,
   trusted,
   busy,
+  previewLocale,
+  onPreviewLocaleChange,
+  validationFocusNonce,
   failedArtKey,
   onArtError,
   locNameEn,
@@ -260,6 +292,18 @@ export const CardReviewerPane = memo(function CardReviewerPane({
   llmPreview,
   cardTestResult,
 }: Props) {
+  const { t } = useI18n();
+  const locNameEnRef = useRef<HTMLInputElement | null>(null);
+  const specJsonRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (locNameError) {
+      focusFieldSafely(locNameEnRef.current);
+    } else if (specJsonError) {
+      focusFieldSafely(specJsonRef.current);
+    }
+  }, [locNameError, specJsonError, validationFocusNonce]);
+
   const compileHook = detail?.summary.studioConfig?.hooks?.compile;
   const packMismatch = detail?.summary.packId !== packId;
 
@@ -276,6 +320,38 @@ export const CardReviewerPane = memo(function CardReviewerPane({
   }
 
   const artKey = `${packId}:${activeCardView.card.cardId}`;
+  const liveNameMap = {
+    en: locNameEn.trim() || activeCardView.card.name.en,
+    ...(locNameJa.trim() || activeCardView.card.name.ja
+      ? { ja: locNameJa.trim() || activeCardView.card.name.ja! }
+      : {}),
+    ...(locNameZh.trim() || activeCardView.card.name.zh
+      ? { zh: locNameZh.trim() || activeCardView.card.name.zh! }
+      : {}),
+  };
+  const liveTextMap =
+    locTextEn.trim() ||
+    locTextJa.trim() ||
+    locTextZh.trim() ||
+    activeCardView.card.text
+      ? {
+          en: locTextEn.trim() || activeCardView.card.text?.en || "",
+          ...(locTextJa.trim() || activeCardView.card.text?.ja
+            ? { ja: locTextJa.trim() || activeCardView.card.text?.ja! }
+            : {}),
+          ...(locTextZh.trim() || activeCardView.card.text?.zh
+            ? { zh: locTextZh.trim() || activeCardView.card.text?.zh! }
+            : {}),
+        }
+      : undefined;
+  const previewName = resolveLocalizedText(liveNameMap, previewLocale);
+  const previewText = liveTextMap
+    ? resolveLocalizedText(liveTextMap, previewLocale)
+    : "";
+  const isFallbackEn =
+    previewLocale !== "en" &&
+    (!liveNameMap[previewLocale] ||
+      (Boolean(liveTextMap?.en) && !liveTextMap?.[previewLocale]));
 
   return (
     <div className="panel stack">
@@ -283,7 +359,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
         <div>
           <h3 className="panel-title">
             <span className="mono">{activeCardView.card.cardId}</span> &mdash;{" "}
-            {activeCardView.card.name.en}
+            {previewName}
           </h3>
           <div className="row" style={{ marginTop: 4 }}>
             <span className="pill">{activeCardView.card.setId}</span>
@@ -297,19 +373,41 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             <span className="muted mono">{activeCardView.cardFile}</span>
           </div>
         </div>
-        <button
-          type="button"
-          className="sm"
-          disabled={busy || !trusted}
-          title={
-            !trusted
-              ? "Trust pack scripts to run card tests"
-              : "Run targeted tests for this card"
-          }
-          onClick={onRunCardTest}
-        >
-          Run Card Test
-        </button>
+        <div className="row" style={{ gap: 6 }}>
+          <div
+            className="row"
+            role="group"
+            aria-label={t("studio.preview_locale_group")}
+            style={{ gap: 4 }}
+          >
+            {SUPPORTED_UI_LOCALES.map((item) => (
+              <button
+                key={item.code}
+                type="button"
+                className={`sm ${previewLocale === item.code ? "primary" : ""}`}
+                aria-pressed={previewLocale === item.code}
+                onClick={() => onPreviewLocaleChange(item.code)}
+              >
+                {item.code.toUpperCase()}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="sm"
+            aria-disabled={busy || !trusted}
+            title={
+              !trusted
+                ? "Trust pack scripts to run card tests"
+                : "Run targeted tests for this card"
+            }
+            onClick={() => {
+              if (!busy && trusted) onRunCardTest();
+            }}
+          >
+            Run Card Test
+          </button>
+        </div>
       </div>
 
       <div className="card-preview-layout">
@@ -318,24 +416,27 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             <img
               key={artKey}
               src={`/api/packs/${encodeURIComponent(packId)}/art/${encodeURIComponent(activeCardView.card.cardId)}`}
-              alt={activeCardView.card.name.en}
+              alt={previewName}
               onError={() => onArtError(artKey)}
             />
           ) : (
             <div className="text-card-fallback">
               <div className="text-card-header">
                 <div>
-                  <div className="text-card-name">
-                    {activeCardView.card.name.en}
-                  </div>
+                  <div className="text-card-name">{previewName}</div>
                   <div className="muted mono" style={{ fontSize: 10.5 }}>
                     {activeCardView.card.cardId} &middot;{" "}
                     {activeCardView.card.cardType}
                   </div>
                 </div>
-                <span className="pill info">
-                  C{activeCardView.card.cost ?? "-"}
-                </span>
+                <div className="row" style={{ gap: 4 }}>
+                  {isFallbackEn && (
+                    <span className="pill info">{t("studio.fallback_en")}</span>
+                  )}
+                  <span className="pill info">
+                    C{activeCardView.card.cost ?? "-"}
+                  </span>
+                </div>
               </div>
               <div className="row" style={{ gap: 4 }}>
                 {activeCardView.card.colors.map((c) => (
@@ -350,7 +451,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                 ))}
               </div>
               <div className="text-card-body">
-                {activeCardView.card.text?.en || "(No rules text)"}
+                {previewText || t("studio.no_rules_text")}
               </div>
               <div className="text-card-footer">
                 <span className="muted">
@@ -375,8 +476,10 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             <button
               type="button"
               className="sm"
-              disabled={busy || packMismatch}
-              onClick={onSaveLocalization}
+              aria-disabled={busy || packMismatch}
+              onClick={() => {
+                if (!busy && !packMismatch) onSaveLocalization();
+              }}
             >
               Save Card Text
             </button>
@@ -385,6 +488,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             <div className="field">
               <label htmlFor="card-loc-name-en">Name (EN)</label>
               <input
+                ref={locNameEnRef}
                 id="card-loc-name-en"
                 type="text"
                 aria-invalid={Boolean(locNameError) || undefined}
@@ -392,7 +496,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                   locNameError ? "card-loc-name-en-error" : undefined
                 }
                 value={locNameEn}
-                disabled={busy}
+                readOnly={busy}
                 onChange={(e) => onLocFieldChange("nameEn", e.target.value)}
               />
               {locNameError && (
@@ -564,27 +668,35 @@ export const CardReviewerPane = memo(function CardReviewerPane({
           className="row"
           style={{ gap: 10 }}
           role="group"
-          aria-label="Manual override field locks"
+          aria-label={t("studio.locks_group")}
         >
           <span className="muted" style={{ fontSize: 12 }}>
-            manualOverrides Locks:
+            {t("studio.locks_group")}:
           </span>
-          {LOCKABLE_FIELDS.map((field) => (
-            <label key={field} className="row" style={{ gap: 4, fontSize: 12 }}>
-              <input
-                type="checkbox"
-                checked={lockedFields.includes(field)}
-                disabled={busy}
-                onChange={() => onToggleLockField(field)}
-              />
-              <span className="mono">{field}</span>
-            </label>
-          ))}
+          {LOCKABLE_FIELDS.map((field) => {
+            const labelKey = `studio.lock.${field}` as Parameters<typeof t>[0];
+            return (
+              <label
+                key={field}
+                className="row"
+                style={{ gap: 4, fontSize: 12 }}
+              >
+                <input
+                  type="checkbox"
+                  checked={lockedFields.includes(field)}
+                  disabled={busy}
+                  onChange={() => onToggleLockField(field)}
+                />
+                <span>{t(labelKey)}</span>
+              </label>
+            );
+          })}
         </div>
 
         <div className="field">
           <label htmlFor="card-declarative-spec">Declarative Spec (JSON)</label>
           <textarea
+            ref={specJsonRef}
             id="card-declarative-spec"
             aria-invalid={Boolean(specJsonError) || undefined}
             aria-describedby={
@@ -593,7 +705,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             className="code"
             rows={8}
             value={specJson}
-            disabled={busy}
+            readOnly={busy}
             onChange={(e) => onSpecJsonChange(e.target.value)}
           />
           {specJsonError && (

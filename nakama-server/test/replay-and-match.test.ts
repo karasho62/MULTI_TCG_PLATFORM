@@ -26,6 +26,7 @@ import {
   rpcSeriesCreate,
   rpcSeriesJoin,
   rpcSeriesStatus,
+  type NakamaErrorCode,
 } from "../src/index.js";
 import {
   MAX_MATCH_MESSAGE_BYTES,
@@ -35,6 +36,7 @@ import {
   OP_RECEIPT,
   OP_REPLAY_READY,
   OP_SYNC,
+  PENDING_JOIN_TTL_MS,
   matchInit,
   matchJoin,
   matchJoinAttempt,
@@ -42,6 +44,7 @@ import {
   matchLoop,
   matchSignal,
   matchTerminate,
+  type NakamaMatchJoinRejectCode,
 } from "../src/match-handler.js";
 import {
   clearPackCacheForTests,
@@ -4249,5 +4252,733 @@ describe("bot-first cooldown, reject backoff, and human disconnect pause", () =>
       ),
       { ok: false, error: "REPLAY_DIVERGENCE" },
     );
+  });
+
+  it("caches per-session topology for mixed cached/uncached seats and late-joining cached spectators", () => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const d = createMockDispatcher();
+    const ctx = createMockContext({
+      matchId: "cache-mixed.test",
+      executionMode: "match",
+    });
+    const initRes = matchInit(ctx, logger, h.nk, {
+      ...makeMatchInitParams(h, { roomMode: "multiplayer" }),
+      allowSpectators: true,
+    });
+    const args = [ctx, logger, h.nk, d, 1, initRes.state] as const;
+
+    const p0 = createMockPresence("u0", { sessionId: "s-cache-0" });
+    const p1 = createMockPresence("u1", { sessionId: "s-plain-1" });
+    const spec = createMockPresence("u2", { sessionId: "s-cache-spec" });
+
+    try {
+      assert.equal(
+        matchJoinAttempt(...args, p0, { cacheTopology: "true" })?.accept,
+        true,
+      );
+      assert.equal(matchJoinAttempt(...args, p1, {})?.accept, true);
+      matchJoin(...args, [p0, p1]);
+
+      const initP0 = d
+        .byOpCode(OP_PROJECTION)
+        .find((m) => m.targetSessionIds?.includes("s-cache-0"));
+      const initP1 = d
+        .byOpCode(OP_PROJECTION)
+        .find((m) => m.targetSessionIds?.includes("s-plain-1"));
+      assert.ok(initP0 && initP1);
+      assert.equal(
+        "topology" in d.parseJson<Record<string, unknown>>(initP0),
+        true,
+      );
+      assert.equal(
+        "topology" in d.parseJson<Record<string, unknown>>(initP1),
+        true,
+      );
+
+      // State broadcast: cached seat omits topology, uncached seat keeps topology.
+      d.clear();
+      matchLoop(...args, [
+        createMatchMessage(p0, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "cache-mixed.test",
+          requestId: "r-cache-1",
+          expectedRevision: 0,
+          intent: { kind: "end_turn" },
+        }),
+      ]);
+      const nextP0 = d
+        .byOpCode(OP_PROJECTION)
+        .find((m) => m.targetSessionIds?.includes("s-cache-0"));
+      const nextP1 = d
+        .byOpCode(OP_PROJECTION)
+        .find((m) => m.targetSessionIds?.includes("s-plain-1"));
+      assert.ok(nextP0 && nextP1);
+      assert.equal(
+        "topology" in d.parseJson<Record<string, unknown>>(nextP0),
+        false,
+      );
+      assert.equal(
+        "topology" in d.parseJson<Record<string, unknown>>(nextP1),
+        true,
+      );
+
+      // Late-joining cached spectator receives full topology once on join, then omits on subsequent sync.
+      d.clear();
+      assert.equal(
+        matchJoinAttempt(...args, spec, {
+          spectator: "true",
+          cacheTopology: "true",
+        })?.accept,
+        true,
+      );
+      matchJoin(...args, [spec]);
+      const specJoinProj = d
+        .byOpCode(OP_PROJECTION)
+        .find((m) => m.targetSessionIds?.includes("s-cache-spec"));
+      assert.ok(specJoinProj);
+      assert.equal(
+        "topology" in d.parseJson<Record<string, unknown>>(specJoinProj),
+        true,
+      );
+
+      d.clear();
+      matchLoop(...args, [createMatchMessage(spec, OP_SYNC, {})]);
+      const specSyncProj = d
+        .byOpCode(OP_PROJECTION)
+        .find((m) => m.targetSessionIds?.includes("s-cache-spec"));
+      assert.ok(specSyncProj);
+      assert.equal(
+        "topology" in d.parseJson<Record<string, unknown>>(specSyncProj),
+        false,
+      );
+    } finally {
+      matchTerminate(...args, 0);
+    }
+  });
+
+  it("does not mark topology delivered when broadcastMessage throws or explicit omitTopology=true runs pre-delivery", (t) => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const d = createMockDispatcher();
+    const ctx = createMockContext({
+      matchId: "cache-guard.test",
+      executionMode: "match",
+    });
+    const initRes = matchInit(
+      ctx,
+      logger,
+      h.nk,
+      makeMatchInitParams(h, { roomMode: "multiplayer" }),
+    );
+    const args = [ctx, logger, h.nk, d, 1, initRes.state] as const;
+
+    const p0 = createMockPresence("u0", { sessionId: "s-fail-0" });
+    const p1 = createMockPresence("u1", { sessionId: "s-preomit-1" });
+
+    try {
+      assert.equal(
+        matchJoinAttempt(...args, p0, { cacheTopology: "true" })?.accept,
+        true,
+      );
+      assert.equal(
+        matchJoinAttempt(...args, p1, { cacheTopology: "true" })?.accept,
+        true,
+      );
+
+      const origBroadcast = d.broadcastMessage.bind(d);
+      const spy = t.mock.method(
+        d,
+        "broadcastMessage",
+        (
+          opcode: number,
+          data?: ArrayBuffer | string | null,
+          presences?: nkruntime.Presence[] | null,
+          sender?: nkruntime.Presence | null,
+          reliable?: boolean,
+        ) => {
+          if (opcode === OP_PROJECTION) {
+            throw new Error("TRANSIENT_DISPATCH_FAIL");
+          }
+          origBroadcast(opcode, data, presences, sender, reliable);
+        },
+      );
+      matchJoin(...args, [p0, p1]);
+      spy.mock.restore();
+
+      // Explicit pre-delivery omitTopology: true omits topology without marking topologyDeliveredSessions true.
+      d.clear();
+      matchLoop(...args, [
+        createMatchMessage(p1, OP_SYNC, { omitTopology: true }),
+      ]);
+      const p1OmitProj = d
+        .byOpCode(OP_PROJECTION)
+        .find((m) => m.targetSessionIds?.includes("s-preomit-1"));
+      assert.ok(p1OmitProj);
+      assert.equal(
+        "topology" in d.parseJson<Record<string, unknown>>(p1OmitProj),
+        false,
+      );
+
+      // Both p0 (after join broadcast throw) and p1 (after pre-delivery omitTopology=true) still receive full topology!
+      d.clear();
+      matchLoop(...args, [
+        createMatchMessage(p0, OP_SYNC, {}),
+        createMatchMessage(p1, OP_SYNC, {}),
+      ]);
+      const p0Proj = d
+        .byOpCode(OP_PROJECTION)
+        .find((m) => m.targetSessionIds?.includes("s-fail-0"));
+      const p1Proj = d
+        .byOpCode(OP_PROJECTION)
+        .find((m) => m.targetSessionIds?.includes("s-preomit-1"));
+      assert.ok(p0Proj && p1Proj);
+      assert.equal(
+        "topology" in d.parseJson<Record<string, unknown>>(p0Proj),
+        true,
+      );
+      assert.equal(
+        "topology" in d.parseJson<Record<string, unknown>>(p1Proj),
+        true,
+      );
+    } finally {
+      matchTerminate(...args, 0);
+    }
+  });
+
+  it("clears topology cache state in matchLeave and delivers fresh topology on reconnect with a new sessionId", () => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const d = createMockDispatcher();
+    const ctx = createMockContext({
+      matchId: "cache-reconnect.test",
+      executionMode: "match",
+    });
+    const initRes = matchInit(
+      ctx,
+      logger,
+      h.nk,
+      makeMatchInitParams(h, { roomMode: "multiplayer" }),
+    );
+    const args = [ctx, logger, h.nk, d, 1, initRes.state] as const;
+
+    const p0Old = createMockPresence("u0", { sessionId: "s-old-0" });
+    const p1 = createMockPresence("u1", { sessionId: "s-peer-1" });
+    const p0New = createMockPresence("u0", { sessionId: "s-new-0" });
+
+    try {
+      assert.equal(
+        matchJoinAttempt(...args, p0Old, { cacheTopology: "true" })?.accept,
+        true,
+      );
+      assert.equal(
+        matchJoinAttempt(...args, p1, { cacheTopology: "true" })?.accept,
+        true,
+      );
+      matchJoin(...args, [p0Old, p1]);
+
+      d.clear();
+      matchLoop(...args, [createMatchMessage(p0Old, OP_SYNC, {})]);
+      assert.equal(
+        "topology" in
+          d.parseJson<Record<string, unknown>>(d.byOpCode(OP_PROJECTION)[0]!),
+        false,
+      );
+
+      matchLeave(...args, [p0Old]);
+
+      // Reconnecting session gets full topology once, while connected cached peer keeps omitting.
+      d.clear();
+      assert.equal(
+        matchJoinAttempt(...args, p0New, { cacheTopology: "true" })?.accept,
+        true,
+      );
+      matchJoin(...args, [p0New]);
+      const reconnectedProj = d
+        .byOpCode(OP_PROJECTION)
+        .find((m) => m.targetSessionIds?.includes("s-new-0"));
+      const peerProj = d
+        .byOpCode(OP_PROJECTION)
+        .find((m) => m.targetSessionIds?.includes("s-peer-1"));
+      assert.ok(reconnectedProj && peerProj);
+      assert.equal(
+        "topology" in d.parseJson<Record<string, unknown>>(reconnectedProj),
+        true,
+      );
+      assert.equal(
+        "topology" in d.parseJson<Record<string, unknown>>(peerProj),
+        false,
+      );
+
+      // Next sync on reconnected session omits topology again.
+      d.clear();
+      matchLoop(...args, [createMatchMessage(p0New, OP_SYNC, {})]);
+      assert.equal(
+        "topology" in
+          d.parseJson<Record<string, unknown>>(d.byOpCode(OP_PROJECTION)[0]!),
+        false,
+      );
+    } finally {
+      matchTerminate(...args, 0);
+    }
+  });
+
+  it("supports tri-state OP_SYNC omitTopology with hotseatViewSeat switching", () => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const d = createMockDispatcher();
+    const ctx = createMockContext({
+      matchId: "cache-hotseat.test",
+      executionMode: "match",
+    });
+    const initRes = matchInit(
+      ctx,
+      logger,
+      h.nk,
+      makeMatchInitParams(h, { roomMode: "hotseat", hostUserId: "u0" }),
+    );
+    const args = [ctx, logger, h.nk, d, 1, initRes.state] as const;
+    const owner = createMockPresence("u0", { sessionId: "s-hotseat" });
+
+    try {
+      assert.equal(
+        matchJoinAttempt(...args, owner, { cacheTopology: "true" })?.accept,
+        true,
+      );
+      matchJoin(...args, [owner]);
+      assert.equal(
+        "topology" in
+          d.parseJson<Record<string, unknown>>(d.byOpCode(OP_PROJECTION)[0]!),
+        true,
+      );
+
+      // Switching hotseatViewSeat without omitTopology respects cached delivery and omits topology.
+      d.clear();
+      matchLoop(...args, [
+        createMatchMessage(owner, OP_SYNC, { hotseatViewSeat: 1 }),
+      ]);
+      const switchedProj = d.parseJson<RecipientProjection>(
+        d.byOpCode(OP_PROJECTION)[0]!,
+      );
+      assert.deepEqual(switchedProj.viewer, { kind: "seat", seatIndex: 1 });
+      assert.equal("topology" in switchedProj, false);
+
+      // Explicit omitTopology: false overrides session cache and forces a full cold topology resync.
+      d.clear();
+      matchLoop(...args, [
+        createMatchMessage(owner, OP_SYNC, { omitTopology: false }),
+      ]);
+      const resyncedProj = d.parseJson<RecipientProjection>(
+        d.byOpCode(OP_PROJECTION)[0]!,
+      );
+      assert.deepEqual(resyncedProj.viewer, { kind: "seat", seatIndex: 1 });
+      assert.equal("topology" in resyncedProj, true);
+
+      // Explicit omitTopology: true with hotseatViewSeat switch suppresses topology.
+      d.clear();
+      matchLoop(...args, [
+        createMatchMessage(owner, OP_SYNC, {
+          hotseatViewSeat: 0,
+          omitTopology: true,
+        }),
+      ]);
+      const explicitOmit = d.parseJson<RecipientProjection>(
+        d.byOpCode(OP_PROJECTION)[0]!,
+      );
+      assert.deepEqual(explicitOmit.viewer, { kind: "seat", seatIndex: 0 });
+      assert.equal("topology" in explicitOmit, false);
+    } finally {
+      matchTerminate(...args, 0);
+    }
+  });
+
+  it("validates viewerKind on rpcReplayFrames while keeping omitted-viewerKind backward compatibility", () => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const u0Ctx = createMockContext({ userId: "u0" });
+    const rep = buildRealDemoReplay(h, {
+      replayId: "rep-viewerkind",
+      recordedAtMs: 12_000,
+      matchId: "m-viewerkind",
+    });
+    saveMatchReplay(h.nk, rep, ["u0", "u1"]);
+
+    const asSpectator = parseRpc<{
+      frames: Array<{ projection: RecipientProjection }>;
+    }>(
+      rpcReplayFrames(
+        u0Ctx,
+        logger,
+        h.nk,
+        JSON.stringify({
+          replayId: "rep-viewerkind",
+          viewerKind: "spectator",
+          viewerSeat: 0,
+          maxFrames: 1,
+        }),
+      ),
+    );
+    assert.equal(asSpectator.ok, true);
+    if (asSpectator.ok) {
+      assert.deepEqual(asSpectator.value.frames[0]?.projection.viewer, {
+        kind: "spectator",
+      });
+    }
+
+    const asSeat = parseRpc<{
+      frames: Array<{ projection: RecipientProjection }>;
+    }>(
+      rpcReplayFrames(
+        u0Ctx,
+        logger,
+        h.nk,
+        JSON.stringify({
+          replayId: "rep-viewerkind",
+          viewerKind: "seat",
+          viewerSeat: 0,
+          maxFrames: 1,
+        }),
+      ),
+    );
+    assert.equal(asSeat.ok, true);
+    if (asSeat.ok) {
+      assert.deepEqual(asSeat.value.frames[0]?.projection.viewer, {
+        kind: "seat",
+        seatIndex: 0,
+      });
+    }
+
+    assert.deepEqual(
+      parseRpc(
+        rpcReplayFrames(
+          u0Ctx,
+          logger,
+          h.nk,
+          JSON.stringify({ replayId: "rep-viewerkind", viewerKind: "seat" }),
+        ),
+      ),
+      { ok: false, error: "INVALID_VIEWER_SEAT" },
+    );
+    assert.deepEqual(
+      parseRpc(
+        rpcReplayFrames(
+          u0Ctx,
+          logger,
+          h.nk,
+          JSON.stringify({
+            replayId: "rep-viewerkind",
+            viewerKind: "seat",
+            viewerSeat: -1,
+          }),
+        ),
+      ),
+      { ok: false, error: "INVALID_VIEWER_SEAT" },
+    );
+    assert.deepEqual(
+      parseRpc(
+        rpcReplayFrames(
+          u0Ctx,
+          logger,
+          h.nk,
+          JSON.stringify({
+            replayId: "rep-viewerkind",
+            viewerKind: "observer",
+          }),
+        ),
+      ),
+      { ok: false, error: "INVALID_VIEWER_KIND" },
+    );
+
+    const legacySeat = parseRpc<{
+      frames: Array<{ projection: RecipientProjection }>;
+    }>(
+      rpcReplayFrames(
+        u0Ctx,
+        logger,
+        h.nk,
+        JSON.stringify({
+          replayId: "rep-viewerkind",
+          viewerSeat: 1,
+          maxFrames: 1,
+        }),
+      ),
+    );
+    assert.equal(legacySeat.ok, true);
+    if (legacySeat.ok) {
+      assert.deepEqual(legacySeat.value.frames[0]?.projection.viewer, {
+        kind: "seat",
+        seatIndex: 1,
+      });
+    }
+
+    const legacySpectator = parseRpc<{
+      frames: Array<{ projection: RecipientProjection }>;
+    }>(
+      rpcReplayFrames(
+        u0Ctx,
+        logger,
+        h.nk,
+        JSON.stringify({ replayId: "rep-viewerkind", maxFrames: 1 }),
+      ),
+    );
+    assert.equal(legacySpectator.ok, true);
+    if (legacySpectator.ok) {
+      assert.deepEqual(legacySpectator.value.frames[0]?.projection.viewer, {
+        kind: "spectator",
+      });
+    }
+
+    // Additional viewerKind edge cases and NakamaErrorCode typing parity.
+    const errCodes: NakamaErrorCode[] = [
+      "INVALID_VIEWER_KIND",
+      "INVALID_VIEWER_SEAT",
+      "REPLAY_DIVERGENCE",
+      "NOT_MEMBER",
+      "MATCH_GONE",
+      "VERSION_CONFLICT",
+      "INTERNAL_ERROR",
+    ];
+    const rejectCode: NakamaMatchJoinRejectCode = "SPECTATORS_NOT_ALLOWED";
+    assert.equal(errCodes.length, 7);
+    assert.equal(rejectCode, "SPECTATORS_NOT_ALLOWED");
+
+    assert.deepEqual(
+      parseRpc(
+        rpcReplayFrames(
+          u0Ctx,
+          logger,
+          h.nk,
+          JSON.stringify({ replayId: "rep-viewerkind", viewerKind: "" }),
+        ),
+      ),
+      { ok: false, error: "INVALID_VIEWER_KIND" },
+    );
+    assert.deepEqual(
+      parseRpc(
+        rpcReplayFrames(
+          u0Ctx,
+          logger,
+          h.nk,
+          JSON.stringify({
+            replayId: "rep-viewerkind",
+            viewerKind: "seat",
+            viewerSeat: 99,
+          }),
+        ),
+      ),
+      { ok: false, error: "INVALID_VIEWER_SEAT" },
+    );
+    const specNegSeat = parseRpc<{
+      frames: Array<{ projection: RecipientProjection }>;
+    }>(
+      rpcReplayFrames(
+        u0Ctx,
+        logger,
+        h.nk,
+        JSON.stringify({
+          replayId: "rep-viewerkind",
+          viewerKind: "spectator",
+          viewerSeat: -1,
+          maxFrames: 1,
+        }),
+      ),
+    );
+    assert.equal(specNegSeat.ok, true);
+    if (specNegSeat.ok) {
+      assert.deepEqual(specNegSeat.value.frames[0]?.projection.viewer, {
+        kind: "spectator",
+      });
+    }
+  });
+
+  it("forces cold topology resync on sinceRevision+omitTopology:false, prunes expired pendingJoinRoles, and concedes FFA timeout seats cleanly", (t) => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const d = createMockDispatcher();
+    let nowMs = 5_000_000;
+    t.mock.method(Date, "now", () => nowMs);
+
+    // 1. OP_SYNC with matching sinceRevision AND omitTopology: false must send full topology,
+    //    and expired pendingJoinRoles entries must be pruned on later matchJoinAttempt.
+    const syncCtx = createMockContext({
+      matchId: "sync-resync-ttl.test",
+      executionMode: "match",
+    });
+    const syncInit = matchInit(
+      syncCtx,
+      logger,
+      h.nk,
+      makeMatchInitParams(h, { roomMode: "multiplayer" }),
+    );
+    const syncArgs = [syncCtx, logger, h.nk, d, 1, syncInit.state] as const;
+    const p0 = createMockPresence("u0", { sessionId: "s-resync-0" });
+    const p1 = createMockPresence("u1", { sessionId: "s-resync-1" });
+    const staleSpec = createMockPresence("u0", {
+      sessionId: "s-stale-pending",
+    });
+
+    try {
+      assert.equal(
+        matchJoinAttempt(...syncArgs, staleSpec, {
+          spectator: "true",
+          cacheTopology: "true",
+        })?.accept,
+        true,
+      );
+      nowMs += PENDING_JOIN_TTL_MS + 1;
+      // Later joinAttempt sweeps stale pendingJoinRoles entry for s-stale-pending.
+      assert.equal(
+        matchJoinAttempt(...syncArgs, p0, { cacheTopology: "true" })?.accept,
+        true,
+      );
+      assert.equal(
+        matchJoinAttempt(...syncArgs, p1, { cacheTopology: "true" })?.accept,
+        true,
+      );
+      // Direct matchJoin on s-stale-pending no longer sees expired spectator/cacheTopology role.
+      matchJoin(...syncArgs, [p0, p1, staleSpec]);
+      d.clear();
+      matchLoop(...syncArgs, [createMatchMessage(staleSpec, OP_SYNC, {})]);
+      const staleSyncProj = d.parseJson<RecipientProjection>(
+        d.byOpCode(OP_PROJECTION)[0]!,
+      );
+      assert.deepEqual(staleSyncProj.viewer, { kind: "seat", seatIndex: 0 });
+      assert.equal("topology" in staleSyncProj, true);
+
+      // Cached p0 at revision 0: sinceRevision: 0 without omitTopology sends only clocks.
+      d.clear();
+      matchLoop(...syncArgs, [
+        createMatchMessage(p0, OP_SYNC, { sinceRevision: 0 }),
+      ]);
+      assert.equal(d.byOpCode(OP_PROJECTION).length, 0);
+      assert.equal(d.byOpCode(OP_CLOCKS).length, 1);
+
+      // Cached p0 at revision 0 with sinceRevision: 0 AND omitTopology: false forces full topology projection!
+      d.clear();
+      matchLoop(...syncArgs, [
+        createMatchMessage(p0, OP_SYNC, {
+          sinceRevision: 0,
+          omitTopology: false,
+        }),
+      ]);
+      assert.equal(d.byOpCode(OP_PROJECTION).length, 1);
+      const forcedProj = d.parseJson<Record<string, unknown>>(
+        d.byOpCode(OP_PROJECTION)[0]!,
+      );
+      assert.equal("topology" in forcedProj, true);
+    } finally {
+      matchTerminate(...syncArgs, 0);
+    }
+
+    // 2. FFA advanceClocks concedes a single timed-out seat via seatByIndex without ending the 3P match.
+    const { ember, tide } = demoDecks(h);
+    const ffaCtx = createMockContext({
+      matchId: "ffa-advance-concede.test",
+      executionMode: "match",
+    });
+    const ffaInit = matchInit(ffaCtx, logger, h.nk, {
+      packId: "demo-elements",
+      formatId: "demo-ffa",
+      roomCode: "FFAADV",
+      roomMode: "multiplayer",
+      hostUserId: "u0",
+      randomSeed: "ffa-advance-seed",
+      seats: [
+        {
+          seatIndex: 0,
+          userId: "u0",
+          displayName: "P0",
+          isBot: false,
+          deck: ember,
+        },
+        {
+          seatIndex: 1,
+          userId: "u1",
+          displayName: "P1",
+          isBot: false,
+          deck: tide,
+        },
+        {
+          seatIndex: 2,
+          userId: "u2",
+          displayName: "P2",
+          isBot: false,
+          deck: ember,
+        },
+      ],
+    });
+    const ffaArgs = [ffaCtx, logger, h.nk, d, 1, ffaInit.state] as const;
+    try {
+      const f0 = createMockPresence("u0", { sessionId: "ffa-s0" });
+      const f1 = createMockPresence("u1", { sessionId: "ffa-s1" });
+      const f2 = createMockPresence("u2", { sessionId: "ffa-s2" });
+      matchJoin(...ffaArgs, [f0, f1, f2]);
+      // Seat 0 answers turn_direction prompt and ends turn so Seat 1 is active (Seat 0 turn clock pauses).
+      const initProj0 = d
+        .byOpCode(OP_PROJECTION)
+        .map((m) => d.parseJson<RecipientProjection>(m))
+        .filter((p) => p.viewer.kind === "seat" && p.viewer.seatIndex === 0)
+        .pop();
+      const dirPrompt = initProj0?.legalActions?.prompt;
+      if (dirPrompt) {
+        matchLoop(...ffaArgs, [
+          createMatchMessage(f0, OP_INTENT, {
+            protocolVersion: PLATFORM_PROTOCOL_VERSION,
+            matchId: "ffa-advance-concede.test",
+            requestId: "ffa-adv-dir",
+            expectedRevision: 0,
+            intent: {
+              kind: "prompt_response",
+              promptId: dirPrompt.promptId,
+              optionId: "clockwise",
+            },
+          }),
+        ]);
+      }
+      const revBeforeEnd = (
+        JSON.parse(matchSignal(...ffaArgs, "")!.data!) as { revision: number }
+      ).revision;
+      matchLoop(...ffaArgs, [
+        createMatchMessage(f0, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "ffa-advance-concede.test",
+          requestId: "ffa-adv-end",
+          expectedRevision: revBeforeEnd,
+          intent: { kind: "end_turn" },
+        }),
+      ]);
+
+      matchLeave(...ffaArgs, [f1]);
+
+      d.clear();
+      nowMs += 125_000;
+      matchLoop(...ffaArgs, []);
+
+      const sig = JSON.parse(matchSignal(...ffaArgs, "")!.data!) as {
+        revision: number;
+        gameOver: ReplayRecord["gameOver"];
+      };
+      assert.equal(sig.gameOver, null);
+      assert.ok(sig.revision >= 1);
+      const proj0 = d
+        .byOpCode(OP_PROJECTION)
+        .map((m) => d.parseJson<RecipientProjection>(m))
+        .find((p) => p.viewer.kind === "seat" && p.viewer.seatIndex === 0);
+      assert.ok(proj0);
+      assert.equal(
+        proj0.seats.find((s) => s.seatIndex === 1)?.eliminated,
+        true,
+      );
+      assert.equal(
+        proj0.seats.find((s) => s.seatIndex === 0)?.eliminated,
+        false,
+      );
+      assert.equal(
+        proj0.seats.find((s) => s.seatIndex === 2)?.eliminated,
+        false,
+      );
+    } finally {
+      matchTerminate(...ffaArgs, 0);
+    }
   });
 });

@@ -155,6 +155,7 @@ func _build_visual_tree() -> void:
 	_attach_strip.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_attach_label = Label.new()
 	_attach_label.clip_text = true
+	_attach_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_attach_label.add_theme_font_size_override("font_size", 10)
 	_attach_label.add_theme_color_override("font_color", Color("#fde68a"))
 	_attach_strip.add_child(_attach_label)
@@ -201,7 +202,11 @@ func setup(
 	entity = p_entity
 	_i18n = p_i18n
 	_assets = p_assets
+	if _cosmetics != null and _cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+		_cosmetics.cosmetics_changed.disconnect(_on_cosmetics_changed)
 	_cosmetics = p_cosmetics
+	if _cosmetics != null:
+		_cosmetics.cosmetics_changed.connect(_on_cosmetics_changed)
 	is_actionable = p_actionable
 	is_selected = p_selected
 	drag_actions = p_drag_actions
@@ -322,19 +327,30 @@ func setup(
 		c.queue_free()
 	var badges := TcgUtils.as_array(entity.get("badges", []))
 	var max_badges := 2 if is_square_mode else 3
-	for i in range(min(badges.size(), max_badges)):
-		var b := TcgUtils.as_dict(badges[i])
-		var pill := Label.new()
-		pill.text = _i18n.resolve_text(b.get("label", ""))
-		pill.add_theme_font_size_override("font_size", 9)
-		var tone := TcgUtils.as_string(b.get("tone", "neutral"))
-		var col := TcgThemeFactory.GLOW_LINK if tone == "link" else (
-			TcgThemeFactory.GLOW_SHIELD if tone == "shield" else (
-				TcgThemeFactory.GLOW_LEGAL if tone == "accent" else Color("#fbbf24")
+	var badge_texts: PackedStringArray = []
+	for i in range(badges.size()):
+		var b_all := TcgUtils.as_dict(badges[i])
+		var b_lbl := _i18n.resolve_text(b_all.get("label", ""))
+		if b_lbl != "":
+			badge_texts.append(b_lbl)
+		if i < max_badges:
+			var pill := Label.new()
+			pill.text = b_lbl
+			pill.add_theme_font_size_override("font_size", 9)
+			var tone := TcgUtils.as_string(b_all.get("tone", "neutral"))
+			var col := TcgThemeFactory.GLOW_LINK if tone == "link" else (
+				TcgThemeFactory.GLOW_SHIELD if tone == "shield" else (
+					TcgThemeFactory.GLOW_LEGAL if tone == "accent" else Color("#fbbf24")
+				)
 			)
-		)
-		pill.add_theme_color_override("font_color", col)
-		_badges_box.add_child(pill)
+			pill.add_theme_color_override("font_color", col)
+			_badges_box.add_child(pill)
+	var tip_parts: PackedStringArray = [_title_label.text]
+	if _cost_label.text != "":
+		tip_parts.append(_cost_label.text)
+	if not badge_texts.is_empty():
+		tip_parts.append("[" + ", ".join(badge_texts) + "]")
+	tooltip_text = " · ".join(tip_parts)
 
 	# Stats + Damage
 	var stats := TcgUtils.as_dict(entity.get("stats", {}))
@@ -422,6 +438,13 @@ func _on_focus_exit() -> void:
 	if _base_panel_style != null:
 		add_theme_stylebox_override("panel", _base_panel_style)
 	_scale_to(Vector2.ONE)
+
+func _on_cosmetics_changed() -> void:
+	if _cosmetics != null and _cosmetics.reduced_motion:
+		if _hover_tween != null and _hover_tween.is_valid():
+			_hover_tween.kill()
+		_hover_tween = null
+		scale = Vector2.ONE
 
 func _scale_to(target: Vector2) -> void:
 	if _hover_tween != null and _hover_tween.is_valid():

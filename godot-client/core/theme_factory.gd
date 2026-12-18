@@ -85,11 +85,78 @@ static func style_button(btn: Button, accent: bool = false) -> void:
 	btn.add_theme_stylebox_override("hover", make_button_style(hover_bg, BORDER_ACCENT))
 	btn.add_theme_stylebox_override("pressed", make_button_style(normal_bg.darkened(0.2), BORDER_ACCENT))
 	btn.add_theme_stylebox_override("hover_pressed", make_button_style(normal_bg.darkened(0.15), BORDER_ACCENT))
-	var focus_sb := make_button_style(hover_bg, Color("#f8fafc"), 10)
+	var focus_sb := make_button_style(hover_bg, Color("#f8fafc"), 6)
 	focus_sb.set_border_width_all(2)
+	focus_sb.set_expand_margin_all(1)
 	btn.add_theme_stylebox_override("focus", focus_sb)
 	var disabled_sb := make_button_style(BG_PANEL.darkened(0.15), BORDER_SUBTLE.darkened(0.35))
 	btn.add_theme_stylebox_override("disabled", disabled_sb)
 	btn.add_theme_color_override("font_color", TEXT_PRIMARY)
 	btn.add_theme_color_override("font_focus_color", TEXT_PRIMARY)
 	btn.add_theme_color_override("font_disabled_color", TEXT_MUTED)
+
+static func style_input(edit: LineEdit) -> void:
+	var normal_sb := make_button_style(BG_OBSIDIAN, BORDER_SUBTLE, 6)
+	normal_sb.content_margin_left = 10
+	normal_sb.content_margin_right = 10
+	var focus_sb := make_button_style(BG_OBSIDIAN, Color("#f8fafc"), 6)
+	focus_sb.content_margin_left = 10
+	focus_sb.content_margin_right = 10
+	focus_sb.set_border_width_all(2)
+	focus_sb.set_expand_margin_all(1)
+	var ro_sb := make_button_style(BG_PANEL.darkened(0.2), BORDER_SUBTLE.darkened(0.35), 6)
+	ro_sb.content_margin_left = 10
+	ro_sb.content_margin_right = 10
+	edit.add_theme_stylebox_override("normal", normal_sb)
+	edit.add_theme_stylebox_override("focus", focus_sb)
+	edit.add_theme_stylebox_override("read_only", ro_sb)
+	edit.add_theme_color_override("font_color", TEXT_PRIMARY)
+	edit.add_theme_color_override("font_placeholder_color", TEXT_MUTED)
+	edit.add_theme_color_override("caret_color", BORDER_ACCENT)
+
+static func style_option(opt: OptionButton) -> void:
+	style_button(opt, false)
+
+static func style_list(list: ItemList) -> void:
+	var panel_sb := make_panel_style(BG_OBSIDIAN, BORDER_SUBTLE, 6, 1, 6)
+	var focus_sb := make_panel_style(BG_OBSIDIAN, Color("#f8fafc"), 6, 2, 6)
+	focus_sb.set_expand_margin_all(1)
+	var sel_sb := make_panel_style(Color("#1d4ed8").darkened(0.25), BORDER_ACCENT, 4, 1, 4)
+	var sel_focus_sb := make_panel_style(Color("#1d4ed8"), Color("#f8fafc"), 4, 1, 4)
+	var hover_sb := make_panel_style(BG_PANEL_ELEVATED, BORDER_SUBTLE, 4, 1, 4)
+	list.add_theme_stylebox_override("panel", panel_sb)
+	list.add_theme_stylebox_override("focus", focus_sb)
+	list.add_theme_stylebox_override("selected", sel_sb)
+	list.add_theme_stylebox_override("selected_focus", sel_focus_sb)
+	list.add_theme_stylebox_override("hovered", hover_sb)
+	list.add_theme_color_override("font_color", TEXT_PRIMARY)
+	list.add_theme_color_override("font_selected_color", TEXT_PRIMARY)
+	list.add_theme_color_override("font_hovered_color", TEXT_PRIMARY)
+
+static func style_check(cb: BaseButton) -> void:
+	var focus_sb := make_button_style(BG_PANEL_ELEVATED, Color("#f8fafc"), 6)
+	focus_sb.content_margin_left = 6
+	focus_sb.content_margin_right = 6
+	focus_sb.content_margin_top = 4
+	focus_sb.content_margin_bottom = 4
+	focus_sb.set_border_width_all(2)
+	focus_sb.set_expand_margin_all(1)
+	var normal_sb := StyleBoxEmpty.new()
+	normal_sb.content_margin_left = 6
+	normal_sb.content_margin_right = 6
+	normal_sb.content_margin_top = 4
+	normal_sb.content_margin_bottom = 4
+	var hover_sb := make_button_style(BG_PANEL_ELEVATED, BORDER_SUBTLE, 6)
+	hover_sb.content_margin_left = 6
+	hover_sb.content_margin_right = 6
+	hover_sb.content_margin_top = 4
+	hover_sb.content_margin_bottom = 4
+	cb.add_theme_stylebox_override("normal", normal_sb)
+	cb.add_theme_stylebox_override("hover", hover_sb)
+	cb.add_theme_stylebox_override("pressed", normal_sb)
+	cb.add_theme_stylebox_override("hover_pressed", hover_sb)
+	cb.add_theme_stylebox_override("focus", focus_sb)
+	cb.add_theme_stylebox_override("disabled", normal_sb)
+	cb.add_theme_color_override("font_color", TEXT_PRIMARY)
+	cb.add_theme_color_override("font_focus_color", TEXT_PRIMARY)
+	cb.add_theme_color_override("font_disabled_color", TEXT_MUTED)

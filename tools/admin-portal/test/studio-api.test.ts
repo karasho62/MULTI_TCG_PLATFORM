@@ -5,23 +5,30 @@ import {
   emitPackCode,
   exportAgentBatch,
   getDraftCardViews,
+  getDraftCardViewsPaged,
   importAgentBatch,
   loadAuthoringStore,
+  loadAuthoringStoreReadOnly,
   prepareAuditCommand,
   runPackAudit,
   upsertCardDraft,
 } from "../server/authoring-service.js";
 import {
   computeCardSourceDigest as computeFastDigest,
+  filterPackCardLazyEntries,
+  findPackCardMetadata,
+  getPackDetail,
   updatePackCard,
   computeDistFreshness,
   readPackManifest,
+  validateDeckForPack,
 } from "../server/pack-service.js";
 import type { TestContext } from "node:test";
 import {
   resolveInsideDir,
   resolveInsideDirForWrite,
   JobManager,
+  StudioError,
   runSubprocess,
   readBoundedResponseText,
   parseUpstreamJson,
@@ -53,6 +60,7 @@ import type {
   PackDetail,
   PackSummary,
   PublicStudioSettings,
+  StudioErrorCode,
 } from "../server/studio-types.js";
 
 function createFixturePack(
@@ -640,16 +648,32 @@ test("emitted headers escape comment terminators and line breaks", async (t) => 
 test("nested source changes invalidate fresh distributions", (t) => {
   const { pack, dir } = isolatedPack(t);
   const manifest = readPackManifest(pack);
+  assert.deepEqual(computeDistFreshness(pack, manifest), {
+    hasDist: false,
+    distFreshness: "missing",
+  });
   fs.mkdirSync(path.join(dir, "dist"));
   for (const name of ["manifest.json", "rules.es5.js"])
     fs.writeFileSync(path.join(dir, "dist", name), "");
-  assert.equal(computeDistFreshness(pack, manifest).distFreshness, "fresh");
+  assert.deepEqual(computeDistFreshness(pack, manifest), {
+    hasDist: true,
+    distFreshness: "stale",
+  });
+  for (const name of ["board.json", "catalog.json", "client-pack.json"])
+    fs.writeFileSync(path.join(dir, "dist", name), "");
+  assert.deepEqual(computeDistFreshness(pack, manifest), {
+    hasDist: true,
+    distFreshness: "fresh",
+  });
   const nested = path.join(dir, "src", "rules", "effect.ts");
   fs.mkdirSync(path.dirname(nested));
   fs.writeFileSync(nested, "");
   const future = new Date(Date.now() + 5000);
   fs.utimesSync(nested, future, future);
-  assert.equal(computeDistFreshness(pack, manifest).distFreshness, "stale");
+  assert.deepEqual(computeDistFreshness(pack, manifest), {
+    hasDist: true,
+    distFreshness: "stale",
+  });
 });
 
 describe("Multi-TCG Pack Studio API Integration Suite", () => {
@@ -3048,7 +3072,7 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     assert.ok(events.some((c) => c.includes("[output truncated]")));
     assert.ok(events.some((c) => c.includes("[exit 0]")));
 
-    // 5. readBoundedResponseText distinguishes TimeoutError (504) vs AbortError (499)
+    // 5. readBoundedResponseText distinguishes TimeoutError (504) vs AbortError (408)
     const timeoutStream = new ReadableStream({
       pull() {
         return Promise.reject(new DOMException("timed out", "TimeoutError"));
@@ -3065,7 +3089,7 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     });
     await assert.rejects(
       readBoundedResponseText(new Response(abortStream), 1024),
-      { statusCode: 499, code: "REQUEST_ABORTED" },
+      { statusCode: 408, code: "REQUEST_ABORTED" },
     );
   });
 
@@ -3361,7 +3385,7 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
           },
           signal: ac.signal,
         }),
-        { statusCode: 499, code: "LLM_ABORTED" },
+        { statusCode: 408, code: "LLM_ABORTED" },
       );
     } finally {
       mockLlm.closeAllConnections();
@@ -4081,6 +4105,661 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     } finally {
       errServer.closeAllConnections();
       await new Promise<void>((r) => errServer.close(() => r()));
+    }
+  });
+
+  test("Wave 8 JobManager & SSE: MAX_CONCURRENT_JOBS=4 (429), 32KB+218KB rolling tail, monotonic offsets, and StringDecoder UTF-8 close flush", async (t) => {
+    // 1. MAX_CONCURRENT_JOBS = 4 limit & recovery after job completion
+    const jm = new JobManager();
+    t.after(() => jm.shutdown());
+    const sleepArgs = ["-e", "setTimeout(() => {}, 5000)"];
+    const activeIds: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const rec = jm.startJob({
+        cwd: process.cwd(),
+        task: "hold",
+        label: `hold-${i}`,
+        executable: process.execPath,
+        args: sleepArgs,
+        timeoutMs: 10_000,
+      });
+      activeIds.push(rec.jobId);
+    }
+    assert.throws(
+      () =>
+        jm.startJob({
+          cwd: process.cwd(),
+          task: "hold",
+          label: "hold-5",
+          executable: process.execPath,
+          args: sleepArgs,
+          timeoutMs: 10_000,
+        }),
+      (err: unknown) =>
+        err instanceof StudioError &&
+        err.statusCode === 429 &&
+        err.code === "JOB_CONCURRENCY_LIMIT",
+    );
+    jm.cancelJob(activeIds[0]!);
+    const fifth = jm.startJob({
+      cwd: process.cwd(),
+      task: "quick",
+      label: "quick-5",
+      executable: process.execPath,
+      args: ["-e", "process.exit(0)"],
+      timeoutMs: 5_000,
+    });
+    assert.ok(fifth.jobId.startsWith("job_"));
+    for (const id of activeIds.slice(1)) jm.cancelJob(id);
+
+    // 2. 32 KB head + 218 KB rolling tail + monotonic offsets + StringDecoder UTF-8 flush
+    const utf8Job = jm.startJob({
+      cwd: process.cwd(),
+      task: "utf8-flush",
+      label: "utf8-flush",
+      executable: process.execPath,
+      args: [
+        "-e",
+        // Split 4-byte UTF-8 card glyph across chunks, then leave incomplete 2-byte prefix at EOF
+        "process.stdout.write(Buffer.from([0xf0, 0x9f])); setTimeout(() => { process.stdout.write(Buffer.from([0x83, 0x8f])); process.stderr.write(Buffer.from([0xe6, 0xbc])); process.exit(0); }, 15);",
+      ],
+      timeoutMs: 5_000,
+    });
+    await new Promise<void>((resolve) => {
+      jm.subscribe(utf8Job.jobId, (ev) => {
+        if (ev.type === "done") resolve();
+      });
+    });
+    const utf8Final = jm.getJob(utf8Job.jobId)!;
+    assert.equal(utf8Final.status, "succeeded");
+    assert.ok(utf8Final.output.includes("🃏"));
+    assert.ok(utf8Final.output.includes("\uFFFD\n[exit 0]\n"));
+
+    // 3. HTTP-level MAX_CONCURRENT_JOBS = 4 -> 429 JOB_CONCURRENCY_LIMIT & rolling tail SSE resume
+    const hookDir = path.join(tmpRoot, "pack-w8-sse");
+    createFixturePack(hookDir, { packId: "fixture-w8-sse" });
+    const slowScript = path.join(hookDir, "slow-hook.mjs");
+    fs.writeFileSync(
+      slowScript,
+      "setTimeout(() => { process.stdout.write('done'); }, 8000);\n",
+    );
+    const bigScript = path.join(hookDir, "big-hook.mjs");
+    // Emit identifiable 32KB head, evicted middle, and 218KB rolling tail
+    fs.writeFileSync(
+      bigScript,
+      [
+        "const head = 'HEAD_START_' + 'H'.repeat(32768);",
+        "const mid = 'EVICTED_MID_' + 'M'.repeat(40000);",
+        "const tail = 'TAIL_MARKER_' + 'T'.repeat(210000) + '_TAIL_END';",
+        "process.stdout.write(head + mid + tail);",
+      ].join("\n"),
+    );
+    fs.writeFileSync(
+      path.join(hookDir, "studio.config.json"),
+      JSON.stringify({
+        schema: "tcg-pack-studio-1",
+        packId: "fixture-w8-sse",
+        hooks: {
+          fetch: { command: `node ${JSON.stringify(slowScript)}` },
+          artExtract: { command: `node ${JSON.stringify(bigScript)}` },
+        },
+      }),
+    );
+
+    await fetchJson(baseUrl, "/api/packs/mount", {
+      method: "POST",
+      body: JSON.stringify({ path: hookDir }),
+    });
+    await fetchJson(baseUrl, "/api/packs/fixture-w8-sse/trust", {
+      method: "POST",
+      body: JSON.stringify({ trusted: true }),
+    });
+    const spawnedIds: string[] = [];
+    try {
+      for (let i = 0; i < 4; i++) {
+        const res = await fetchJson<{ jobId: string }>(
+          baseUrl,
+          "/api/packs/fixture-w8-sse/hooks/fetch",
+          { method: "POST" },
+        );
+        assert.equal(res.status, 202);
+        spawnedIds.push(res.data.jobId);
+      }
+      const fifthHttp = await fetchJson<{ error: { code: string } }>(
+        baseUrl,
+        "/api/packs/fixture-w8-sse/hooks/fetch",
+        { method: "POST" },
+      );
+      assert.equal(fifthHttp.status, 429);
+      assert.equal(fifthHttp.data.error.code, "JOB_CONCURRENCY_LIMIT");
+
+      // While fetch is running, PUT card/draft returns 409 REVISION_CONFLICT
+      const blockedCard = await fetchJson<{ error: { code: string } }>(
+        baseUrl,
+        "/api/packs/fixture-w8-sse/cards/FX-001",
+        {
+          method: "PUT",
+          body: JSON.stringify({ cost: 2 }),
+        },
+      );
+      assert.equal(blockedCard.status, 409);
+      assert.equal(blockedCard.data.error.code, "REVISION_CONFLICT");
+
+      const blockedDraft = await fetchJson<{ error: { code: string } }>(
+        baseUrl,
+        "/api/packs/fixture-w8-sse/drafts/FX-001",
+        {
+          method: "PUT",
+          body: JSON.stringify({ reviewNotes: "blocked during fetch" }),
+        },
+      );
+      assert.equal(blockedDraft.status, 409);
+      assert.equal(blockedDraft.data.error.code, "REVISION_CONFLICT");
+
+      for (const id of spawnedIds) {
+        await fetchJson(baseUrl, `/api/jobs/${id}/cancel`, { method: "POST" });
+      }
+      spawnedIds.length = 0;
+
+      // Run rolling-tail job via art-extract hook and verify SSE resume within tail vs evicted middle
+      const bigStart = await fetchJson<{ jobId: string }>(
+        baseUrl,
+        "/api/packs/fixture-w8-sse/hooks/art-extract",
+        { method: "POST" },
+      );
+      assert.equal(bigStart.status, 202);
+      const bigId = bigStart.data.jobId;
+      let completedJob:
+        | {
+            status: string;
+            output: string;
+            outputOffset?: number;
+            tailStartOffset?: number;
+          }
+        | undefined;
+      for (let i = 0; i < 100; i++) {
+        const poll = await fetchJson<{
+          status: string;
+          output: string;
+          outputOffset?: number;
+          tailStartOffset?: number;
+        }>(baseUrl, `/api/jobs/${bigId}`);
+        if (poll.data.status !== "running") {
+          completedJob = poll.data;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(completedJob);
+      assert.equal(completedJob.status, "succeeded");
+      assert.ok(completedJob.output.includes("HEAD_START_"));
+      assert.ok(completedJob.output.includes("\n[output truncated]\n"));
+      assert.ok(completedJob.output.includes("TAIL_MARKER_"));
+      assert.ok(completedJob.output.includes("_TAIL_END"));
+      assert.equal(completedJob.output.includes("EVICTED_MID_"), false);
+      assert.ok((completedJob.outputOffset ?? 0) > 280_000);
+      assert.equal(
+        completedJob.tailStartOffset,
+        (completedJob.outputOffset ?? 0) - 218_000,
+      );
+
+      const readSseText = (streamPath: string) =>
+        new Promise<string>((resolve, reject) => {
+          const parsed = new URL(baseUrl);
+          const req = http.get(
+            {
+              hostname: parsed.hostname,
+              port: parsed.port,
+              path: streamPath,
+            },
+            (res) => {
+              let raw = "";
+              res.on("data", (d: Buffer) => {
+                raw += d.toString("utf8");
+              });
+              res.on("end", () => resolve(raw));
+            },
+          );
+          req.on("error", reject);
+        });
+      const parseSnapshot = (raw: string) => {
+        const m = raw.match(/event: snapshot\ndata: (.+)\n/);
+        assert.ok(m);
+        return JSON.parse(m[1]!) as {
+          offset: number;
+          resumed: boolean;
+          output: string;
+        };
+      };
+
+      // Resume inside retained rolling tail -> resumed: true with exact unread suffix
+      const insideTailOffset = completedJob.outputOffset! - 64;
+      const tailSnap = parseSnapshot(
+        await readSseText(
+          `/api/jobs/${bigId}/stream?offset=${insideTailOffset}`,
+        ),
+      );
+      assert.equal(tailSnap.resumed, true);
+      assert.equal(tailSnap.offset, completedJob.outputOffset);
+      assert.equal(tailSnap.output.length, 64);
+      assert.equal(
+        tailSnap.output,
+        completedJob.output.slice(completedJob.output.length - 64),
+      );
+
+      // Resume before tailStartOffset -> resumed: false with full retained snapshot
+      const staleOffset = Math.max(1, completedJob.tailStartOffset! - 100);
+      const staleSnap = parseSnapshot(
+        await readSseText(`/api/jobs/${bigId}/stream?offset=${staleOffset}`),
+      );
+      assert.equal(staleSnap.resumed, false);
+      assert.equal(staleSnap.offset, completedJob.outputOffset);
+      assert.equal(staleSnap.output, completedJob.output);
+
+      // Resume at head offset -> resumed: true with empty output
+      const headSnap = parseSnapshot(
+        await readSseText(
+          `/api/jobs/${bigId}/stream?offset=${completedJob.outputOffset!}`,
+        ),
+      );
+      assert.equal(headSnap.resumed, true);
+      assert.equal(headSnap.output, "");
+    } finally {
+      for (const id of spawnedIds) {
+        await fetchJson(baseUrl, `/api/jobs/${id}/cancel`, { method: "POST" });
+      }
+      await fetchJson(baseUrl, "/api/packs/fixture-w8-sse/mount", {
+        method: "DELETE",
+      });
+    }
+  });
+
+  test("Wave 8 HTTP hardening: streaming GET /art & static files (lstatSync/Content-Length/ETag), 1MB vs 25MB caps, llm-generate bounds, and non-499 remap", async (t) => {
+    // 1. Streaming GET /art with Content-Length & ETag + symlink rejection
+    const artBytes = fs.readFileSync(
+      path.join(godotAssetDir, "fixture-core", "SET01", "FX-001.png"),
+    );
+    const artRes = await new Promise<{
+      status: number;
+      headers: http.IncomingHttpHeaders;
+      body: Buffer;
+    }>((resolve, reject) => {
+      http
+        .get(`${baseUrl}/api/packs/fixture-core/art/FX-001`, (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (d: Buffer) => chunks.push(d));
+          res.on("end", () =>
+            resolve({
+              status: res.statusCode ?? 0,
+              headers: res.headers,
+              body: Buffer.concat(chunks),
+            }),
+          );
+        })
+        .on("error", reject);
+    });
+    assert.equal(artRes.status, 200);
+    assert.equal(artRes.headers["content-type"], "image/png");
+    assert.equal(artRes.headers["content-length"], String(artBytes.length));
+    assert.match(String(artRes.headers.etag ?? ""), /^"[0-9a-z]+-[0-9a-z]+"$/);
+    assert.deepEqual(artRes.body, artBytes);
+
+    const artSymlink = path.join(
+      godotAssetDir,
+      "fixture-core",
+      "SET01",
+      "FX-002.png",
+    );
+    try {
+      fs.symlinkSync(
+        path.join(godotAssetDir, "fixture-core", "SET01", "FX-001.png"),
+        artSymlink,
+      );
+      const symArtRes = await fetchJson<{ error: { code: string } }>(
+        baseUrl,
+        "/api/packs/fixture-core/art/FX-002",
+      );
+      assert.equal(symArtRes.status, 404);
+      assert.equal(symArtRes.data.error.code, "ART_NOT_FOUND");
+    } finally {
+      fs.rmSync(artSymlink, { force: true });
+    }
+
+    // 2. Static file serving with lstatSync non-symlink guard, Content-Length, ETag & SPA fallback
+    const staticDist = path.join(tmpRoot, "w8-web-dist");
+    fs.mkdirSync(path.join(staticDist, "assets"), { recursive: true });
+    const indexHtml = "<!doctype html><html><body>Studio</body></html>";
+    const assetJs = "console.log('wave8');";
+    const secretFile = path.join(tmpRoot, "outside-secret.txt");
+    fs.writeFileSync(path.join(staticDist, "index.html"), indexHtml);
+    fs.writeFileSync(path.join(staticDist, "assets", "app.js"), assetJs);
+    fs.writeFileSync(secretFile, "DO_NOT_SERVE");
+    fs.symlinkSync(secretFile, path.join(staticDist, "assets", "escape.js"));
+
+    const staticApp = createStudioApp({
+      platformRoot,
+      externalPacksRoot: externalRoot,
+      settingsFile: path.join(tmpRoot, ".studio.static.json"),
+      webDistDir: staticDist,
+    });
+    const staticStarted = await staticApp.start(0, "127.0.0.1");
+    t.after(async () => {
+      await staticApp.close();
+    });
+
+    const getRaw = (targetUrl: string) =>
+      new Promise<{
+        status: number;
+        headers: http.IncomingHttpHeaders;
+        text: string;
+      }>((resolve, reject) => {
+        http
+          .get(targetUrl, (res) => {
+            let text = "";
+            res.on("data", (d: Buffer) => {
+              text += d.toString("utf8");
+            });
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                text,
+              }),
+            );
+          })
+          .on("error", reject);
+      });
+
+    const jsRes = await getRaw(`${staticStarted.url}/assets/app.js`);
+    assert.equal(jsRes.status, 200);
+    assert.equal(jsRes.text, assetJs);
+    assert.equal(
+      jsRes.headers["content-length"],
+      String(Buffer.byteLength(assetJs)),
+    );
+    assert.match(String(jsRes.headers.etag ?? ""), /^"[0-9a-z]+-[0-9a-z]+"$/);
+
+    // Escaping symlink falls back or returns 404 without leaking outside-secret.txt
+    const escapeRes = await getRaw(`${staticStarted.url}/assets/escape.js`);
+    assert.equal(escapeRes.text.includes("DO_NOT_SERVE"), false);
+    assert.ok(escapeRes.status === 404 || escapeRes.status === 200);
+
+    // SPA history fallback serves index.html with Content-Length & ETag
+    const spaRes = await getRaw(`${staticStarted.url}/packs/fixture-core`);
+    assert.equal(spaRes.status, 200);
+    assert.equal(spaRes.text, indexHtml);
+    assert.equal(
+      spaRes.headers["content-length"],
+      String(Buffer.byteLength(indexHtml)),
+    );
+
+    // 3. 1 MB default JSON body limit vs 25 MB upload cap
+    const over1Mb = JSON.stringify({
+      reviewNotes: "x".repeat(1024 * 1024 + 128),
+    });
+    const overDefault = await fetchJson<{
+      error: { code: string; message: string };
+    }>(baseUrl, "/api/packs/fixture-core/drafts/FX-001", {
+      method: "PUT",
+      body: over1Mb,
+    });
+    assert.equal(overDefault.status, 413);
+    assert.equal(overDefault.data.error.code, "PAYLOAD_TOO_LARGE");
+    assert.match(overDefault.data.error.message, /1 MB/);
+
+    const upload1_5Mb = JSON.stringify({
+      filename: "wave8-large-inbox.txt",
+      contentText: "A".repeat(Math.floor(1.5 * 1024 * 1024)),
+    });
+    const uploadOk = await fetchJson<{ scan: InboxScanResult }>(
+      baseUrl,
+      "/api/packs/fixture-core/inbox/upload",
+      {
+        method: "POST",
+        body: upload1_5Mb,
+      },
+    );
+    assert.equal(uploadOk.status, 201);
+    assert.ok(
+      uploadOk.data.scan.files.some((f) => f.name === "wave8-large-inbox.txt"),
+    );
+
+    const over25Mb = JSON.stringify({
+      filename: "wave8-too-large.txt",
+      contentText: "B".repeat(25 * 1024 * 1024 + 512),
+    });
+    const overUpload = await fetchJson<{
+      error: { code: string; message: string };
+    }>(baseUrl, "/api/packs/fixture-core/inbox/upload", {
+      method: "POST",
+      body: over25Mb,
+    });
+    assert.equal(overUpload.status, 413);
+    assert.equal(overUpload.data.error.code, "PAYLOAD_TOO_LARGE");
+    assert.match(overUpload.data.error.message, /25 MB/);
+
+    // 4. llm-generate request bounds (1..50 cardIds, <= 4000 instructions)
+    const emptyCards = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-core/authoring/llm-generate",
+      {
+        method: "POST",
+        body: JSON.stringify({ cardIds: [] }),
+      },
+    );
+    assert.equal(emptyCards.status, 422);
+    assert.equal(emptyCards.data.error.code, "VALIDATION_ERROR");
+
+    const tooManyCards = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-core/authoring/llm-generate",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          cardIds: Array.from({ length: 51 }, (_, i) => `C-${i}`),
+        }),
+      },
+    );
+    assert.equal(tooManyCards.status, 422);
+    assert.equal(tooManyCards.data.error.code, "VALIDATION_ERROR");
+
+    const longInstructions = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-core/authoring/llm-generate",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          cardIds: ["FX-001"],
+          instructions: "z".repeat(4001),
+        }),
+      },
+    );
+    assert.equal(longInstructions.status, 422);
+    assert.equal(longInstructions.data.error.code, "VALIDATION_ERROR");
+  });
+
+  test("Wave 8 authoring & catalog caches: loadAuthoringStoreReadOnly, 32-bucket B3b cache, in-place CatalogIndexEntry patch, packMutex read safety, and 79-code StudioErrorCode", async (t) => {
+    const { pack, registry, dir } = isolatedPack(t);
+
+    // 1. Seed > 500 cards & drafts to exercise the 32-bucket B3b cache path
+    const manyCards = Array.from({ length: 520 }, (_, i) => ({
+      cardId: `BK-${String(i).padStart(4, "0")}`,
+      setId: "SET01",
+      name: { en: `Bucket Card ${i}` },
+      cardType: i % 2 === 0 ? "unit" : "spell",
+      colors: [i % 2 === 0 ? "amber" : "cobalt"],
+      cost: (i % 5) + 1,
+      stats: { attack: 2, defense: 2 },
+      traits: ["Clockwork"],
+      keywords: [],
+      text: { en: `Ability ${i}` },
+    }));
+    fs.writeFileSync(
+      path.join(dir, "cards", "set-a.json"),
+      JSON.stringify(manyCards),
+    );
+    fs.mkdirSync(path.join(dir, "authoring"), { recursive: true });
+    const initialDrafts: Record<string, AuthoringCardDraft> = {};
+    for (const c of manyCards) {
+      initialDrafts[c.cardId] = {
+        cardId: c.cardId,
+        setId: c.setId,
+        sourceDigest: computeFastDigest(c),
+        status: "draft",
+        engineMode: "declarative",
+        declarativeSpec: { trigger: "onPlay" },
+        scriptSnippet: "",
+        unparsedClauses: [],
+        manualOverrides: { lockedFields: [] },
+        pendingProposals: [],
+      };
+    }
+    fs.writeFileSync(
+      path.join(dir, "authoring", "drafts.json"),
+      JSON.stringify({
+        schema: "tcg-authoring-drafts-1",
+        packId: pack.packId,
+        updatedAt: new Date().toISOString(),
+        revision: 1,
+        drafts: initialDrafts,
+      }),
+    );
+
+    // loadAuthoringStoreReadOnly shares cached reference; loadAuthoringStore returns isolated drafts map
+    const ro1 = loadAuthoringStoreReadOnly(pack);
+    const ro2 = loadAuthoringStoreReadOnly(pack);
+    assert.equal(ro1, ro2);
+    const rw = loadAuthoringStore(pack);
+    assert.notEqual(rw.drafts, ro1.drafts);
+
+    // Failed importAgentBatch must NOT mutate cached read-only store in memory
+    await assert.rejects(
+      importAgentBatch(pack, {
+        items: [
+          {
+            cardId: "BK-0001",
+            status: "needs_review",
+            notes: "should roll back",
+          },
+          {
+            cardId: "BK-0002",
+            status: "invalid-status" as AuthoringCardDraft["status"],
+          },
+        ],
+      }),
+      { statusCode: 422, code: "VALIDATION_ERROR" },
+    );
+    assert.equal(
+      loadAuthoringStoreReadOnly(pack).drafts["BK-0001"]?.status,
+      "draft",
+    );
+
+    // Multiple upserts populate & reuse 32-bucket cache cleanly across reloads
+    await upsertCardDraft(pack, "BK-0010", {
+      reviewNotes: "bucket-pass-1",
+    });
+    assert.equal(loadAuthoringStoreReadOnly(pack).revision, 2);
+    await upsertCardDraft(pack, "BK-0010", {
+      reviewNotes: "bucket-pass-2",
+    });
+    assert.equal(loadAuthoringStoreReadOnly(pack).revision, 3);
+    await upsertCardDraft(pack, "BK-0519", {
+      status: "verified",
+      reviewNotes: "bucket-tail",
+    });
+    assert.equal(loadAuthoringStoreReadOnly(pack).revision, 4);
+    const diskStore = JSON.parse(
+      fs.readFileSync(path.join(dir, "authoring", "drafts.json"), "utf8"),
+    ) as { revision: number; drafts: Record<string, AuthoringCardDraft> };
+    assert.equal(diskStore.revision, 4);
+    assert.equal(Object.keys(diskStore.drafts).length, 520);
+    assert.equal(diskStore.drafts["BK-0010"]?.reviewNotes, "bucket-pass-2");
+    assert.equal(diskStore.drafts["BK-0519"]?.status, "verified");
+
+    // 2. In-place CatalogIndexEntry patch on updatePackCard updates search, facets & catalog
+    const manifest = readPackManifest(pack);
+    const detailBefore = getPackDetail(pack, registry);
+    assert.equal(detailBefore.colors.includes("emerald"), false);
+    assert.equal(detailBefore.cardTypes.includes("artifact"), false);
+    assert.equal(filterPackCardLazyEntries(pack, { q: "hypernova" }).length, 0);
+    const deckBefore = validateDeckForPack(pack, "std-1v1", {
+      sections: { main: ["BK-0042", "BK-0042", "BK-0001", "BK-0001"] },
+    });
+    assert.equal(deckBefore.legal, true);
+
+    await updatePackCard(pack, "BK-0042", {
+      name: { en: "Hypernova Sentinel" },
+      cardType: "artifact",
+      colors: ["emerald"],
+      cost: 9,
+    });
+
+    const foundUpdated = findPackCardMetadata(pack, manifest, "BK-0042");
+    assert.equal(foundUpdated?.name.en, "Hypernova Sentinel");
+    assert.equal(foundUpdated?.cardType, "artifact");
+    assert.deepEqual(foundUpdated?.colors, ["emerald"]);
+    assert.equal(foundUpdated?.cost, 9);
+
+    const searchHits = filterPackCardLazyEntries(pack, {
+      q: "hypernova",
+      cardType: "artifact",
+      color: "emerald",
+    });
+    assert.equal(searchHits.length, 1);
+    assert.equal(searchHits[0]?.card.cardId, "BK-0042");
+
+    const deckAfter = validateDeckForPack(pack, "std-1v1", {
+      sections: { main: ["BK-0042", "BK-0042", "BK-0001", "BK-0001"] },
+    });
+    assert.equal(deckAfter.legal, false);
+
+    const detailAfter = getPackDetail(pack, registry);
+    assert.equal(detailAfter.colors.includes("emerald"), true);
+    assert.equal(detailAfter.cardTypes.includes("artifact"), true);
+
+    // 3. packMutex serialization + concurrent read consistency
+    await Promise.all([
+      upsertCardDraft(pack, "BK-0100", { reviewNotes: "concurrent-a" }),
+      upsertCardDraft(pack, "BK-0101", { reviewNotes: "concurrent-b" }),
+      Promise.resolve().then(() => getDraftCardViewsPaged(pack, { limit: 10 })),
+      Promise.resolve().then(() => getPackDetail(pack, registry)),
+    ]);
+    const afterConcurrent = loadAuthoringStoreReadOnly(pack);
+    assert.equal(afterConcurrent.revision, 6);
+    assert.equal(
+      afterConcurrent.drafts["BK-0100"]?.reviewNotes,
+      "concurrent-a",
+    );
+    assert.equal(
+      afterConcurrent.drafts["BK-0101"]?.reviewNotes,
+      "concurrent-b",
+    );
+
+    // 4. StudioErrorCode union completeness (>= 75 codes; current union has 79)
+    const typesSource = fs.readFileSync(
+      path.resolve(
+        path.dirname(new URL(import.meta.url).pathname),
+        "../server/studio-types.ts",
+      ),
+      "utf8",
+    );
+    const unionMatch = typesSource.match(
+      /export type StudioErrorCode =\n([\s\S]*?);/,
+    );
+    assert.ok(unionMatch);
+    const codes: string[] = unionMatch[1]!.match(/"([A-Z0-9_]+)"/g) ?? [];
+    assert.ok(codes.length >= 75);
+    const requiredCodes: StudioErrorCode[] = [
+      "ART_NOT_FOUND",
+      "JOB_CONCURRENCY_LIMIT",
+      "LLM_ABORTED",
+      "PAYLOAD_TOO_LARGE",
+      "REQUEST_ABORTED",
+      "REVISION_CONFLICT",
+      "VALIDATION_ERROR",
+    ];
+    for (const code of requiredCodes) {
+      assert.ok(codes.includes(`"${code}"`), `Missing StudioErrorCode ${code}`);
     }
   });
 });

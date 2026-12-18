@@ -20,7 +20,10 @@ var deck_lab_scene: DeckLabScene
 var replay_scene: ReplayPlayerScene
 var cosmetics_scene: CosmeticsScene
 
+const PAGE_ORDER := ["lobby", "tabletop", "deck_lab", "replays", "cosmetics"]
+
 var _title_lbl: Label
+var _mute_btn: Button
 var _dismiss_error_btn: Button
 var _nav_buttons: Dictionary = {}
 var _lang_buttons: Dictionary = {}
@@ -28,9 +31,33 @@ var _conn_badge: Label
 var _conn_state: String = "offline"
 var _conn_user: String = ""
 var _pages: Dictionary = {}
+var _active_page_id: String = "lobby"
+var _pre_error_focus: Control = null
+
+func _ensure_input_actions() -> void:
+	if not InputMap.has_action("tab_prev"):
+		InputMap.add_action("tab_prev")
+		var key_prev := InputEventKey.new()
+		key_prev.keycode = KEY_TAB
+		key_prev.ctrl_pressed = true
+		key_prev.shift_pressed = true
+		InputMap.action_add_event("tab_prev", key_prev)
+		var joy_prev := InputEventJoypadButton.new()
+		joy_prev.button_index = JOY_BUTTON_LEFT_SHOULDER
+		InputMap.action_add_event("tab_prev", joy_prev)
+	if not InputMap.has_action("tab_next"):
+		InputMap.add_action("tab_next")
+		var key_next := InputEventKey.new()
+		key_next.keycode = KEY_TAB
+		key_next.ctrl_pressed = true
+		InputMap.action_add_event("tab_next", key_next)
+		var joy_next := InputEventJoypadButton.new()
+		joy_next.button_index = JOY_BUTTON_RIGHT_SHOULDER
+		InputMap.action_add_event("tab_next", joy_next)
 
 func _ready() -> void:
 	set_anchors_preset(Control.PRESET_FULL_RECT)
+	_ensure_input_actions()
 	i18n = TcgI18n.new()
 	cosmetics = CosmeticsManager.new()
 	if settings_path_override != "":
@@ -101,6 +128,14 @@ func _build_shell() -> void:
 	_conn_badge.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 	hb.add_child(_conn_badge)
 
+	_mute_btn = Button.new()
+	_mute_btn.text = "Mute SFX"
+	_mute_btn.pressed.connect(func() -> void:
+		if cosmetics != null:
+			cosmetics.set_sfx_muted(not cosmetics.sfx_muted)
+	)
+	hb.add_child(_mute_btn)
+
 	# Language Switcher (EN -> JA -> ZH priority)
 	for loc in ["en", "ja", "zh"]:
 		var lbtn := Button.new()
@@ -125,7 +160,7 @@ func _build_shell() -> void:
 	_dismiss_error_btn = Button.new()
 	_dismiss_error_btn.text = "×"
 	TcgThemeFactory.style_button(_dismiss_error_btn, false)
-	_dismiss_error_btn.pressed.connect(_error_bar.hide)
+	_dismiss_error_btn.pressed.connect(_dismiss_error_bar)
 	errors.add_child(_dismiss_error_btn)
 	_error_bar.add_child(errors)
 	_error_bar.hide()
@@ -165,8 +200,25 @@ func _build_shell() -> void:
 	cosmetics_scene.bind_services(cosmetics, assets, i18n)
 
 func _show_error(message: String) -> void:
+	var vp := get_viewport()
+	var owner := vp.gui_get_focus_owner() if vp != null else null
+	if owner != null and is_instance_valid(owner) and not _error_bar.is_ancestor_of(owner):
+		_pre_error_focus = owner
 	_error_label.text = message
 	_error_bar.show()
+
+func _dismiss_error_bar() -> void:
+	if not _error_bar.visible:
+		return
+	var had_focus := _dismiss_error_btn != null and _dismiss_error_btn.has_focus()
+	_error_bar.hide()
+	var target: Control = _pre_error_focus
+	_pre_error_focus = null
+	if had_focus or target != null:
+		if target != null and is_instance_valid(target) and target.is_visible_in_tree() and target.focus_mode != Control.FOCUS_NONE:
+			target.grab_focus()
+		elif _nav_buttons.has(_active_page_id):
+			(_nav_buttons[_active_page_id] as Control).grab_focus()
 
 func _badge(message: String, color: Color, glyph: String = "●") -> void:
 	_conn_badge.text = "%s %s" % [glyph, message]
@@ -243,12 +295,66 @@ func _wire_signals() -> void:
 		)
 	)
 	cosmetics_scene.cosmetics_updated.connect(func() -> void:
+		_sync_mute_button()
 		tabletop_scene.refresh_locale()
 		replay_scene.refresh_locale()
 	)
+	cosmetics.cosmetics_changed.connect(_sync_mute_button)
 
-func _switch_page(page_id: String) -> void:
+func _input(event: InputEvent) -> void:
+	if not is_visible_in_tree():
+		return
+	if _error_bar.visible and _dismiss_error_btn != null and _dismiss_error_btn.has_focus():
+		if event.is_action_pressed("ui_cancel") and not event.is_echo():
+			_dismiss_error_bar()
+			if get_viewport() != null:
+				get_viewport().set_input_as_handled()
+			return
+	if event.is_action_pressed("tab_prev") and not event.is_echo():
+		_cycle_page(-1)
+		if get_viewport() != null:
+			get_viewport().set_input_as_handled()
+	elif event.is_action_pressed("tab_next") and not event.is_echo():
+		_cycle_page(1)
+		if get_viewport() != null:
+			get_viewport().set_input_as_handled()
+
+func _cycle_page(delta: int) -> void:
+	var idx := PAGE_ORDER.find(_active_page_id)
+	if idx < 0:
+		idx = 0
+	var next_idx := (idx + delta + PAGE_ORDER.size()) % PAGE_ORDER.size()
+	_switch_page(PAGE_ORDER[next_idx], true)
+
+static func _find_first_focusable(root_node: Node) -> Control:
+	if root_node is Control:
+		var ctrl := root_node as Control
+		if ctrl.visible and ctrl.focus_mode != Control.FOCUS_NONE:
+			if not (ctrl is BaseButton and (ctrl as BaseButton).disabled) and not (ctrl is ScrollContainer):
+				return ctrl
+	for child in root_node.get_children():
+		if child is Control and not (child as Control).visible:
+			continue
+		if child is AcceptDialog or child is Popup:
+			continue
+		var found := _find_first_focusable(child)
+		if found != null:
+			return found
+	return null
+
+func _sync_mute_button() -> void:
+	if _mute_btn == null or cosmetics == null or i18n == null:
+		return
+	_mute_btn.text = i18n.tr_key("app.unmute_sfx" if cosmetics.sfx_muted else "app.mute_sfx")
+	_mute_btn.tooltip_text = i18n.tr_key("cosmetics.mute_sfx")
+	TcgThemeFactory.style_button(_mute_btn, cosmetics.sfx_muted)
+
+func _switch_page(page_id: String, force_focus: bool = false) -> void:
+	_active_page_id = page_id
+	_pre_error_focus = null
 	_error_bar.hide()
+	var vp := get_viewport()
+	var cur_focus := vp.gui_get_focus_owner() if vp != null else null
 	if page_id != "replays":
 		replay_scene.pause_playback()
 		replay_scene._inspector.close_art_dialog()
@@ -264,6 +370,14 @@ func _switch_page(page_id: String) -> void:
 		TcgThemeFactory.style_button(_nav_buttons[pid], active)
 	if page_id == "replays":
 		replay_scene.refresh_replays()
+	var active_page := _pages.get(page_id) as Control
+	var focus_lost := cur_focus == null or not is_instance_valid(cur_focus) or not cur_focus.is_visible_in_tree()
+	if active_page != null and (force_focus or focus_lost):
+		var target := _find_first_focusable(active_page)
+		if target != null:
+			target.grab_focus()
+		elif _nav_buttons.has(page_id):
+			(_nav_buttons[page_id] as Control).grab_focus()
 
 func set_language(locale: String) -> void:
 	i18n.set_locale(locale)
@@ -282,6 +396,7 @@ func _refresh_locale() -> void:
 	(_nav_buttons["cosmetics"] as Button).text = i18n.tr_key("nav.cosmetics")
 	if _dismiss_error_btn != null:
 		_dismiss_error_btn.tooltip_text = i18n.tr_key("app.dismiss_error")
+	_sync_mute_button()
 	_update_conn_badge()
 	tabletop_scene.refresh_locale()
 	deck_lab_scene.refresh_locale()
