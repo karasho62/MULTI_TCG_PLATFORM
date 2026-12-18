@@ -19,21 +19,34 @@ export function findGodotBinary() {
 
   const skipped = [];
   for (const bin of candidates) {
-    if ((bin.includes("/") || bin.includes("\\")) && !fs.existsSync(bin)) {
-      if (bin === process.env.GODOT_BIN)
-        console.warn(`GODOT_BIN path does not exist: ${bin}`);
-      continue;
+    if (bin.includes("/") || bin.includes("\\")) {
+      const stat = fs.statSync(bin, { throwIfNoEntry: false });
+      if (!stat) {
+        if (bin === process.env.GODOT_BIN)
+          console.warn(`GODOT_BIN path does not exist: ${bin}`);
+        continue;
+      }
+      if (stat.isDirectory()) {
+        if (bin === process.env.GODOT_BIN)
+          console.warn(
+            `GODOT_BIN points to a directory, expected executable binary: ${bin}`,
+          );
+        continue;
+      }
     }
     const probe = spawnSync(bin, ["--version"], {
       encoding: "utf8",
       timeout: 10_000,
     });
     const version = probe.stdout?.trim() || "";
-    if (probe.status === 0 && /^4\.3(?:\.|-|$)/.test(version))
+    if (!probe.error && probe.status === 0 && /^4\.3(?:\.|-|$)/.test(version))
       return { bin, version };
-    if (probe.status === 0) skipped.push(`${bin} (${version})`);
-    else if (bin === process.env.GODOT_BIN)
-      console.warn(`GODOT_BIN failed version check: ${bin}`);
+    if (!probe.error && probe.status === 0) skipped.push(`${bin} (${version})`);
+    else if (bin === process.env.GODOT_BIN) {
+      const detail =
+        probe.error?.message || probe.signal || `exit ${probe.status}`;
+      console.warn(`GODOT_BIN failed version check (${detail}): ${bin}`);
+    }
   }
   if (skipped.length) {
     console.error("Skipped incompatible Godot versions:", skipped.join(", "));
@@ -47,6 +60,21 @@ export function runGodotScript({
   suiteName,
   timeoutMs = 120_000,
 }) {
+  if (
+    typeof scriptResPath !== "string" ||
+    !scriptResPath.startsWith("res://")
+  ) {
+    console.error(`Invalid Godot script path: ${String(scriptResPath)}`);
+    process.exit(1);
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    console.error(`Invalid Godot timeoutMs: ${String(timeoutMs)}`);
+    process.exit(1);
+  }
+  if (!fs.existsSync(GODOT_PROJECT)) {
+    console.error(`Godot project directory not found: ${GODOT_PROJECT}`);
+    process.exit(1);
+  }
   const found = findGodotBinary();
   if (!found) {
     console.error(
@@ -95,11 +123,11 @@ export function runGodotScript({
   process.stdout.write(run.stdout || "");
   process.stderr.write(run.stderr || "");
 
-  if (run.error) {
+  if (run.error || run.signal) {
     const reason =
-      run.error.code === "ETIMEDOUT"
+      run.error?.code === "ETIMEDOUT"
         ? `timed out after ${Math.round(timeoutMs / 1000)}s`
-        : run.error.message;
+        : run.error?.message || `terminated by signal ${run.signal}`;
     console.error(`${suiteName} execution error: ${reason}`);
   }
   const combined = `${run.stdout || ""}\n${run.stderr || ""}`;
@@ -111,6 +139,7 @@ export function runGodotScript({
   const hasBanner = !expectedBanner || combined.includes(expectedBanner);
   if (
     run.error ||
+    run.signal ||
     run.status !== 0 ||
     combined.includes("SCRIPT ERROR:") ||
     combined.includes("Parse Error:") ||

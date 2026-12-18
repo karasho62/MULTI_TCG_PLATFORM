@@ -35,7 +35,12 @@ async function authDevice(deviceId) {
   }
   const rawText = await res.text();
   assert.equal(res.status, 200, `Auth failed (${res.status}): ${rawText}`);
-  const data = JSON.parse(rawText);
+  let data;
+  try {
+    data = JSON.parse(rawText);
+  } catch (err) {
+    throw new Error(`Auth returned invalid JSON: ${rawText}`, { cause: err });
+  }
   assert.ok(
     typeof data?.token === "string" && data.token.length > 0,
     `Auth response missing token: ${rawText}`,
@@ -44,19 +49,30 @@ async function authDevice(deviceId) {
 }
 
 async function rpc(token, id, body = {}) {
-  const res = await fetch(`${BASE}/v2/rpc/${id}`, {
-    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(JSON.stringify(body)),
-  });
+  let res;
+  try {
+    res = await fetch(`${BASE}/v2/rpc/${id}`, {
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(JSON.stringify(body)),
+    });
+  } catch (err) {
+    throw new Error(
+      `RPC ${id} request failed at ${BASE} (${err?.message || err})`,
+      { cause: err },
+    );
+  }
   const rawText = await res.text();
   assert.equal(res.status, 200, `RPC ${id} HTTP ${res.status}: ${rawText}`);
   try {
     const outer = JSON.parse(rawText);
+    if (typeof outer?.payload !== "string") {
+      throw new Error("missing string payload");
+    }
     return JSON.parse(outer.payload);
   } catch (err) {
     throw new Error(`RPC ${id} returned invalid JSON payload: ${rawText}`, {
@@ -89,7 +105,8 @@ function connectSocket(token, connectTimeoutMs = 10_000) {
     ws.onerror = () => fail(new Error("WebSocket error"));
     ws.onclose = (event) => {
       activeSockets.delete(ws);
-      fail(new Error(`WebSocket closed (${event.code})`));
+      const reason = event.reason ? `: ${event.reason}` : "";
+      fail(new Error(`WebSocket closed (${event.code}${reason})`));
     };
     ws.onmessage = (ev) => {
       try {
@@ -110,6 +127,9 @@ function connectSocket(token, connectTimeoutMs = 10_000) {
       resolve({
         ws,
         send(obj) {
+          if (ws.readyState !== WebSocket.OPEN) {
+            throw new Error("WebSocket is not open");
+          }
           ws.send(JSON.stringify(obj));
         },
         waitFor(pred, timeoutMs = 8000, label = "message") {
@@ -117,7 +137,12 @@ function connectSocket(token, connectTimeoutMs = 10_000) {
             return Promise.reject(
               new Error(`WebSocket closed while waiting for ${label}`),
             );
-          const idx = inbox.findIndex(pred);
+          let idx;
+          try {
+            idx = inbox.findIndex(pred);
+          } catch (err) {
+            return Promise.reject(err);
+          }
           if (idx >= 0) return Promise.resolve(inbox.splice(idx, 1)[0]);
           return new Promise((res, rej) => {
             const entry = { pred, resolve: res, reject: rej };
@@ -145,6 +170,39 @@ function decodeMatchData(msg) {
   return JSON.parse(
     Buffer.from(msg.match_data.data, "base64").toString("utf8"),
   );
+}
+
+function tryDecodeMatchData(msg, opCode = null) {
+  if (!msg?.match_data || typeof msg.match_data.data !== "string") return null;
+  if (opCode !== null && Number(msg.match_data.op_code) !== opCode) return null;
+  try {
+    return decodeMatchData(msg);
+  } catch {
+    return null;
+  }
+}
+
+function hasActionableOrTerminalState(proj) {
+  return Boolean(
+    proj &&
+    (proj.legalActions?.prompt ||
+      (Array.isArray(proj.legalActions?.actions) &&
+        proj.legalActions.actions.length > 0) ||
+      proj.gameOver),
+  );
+}
+
+function assertHiddenHandsForSpectator(proj, contextLabel) {
+  const hands = proj.zones.filter((zone) => zone.zoneId === "hand");
+  assert.ok(hands.length > 0, `${contextLabel}: expected hand zones`);
+  for (const hand of hands) {
+    assert.ok(
+      hand.entities.every(
+        (e) => e.hidden === true && !Object.hasOwn(e, "cardId"),
+      ),
+      `${contextLabel}: spectator must not see hidden hands`,
+    );
+  }
 }
 
 async function main() {
@@ -213,7 +271,11 @@ async function main() {
     },
   });
   const denied = await sockSpec.waitFor((m) => m.cid === "private");
-  assert.match(denied.error?.message, /SPECTATORS_NOT_ALLOWED/);
+  assert.match(
+    String(denied.error?.message || ""),
+    /SPECTATORS_NOT_ALLOWED/,
+    JSON.stringify(denied),
+  );
 
   const botRoom = await rpc(tokA, "tcg_room_create", {
     ...botOptions,
@@ -233,6 +295,10 @@ async function main() {
   assert.equal(proj0.packId, "demo-elements");
   assert.equal(proj0.viewer.kind, "seat");
   assert.equal(proj0.viewer.seatIndex, 0);
+  assert.ok(
+    hasActionableOrTerminalState(proj0),
+    "Initial seat 0 projection should expose actionable state",
+  );
 
   // Spectator joins the exact same match and MUST see all hands hidden
   sockSpec.send({
@@ -244,19 +310,38 @@ async function main() {
   );
   const specProj = decodeMatchData(specProjMsg);
   assert.equal(specProj.viewer.kind, "spectator");
-  const hands = specProj.zones.filter((zone) => zone.zoneId === "hand");
-  assert.equal(hands.length, 2);
-  for (const hand of hands) {
-    assert.ok(hand.entities.length > 0);
-    assert.ok(
-      hand.entities.every(
-        (e) => e.hidden === true && !Object.hasOwn(e, "cardId"),
-      ),
-      "Spectator must not see hidden hands",
-    );
-  }
+  const specHands = specProj.zones.filter((zone) => zone.zoneId === "hand");
+  assert.equal(specHands.length, 2);
+  assert.ok(specHands.every((hand) => hand.entities.length > 0));
+  assertHiddenHandsForSpectator(specProj, "Live spectator projection");
+
+  // Spectator intent submission MUST be rejected authoritatively
+  sockSpec.send({
+    match_data_send: {
+      match_id: matchId,
+      op_code: 1,
+      data: Buffer.from(
+        JSON.stringify({
+          protocolVersion: "tcg-platform-v1",
+          matchId,
+          requestId: "spec-forbidden",
+          expectedRevision: specProj.revision,
+          intent: { kind: "end_turn" },
+        }),
+      ).toString("base64"),
+    },
+  });
+  const specReject = decodeMatchData(
+    await sockSpec.waitFor(
+      (m) => m.match_data && Number(m.match_data.op_code) === 2,
+      8000,
+      "spectator rejection receipt",
+    ),
+  );
+  assert.equal(specReject.result, "rejected");
+  assert.equal(specReject.code, "NOT_MEMBER");
   console.log(
-    "✔ Live WebSocket match + spectator hidden-info masking verified",
+    "✔ Live WebSocket match + spectator hidden-info masking & intent guard verified",
   );
 
   // Player A ends turn -> Bot automatically takes turn -> Player A concedes -> Replay saved!
@@ -284,11 +369,12 @@ async function main() {
   // Wait for bot to act & pass turn back to seat 0 (turnNumber >= 3)
   const afterBot = decodeMatchData(
     await sockA.waitFor(
-      (m) =>
-        m.match_data &&
-        Number(m.match_data.op_code) === 3 &&
-        decodeMatchData(m).turnNumber >= 3,
-      10000,
+      (m) => {
+        const proj = tryDecodeMatchData(m, 3);
+        return Boolean(proj && proj.turnNumber >= 3);
+      },
+      15_000,
+      "bot turn completion",
     ),
   );
   assert.ok(afterBot.turnNumber >= 3);
@@ -334,11 +420,27 @@ async function main() {
   });
   assert.equal(replayFramesSpec.ok, true, JSON.stringify(replayFramesSpec));
   assert.ok(replayFramesSpec.value.topology);
+  assert.equal(replayFramesSpec.value.startStep, 0);
+  assert.equal(replayFramesSpec.value.nextStartStep, 2);
+  assert.equal(replayFramesSpec.value.truncated, true);
   assert.equal(replayFramesSpec.value.frames.length, 2);
   assert.equal(
     replayFramesSpec.value.totalFrames,
     fetchedReplay.value.actions.length + 1,
   );
+  assert.equal(replayFramesSpec.value.frames[0].stepIndex, 0);
+  assert.equal(replayFramesSpec.value.frames[0].action, null);
+  assert.equal(replayFramesSpec.value.frames[1].stepIndex, 1);
+  assert.ok(replayFramesSpec.value.frames[1].action);
+  for (const frame of replayFramesSpec.value.frames) {
+    assert.ok(
+      !Object.hasOwn(frame.projection, "topology"),
+      "compactTopology must omit per-frame projection.topology",
+    );
+    assert.equal(frame.projection.viewer.kind, "spectator");
+    assertHiddenHandsForSpectator(frame.projection, "Replay spectator frame");
+  }
+
   const replayFramesTail = await rpc(tokA, "tcg_replay_frames", {
     replayId: repNotif.replayId,
     viewerSeat: -1,
@@ -347,7 +449,62 @@ async function main() {
     compactTopology: true,
   });
   assert.equal(replayFramesTail.ok, true, JSON.stringify(replayFramesTail));
+  assert.equal(replayFramesTail.value.startStep, 2);
+  assert.equal(
+    replayFramesTail.value.nextStartStep,
+    replayFramesSpec.value.totalFrames,
+  );
+  assert.equal(
+    replayFramesTail.value.frames.length,
+    replayFramesSpec.value.totalFrames - 2,
+  );
   assert.equal(replayFramesTail.value.truncated, false);
+  for (let i = 0; i < replayFramesTail.value.frames.length; i++) {
+    assert.equal(replayFramesTail.value.frames[i].stepIndex, 2 + i);
+  }
+
+  const replayFramesPastEnd = await rpc(tokA, "tcg_replay_frames", {
+    replayId: repNotif.replayId,
+    viewerSeat: -1,
+    startStep: replayFramesSpec.value.totalFrames,
+    maxFrames: 5,
+  });
+  assert.equal(replayFramesPastEnd.ok, true);
+  assert.equal(replayFramesPastEnd.value.frames.length, 0);
+  assert.equal(replayFramesPastEnd.value.truncated, false);
+  assert.equal(
+    replayFramesPastEnd.value.nextStartStep,
+    replayFramesSpec.value.totalFrames,
+  );
+
+  for (const badMax of [0, 201]) {
+    const badChunk = await rpc(tokA, "tcg_replay_frames", {
+      replayId: repNotif.replayId,
+      viewerSeat: -1,
+      maxFrames: badMax,
+    });
+    assert.equal(badChunk.ok, false);
+    assert.equal(badChunk.error, "INVALID_MAX_FRAMES");
+  }
+
+  const replayListA = await rpc(tokA, "tcg_replay_list", { limit: 10 });
+  assert.equal(replayListA.ok, true);
+  assert.ok(
+    replayListA.value.replays.some((r) => r.replayId === repNotif.replayId),
+    "Participant replay list must include saved replay",
+  );
+  const outsiderReplay = await rpc(tokB, "tcg_replay_get", {
+    replayId: repNotif.replayId,
+  });
+  assert.equal(outsiderReplay.ok, false);
+  assert.equal(outsiderReplay.error, "REPLAY_NOT_FOUND");
+  const outsiderFrames = await rpc(tokB, "tcg_replay_frames", {
+    replayId: repNotif.replayId,
+    viewerSeat: -1,
+  });
+  assert.equal(outsiderFrames.ok, false);
+  assert.equal(outsiderFrames.error, "REPLAY_NOT_FOUND");
+
   const replayFramesSeat0 = await rpc(tokA, "tcg_replay_frames", {
     replayId: repNotif.replayId,
     viewerSeat: 0,
@@ -358,7 +515,7 @@ async function main() {
     "seat",
   );
   console.log(
-    `✔ Replay saved, retrieved & chunk-reconstructed (${replayFramesSpec.value.totalFrames} visual frames)`,
+    `✔ Replay saved, retrieved, authorized & chunk-reconstructed (${replayFramesSpec.value.totalFrames} visual frames)`,
   );
 
   // Verify Deck Lab delete RPC cleanly removes draft deck
@@ -412,6 +569,7 @@ async function main() {
     boardIndex: 0,
     presetId: "demo-ember-aegis",
   });
+  assert.equal(teamB.ok, true, JSON.stringify(teamB));
   const teamA = await rpc(tokA, "tcg_series_status", { seriesCode });
   for (const [view, opponent] of [
     [teamA, "teamBDeck"],
@@ -481,29 +639,42 @@ async function main() {
         cid: "ext-bot-1",
         match_join: { match_id: extBot.value.matchId },
       });
-      const botProj = decodeMatchData(
-        await botSock.waitFor((m) => {
-          if (!m.match_data || Number(m.match_data.op_code) !== 3) return false;
-          const proj = decodeMatchData(m);
-          return Boolean(
-            proj.legalActions?.prompt ||
-            (Array.isArray(proj.legalActions?.actions) &&
-              proj.legalActions.actions.length > 0) ||
-            proj.gameOver,
-          );
-        }),
+      const initialProj = decodeMatchData(
+        await botSock.waitFor(
+          (m) => m.match_data && Number(m.match_data.op_code) === 3,
+          10_000,
+          `${ext.packId} initial projection`,
+        ),
       );
+      const botFirstOpening = !hasActionableOrTerminalState(initialProj);
+      const botProj = botFirstOpening
+        ? decodeMatchData(
+            await botSock.waitFor(
+              (m) => {
+                const proj = tryDecodeMatchData(m, 3);
+                return hasActionableOrTerminalState(proj);
+              },
+              15_000,
+              `${ext.packId} bot-first opening actionable state`,
+            ),
+          )
+        : initialProj;
       assert.equal(botProj.packId, ext.packId);
+      assert.equal(botProj.viewer.kind, "seat");
+      assert.equal(botProj.viewer.seatIndex, 0);
+      if (botFirstOpening) {
+        assert.ok(
+          botProj.revision > initialProj.revision,
+          `Bot-first opening in ${ext.packId} must advance revision before delivering seat 0 prompt`,
+        );
+      }
       assert.ok(
-        botProj.legalActions?.prompt ||
-          (Array.isArray(botProj.legalActions?.actions) &&
-            botProj.legalActions.actions.length > 0) ||
-          botProj.gameOver,
+        hasActionableOrTerminalState(botProj),
         "Actionable state or terminal state delivered for external pack solo bot",
       );
       botSock.close();
       console.log(
-        `✔ External pack ${ext.packId} Practice Bot match booted live (${extBot.value.matchId})`,
+        `✔ External pack ${ext.packId} Practice Bot match booted live (${extBot.value.matchId}${botFirstOpening ? `, bot-first opening resolved at rev ${botProj.revision}` : ""})`,
       );
     }
   }
