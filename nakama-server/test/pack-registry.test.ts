@@ -12,6 +12,7 @@ import {
 import { SDK_API_VERSION } from "@tcg/sdk";
 import {
   clearPackCacheForTests,
+  getClientPackRpcResponse,
   getFormatOrThrow,
   listInstalledPacksSummary,
   loadPack,
@@ -572,5 +573,13 @@ describe("pack boundaries", () => {
     assert.throws(() => loadPack(h.nk, "peer-a"));
     assert.equal(loadPack(h.nk, "peer-b"), b1);
     assert.notEqual(a1, b1);
+
+    // 4. Lazy clientPackRpcResponse preserves exact JSON envelope on first RPC read
+    const rpcJson = getClientPackRpcResponse(b1);
+    assert.deepEqual(JSON.parse(rpcJson), {
+      ok: true,
+      value: JSON.parse(b1.clientPackJson),
+    });
+    assert.equal(b1.clientPackRpcResponse, rpcJson);
   });
 });

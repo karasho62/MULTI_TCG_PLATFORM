@@ -21,9 +21,13 @@ export type LoadedPack = {
   catalog: CardCatalog;
   module: GameModule<unknown, unknown>;
   clientPackJson: string;
-  clientPackRpcResponse: string;
+  readonly clientPackRpcResponse: string;
   effectiveCatalogsByFormat: Record<string, CardCatalog>;
 };
+
+export function getClientPackRpcResponse(pack: LoadedPack): string {
+  return pack.clientPackRpcResponse;
+}
 
 const packCache: Record<string, LoadedPack> = Object.create(null);
 const runtimeSdk = Object.freeze(createRuntimeSdk());
@@ -136,17 +140,12 @@ export function loadPack(
   )
     throw new Error(`INVALID_PACK_CATALOG:${packId}`);
   const clientPackJson = nk.fileRead(`${baseDir}/client-pack.json`);
-  const parsedClientPack = JSON.parse(clientPackJson) as unknown;
+  const trimmedClientPackJson = clientPackJson.trim();
   if (
-    !parsedClientPack ||
-    typeof parsedClientPack !== "object" ||
-    Array.isArray(parsedClientPack)
+    !trimmedClientPackJson.startsWith("{") ||
+    !trimmedClientPackJson.endsWith("}")
   )
     throw new Error(`INVALID_PACK_CLIENT:${packId}`);
-  const clientPackRpcResponse = JSON.stringify({
-    ok: true,
-    value: parsedClientPack,
-  });
   const rulesSource = nk.fileRead(entry.rulesPath);
 
   const mod: { exports: unknown } = { exports: {} };
@@ -170,13 +169,27 @@ export function loadPack(
     throw new Error(`INVALID_PACK_MODULE:${packId}`);
   }
 
+  let cachedRpcResponse: string | null = null;
   const loaded: LoadedPack = {
     manifest,
     board,
     catalog,
     module: gameModule,
     clientPackJson,
-    clientPackRpcResponse,
+    get clientPackRpcResponse(): string {
+      if (cachedRpcResponse === null) {
+        const parsedClientPack = JSON.parse(trimmedClientPackJson) as unknown;
+        if (
+          !parsedClientPack ||
+          typeof parsedClientPack !== "object" ||
+          Array.isArray(parsedClientPack)
+        ) {
+          throw new Error(`INVALID_PACK_CLIENT:${packId}`);
+        }
+        cachedRpcResponse = `{"ok":true,"value":${trimmedClientPackJson}}`;
+      }
+      return cachedRpcResponse;
+    },
     effectiveCatalogsByFormat: Object.create(null),
   };
   packCache[packId] = loaded;

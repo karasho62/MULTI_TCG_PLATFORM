@@ -188,19 +188,45 @@ function finishLaunch(
     }
     throw error;
   }
-  return retryCas(() => {
-    const entry = readRoomEntry(nk, room.roomCode);
-    if (
-      !entry ||
-      entry.value.launchState !== "launching" ||
-      entry.value.matchId !== room.matchId
-    )
-      throw new Error("ROOM_LAUNCH_CHANGED");
-    entry.value.matchId = matchId;
-    entry.value.launchState = "launched";
-    writeRoom(nk, entry.value, entry.version);
-    return entry.value;
-  });
+  try {
+    return retryCas(() => {
+      const entry = readRoomEntry(nk, room.roomCode);
+      if (
+        !entry ||
+        entry.value.launchState !== "launching" ||
+        entry.value.matchId !== room.matchId
+      )
+        throw new Error("ROOM_LAUNCH_CHANGED");
+      entry.value.matchId = matchId;
+      entry.value.launchState = "launched";
+      writeRoom(nk, entry.value, entry.version);
+      return entry.value;
+    });
+  } catch (error) {
+    if (typeof nk.matchSignal === "function") {
+      try {
+        nk.matchSignal(matchId, "abort_unjoined");
+      } catch {
+        /* Best-effort orphan cleanup; preserve original CAS error. */
+      }
+    }
+    if (!(error instanceof Error && error.message === "ROOM_LAUNCH_CHANGED")) {
+      try {
+        const entry = readRoomEntry(nk, room.roomCode);
+        if (
+          entry &&
+          entry.value.launchState === "launching" &&
+          entry.value.matchId === room.matchId
+        ) {
+          entry.value.launchState = "idle";
+          writeRoom(nk, entry.value, entry.version);
+        }
+      } catch {
+        /* Preserve original error. */
+      }
+    }
+    throw error;
+  }
 }
 
 export function createPrivateRoom(
@@ -368,7 +394,7 @@ export function joinPrivateRoom(
     } else {
       const slot =
         input.seatIndex !== undefined
-          ? room.seats[input.seatIndex]
+          ? room.seats.find((s) => s.seatIndex === input.seatIndex)
           : room.seats.find((s) => s.userId === null);
       if (!slot || slot.userId !== null) throw new Error("SEAT_UNAVAILABLE");
       slot.userId = userId;
@@ -586,6 +612,13 @@ export function joinTeamSeries(
       )
     )
       throw new Error("ALREADY_SEATED");
+    const hasDeckSelection =
+      input.deck !== undefined ||
+      input.deckId !== undefined ||
+      input.presetId !== undefined;
+    if (board.matchId !== null && hasDeckSelection) {
+      throw new Error("BOARD_ALREADY_LAUNCHED");
+    }
     if (board.matchId === null) {
       const existingDeck =
         input.team === "A" ? board.teamADeck : board.teamBDeck;
@@ -718,11 +751,7 @@ export function reportTeamSeriesBoardResult(
     if (!board || board.winnerTeam !== null) return;
     if (series.status === "recruiting" && !board.matchId) return;
 
-    if (
-      expectedMatchId !== undefined &&
-      board.matchId &&
-      board.matchId !== expectedMatchId
-    )
+    if (expectedMatchId !== undefined && board.matchId !== expectedMatchId)
       return;
     const aWon = gameOver.winningSeats.indexOf(0) >= 0;
     const bWon = gameOver.winningSeats.indexOf(1) >= 0;

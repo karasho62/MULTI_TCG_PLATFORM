@@ -903,11 +903,20 @@ describe("room and series safeguards", () => {
       /board-1-down/,
     );
     nk.matchCreate = origCreate;
+    assert.throws(
+      () =>
+        joinTeamSeries(nk, "a0", {
+          seriesCode: s2.seriesCode,
+          team: "A",
+          boardIndex: 0,
+          deck: tide,
+        }),
+      /BOARD_ALREADY_LAUNCHED/,
+    );
     const afterRejoin = joinTeamSeries(nk, "a0", {
       seriesCode: s2.seriesCode,
       team: "A",
       boardIndex: 0,
-      deck: tide,
     });
     assert.equal(afterRejoin.status, "running");
     assert.deepEqual(afterRejoin.boards[0]?.teamADeck, ember);
@@ -1169,5 +1178,97 @@ describe("room and series safeguards", () => {
     });
     assert.equal(recoveredSeries.status, "running");
     assert.ok(recoveredSeries.boards[1]?.matchId !== null);
+  });
+
+  it("cleans up orphan matches when finishLaunch CAS fails, resolves non-sequential seatIndex joins, and enforces strict expectedMatchId", () => {
+    const h = createMockNakama();
+    const { nk } = h;
+    const duel = { packId: "demo-elements", formatId: "demo-1v1" };
+
+    // 1. finishLaunch CAS failure calls abort_unjoined on created match and rolls back launchState
+    const room = createPrivateRoom(nk, "h0", "Host", duel);
+    const signals: string[] = [];
+    const origWrite = nk.storageWrite;
+    let writeCount = 0;
+    nk.storageWrite = (writes) => {
+      writeCount++;
+      if (writeCount === 2 && writes[0]?.collection === "tcg_rooms") {
+        throw new Error("storage check failed");
+      }
+      return origWrite(writes);
+    };
+    const origSignal = nk.matchSignal;
+    nk.matchSignal = (id, data) => {
+      signals.push(`${id}:${data}`);
+      return "";
+    };
+    assert.throws(
+      () => joinPrivateRoom(nk, "g1", "Guest", { roomCode: room.roomCode }),
+      /storage check failed/,
+    );
+    nk.storageWrite = origWrite;
+    nk.matchSignal = origSignal;
+    assert.equal(signals.length, 1);
+    assert.match(signals[0]!, /:abort_unjoined$/);
+    assert.equal(getPrivateRoom(nk, room.roomCode).launchState, "idle");
+
+    // 2. joinPrivateRoom matches slot by s.seatIndex for non-sequential seat indices [1, 3]
+    const nonSeq = createPrivateRoom(nk, "h1", "Host", duel);
+    const key = Array.from(h.storage.keys()).find((k) =>
+      k.endsWith(`::tcg_rooms::${nonSeq.roomCode}`),
+    )!;
+    const stored = h.storage.get(key)!;
+    const val = stored.value as {
+      seats: Array<{ seatIndex: number; userId: string | null }>;
+    };
+    val.seats[0]!.seatIndex = 1;
+    val.seats[1]!.seatIndex = 3;
+    assert.throws(
+      () =>
+        joinPrivateRoom(nk, "g2", "Guest", {
+          roomCode: nonSeq.roomCode,
+          seatIndex: 0,
+        }),
+      /SEAT_UNAVAILABLE/,
+    );
+    const joinedNonSeq = joinPrivateRoom(nk, "g2", "Guest", {
+      roomCode: nonSeq.roomCode,
+      seatIndex: 3,
+    });
+    assert.equal(joinedNonSeq.launchState, "launched");
+    assert.equal(joinedNonSeq.seats[1]?.userId, "g2");
+
+    // 3. reportTeamSeriesBoardResult rejects expectedMatchId when board.matchId is null
+    const series = createTeamSeries(nk, "a0", {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      boardCount: 2,
+    });
+    const skey = Array.from(h.storage.keys()).find((k) =>
+      k.endsWith(`::tcg_team_series::${series.seriesCode}`),
+    )!;
+    const sObj = h.storage.get(skey)!;
+    const sVal = sObj.value as {
+      status: string;
+      boards: Array<{ matchId: string | null }>;
+    };
+    sVal.status = "running";
+    reportTeamSeriesBoardResult(
+      nk,
+      series.seriesCode,
+      0,
+      { reason: "ko", winningSeats: [0], losingSeats: [1] },
+      "stale-match",
+    );
+    assert.equal(getTeamSeries(nk, series.seriesCode).scoreA, 0);
+    sVal.boards[0]!.matchId = "real-match-0";
+    reportTeamSeriesBoardResult(
+      nk,
+      series.seriesCode,
+      0,
+      { reason: "ko", winningSeats: [0], losingSeats: [1] },
+      "real-match-0",
+    );
+    assert.equal(getTeamSeries(nk, series.seriesCode).scoreA, 1);
   });
 });

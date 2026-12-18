@@ -50,6 +50,7 @@ import {
 } from "../src/pack-registry.js";
 import {
   buildMatchReplayFrames,
+  clearReplayCheckpointCacheForTests,
   getMatchReplay,
   listUserReplays,
   listUserReplaysPage,
@@ -1545,7 +1546,14 @@ describe("authoritative match boundaries", () => {
     const dispatch = t.mock.method(AuthorityOwner.prototype, "dispatch", fail);
     loop(intent(p0));
     dispatch.mock.restore();
-    assert.equal(read<{ code: string }>(OP_RECEIPT)[0]?.code, "RULE_REJECTED");
+    assert.equal(
+      read<{ code: string; serverRevision?: number }>(OP_RECEIPT)[0]?.code,
+      "MODULE_INTERNAL_ERROR",
+    );
+    assert.equal(
+      read<{ serverRevision?: number }>(OP_RECEIPT)[0]?.serverRevision,
+      0,
+    );
     assert.ok(logger.entries.filter((e) => e.level === "error").length >= 4);
     loop(intent(p0));
     assert.equal(signal().revision, 1);
@@ -3966,5 +3974,280 @@ describe("bot-first cooldown, reject backoff, and human disconnect pause", () =>
     const page = listUserReplaysPage(h.nk, "u0", { cursor: "same-cur" });
     assert.deepEqual(page, { replays: [] });
     h.nk.storageList = origList;
+  });
+
+  it("uses ClockFacts.eliminatedSeats fast path, supports OP_SYNC sinceRevision/omitTopology, abort_unjoined matchSignal, and ReplayCheckpoint caching", (t) => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const d = createMockDispatcher();
+    const deck = { sections: { main: ["EF-1"] } };
+
+    h.registerVirtualPack({
+      manifest: {
+        schema: "tcg-pack-manifest-1",
+        packId: "elim-fast",
+        packVersion: "1.0.0",
+        engineCompat: {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          minSdkVersion: "1.0.0",
+        },
+        name: { en: "Elim Fast" },
+        locales: ["en"],
+        defaultLocale: "en",
+        formats: [
+          {
+            formatId: "ef-3",
+            name: { en: "EF 3" },
+            seatCount: 3,
+            turnSchedule: "alternating_seat",
+            roomKind: "single_table",
+            deckRules: {
+              sections: [
+                {
+                  sectionId: "main",
+                  label: { en: "Main" },
+                  minCards: 1,
+                  maxCards: 4,
+                  maxCopiesPerCard: 4,
+                  allowedCardTypes: ["unit"],
+                },
+              ],
+            },
+            banlist: {},
+          },
+        ],
+        presets: [
+          {
+            id: "ef-p",
+            name: { en: "P" },
+            colors: ["red"],
+            formatIds: ["ef-3"],
+            deck,
+          },
+        ],
+        cardFiles: ["cards.json"],
+        boardFile: "board.json",
+        rulesEntry: "rules.ts",
+      },
+      board: { layoutMode: "ffa_ring", cardZones: [] },
+      catalog: {
+        packId: "elim-fast",
+        packVersion: "1.0.0",
+        cards: {
+          "EF-1": {
+            cardId: "EF-1",
+            setId: "S1",
+            name: { en: "Unit" },
+            cardType: "unit",
+            colors: ["red"],
+            cost: 1,
+            stats: { ap: 1, hp: 1 },
+            traits: [],
+            keywords: [],
+          },
+        },
+      },
+      rulesSource: `
+        var k = sdk.kernel;
+        exports.default = {
+          packId: "elim-fast",
+          packVersion: "1.0.0",
+          boardTopology: { layoutMode: "ffa_ring", cardZones: [] },
+          validateDeck: function() { return k.ok(true); },
+          createInitialState: function() { return k.ok({ elim: [], step: 0 }); },
+          dispatch: function(state, seat) {
+            var elim = state.elim.slice();
+            if (seat === 2 && elim.indexOf(2) < 0) elim.push(2);
+            return k.ok({ state: { elim: elim, step: state.step + 1 }, events: [], gameOver: null });
+          },
+          projectForSeat: function(state, viewer) {
+            return {
+              protocolVersion: k.PLATFORM_PROTOCOL_VERSION,
+              matchId: "ef.test",
+              packId: "elim-fast",
+              packVersion: "1.0.0",
+              formatId: "ef-3",
+              revision: state.step,
+              turnNumber: 1,
+              phase: "main",
+              viewer: viewer,
+              seats: [0, 1, 2].map(function(i) { return { seatIndex: i, playerId: "u" + i, eliminated: state.elim.indexOf(i) >= 0 }; }),
+              turn: { activeSeats: [0], turnDirection: "clockwise", prioritySeats: [0] },
+              topology: { layoutMode: "ffa_ring", cardZones: [] },
+              zones: [],
+              combat: null,
+              recentEvents: [],
+              legalActions: null,
+              gameOver: null
+            };
+          },
+          queryLegalActions: function() { return null; },
+          extractClockFacts: function(state) {
+            return {
+              terminal: false,
+              turnNumber: 1,
+              turnOwnerSeats: [0],
+              decisionSeats: [],
+              turnClockRunning: true,
+              decisionClockRunning: false,
+              eliminatedSeats: state.elim
+            };
+          }
+        };
+      `,
+    });
+
+    // 1. matchSignal("abort_unjoined") closes unjoined waiting match, and is ignored once joined
+    const abortCtx = createMockContext({ matchId: "abort-wait.test" });
+    const abortInit = matchInit(abortCtx, logger, h.nk, {
+      packId: "elim-fast",
+      formatId: "ef-3",
+      roomCode: "AB1",
+      roomMode: "multiplayer",
+      hostUserId: "u0",
+      seats: [
+        { seatIndex: 0, userId: "u0", displayName: "P0", isBot: false, deck },
+        { seatIndex: 1, userId: "u1", displayName: "P1", isBot: false, deck },
+        { seatIndex: 2, userId: "u2", displayName: "P2", isBot: false, deck },
+      ],
+    });
+    assert.equal(
+      matchSignal(
+        abortCtx,
+        logger,
+        h.nk,
+        d,
+        0,
+        abortInit.state,
+        "abort_unjoined",
+      ),
+      null,
+    );
+    assert.equal(
+      JSON.parse(
+        matchSignal(abortCtx, logger, h.nk, d, 0, abortInit.state, "")?.data ??
+          "{}",
+      ).revision,
+      -1,
+    );
+
+    // 2. ClockFacts.eliminatedSeats fast path avoids spectator project(), and OP_SYNC supports sinceRevision & omitTopology
+    const efCtx = createMockContext({ matchId: "ef.test" });
+    const efInit = matchInit(efCtx, logger, h.nk, {
+      packId: "elim-fast",
+      formatId: "ef-3",
+      roomCode: "EF1",
+      roomMode: "multiplayer",
+      hostUserId: "u0",
+      seats: [
+        { seatIndex: 0, userId: "u0", displayName: "P0", isBot: false, deck },
+        { seatIndex: 1, userId: "u1", displayName: "P1", isBot: false, deck },
+        { seatIndex: 2, userId: "u2", displayName: "P2", isBot: false, deck },
+      ],
+    });
+    const efArgs = [efCtx, logger, h.nk, d, 1, efInit.state] as const;
+    try {
+      const p0 = createMockPresence("u0", { sessionId: "s-ef-0" });
+      const p1 = createMockPresence("u1", { sessionId: "s-ef-1" });
+      const p2 = createMockPresence("u2", { sessionId: "s-ef-2" });
+      matchJoin(...efArgs, [p0, p1, p2]);
+      // Once joined, abort_unjoined does NOT close the match
+      assert.ok(matchSignal(...efArgs, "abort_unjoined") !== null);
+
+      const projSpy = t.mock.method(AuthorityOwner.prototype, "project");
+      d.clear();
+      matchLoop(...efArgs, [
+        createMatchMessage(p2, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "ef.test",
+          requestId: "elim-2",
+          expectedRevision: 0,
+          intent: { kind: "elim" },
+        }),
+      ]);
+      // Only 3 broadcast projections (p0, p1, p2); zero spectator project() calls from refreshEliminatedSeats!
+      assert.equal(projSpy.mock.callCount(), 3);
+      projSpy.mock.restore();
+
+      // Seat 2 leaves after being eliminated -> stays connected in clocks (no disconnect timer)
+      d.clear();
+      matchLeave(...efArgs, [p2]);
+      assert.equal(
+        d.parseJson<ClockSnapshot>(d.byOpCode(OP_CLOCKS).at(-1)!).seats[2]
+          ?.connected,
+        true,
+      );
+
+      // OP_SYNC with matching sinceRevision skips OP_PROJECTION and sends OP_CLOCKS only
+      d.clear();
+      matchLoop(...efArgs, [
+        createMatchMessage(p0, OP_SYNC, { sinceRevision: 1 }),
+      ]);
+      assert.equal(d.byOpCode(OP_PROJECTION).length, 0);
+      assert.equal(d.byOpCode(OP_CLOCKS).length, 1);
+
+      // OP_SYNC with stale sinceRevision + omitTopology sends projection without topology
+      d.clear();
+      matchLoop(...efArgs, [
+        createMatchMessage(p0, OP_SYNC, {
+          sinceRevision: 0,
+          omitTopology: true,
+        }),
+      ]);
+      assert.equal(d.byOpCode(OP_PROJECTION).length, 1);
+      assert.equal(
+        "topology" in
+          d.parseJson<Record<string, unknown>>(d.byOpCode(OP_PROJECTION)[0]!),
+        false,
+      );
+    } finally {
+      matchTerminate(...efArgs, 0);
+    }
+
+    // 3. ReplayCheckpoint cache + typed ReplayErrorCode mapping
+    clearReplayCheckpointCacheForTests();
+    const rep = buildRealDemoReplay(h, {
+      replayId: "rep-chk",
+      recordedAtMs: 10_000,
+      matchId: "m-chk",
+    });
+    saveMatchReplay(h.nk, rep, ["u0"]);
+    const c1 = buildMatchReplayFrames(
+      h.nk,
+      "u0",
+      "rep-chk",
+      { kind: "spectator" },
+      { startStep: 0, maxFrames: 2, compactTopology: true },
+    );
+    assert.equal(c1.nextStartStep, 2);
+    const c2 = buildMatchReplayFrames(
+      h.nk,
+      "u0",
+      "rep-chk",
+      { kind: "spectator" },
+      { startStep: 2, maxFrames: 2, compactTopology: true },
+    );
+    assert.equal(c2.frames.length, 1);
+    assert.equal(c2.truncated, false);
+
+    // Mismatched packVersion inside stored replay maps cleanly to REPLAY_MISMATCH
+    const badReplay = buildRealDemoReplay(h, {
+      replayId: "rep-mismatch",
+      recordedAtMs: 11_000,
+      matchId: "m-mismatch",
+    });
+    badReplay.actions[0]!.revision = 999;
+    saveMatchReplay(h.nk, badReplay, ["u0"]);
+    assert.deepEqual(
+      parseRpc(
+        rpcReplayFrames(
+          createMockContext({ userId: "u0" }),
+          logger,
+          h.nk,
+          JSON.stringify({ replayId: "rep-mismatch" }),
+        ),
+      ),
+      { ok: false, error: "REPLAY_DIVERGENCE" },
+    );
   });
 });

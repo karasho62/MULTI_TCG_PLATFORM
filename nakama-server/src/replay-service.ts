@@ -1,9 +1,9 @@
 import {
   buildReplayTimelineChunk,
-  clone,
   isPlainObject,
   utf8ByteLength,
   type BoardTopologySpec,
+  type ReplayCheckpoint,
   type ReplayFrame,
   type ReplayRecord,
   type SeatViewer,
@@ -16,6 +16,55 @@ export const MAX_REPLAY_FRAMES_PER_CHUNK = 200;
 export const DEFAULT_REPLAY_BUILD_BUDGET_MS = 4500;
 const REPLAY_COLLECTION = "tcg_replays";
 const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000000";
+const MAX_CHECKPOINT_CACHE = 16;
+
+type CachedCheckpointEntry = {
+  cacheKey: string;
+  checkpoint: ReplayCheckpoint;
+};
+
+const checkpointCache: Record<string, CachedCheckpointEntry> =
+  Object.create(null);
+const checkpointOrder: string[] = [];
+
+export function clearReplayCheckpointCacheForTests(): void {
+  for (const k of Object.keys(checkpointCache)) {
+    delete checkpointCache[k];
+  }
+  checkpointOrder.length = 0;
+}
+
+function replayCacheKey(replay: ReplayRecord): string {
+  return `${replay.replayId}:${replay.packId}:${replay.packVersion}:${replay.recordedAtMs}:${replay.actions.length}`;
+}
+
+function getCachedCheckpoint(
+  replay: ReplayRecord,
+  startStep: number,
+): ReplayCheckpoint | undefined {
+  if (startStep <= 0) return undefined;
+  const entry = checkpointCache[replayCacheKey(replay)];
+  if (!entry || entry.checkpoint.completedActions > startStep) {
+    return undefined;
+  }
+  return entry.checkpoint;
+}
+
+function storeCachedCheckpoint(
+  replay: ReplayRecord,
+  checkpoint: ReplayCheckpoint | undefined,
+): void {
+  if (!checkpoint) return;
+  const cacheKey = replayCacheKey(replay);
+  if (!checkpointCache[cacheKey]) {
+    checkpointOrder.push(cacheKey);
+    if (checkpointOrder.length > MAX_CHECKPOINT_CACHE) {
+      const oldest = checkpointOrder.shift()!;
+      delete checkpointCache[oldest];
+    }
+  }
+  checkpointCache[cacheKey] = { cacheKey, checkpoint };
+}
 
 export type ReplaySummary = {
   replayId: string;
@@ -160,9 +209,13 @@ export function getMatchReplay(
 }
 
 export function redactReplayForClient(replay: ReplayRecord): ReplayRecord {
-  const copy = clone(replay);
-  copy.seed.randomSeed = "[REDACTED]";
-  return copy;
+  return {
+    ...replay,
+    seed: {
+      ...replay.seed,
+      randomSeed: "[REDACTED]",
+    },
+  };
 }
 
 export function getRedactedMatchReplay(
@@ -249,6 +302,7 @@ export function buildMatchReplayFrames(
   }
   const pack = loadPack(nk, replay.packId, replay.packVersion);
   const { format, effectiveCatalog } = getFormatOrThrow(pack, replay.formatId);
+  const cachedCheckpoint = getCachedCheckpoint(replay, startStep);
   const timeline = buildReplayTimelineChunk({
     replay,
     module: pack.module,
@@ -260,17 +314,25 @@ export function buildMatchReplayFrames(
     ...(options.startStep !== undefined
       ? { startStep: options.startStep }
       : {}),
+    ...(cachedCheckpoint ? { checkpoint: cachedCheckpoint } : {}),
     maxFrames: options.maxFrames ?? MAX_REPLAY_FRAMES_PER_CHUNK,
     maxBuildMs: options.maxBuildMs ?? DEFAULT_REPLAY_BUILD_BUDGET_MS,
     includeLegalActions: options.includeLegalActions ?? false,
     omitFrameTopology: options.compactTopology ?? false,
   });
   if (!timeline.ok) {
-    throw new Error(
-      `REPLAY_BUILD_FAILED:${timeline.errors.map((e) => e.message).join(";")}`,
-    );
+    const code = timeline.errors[0]?.code;
+    if (
+      code === "REPLAY_MISMATCH" ||
+      code === "REPLAY_DIVERGENCE" ||
+      code === "INVALID_REPLAY_PARAMS"
+    ) {
+      throw new Error(code);
+    }
+    throw new Error("REPLAY_BUILD_FAILED");
   }
   const chunk = timeline.value;
+  storeCachedCheckpoint(replay, chunk.checkpoint);
   return {
     replayId: replay.replayId,
     packId: replay.packId,
