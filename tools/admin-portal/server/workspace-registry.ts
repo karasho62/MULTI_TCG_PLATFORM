@@ -557,6 +557,16 @@ export class WorkspaceRegistry {
   getPublicSettings(): PublicStudioSettings {
     const s = this.getSettings();
     const effective = resolveEffectiveLlmApiKey(s.llm);
+    const nakamaFromEnv =
+      process.env.STUDIO_NAKAMA_FROM_ENV === "1" ||
+      process.env.STUDIO_NAKAMA_FROM_ENV === "true";
+    const fromEnv = {
+      httpUrl: nakamaFromEnv && Boolean(process.env.NAKAMA_HTTP_URL?.trim()),
+      consoleUrl:
+        nakamaFromEnv && Boolean(process.env.NAKAMA_CONSOLE_URL?.trim()),
+      serverKey:
+        nakamaFromEnv && Boolean(process.env.NAKAMA_SERVER_KEY?.trim()),
+    };
     return {
       mountedPackPaths: s.mountedPackPaths,
       godotAssetDir: s.godotAssetDir,
@@ -564,6 +574,7 @@ export class WorkspaceRegistry {
         httpUrl: s.nakama.httpUrl,
         consoleUrl: s.nakama.consoleUrl,
         hasServerKey: Boolean(s.nakama.serverKey.trim()),
+        fromEnv,
       },
       llm: {
         provider: s.llm.provider,
@@ -862,7 +873,15 @@ export class WorkspaceRegistry {
       for (const entry of entries) {
         if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
         if (entry.name.startsWith(".")) continue;
-        tryRegister(path.join(parentDir, entry.name), source);
+        const candidateDir = path.join(parentDir, entry.name);
+        if (fs.existsSync(path.join(candidateDir, "manifest.json"))) {
+          tryRegister(candidateDir, source);
+        } else if (source === "external") {
+          const distDir = path.join(candidateDir, "dist");
+          if (fs.existsSync(path.join(distDir, "manifest.json"))) {
+            tryRegister(distDir, source);
+          }
+        }
       }
     };
 

@@ -3,7 +3,9 @@
 #   1) cp .env.nas.example .env.nas && chmod 600 .env.nas  (edit secrets)
 #   2) docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml --profile stage run --rm pack-stager
 #   3) docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml up -d --wait
-# Optional Pack Studio UI (loopback-bound): add `--profile studio`
+#   4) When upgrading an already-running stack (to reload updated nakama-server/dist or .local-packs into Goja):
+#      docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml restart nakama
+# Optional Pack Studio UI (loopback-bound): add `--profile studio` (build `studio` BEFORE `pack-stager` for fresh mtimes)
 
 services:
   postgres:
@@ -21,9 +23,14 @@ services:
   pack-stager:
     image: node:22-alpine
     profiles: ["stage"]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     working_dir: /work
     environment:
+      HOME: /tmp
+      NPM_CONFIG_CACHE: /tmp/.npm
+      PACK_STAGER_FORCE_INSTALL: ${PACK_STAGER_FORCE_INSTALL:-0}
       TCG_PACKS: ${TCG_PACKS:-}
+      TCG_PACKS_SCAN_DIR: ${TCG_PACKS_SCAN_DIR:-}
     volumes:
       - .:/work
       - ${TCG_EXTERNAL_PACKS_MOUNT:-./packs}:/packs-in:ro
@@ -31,7 +38,11 @@ services:
       - /bin/sh
       - -ec
       - >-
-        npm ci &&
+        LOCK_HASH="$$(sha256sum package-lock.json | cut -d' ' -f1)";
+        if [ "$$PACK_STAGER_FORCE_INSTALL" = "1" ] || [ ! -d node_modules/acorn ] || [ ! -f node_modules/.stager-lock.sha256 ] || [ "$$(cat node_modules/.stager-lock.sha256)" != "$$LOCK_HASH" ]; then
+          npm ci &&
+          printf '%s\n' "$$LOCK_HASH" > node_modules/.stager-lock.sha256;
+        fi &&
         npm run build:packs &&
         npm run build:server &&
         node scripts/stage-packs.mjs --out .local-packs &&
@@ -91,6 +102,57 @@ services:
       - ./.local-packs:/app/.local-packs:ro
     mem_limit: 512m
     cpus: "1.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  backup-runner:
+    image: postgres:15-alpine
+    profiles: ["backup"]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGDATABASE: nakama
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set URL-safe POSTGRES_PASSWORD in .env.nas}
+    volumes:
+      - ./backups:/backups
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - >-
+        TS="$$(date -u +%Y%m%d-%H%M%S)";
+        DUMP="/backups/nakama-backup-$${TS}.dump";
+        TMP="/backups/.nakama-backup-$${TS}.dump.tmp";
+        pg_dump --format=custom --compress=9 > "$$TMP";
+        test -s "$$TMP";
+        mv "$$TMP" "$$DUMP";
+        (cd /backups && sha256sum "$$(basename "$$DUMP")" > "$${DUMP}.sha256");
+        chmod 600 "$$DUMP" "$${DUMP}.sha256"
+    mem_limit: 256m
+    cpus: "0.5"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  verify-runner:
+    image: node:22-alpine
+    profiles: ["ops"]
+    working_dir: /work
+    read_only: true
+    environment:
+      NAKAMA_HTTP_URL: "http://nakama:${NAKAMA_INTERNAL_HTTP_PORT:-7350}"
+    volumes:
+      - .:/work:ro
+    entrypoint: ["node", "scripts/verify-deploy.mjs"]
+    mem_limit: 256m
+    cpus: "0.5"
     logging:
       driver: json-file
       options:

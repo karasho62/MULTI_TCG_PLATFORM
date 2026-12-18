@@ -135,6 +135,7 @@ func _build_ui() -> void:
 			_rerender()
 	)
 	_inspector.rematch_pressed.connect(_on_rematch)
+	_inspector.spectator_seat_selected.connect(_on_spectator_seat_selected)
 	_main_split.add_child(_inspector)
 
 	_arrow = TargetingArrow.new()
@@ -345,8 +346,31 @@ func apply_projection(projection: Dictionary) -> void:
 	if was_prompt_visible and not _prompt_overlay.visible:
 		var restore_key := _pre_prompt_card_ref_key
 		_pre_prompt_card_ref_key = ""
+		var restored := false
 		if restore_key != "":
-			_surface.restore_card_focus(restore_key)
+			restored = _surface.restore_card_focus(restore_key)
+		if not restored:
+			var vp_after := get_viewport()
+			var owner_after := vp_after.gui_get_focus_owner() if vp_after != null else null
+			var focus_valid := owner_after != null and is_instance_valid(owner_after) and owner_after.is_visible_in_tree() and is_ancestor_of(owner_after)
+			if not focus_valid:
+				var fallback := _surface.get_primary_focus_control()
+				if fallback == null:
+					fallback = _inspector.get_primary_focus_control()
+				if fallback != null and fallback.is_visible_in_tree():
+					fallback.grab_focus()
+
+func _on_spectator_seat_selected(seat_index: int) -> void:
+	if _last_projection.is_empty():
+		return
+	if TcgUtils.as_dict(_last_projection.get("viewer")).get("kind") == "seat":
+		return
+	_surface.set_spectator_focus_seat(seat_index)
+	var is_hotseat := session.is_hotseat_mode if session != null else false
+	var hotseat_seat := session.hotseat_view_seat if session != null else 0
+	var can_rematch := session != null and session.active_room_code != ""
+	_inspector.update_match_state(_last_projection, is_hotseat, hotseat_seat, can_rematch, _surface.spectator_focus_seat)
+	_sync_cross_panel_focus()
 
 func _rerender() -> void:
 	if _last_projection.is_empty():
@@ -363,7 +387,7 @@ func _rerender() -> void:
 		_prompt_overlay.visible,
 	)
 	var can_rematch := session != null and session.active_room_code != ""
-	_inspector.update_match_state(_last_projection, is_hotseat, hotseat_seat, can_rematch)
+	_inspector.update_match_state(_last_projection, is_hotseat, hotseat_seat, can_rematch, _surface.spectator_focus_seat)
 	_sync_cross_panel_focus()
 	_update_waiting_banner()
 

@@ -51,15 +51,22 @@ npm run studio
 
 ```bash
 cp .env.nas.example .env.nas && chmod 600 .env.nas   # replace all placeholders
-# Optional multi-pack staging: set TCG_EXTERNAL_PACKS_MOUNT & TCG_PACKS=/packs-in/<pack>/dist,... in .env.nas
+# Optional multi-pack staging: set TCG_EXTERNAL_PACKS_MOUNT & TCG_PACKS=/packs-in/<pack>/dist,... (or TCG_PACKS_SCAN_DIR=/packs-in) in .env.nas
+# Build Studio before `pack-stager` so container dist timestamps stay older than `.local-packs/`
+docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml --profile studio build studio
 docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml --profile stage run --rm pack-stager
 docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml up -d --wait
+# After in-place bundle/pack restaging on an already-running stack, restart `nakama` to reload Goja memory:
+docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml restart nakama
 # Optional loopback-bound Pack Studio UI: add `--profile studio` (if STUDIO_PORT != 4173, include 127.0.0.1:<STUDIO_PORT> in STUDIO_ALLOWED_HOSTS)
-# Optional TLS/WSS proxy (port 7443): add `-f docker-compose.tls.yml --profile tls` (requires NAKAMA_TLS_CERT_DIR with cert.pem + key.pem)
+# Optional TLS/WSS proxy (port 7443): add `-f docker-compose.tls.yml --profile tls` (requires NAKAMA_TLS_CERT_DIR with cert.pem + key.pem; set TLS_ENABLE_STUDIO=1 for `/studio/` subpath proxying)
 # When NAKAMA_BIND_HOST is non-loopback in .env.nas, verify-deploy.mjs auto-derives http://<NAKAMA_BIND_HOST>:<NAKAMA_HTTP_PORT> unless NAKAMA_HTTP_URL is set explicitly (e.g. for TLS).
-NAKAMA_HTTP_URL="https://example.com:7443" NAKAMA_SERVER_KEY="<runtime-key>" node scripts/verify-deploy.mjs --env-file .env.nas --health-only --expect-packs 1 --expect-zero-skipped
-node scripts/nas-backup.mjs backup --env-file .env.nas
-node scripts/nas-backup.mjs restore --file backups/<archive>.dump --env-file .env.nas --expect-packs 1
+NAKAMA_HTTP_URL="https://example.com:7443" NAKAMA_SERVER_KEY="<runtime-key>" node scripts/verify-deploy.mjs --env-file .env.nas --health-only --expect-packs 1 --expect-zero-skipped --max-backup-age-hours 26
+# Docker-only NAS host helpers (zero host Node.js, zero Docker socket mounts):
+sh scripts/nas-backup.sh backup
+sh scripts/nas-backup.sh verify
+sh scripts/nas-backup.sh restore backups/<archive>.dump
+sh scripts/nas-backup.sh reload-nakama
 ```
 
 ## Ports & Environment
@@ -68,7 +75,7 @@ node scripts/nas-backup.mjs restore --file backups/<archive>.dump --env-file .en
 | ------------------------------------------------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Nakama gRPC                                       | `7349`       | `NAKAMA_BIND_HOST` (`127.0.0.1` in NAS overlay), `NAKAMA_GRPC_PORT`                                                                                                                                                                                                                                                        |
 | Nakama HTTP / WebSocket                           | `7350`       | `NAKAMA_BIND_HOST`, `NAKAMA_HTTP_PORT`, `NAKAMA_HTTP_URL`, `NAKAMA_SERVER_KEY`, `NAKAMA_HTTP_TIMEOUT_MS`, `NAKAMA_WS_TIMEOUT_MS`, `E2E_TIMEOUT_SCALE` (also prefills Godot `LobbyScene` `[connection]` presets)                                                                                                            |
-| Nakama TLS / WSS Proxy (`docker-compose.tls.yml`) | `7443`       | `NAKAMA_TLS_BIND_HOST`, `NAKAMA_HTTPS_PORT`, `NAKAMA_TLS_CERT_DIR` (`cert.pem`, `key.pem`)                                                                                                                                                                                                                                 |
+| Nakama TLS / WSS Proxy (`docker-compose.tls.yml`) | `7443`       | `NAKAMA_TLS_BIND_HOST`, `NAKAMA_HTTPS_PORT`, `NAKAMA_TLS_CERT_DIR` (`cert.pem`, `key.pem`), `TLS_ENABLE_STUDIO` (`/studio/` subpath opt-in)                                                                                                                                                                                |
 | Nakama Console                                    | `7351`       | `NAKAMA_BIND_HOST` (`127.0.0.1` in NAS overlay), `NAKAMA_CONSOLE_PORT`, `NAKAMA_CONSOLE_URL`, `NAKAMA_CONSOLE_USER`, `NAKAMA_CONSOLE_PASSWORD`                                                                                                                                                                             |
 | Pack Studio Server & Web UI                       | `4173`       | `STUDIO_PORT`, `STUDIO_BIND_HOST`, `STUDIO_ALLOWED_HOSTS`, `STUDIO_ALLOWED_ORIGINS`, `STUDIO_SETTINGS_FILE`, `STUDIO_NAKAMA_FROM_ENV`, `STUDIO_PLATFORM_ROOT`, `STUDIO_EXTERNAL_PACKS_ROOT`, `STUDIO_GODOT_ASSET_DIR`, `STUDIO_LLM_PROVIDER`, `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_MODEL`, `STUDIO_LLM_API_KEY`, `GODOT_BIN` |
 
@@ -89,3 +96,4 @@ node scripts/nas-backup.mjs restore --file backups/<archive>.dump --env-file .en
 - [ADR-0003: Room Lifecycle CAS Launch and Clock State Machine](docs/adr/0003-room-lifecycle-cas-and-clock-state-machine.md)
 - [ADR-0004: NAS Compose Overlay, Containerized Pack Studio, and Multi-Pack Deployment](docs/adr/0004-nas-compose-overlay-and-multi-pack-deployment.md)
 - [ADR-0005: Optional NAS TLS Reverse-Proxy, Automated Backups, and Zero-Config Pack Hygiene](docs/adr/0005-nas-tls-and-backup-ops.md)
+- [ADR-0006: Non-Root NAS Ops, TLS Studio Subpath, Backup-Age Monitoring, and Same-Version Pack Hot-Reload](docs/adr/0006-ops-health-and-replay-lifecycle.md)

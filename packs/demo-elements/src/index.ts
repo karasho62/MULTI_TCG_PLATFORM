@@ -1,6 +1,5 @@
 import {
   PLATFORM_PROTOCOL_VERSION,
-  clone,
   fail,
   isEntityRef,
   isPlainObject,
@@ -282,6 +281,218 @@ function copyTeams(teams: readonly TeamConfig[]): TeamConfig[] {
     };
   }
   return out;
+}
+
+function copyCardInstance(card: DemoCardInstance): DemoCardInstance {
+  return {
+    ref: copyRef(card.ref),
+    cardId: card.cardId,
+    ownerSeat: card.ownerSeat,
+  };
+}
+
+function copyCardList(cards: readonly DemoCardInstance[]): DemoCardInstance[] {
+  const out: DemoCardInstance[] = new Array(cards.length);
+  for (let i = 0; i < cards.length; i++) {
+    out[i] = copyCardInstance(cards[i]!);
+  }
+  return out;
+}
+
+function copyCardZoneMap<TKey extends string | number>(
+  zones: Record<TKey, DemoCardInstance[]>,
+): Record<TKey, DemoCardInstance[]> {
+  const out = {} as Record<TKey, DemoCardInstance[]>;
+  for (const key in zones) {
+    if (!Object.prototype.hasOwnProperty.call(zones, key)) continue;
+    const copied = copyCardList(zones[key]!);
+    if (key === "__proto__") {
+      Object.defineProperty(out, key, {
+        value: copied,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      (out as Record<string, DemoCardInstance[]>)[key] = copied;
+    }
+  }
+  return out;
+}
+
+function copyResourceZoneMap(
+  zones: Record<number, DemoResource[]>,
+): Record<number, DemoResource[]> {
+  const out: Record<number, DemoResource[]> = {};
+  for (const key in zones) {
+    if (!Object.prototype.hasOwnProperty.call(zones, key)) continue;
+    const list = zones[key as unknown as number]!;
+    const copied: DemoResource[] = new Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i]!;
+      copied[i] = {
+        ref: copyRef(r.ref),
+        ownerSeat: r.ownerSeat,
+        active: r.active,
+        consumable: r.consumable,
+      };
+    }
+    out[Number(key)] = copied;
+  }
+  return out;
+}
+
+function copyBastionMap(
+  bastions: Record<string, DemoBastion | null>,
+): Record<string, DemoBastion | null> {
+  const out: Record<string, DemoBastion | null> = {};
+  for (const key in bastions) {
+    if (!Object.prototype.hasOwnProperty.call(bastions, key)) continue;
+    const b = bastions[key];
+    const copied: DemoBastion | null = b
+      ? {
+          ref: copyRef(b.ref),
+          cardId: b.cardId,
+          ownerSeat: b.ownerSeat,
+          teamId: b.teamId,
+          damage: b.damage,
+          maxHp: b.maxHp,
+        }
+      : null;
+    if (key === "__proto__") {
+      Object.defineProperty(out, key, {
+        value: copied,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      out[key] = copied;
+    }
+  }
+  return out;
+}
+
+function copyUnits(units: readonly DemoUnit[]): DemoUnit[] {
+  const out: DemoUnit[] = new Array(units.length);
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i]!;
+    out[i] = {
+      ref: copyRef(u.ref),
+      cardId: u.cardId,
+      ownerSeat: u.ownerSeat,
+      controllerSeat: u.controllerSeat,
+      teamId: u.teamId,
+      orientation: u.orientation,
+      damage: u.damage,
+      deployedTurn: u.deployedTurn,
+      attachment: u.attachment ? copyCardInstance(u.attachment) : null,
+      usedSupportTurn: u.usedSupportTurn,
+    };
+  }
+  return out;
+}
+
+function copyModifiers(modifiers: readonly StatModifier[]): StatModifier[] {
+  const out: StatModifier[] = new Array(modifiers.length);
+  for (let i = 0; i < modifiers.length; i++) {
+    const m = modifiers[i]!;
+    const exp = m.expiry;
+    out[i] = {
+      id: m.id,
+      targetRef: copyRef(m.targetRef),
+      stat: m.stat,
+      delta: m.delta,
+      sourceRef: copyRef(m.sourceRef),
+      abilityId: m.abilityId,
+      expiry:
+        exp.kind === "while_source_exists"
+          ? { kind: "while_source_exists", sourceRef: copyRef(exp.sourceRef) }
+          : exp.kind === "turn"
+            ? { kind: "turn", turnNumber: exp.turnNumber }
+            : exp.kind === "combat"
+              ? { kind: "combat", combatId: exp.combatId }
+              : { kind: "permanent" },
+    };
+  }
+  return out;
+}
+
+function copyPendingPrompt(
+  pending: DemoPendingPrompt | null,
+): DemoPendingPrompt | null {
+  if (!pending) return null;
+  if (pending.kind === "choose_direction") {
+    return {
+      kind: "choose_direction",
+      promptId: pending.promptId,
+      seatIndex: pending.seatIndex,
+    };
+  }
+  if (pending.kind === "select_damage_target") {
+    return {
+      kind: "select_damage_target",
+      promptId: pending.promptId,
+      seatIndex: pending.seatIndex,
+      amount: pending.amount,
+      sourceCardId: pending.sourceCardId,
+      candidateRefs: copyRefs(pending.candidateRefs),
+    };
+  }
+  return {
+    kind: "choose_guard",
+    promptId: pending.promptId,
+    seatIndex: pending.seatIndex,
+    attackerRef: copyRef(pending.attackerRef),
+    defender:
+      pending.defender.kind === "entity"
+        ? { kind: "entity", ref: copyRef(pending.defender.ref) }
+        : { kind: "team", teamId: pending.defender.teamId },
+    guardRefs: copyRefs(pending.guardRefs),
+  };
+}
+
+function copyGameOver(summary: GameOverSummary | null): GameOverSummary | null {
+  if (!summary) return null;
+  const out: GameOverSummary = {
+    reason: summary.reason,
+    winningSeats: summary.winningSeats.slice(),
+    losingSeats: summary.losingSeats.slice(),
+  };
+  if (summary.winningTeamId !== undefined) {
+    out.winningTeamId = summary.winningTeamId;
+  }
+  return out;
+}
+
+/**
+ * Performs typed copy-on-write duplication of `DemoState` without generic
+ * recursive `clone()` traversal, keeping Goja ES5 transitions fast and isolated.
+ */
+export function cloneDemoState(prevState: DemoState): DemoState {
+  return {
+    matchId: prevState.matchId,
+    formatId: prevState.formatId,
+    turnNumber: prevState.turnNumber,
+    phase: prevState.phase,
+    turnDirection: prevState.turnDirection,
+    seats: copySeats(prevState.seats),
+    teams: copyTeams(prevState.teams),
+    activeSeats: prevState.activeSeats.slice(),
+    activeTeamId: prevState.activeTeamId,
+    readyToEndSeats: prevState.readyToEndSeats.slice(),
+    hands: copyCardZoneMap(prevState.hands),
+    decks: copyCardZoneMap(prevState.decks),
+    graves: copyCardZoneMap(prevState.graves),
+    resources: copyResourceZoneMap(prevState.resources),
+    shields: copyCardZoneMap(prevState.shields),
+    bastions: copyBastionMap(prevState.bastions),
+    units: copyUnits(prevState.units),
+    modifiers: copyModifiers(prevState.modifiers),
+    pending: copyPendingPrompt(prevState.pending),
+    nextSeq: prevState.nextSeq,
+    gameOver: copyGameOver(prevState.gameOver),
+  };
 }
 
 function findSeat(
@@ -970,7 +1181,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
 
     let teams: TeamConfig[];
     if (format.teams && format.teams.length > 0) {
-      teams = clone(format.teams);
+      teams = copyTeams(format.teams);
     } else {
       teams = new Array(seed.seats.length);
       for (let i = 0; i < seed.seats.length; i++) {
@@ -1127,7 +1338,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
     if (!validIntent(intent)) return fail("INVALID_INTENT", "Malformed intent");
     if (prevState.readyToEndSeats.indexOf(seatIndex) >= 0)
       return fail("ALREADY_READY", "Seat has already ended its turn");
-    const state = clone(prevState);
+    const state = cloneDemoState(prevState);
     const events: MatchEvent[] = [];
 
     if (state.pending) {
@@ -1605,7 +1816,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
     if (state.gameOver) return fail("TERMINAL", "Match already ended");
     if (!seatAlive(state, seatIndex))
       return fail("SEAT_ELIMINATED", "Eliminated seat cannot act");
-    const next = clone(state);
+    const next = cloneDemoState(state);
     const events: MatchEvent[] = [];
     eliminateSeatOrTeam(next, seatIndex, "concession", ctx, events);
     return ok({ state: next, events, gameOver: next.gameOver });
@@ -2212,7 +2423,7 @@ export const demoElementsModule: GameModule<DemoState, DemoIntent> = {
         !ctx.skipLegalActions && viewer.kind === "seat"
           ? this.queryLegalActions(state, viewer.seatIndex, ctx)
           : null,
-      gameOver: state.gameOver ? clone(state.gameOver) : null,
+      gameOver: copyGameOver(state.gameOver),
     };
   },
 

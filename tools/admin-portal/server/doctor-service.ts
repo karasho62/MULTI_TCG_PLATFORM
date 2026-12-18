@@ -1,5 +1,6 @@
 import { VALID_PACK_ID_RE } from "./workspace-registry.js";
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -18,8 +19,11 @@ import {
   parseCommandString,
   runSubprocess,
 } from "./command-utils.js";
+import { getLlmRuntimeStats } from "./llm-client.js";
 import {
   computeDistFreshness,
+  getDirectoryContentSha256,
+  getDistContentSha256,
   getPackCacheStats,
   readPackManifest,
 } from "./pack-service.js";
@@ -141,21 +145,45 @@ async function probeGodotBinary(cwd: string): Promise<GodotProbeResult> {
   return { kind: "missing" };
 }
 
+type StagedPackEntry = DoctorReport["stagedPacks"][number];
+
 type StagedIndexCache =
   | { exists: false }
   | {
       exists: true;
       ok: true;
-      packs: DoctorReport["stagedPacks"];
-      packIds: Set<string>;
+      packs: StagedPackEntry[];
+      byPackId: Map<string, StagedPackEntry>;
     }
   | { exists: true; ok: false; error: string };
 
+const MAX_STAGED_INDEX_CACHE = 16;
+const stagedIndexStatCache = new Map<
+  string,
+  { sig: string; data: StagedIndexCache }
+>();
+
 function readStagedIndexCache(platformRoot: string): StagedIndexCache {
   const indexPath = path.join(platformRoot, ".local-packs", "index.json");
-  if (!fs.existsSync(indexPath)) {
+  let stat: fs.Stats | undefined;
+  try {
+    stat = fs.statSync(indexPath, { throwIfNoEntry: false });
+  } catch {
+    stat = undefined;
+  }
+  if (!stat) {
+    stagedIndexStatCache.delete(indexPath);
     return { exists: false };
   }
+  const sig = `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
+  const cached = stagedIndexStatCache.get(indexPath);
+  if (cached && cached.sig === sig) {
+    stagedIndexStatCache.delete(indexPath);
+    stagedIndexStatCache.set(indexPath, cached);
+    return cached.data;
+  }
+
+  let data: StagedIndexCache;
   try {
     const parsed = JSON.parse(
       fs.readFileSync(
@@ -172,21 +200,67 @@ function readStagedIndexCache(platformRoot: string): StagedIndexCache {
         packVersion: string;
         manifestPath: string;
         rulesPath: string;
+        contentSha256?: unknown;
       }>;
     };
-    const packs = Array.isArray(obj.packs) ? obj.packs : [];
-    return {
+    const packs: StagedPackEntry[] = Array.isArray(obj.packs)
+      ? obj.packs.map((p) => ({
+          packId: p.packId,
+          packVersion: p.packVersion,
+          manifestPath: p.manifestPath,
+          rulesPath: p.rulesPath,
+          ...(typeof p.contentSha256 === "string" &&
+          /^[a-f0-9]{64}$/i.test(p.contentSha256)
+            ? { contentSha256: p.contentSha256.toLowerCase() }
+            : {}),
+        }))
+      : [];
+    data = {
       exists: true,
       ok: true,
       packs,
-      packIds: new Set(packs.map((p) => p.packId)),
+      byPackId: new Map(packs.map((p) => [p.packId, p])),
     };
   } catch (err) {
-    return {
+    data = {
       exists: true,
       ok: false,
       error: err instanceof Error ? err.message : String(err),
     };
+  }
+
+  stagedIndexStatCache.delete(indexPath);
+  stagedIndexStatCache.set(indexPath, { sig, data });
+  if (stagedIndexStatCache.size > MAX_STAGED_INDEX_CACHE) {
+    const oldest = stagedIndexStatCache.keys().next().value;
+    if (oldest !== undefined) stagedIndexStatCache.delete(oldest);
+  }
+  return data;
+}
+
+export function getHealthStagedCount(platformRoot: string): number {
+  const staged = readStagedIndexCache(platformRoot);
+  return staged.exists && staged.ok ? staged.packs.length : 0;
+}
+
+function fileDigestsMatch(pathA: string, pathB: string): boolean {
+  try {
+    const statA = fs.statSync(pathA);
+    const statB = fs.statSync(pathB);
+    if (!statA.isFile() || !statB.isFile() || statA.size !== statB.size) {
+      return false;
+    }
+    const shaA = crypto
+      .createHash("sha256")
+      .update(fs.readFileSync(pathA))
+      .digest("hex");
+    const shaB = crypto
+      .createHash("sha256")
+      .update(fs.readFileSync(pathB))
+      .digest("hex");
+    return shaA === shaB;
+  } catch {
+    return false;
   }
 }
 
@@ -225,7 +299,8 @@ function inspectPackStaging(
     if (!stagedIndex.ok) {
       throw new Error(stagedIndex.error);
     }
-    if (!stagedIndex.packIds.has(packId)) {
+    const stagedMeta = stagedIndex.byPackId.get(packId);
+    if (!stagedMeta) {
       throw new Error("Pack missing from .local-packs/index.json");
     }
     let stagedVersion = "";
@@ -254,26 +329,29 @@ function inspectPackStaging(
     }
 
     if (hasDist) {
-      const distManifestPath = resolveInsideDir(
-        packDir,
-        "dist",
-        "manifest.json",
-      );
-      const distRulesPath = resolveInsideDir(packDir, "dist", "rules.es5.js");
-      const distLatest = Math.max(
-        fs.statSync(distManifestPath).mtimeMs,
-        fs.statSync(distRulesPath).mtimeMs,
-      );
-      const stagedOldest = Math.min(
-        fs.statSync(stagedManifestPath).mtimeMs,
-        fs.statSync(stagedRulesPath).mtimeMs,
-      );
-      if (distLatest > stagedOldest + 1000) {
+      let matches = false;
+      if (stagedMeta.contentSha256) {
+        const distSha256 = getDistContentSha256(packDir);
+        const stagedSha256 = getDirectoryContentSha256(dir);
+        matches =
+          distSha256 !== null &&
+          stagedSha256 !== null &&
+          distSha256 === stagedMeta.contentSha256 &&
+          stagedSha256 === stagedMeta.contentSha256;
+      } else {
+        matches = ["manifest.json", "rules.es5.js"].every((name) =>
+          fileDigestsMatch(
+            resolveInsideDir(packDir, "dist", name),
+            resolveInsideDir(dir, name),
+          ),
+        );
+      }
+      if (!matches) {
         return {
           stagingStatus: "stale",
           ...(stagedVersion ? { stagedVersion } : {}),
           stagingDetails:
-            "Built dist/ is newer than .local-packs/; re-run stage:packs",
+            "Built dist/ differs from .local-packs/; re-run stage:packs",
         };
       }
     }
@@ -664,6 +742,7 @@ export async function runDoctorReport(
       catalogIndexes: packCaches.catalogIndexes,
       authoringStores: authoringCaches.authoringStores,
     },
+    llmStats: getLlmRuntimeStats(),
   };
   checks.push({
     id: "studio-runtime",

@@ -47,7 +47,12 @@ export function isPlainObject(
     return false;
   }
   const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+  if (proto === Object.prototype || proto === null) return true;
+  // Support plain object literals created across Node VM / sandbox realms while still rejecting built-ins and custom classes.
+  return (
+    Object.getPrototypeOf(proto) === null &&
+    Object.prototype.toString.call(value) === "[object Object]"
+  );
 }
 
 export function validateParsedJsonBounds(

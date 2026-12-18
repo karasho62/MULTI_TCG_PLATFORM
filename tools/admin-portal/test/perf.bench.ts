@@ -9,7 +9,9 @@ import type {
 } from "@tcg/platform-kernel";
 import {
   compilePackCards,
+  exportAgentBatch,
   getDraftCardViewsPaged,
+  importAgentBatch,
   upsertCardDraft,
 } from "../server/authoring-service.js";
 import {
@@ -465,6 +467,45 @@ async function main() {
               `Expected >= 20 stale cards, got ${res.filteredTotal}`,
             );
           }
+        },
+      }),
+    );
+
+    const smallImportItems = stress20k.cardIds.slice(0, 2).map((cardId) => ({
+      cardId,
+      engineMode: "declarative" as const,
+      status: "needs_review" as const,
+      declarativeSpec: { trigger: "onPlay", bench: true },
+    }));
+    results.push(
+      await measureBenchCase({
+        id: "B3b-import-batch-small-on-20k",
+        description: "20k-pack targeted 2-card importAgentBatch",
+        softWarnMs: 25,
+        hardFailMs: 60,
+        multiplier: opts.multiplier,
+        strict: opts.strict,
+        warmup: 2,
+        iterations: 5,
+        run: async () => {
+          await importAgentBatch(stress20k.pack, { items: smallImportItems });
+        },
+      }),
+    );
+
+    const exportSliceIds = stress20k.cardIds.slice(0, 1000);
+    results.push(
+      await measureBenchCase({
+        id: "B3b-export-batch-20k",
+        description: "20k-pack >500-item compact exportAgentBatch",
+        softWarnMs: 120,
+        hardFailMs: 300,
+        multiplier: opts.multiplier,
+        strict: opts.strict,
+        warmup: 1,
+        iterations: 3,
+        run: () => {
+          exportAgentBatch(stress20k.pack, { cardIds: exportSliceIds });
         },
       }),
     );

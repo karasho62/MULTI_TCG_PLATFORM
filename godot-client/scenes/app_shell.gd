@@ -319,6 +319,9 @@ func _wire_signals() -> void:
 	)
 	cosmetics_scene.cosmetics_updated.connect(func() -> void:
 		_sync_mute_button()
+		lobby_scene.refresh_locale()
+		deck_lab_scene.refresh_locale()
+		cosmetics_scene.refresh_locale()
 		tabletop_scene.refresh_locale()
 		replay_scene.refresh_locale()
 	)
@@ -328,6 +331,8 @@ func _input(event: InputEvent) -> void:
 	if not is_visible_in_tree():
 		return
 	if deck_lab_scene != null and ((deck_lab_scene._json_dialog != null and deck_lab_scene._json_dialog.visible) or (deck_lab_scene._delete_dialog != null and deck_lab_scene._delete_dialog.visible)):
+		return
+	if replay_scene != null and replay_scene._delete_dialog != null and replay_scene._delete_dialog.visible:
 		return
 	if _error_bar.visible and event.is_action_pressed("ui_cancel") and not event.is_echo():
 		_dismiss_error_bar()
@@ -369,6 +374,8 @@ static func _find_first_focusable(root_node: Node) -> Control:
 	return null
 
 func _sync_mute_button() -> void:
+	if cosmetics != null:
+		TcgThemeFactory.apply_cosmetics(cosmetics)
 	if _mute_btn == null or cosmetics == null or i18n == null:
 		return
 	_mute_btn.text = i18n.tr_key("app.unmute_sfx" if cosmetics.sfx_muted else "app.mute_sfx")

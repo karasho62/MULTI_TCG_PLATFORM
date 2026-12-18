@@ -2,28 +2,40 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
+import { spawnSync } from "node:child_process";
 import * as acorn from "acorn";
 import {
   buildGamePack,
   validateEs5RuntimeStdlib,
 } from "../src/pack-builder.js";
+import {
+  ES5_PARSE_OPTIONS,
+  parseAndValidateEs5,
+  validateEs5RuntimeStdlib as validateEs5FromGuard,
+} from "@tcg/sdk/es5-ast-guard";
 import { generateSyntheticStressPack } from "./stress-pack.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { EntityRef, PromptCandidateMeta } from "@tcg/platform-kernel";
 import {
   advanceContinuation,
+  advanceContinuationStack,
   buildContinuousIndex,
+  cancelContinuation,
   cancelTrigger,
   collectGrantedKeywords,
+  createContinuationStack,
   currentPrioritySeat,
   getIndexedGrantedKeywords,
   getIndexedStatModifier,
+  isContinuationError,
   validateResourcePayment,
   nextBoundedUint,
   isValidSemver,
   mergeContinuousContributions,
   nextRngUint,
+  pushContinuationFrame,
+  remainingPriorityPasses,
   type EffectStep,
   type ContinuationFrame,
   buildInterleavedTeamStack,
@@ -47,6 +59,7 @@ import {
   removeModifiersBySource,
   removePrioritySeat,
   resumeContinuation,
+  resumeContinuationStack,
   rollDiceDeterministic,
   rollDiceWithRng,
   SDK_API_VERSION,
@@ -56,12 +69,17 @@ import {
   sortContinuousLayers,
   suggestResourcePayment,
   sumStatModifiers,
+  timeoutContinuation,
   upsertModifier,
   upsertModifiersBatch,
   type ContinuousLayerEntry,
   type KeywordGrant,
   type StatModifier,
 } from "../src/index.js";
+
+function parseAndValidateEs5Snippet(code: string): void {
+  parseAndValidateEs5(code, acorn.parse);
+}
 
 test("deterministic RNG shuffle and dice rolls are reproducible across calls", () => {
   const deck = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
@@ -2236,14 +2254,7 @@ test("Wave 7: ContinuationStack and ResourceShieldKit large-pool Map paths valid
 });
 
 test("Wave 8: ES5 stdlib AST guard rejects unguarded ES6+ globals/methods and allows guarded or shadowed ES5 code", async () => {
-  const parseAndValidate = (code: string) => {
-    const ast = acorn.parse(code, {
-      ecmaVersion: 5,
-      sourceType: "script",
-      locations: true,
-    });
-    validateEs5RuntimeStdlib(ast);
-  };
+  const parseAndValidate = parseAndValidateEs5Snippet;
 
   // Unguarded ES6+ globals
   for (const snippet of [
@@ -2424,14 +2435,7 @@ test("Wave 8: ES5 stdlib AST guard rejects unguarded ES6+ globals/methods and al
 });
 
 test("Wave 9: ES5 stdlib AST guard handles host aliases, dynamic computed lookups, and tricky guard forms", () => {
-  const parseAndValidate = (code: string) => {
-    const ast = acorn.parse(code, {
-      ecmaVersion: 5,
-      sourceType: "script",
-      locations: true,
-    });
-    validateEs5RuntimeStdlib(ast);
-  };
+  const parseAndValidate = parseAndValidateEs5Snippet;
 
   for (const snippet of [
     "var w = window;",
@@ -2653,14 +2657,7 @@ test("Wave 9: RNG ASCII fast path, ResourceShieldKit cost<=2 & NUL delimiter, St
 });
 
 test("Wave 10: RegExp flags AST guard, 0o755/0o644 pack outputs, consumeResourcePayment, fx.seq, and scheduler pendingOrder equality", async () => {
-  const parseAndValidate = (code: string) => {
-    const ast = acorn.parse(code, {
-      ecmaVersion: 5,
-      sourceType: "script",
-      locations: true,
-    });
-    validateEs5RuntimeStdlib(ast);
-  };
+  const parseAndValidate = parseAndValidateEs5Snippet;
 
   for (const snippet of [
     "var r1 = new RegExp('a', 'u');",
@@ -2816,4 +2813,259 @@ test("Wave 10: RegExp flags AST guard, 0o755/0o644 pack outputs, consumeResource
   assert.equal(cancelTrigger(q, q.items[0]!.id), true);
   const nextRunning = settleTriggerQueue(q, ring, 0);
   assert.equal(nextRunning?.id, q.items[1]!.id);
+});
+
+test("Wave 11: pure-Node es5-ast-guard import, multi-frame ContinuationStack, cancel/timeout helpers, and remainingPriorityPasses", () => {
+  // 1) Pure Node bare ESM import (no tsx) matches pack-builder re-export & respects custom labels
+  assert.equal(validateEs5FromGuard, validateEs5RuntimeStdlib);
+  assert.deepEqual(ES5_PARSE_OPTIONS, {
+    ecmaVersion: 5,
+    sourceType: "script",
+    locations: true,
+  });
+  assert.throws(
+    () =>
+      parseAndValidateEs5("var x = new Set();", acorn.parse, {
+        label: "Custom bundle",
+      }),
+    /Custom bundle uses unguarded ES6\+ global 'Set'/,
+  );
+  const nodeRes = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { parseAndValidateEs5 } from "@tcg/sdk/es5-ast-guard";
+       import * as acorn from "acorn";
+       parseAndValidateEs5("var a = 1;", acorn.parse);
+       try { parseAndValidateEs5("var s = new Map();", acorn.parse, { label: "BareNode" }); process.exit(2); }
+       catch (e) { if (!/BareNode/.test(e.message)) process.exit(3); }`,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(nodeRes.status, 0, nodeRes.stderr);
+
+  // 2) Multi-frame LIFO ContinuationStack with child push, JSON round-trip, and combined step cap
+  let nextPid = 1;
+  const log: string[] = [];
+  const stack = createContinuationStack();
+  pushContinuationFrame(stack, {
+    frameId: "parent",
+    sourceRef: { entityId: "u1", generation: 1 },
+    controllerSeat: 0,
+    cardId: "C1",
+    abilityId: "parent-ab",
+    steps: [
+      fx.op("parent_before"),
+      fx.op("spawn_child"),
+      fx.op("parent_after"),
+    ],
+  });
+  const ctx = {
+    state: { log },
+    allocatePromptId: () => `p-${nextPid++}`,
+    executeOp: (st: { log: string[] }, op: string) => {
+      st.log.push(op);
+      if (op === "spawn_child") {
+        pushContinuationFrame(stack, {
+          frameId: "child",
+          sourceRef: { entityId: "u2", generation: 1 },
+          controllerSeat: 1,
+          cardId: "C2",
+          abilityId: "child-ab",
+          steps: [
+            fx.chooseOption(
+              "mode",
+              1,
+              { en: "Choose" },
+              [
+                { id: "opt-a", label: { en: "A" } },
+                { id: "opt-b", label: { en: "B" } },
+              ],
+              { cancelable: true },
+            ),
+            fx.when("mode", [fx.op("child_picked")]),
+          ],
+        });
+      }
+      return op;
+    },
+  };
+  const paused = advanceContinuationStack(stack, ctx);
+  assert.equal(paused.done, false);
+  assert.equal(paused.activeFrameId, "child");
+  assert.equal(paused.prompt?.seatIndex, 1);
+  assert.deepEqual(log, ["parent_before", "spawn_child"]);
+
+  // JSON round-trip preserves full stack before resuming
+  const restored = JSON.parse(JSON.stringify(stack)) as typeof stack;
+  assert.equal(
+    resumeContinuationStack(restored, paused.prompt!.promptId, "opt-b"),
+    true,
+  );
+  const completed = advanceContinuationStack(restored, ctx);
+  assert.equal(completed.done, true);
+  assert.equal(completed.activeFrameId, null);
+  assert.equal(restored.frames.length, 0);
+  assert.deepEqual(log, [
+    "parent_before",
+    "spawn_child",
+    "child_picked",
+    "parent_after",
+  ]);
+
+  // Combined maxTotalSteps guard throws structured ContinuationError
+  const cappedStack = createContinuationStack();
+  pushContinuationFrame(cappedStack, {
+    frameId: "f-cap",
+    sourceRef: { entityId: "u1", generation: 1 },
+    controllerSeat: 0,
+    cardId: "C1",
+    abilityId: "ab-cap",
+    steps: [fx.op("s1"), fx.op("s2"), fx.op("s3")],
+  });
+  assert.throws(
+    () => advanceContinuationStack(cappedStack, ctx, 2),
+    (err: unknown) =>
+      isContinuationError(err) &&
+      err.code === "MAX_STEPS_EXCEEDED" &&
+      err.frameId === "f-cap",
+  );
+
+  // Op failure wraps in typed OP_EXECUTION_FAILED without dropping frame identity
+  const errFrame = createContinuationFrame({
+    frameId: "f-err",
+    sourceRef: { entityId: "u1", generation: 1 },
+    controllerSeat: 0,
+    cardId: "C-ERR",
+    abilityId: "ab-err",
+    steps: [fx.op("boom")],
+  });
+  assert.throws(
+    () =>
+      advanceContinuation(errFrame, {
+        state: {},
+        allocatePromptId: () => "p0",
+        executeOp: () => {
+          throw new Error("boom-cause");
+        },
+      }),
+    (err: unknown) =>
+      isContinuationError(err) &&
+      err.code === "OP_EXECUTION_FAILED" &&
+      err.opType === "boom" &&
+      err.cardId === "C-ERR",
+  );
+
+  // 3) cancelContinuation with abortOnCancel and timeoutContinuation (fallback/canceled/aborted)
+  const abortStack = createContinuationStack();
+  pushContinuationFrame(abortStack, {
+    frameId: "f-abort",
+    sourceRef: { entityId: "u1", generation: 1 },
+    controllerSeat: 0,
+    cardId: "C1",
+    abilityId: "ab-abort",
+    steps: [
+      fx.chooseEntities(
+        "targets",
+        0,
+        { en: "Pick" },
+        [{ entityId: "t1", generation: 1 }],
+        1,
+        1,
+        {
+          ordered: true,
+          strictMin: true,
+          cancelable: true,
+          abortOnCancel: true,
+        },
+      ),
+      fx.op("never_runs"),
+    ],
+  });
+  const abortPaused = advanceContinuationStack(abortStack, ctx);
+  assert.equal(abortPaused.done, false);
+  assert.deepEqual(
+    cancelContinuation(abortStack, abortPaused.prompt!.promptId),
+    {
+      ok: true,
+      canceled: true,
+      aborted: true,
+    },
+  );
+  assert.equal(abortStack.frames.length, 0);
+
+  // timeoutContinuation: fallback -> canceled -> aborted
+  const tStack = createContinuationStack();
+  pushContinuationFrame(tStack, {
+    frameId: "f-t1",
+    sourceRef: { entityId: "u1", generation: 1 },
+    controllerSeat: 0,
+    cardId: "C1",
+    abilityId: "ab-t1",
+    steps: [
+      fx.chooseOption(
+        "m",
+        0,
+        { en: "Opt" },
+        [{ id: "x", label: { en: "X" } }],
+        {
+          cancelable: false,
+        },
+      ),
+    ],
+  });
+  const tp1 = advanceContinuationStack(tStack, ctx);
+  assert.deepEqual(timeoutContinuation(tStack, tp1.prompt!.promptId, "x"), {
+    resolved: true,
+    mode: "fallback",
+  });
+  assert.equal(advanceContinuationStack(tStack, ctx).done, true);
+
+  pushContinuationFrame(tStack, {
+    frameId: "f-t2",
+    sourceRef: { entityId: "u1", generation: 1 },
+    controllerSeat: 0,
+    cardId: "C1",
+    abilityId: "ab-t2",
+    steps: [
+      fx.chooseOption(
+        "m",
+        0,
+        { en: "Opt" },
+        [{ id: "x", label: { en: "X" } }],
+        {
+          cancelable: false,
+        },
+      ),
+      fx.op("skipped_after_timeout"),
+    ],
+  });
+  const tp2 = advanceContinuationStack(tStack, ctx);
+  assert.deepEqual(timeoutContinuation(tStack, tp2.prompt!.promptId), {
+    resolved: true,
+    mode: "aborted",
+  });
+  assert.equal(tStack.frames.length, 0);
+
+  // 4) remainingPriorityPasses across 3-seat priority window
+  const pw = openPriorityWindow({
+    windowId: "pw-1",
+    seats: [
+      { seatIndex: 0, playerId: "p0", eliminated: false },
+      { seatIndex: 1, playerId: "p1", eliminated: false },
+      { seatIndex: 2, playerId: "p2", eliminated: false },
+    ],
+    startSeat: 0,
+    includeStart: true,
+  });
+  assert.equal(remainingPriorityPasses(pw), 3);
+  recordPriorityPass(pw);
+  assert.equal(remainingPriorityPasses(pw), 2);
+  recordPriorityAction(pw);
+  assert.equal(remainingPriorityPasses(pw), 3);
+  recordPriorityPass(pw);
+  recordPriorityPass(pw);
+  recordPriorityPass(pw);
+  assert.equal(remainingPriorityPasses(pw), 0);
 });

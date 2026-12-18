@@ -62,6 +62,7 @@ const REQUIRED_STUDIO_ERROR_CODES: StudioErrorCode[] = [
   "JOB_CONCURRENCY_LIMIT",
   "JOB_NOT_FOUND",
   "LLM_ABORTED",
+  "LLM_CIRCUIT_OPEN",
   "LLM_EMPTY_RESPONSE",
   "LLM_INVALID_JSON",
   "LLM_NETWORK_ERROR",
@@ -87,6 +88,7 @@ const REQUIRED_STUDIO_ERROR_CODES: StudioErrorCode[] = [
   "PAYLOAD_TOO_LARGE",
   "PROPOSAL_NOT_FOUND",
   "READ_ONLY_PACK",
+  "REPLAY_NOT_FOUND",
   "REQUEST_ABORTED",
   "REVISION_CONFLICT",
   "SHUTDOWN",
@@ -125,7 +127,7 @@ describe("i18n", () => {
     }
   });
 
-  it("covers all 82 StudioErrorCode and 6 web error codes across en/ja/zh", () => {
+  it("covers all 84 StudioErrorCode and 6 web error codes across en/ja/zh", () => {
     const expectedCodes = new Set<string>([
       ...REQUIRED_STUDIO_ERROR_CODES,
       ...WEB_ONLY_ERROR_CODES,

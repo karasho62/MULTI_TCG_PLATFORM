@@ -30,8 +30,6 @@ import {
   findPackCardMetadata,
   getPackCatalogSignature,
   loadPackCardLazyEntries,
-  loadPackCardMetadataEntries,
-  loadPackCardRecords,
   readPackBoard,
   readPackManifest,
   validateAllPresets,
@@ -57,6 +55,7 @@ import type {
   JobRecord,
   LlmCardGenerationOutcome,
   LlmGenerateResult,
+  LlmTokenUsage,
   PackAuditReport,
   ReviewStatus,
 } from "./studio-types.js";
@@ -582,13 +581,18 @@ function persistAuthoringStore(
   return next;
 }
 
-function persistSingleCardDraft(
+type DraftUpdateEntry = {
+  cardId: string;
+  draft: AuthoringCardDraft;
+  currentCardDigest?: string;
+};
+
+function persistBatchDraftUpdates(
   pack: DiscoveredPack,
   store: AuthoringStore,
-  cardId: string,
-  draft: AuthoringCardDraft,
-  currentCardDigest?: string,
+  updates: ReadonlyArray<DraftUpdateEntry>,
 ): AuthoringStore {
+  if (updates.length === 0) return store;
   const filePath = resolveInsideDirForWrite(
     getAuthoringDir(pack),
     "drafts.json",
@@ -603,42 +607,61 @@ function persistSingleCardDraft(
   ) {
     const nextRevision = revisionOf(store.revision) + 1;
     const updatedAt = new Date().toISOString();
-    const b = draftBucketIndex(cardId);
-    const prevBucket = cached.buckets[b]!;
-    const isNew = !prevBucket.draftById.has(cardId);
-    const nextCount = isNew ? cached.draftCount! + 1 : cached.draftCount!;
-    const nextMap = new Map(prevBucket.draftById);
-    nextMap.set(cardId, draft);
-    const parts = new Array<string>(nextMap.size);
-    let idx = 0;
-    for (const [id, item] of nextMap) {
-      parts[idx++] = `${JSON.stringify(id)}:${JSON.stringify(item)}`;
+    const touchedBuckets = new Map<number, Map<string, AuthoringCardDraft>>();
+    let nextCount = cached.draftCount!;
+    for (const u of updates) {
+      const b = draftBucketIndex(u.cardId);
+      let nextMap = touchedBuckets.get(b);
+      if (!nextMap) {
+        nextMap = new Map(cached.buckets[b]!.draftById);
+        touchedBuckets.set(b, nextMap);
+      }
+      if (!nextMap.has(u.cardId)) nextCount++;
+      nextMap.set(u.cardId, u.draft);
     }
-    const bucketJson = parts.join(",");
+    const serializedBuckets = new Map<number, string>();
+    for (const [b, nextMap] of touchedBuckets) {
+      const parts = new Array<string>(nextMap.size);
+      let idx = 0;
+      for (const [id, item] of nextMap) {
+        parts[idx++] = `${JSON.stringify(id)}:${JSON.stringify(item)}`;
+      }
+      serializedBuckets.set(b, parts.join(","));
+    }
     const nonEmpty: string[] = [];
     for (let i = 0; i < DRAFT_BUCKET_COUNT; i++) {
-      const j = i === b ? bucketJson : cached.buckets[i]!.json;
+      const j = serializedBuckets.get(i) ?? cached.buckets[i]!.json;
       if (j) nonEmpty.push(j);
     }
     const serialized = `{"schema":${JSON.stringify(AUTHORING_STORE_SCHEMA)},"revision":${nextRevision},"packId":${JSON.stringify(pack.packId)},"updatedAt":${JSON.stringify(updatedAt)},"drafts":{${nonEmpty.join(",")}}}\n`;
     withReadOnlyPackGuard(pack.packId, () => {
       atomicWriteFileSync(filePath, serialized, { fsync: false });
     });
-    store.drafts[cardId] = draft;
+    for (const u of updates) {
+      store.drafts[u.cardId] = u.draft;
+    }
     store.revision = nextRevision;
     store.updatedAt = updatedAt;
-    cached.buckets[b] = { draftById: nextMap, json: bucketJson };
+    for (const [b, nextMap] of touchedBuckets) {
+      cached.buckets[b] = {
+        draftById: nextMap,
+        json: serializedBuckets.get(b)!,
+      };
+    }
     cached.draftCount = nextCount;
     if (cached.staleCardIds) {
-      if (currentCardDigest !== undefined) {
-        if (draft.sourceDigest !== currentCardDigest) {
-          cached.staleCardIds.add(cardId);
+      for (const u of updates) {
+        if (u.currentCardDigest !== undefined) {
+          if (u.draft.sourceDigest !== u.currentCardDigest) {
+            cached.staleCardIds.add(u.cardId);
+          } else {
+            cached.staleCardIds.delete(u.cardId);
+          }
         } else {
-          cached.staleCardIds.delete(cardId);
+          delete cached.staleCatalogSig;
+          delete cached.staleCardIds;
+          break;
         }
-      } else {
-        delete cached.staleCatalogSig;
-        delete cached.staleCardIds;
       }
     }
     try {
@@ -656,17 +679,34 @@ function persistSingleCardDraft(
     return store;
   }
 
+  const nextDrafts = { ...store.drafts };
+  for (const u of updates) {
+    nextDrafts[u.cardId] = u.draft;
+  }
   return persistAuthoringStore(
     pack,
     {
       ...store,
-      drafts: {
-        ...store.drafts,
-        [cardId]: draft,
-      },
+      drafts: nextDrafts,
     },
     false,
   );
+}
+
+function persistSingleCardDraft(
+  pack: DiscoveredPack,
+  store: AuthoringStore,
+  cardId: string,
+  draft: AuthoringCardDraft,
+  currentCardDigest?: string,
+): AuthoringStore {
+  return persistBatchDraftUpdates(pack, store, [
+    {
+      cardId,
+      draft,
+      ...(currentCardDigest !== undefined ? { currentCardDigest } : {}),
+    },
+  ]);
 }
 
 export function saveAuthoringStore(
@@ -882,7 +922,7 @@ export async function upsertCardDraft(
   input: UpsertDraftInput,
 ): Promise<AuthoringCardDraft> {
   validateUpsertDraftInput(input);
-  return packMutex.withLock(packLockKey(pack.packDir), () => {
+  return packMutex.withLock(packLockKey(pack.packDir), async () => {
     const manifest = readPackManifest(pack);
     const card = findPackCardMetadata(pack, manifest, cardId);
     if (!card) {
@@ -1248,7 +1288,7 @@ export async function uploadInboxFile(
     contentBase64?: string;
   },
 ): Promise<{ file: InboxFileEntry; scan: InboxScanResult }> {
-  return packMutex.withLock(packLockKey(pack.packDir), () => {
+  return packMutex.withLock(packLockKey(pack.packDir), async () => {
     const safeName = sanitizeFilename(input.filename);
     const inboxDir = getInboxDir(pack);
     const targetPath = resolveInsideDirForWrite(inboxDir, safeName);
@@ -1745,7 +1785,11 @@ export async function compilePackCards(
     let proposedCount = 0;
 
     const batchNow = new Date().toISOString();
-    for (const rec of selected) {
+    for (let idx = 0; idx < selected.length; idx++) {
+      if (idx > 0 && idx % 1000 === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      const rec = selected[idx]!;
       const { declarativeSpec, unparsedClauses } = buildFallbackDeclarativeSpec(
         rec.card,
       );
@@ -1792,6 +1836,77 @@ export async function compilePackCards(
 
 // --- Dual-Entry Generation: 2) LLM API Generation ---
 
+const LLM_BATCH_CONCURRENCY = 3;
+
+function buildTargetedCardDigestMap(
+  pack: DiscoveredPack,
+  manifest: PackManifest,
+  cardIds: ReadonlyArray<string>,
+): Map<string, { card: CardMetadata; sourceDigest: string }> {
+  const uniqueIds = Array.from(new Set(cardIds));
+  const map = new Map<string, { card: CardMetadata; sourceDigest: string }>();
+  if (uniqueIds.length === 0) return map;
+  if (uniqueIds.length <= 200) {
+    for (const id of uniqueIds) {
+      const card = findPackCardMetadata(pack, manifest, id);
+      if (card) {
+        map.set(id, { card, sourceDigest: computeCardSourceDigest(card) });
+      }
+    }
+    return map;
+  }
+  const wanted = new Set(uniqueIds);
+  for (const entry of loadPackCardLazyEntries(pack, manifest)) {
+    if (wanted.has(entry.card.cardId)) {
+      map.set(entry.card.cardId, {
+        card: entry.card,
+        sourceDigest: entry.getSourceDigest(),
+      });
+    }
+  }
+  return map;
+}
+
+async function runBoundedPool<T, R>(
+  items: ReadonlyArray<T>,
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+  signal?: AbortSignal,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  let hasError = false;
+  let firstError: unknown;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (!hasError) {
+      if (signal?.aborted) {
+        hasError = true;
+        firstError = new StudioError(
+          408,
+          "LLM_ABORTED",
+          "LLM API request aborted",
+        );
+        return;
+      }
+      const idx = nextIndex++;
+      if (idx >= items.length) return;
+      try {
+        results[idx] = await worker(items[idx]!, idx);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  });
+  await Promise.all(runners);
+  if (hasError) throw firstError;
+  return results;
+}
+
 export async function generatePackCardsWithLlm(
   registry: WorkspaceRegistry,
   pack: DiscoveredPack,
@@ -1814,8 +1929,7 @@ export async function generatePackCardsWithLlm(
   const settings = registry.getSettings();
   const manifest = readPackManifest(pack);
   const board = readPackBoard(pack, manifest);
-  const records = loadPackCardMetadataEntries(pack, manifest);
-  const recordMap = new Map(records.map((r) => [r.card.cardId, r]));
+  const recordMap = buildTargetedCardDigestMap(pack, manifest, uniqueCardIds);
   const dryRun = input.dryRun === true;
   if (!dryRun && !isDirWritable(pack.packDir)) {
     throw new StudioError(
@@ -1825,84 +1939,141 @@ export async function generatePackCardsWithLlm(
     );
   }
 
-  const outcomes: LlmCardGenerationOutcome[] = [];
   let totalAttempts = 0;
   let totalRetriedRequests = 0;
   let totalRetryDelayMs = 0;
+  let inputTokensSum = 0;
+  let outputTokensSum = 0;
+  let totalTokensSum = 0;
+  let hasInputTokens = false;
+  let hasOutputTokens = false;
+  let hasTotalTokens = false;
+  const resolvedModelSet = new Set<string>();
 
-  for (const cardId of uniqueCardIds) {
-    const rec = recordMap.get(cardId);
-    if (!rec) {
-      outcomes.push({
-        cardId,
-        action: "error",
-        error: `Card '${cardId}' not found`,
+  const outcomes = await runBoundedPool(
+    uniqueCardIds,
+    LLM_BATCH_CONCURRENCY,
+    async (cardId): Promise<LlmCardGenerationOutcome> => {
+      const rec = recordMap.get(cardId);
+      if (!rec) {
+        return {
+          cardId,
+          action: "error",
+          error: `Card '${cardId}' not found`,
+        };
+      }
+
+      const generated = await generateCardRulesWithLlm({
+        config: settings.llm,
+        manifest,
+        board,
+        card: rec.card,
+        ...(input.instructions !== undefined
+          ? { instructions: input.instructions }
+          : {}),
+        ...(input.signal !== undefined ? { signal: input.signal } : {}),
       });
-      continue;
-    }
+      if (generated.retryStats) {
+        totalAttempts += generated.retryStats.attempts;
+        totalRetriedRequests += generated.retryStats.retriedRequests;
+        totalRetryDelayMs += generated.retryStats.totalRetryDelayMs;
+      }
+      if (generated.tokenUsage) {
+        if (generated.tokenUsage.inputTokens !== undefined) {
+          inputTokensSum += generated.tokenUsage.inputTokens;
+          hasInputTokens = true;
+        }
+        if (generated.tokenUsage.outputTokens !== undefined) {
+          outputTokensSum += generated.tokenUsage.outputTokens;
+          hasOutputTokens = true;
+        }
+        if (generated.tokenUsage.totalTokens !== undefined) {
+          totalTokensSum += generated.tokenUsage.totalTokens;
+          hasTotalTokens = true;
+        }
+      }
+      if (generated.resolvedModel) {
+        resolvedModelSet.add(generated.resolvedModel);
+      }
 
-    const cardDigest = computeCardSourceDigest(rec.card);
-    const generated = await generateCardRulesWithLlm({
-      config: settings.llm,
-      manifest,
-      board,
-      card: rec.card,
-      ...(input.instructions !== undefined
-        ? { instructions: input.instructions }
-        : {}),
-      ...(input.signal !== undefined ? { signal: input.signal } : {}),
-    });
-    if (generated.retryStats) {
-      totalAttempts += generated.retryStats.attempts;
-      totalRetriedRequests += generated.retryStats.retriedRequests;
-      totalRetryDelayMs += generated.retryStats.totalRetryDelayMs;
-    }
+      const proposal: AuthoringProposal = {
+        source: "llm",
+        sourceDigest: rec.sourceDigest,
+        engineMode: generated.engineMode,
+        unparsedClauses: generated.unparsedClauses,
+        createdAt: new Date().toISOString(),
+        declarativeSpec: generated.declarativeSpec,
+        ...(generated.scriptSnippet !== undefined
+          ? { scriptSnippet: generated.scriptSnippet }
+          : {}),
+        ...(generated.notes !== undefined ? { notes: generated.notes } : {}),
+      };
 
-    const proposal: AuthoringProposal = {
-      source: "llm",
-      sourceDigest: cardDigest,
-      engineMode: generated.engineMode,
-      unparsedClauses: generated.unparsedClauses,
-      createdAt: new Date().toISOString(),
-      declarativeSpec: generated.declarativeSpec,
-      ...(generated.scriptSnippet !== undefined
-        ? { scriptSnippet: generated.scriptSnippet }
-        : {}),
-      ...(generated.notes !== undefined ? { notes: generated.notes } : {}),
-    };
+      return {
+        cardId,
+        action: "preview",
+        proposal,
+        engineMode: generated.engineMode,
+        unparsedClauses: generated.unparsedClauses,
+      };
+    },
+    input.signal,
+  );
 
-    outcomes.push({
-      cardId,
-      action: "preview",
-      proposal,
-      engineMode: generated.engineMode,
-      unparsedClauses: generated.unparsedClauses,
-    });
-  }
   if (!dryRun)
     await packMutex.withLock(packLockKey(pack.packDir), () => {
-      const store = loadAuthoringStore(pack);
-      const live = new Map(
-        loadPackCardMetadataEntries(pack).map((r) => [r.card.cardId, r.card]),
+      const store = loadAuthoringStoreReadOnly(pack);
+      const liveManifest = readPackManifest(pack);
+      const live = buildTargetedCardDigestMap(
+        pack,
+        liveManifest,
+        uniqueCardIds,
       );
-      let dirty = false;
+      const stagedDrafts: Record<string, AuthoringCardDraft> = {};
+      const stagedStore: AuthoringStore = { ...store, drafts: stagedDrafts };
+      const updatesById = new Map<string, DraftUpdateEntry>();
       for (const outcome of outcomes) {
         if (!outcome.proposal) continue;
-        const card = live.get(outcome.cardId);
-        if (!card) {
+        const liveEntry = live.get(outcome.cardId);
+        if (!liveEntry) {
           outcome.action = "error";
           outcome.error = "Card removed during generation";
           continue;
         }
-        outcome.action = applyGeneratedProposalToStore(
-          store,
-          card,
+        const existing = store.drafts[outcome.cardId];
+        if (
+          existing &&
+          !Object.prototype.hasOwnProperty.call(stagedDrafts, outcome.cardId)
+        ) {
+          stagedDrafts[outcome.cardId] = cloneAuthoringDraft(existing);
+        }
+        const res = applyGeneratedProposalToStore(
+          stagedStore,
+          liveEntry.card,
           outcome.proposal,
-        ).action;
-        dirty = true;
+          liveEntry.sourceDigest,
+        );
+        outcome.action = res.action;
+        updatesById.set(outcome.cardId, {
+          cardId: outcome.cardId,
+          draft: res.draft,
+          currentCardDigest: liveEntry.sourceDigest,
+        });
       }
-      if (dirty) saveAuthoringStore(pack, store);
+      if (updatesById.size > 0) {
+        persistBatchDraftUpdates(pack, store, Array.from(updatesById.values()));
+      }
     });
+
+  const tokenUsage: LlmTokenUsage | undefined =
+    hasInputTokens || hasOutputTokens || hasTotalTokens
+      ? {
+          ...(hasInputTokens ? { inputTokens: inputTokensSum } : {}),
+          ...(hasOutputTokens ? { outputTokens: outputTokensSum } : {}),
+          ...(hasTotalTokens ? { totalTokens: totalTokensSum } : {}),
+        }
+      : undefined;
+
   return {
     packId: pack.packId,
     provider: settings.llm.provider,
@@ -1914,6 +2085,10 @@ export async function generatePackCardsWithLlm(
       retriedRequests: totalRetriedRequests,
       totalRetryDelayMs,
     },
+    ...(tokenUsage ? { tokenUsage } : {}),
+    ...(resolvedModelSet.size > 0
+      ? { resolvedModels: Array.from(resolvedModelSet) }
+      : {}),
   };
 }
 
@@ -2056,9 +2231,14 @@ export function exportAgentBatch(
   const jsonPath = resolveInsideDirForWrite(batchesDir, `${batchId}.json`);
   const markdownPath = resolveInsideDirForWrite(batchesDir, `${batchId}.md`);
 
+  const batchJson =
+    items.length > 500
+      ? JSON.stringify(bundle) + "\n"
+      : JSON.stringify(bundle, null, 2) + "\n";
+
   withReadOnlyPackGuard(pack.packId, () => {
     fs.mkdirSync(batchesDir, { recursive: true });
-    atomicWriteFileSync(jsonPath, JSON.stringify(bundle, null, 2) + "\n");
+    atomicWriteFileSync(jsonPath, batchJson);
     atomicWriteFileSync(markdownPath, renderAgentBatchMarkdown(bundle));
   });
 
@@ -2119,7 +2299,7 @@ export async function importAgentBatch(
     items?: AgentBatchImportEntry[];
   },
 ): Promise<AgentBatchImportResult> {
-  return packMutex.withLock(packLockKey(pack.packDir), () => {
+  return packMutex.withLock(packLockKey(pack.packDir), async () => {
     let entries: AgentBatchImportEntry[] | undefined = input.items;
     const digests = new Map<string, string>();
     if (input.batchId) {
@@ -2173,15 +2353,26 @@ export async function importAgentBatch(
     }
 
     const manifest = readPackManifest(pack);
-    const records = loadPackCardRecords(pack, manifest);
-    const cardMap = new Map(records.map((r) => [r.card.cardId, r]));
-    const store = loadAuthoringStore(pack);
+    const targetedIds: string[] = [];
+    for (const item of entries) {
+      if (isPlainObject(item) && typeof item.cardId === "string") {
+        targetedIds.push(item.cardId);
+      }
+    }
+    const cardMap = buildTargetedCardDigestMap(pack, manifest, targetedIds);
+    const store = loadAuthoringStoreReadOnly(pack);
+    const stagedDrafts: Record<string, AuthoringCardDraft> = {};
+    const stagedStore: AuthoringStore = { ...store, drafts: stagedDrafts };
+    const updatesById = new Map<string, DraftUpdateEntry>();
 
     const applied: string[] = [];
     const proposed: string[] = [];
     const skipped: Array<{ cardId: string; reason: string }> = [];
 
     for (let idx = 0; idx < entries.length; idx++) {
+      if (idx > 0 && idx % 1000 === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
       const item = entries[idx];
       if (!isPlainObject(item) || typeof item.cardId !== "string") {
         skipped.push({ cardId: "(unknown)", reason: "Missing cardId" });
@@ -2276,7 +2467,8 @@ export async function importAgentBatch(
         item.engineMode !== undefined ||
         item.unparsedClauses !== undefined ||
         item.notes !== undefined;
-      const existingDraft = store.drafts[item.cardId];
+      const existingDraft =
+        stagedDrafts[item.cardId] ?? store.drafts[item.cardId];
       const hasDigestDrift =
         existingDraft !== undefined &&
         sourceDigest !== undefined &&
@@ -2290,8 +2482,15 @@ export async function importAgentBatch(
         continue;
       }
 
+      if (
+        existingDraft &&
+        !Object.prototype.hasOwnProperty.call(stagedDrafts, item.cardId)
+      ) {
+        stagedDrafts[item.cardId] = cloneAuthoringDraft(existingDraft);
+      }
+
       const res = applyGeneratedProposalToStore(
-        store,
+        stagedStore,
         rec.card,
         {
           ...(sourceDigest !== undefined ? { sourceDigest } : {}),
@@ -2313,6 +2512,11 @@ export async function importAgentBatch(
         },
         rec.sourceDigest,
       );
+      updatesById.set(item.cardId, {
+        cardId: item.cardId,
+        draft: res.draft,
+        currentCardDigest: rec.sourceDigest,
+      });
       if (res.action === "proposed") {
         proposed.push(item.cardId);
       } else {
@@ -2320,8 +2524,8 @@ export async function importAgentBatch(
       }
     }
 
-    if (applied.length > 0 || proposed.length > 0) {
-      saveAuthoringStore(pack, store);
+    if (updatesById.size > 0) {
+      persistBatchDraftUpdates(pack, store, Array.from(updatesById.values()));
     }
     return {
       packId: pack.packId,
@@ -2342,7 +2546,7 @@ export async function batchVerifyDrafts(
     !input.cardIds.every(validId)
   )
     throw new StudioError(400, "INVALID_CARD_ID", "Provide valid card IDs");
-  return packMutex.withLock(packLockKey(pack.packDir), () => {
+  return packMutex.withLock(packLockKey(pack.packDir), async () => {
     const { cards, store } = getDraftCardViews(pack);
     const views = new Map(cards.map((v) => [v.card.cardId, v]));
     const verified: string[] = [];
@@ -2411,7 +2615,7 @@ export async function emitPackCode(
     force?: boolean;
   },
 ): Promise<EmitPackCodeResult> {
-  return packMutex.withLock(packLockKey(pack.packDir), () => {
+  return packMutex.withLock(packLockKey(pack.packDir), async () => {
     const manifest = readPackManifest(pack);
     const { cards } = getDraftCardViews(pack);
     const requestedIds =

@@ -63,6 +63,17 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
   > | null>(null);
 
   const [replays, setReplays] = useState<Array<Record<string, unknown>>>([]);
+  const [replayPackFilter, setReplayPackFilter] = useState("");
+  const [replayFormatFilter, setReplayFormatFilter] = useState("");
+  const replayPackFilterRef = useRef(replayPackFilter);
+  replayPackFilterRef.current = replayPackFilter;
+  const replayFormatFilterRef = useRef(replayFormatFilter);
+  replayFormatFilterRef.current = replayFormatFilter;
+  const [pendingDeleteReplay, setPendingDeleteReplay] = useState<{
+    replayId: string;
+    packId: string;
+    formatId: string;
+  } | null>(null);
   const [selectedReplay, setSelectedReplay] = useState<Record<
     string,
     unknown
@@ -73,6 +84,9 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
     unknown
   > | null>(null);
 
+  const reloadReplaysBtnRef = useRef<HTMLButtonElement | null>(null);
+  const deleteBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const pendingReplayFocusRef = useRef<{ nextIdx: number } | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const loadRef = useRef<AbortController | null>(null);
   const replaysAbortRef = useRef<AbortController | null>(null);
@@ -83,6 +97,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
   const reloadReplays = async (
     fromAction = false,
     parentSignal?: AbortSignal,
+    overrideFilters?: { packId?: string; formatId?: string },
   ) => {
     let localController: AbortController | null = null;
     if (!parentSignal) {
@@ -97,8 +112,17 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       setErrorRetry(null);
       setActionBusy(true);
     }
+    const filterPack = overrideFilters?.packId ?? replayPackFilterRef.current;
+    const filterFmt =
+      overrideFilters?.formatId ?? replayFormatFilterRef.current;
     try {
-      const result = await studioApi.listNakamaReplays(signal);
+      const result = await studioApi.listNakamaReplays(
+        {
+          ...(filterPack ? { packId: filterPack } : {}),
+          ...(filterFmt ? { formatId: filterFmt } : {}),
+        },
+        signal,
+      );
       if (mountedRef.current && !signal.aborted) {
         setReplays(result.replays);
         if (fromAction) {
@@ -111,7 +135,10 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       }
     } catch (err) {
       if (mountedRef.current && !signal.aborted && !isAbortError(err)) {
-        setErrorRetry(() => () => void reloadReplays(fromAction));
+        setErrorRetry(
+          () => () =>
+            void reloadReplays(fromAction, undefined, overrideFilters),
+        );
         setErrorBanner({
           kind: "error",
           text: err instanceof Error ? err.message : String(err),
@@ -290,6 +317,59 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
     });
   };
 
+  const handleConfirmDeleteReplay = (target: {
+    replayId: string;
+    packId: string;
+    formatId: string;
+  }) => {
+    const targetIdx = replays.findIndex(
+      (rep) => String(rep.replayId ?? "") === target.replayId,
+    );
+    return runAction(async (signal) => {
+      await studioApi.deleteNakamaReplay(target.replayId, signal);
+      if (!mountedRef.current || signal.aborted) return;
+      pendingReplayFocusRef.current = { nextIdx: Math.max(0, targetIdx) };
+      setPendingDeleteReplay(null);
+      setReplays((prev) =>
+        prev.filter((rep) => String(rep.replayId ?? "") !== target.replayId),
+      );
+      setSelectedReplay((prev) =>
+        prev && String(prev.replayId ?? "") === target.replayId ? null : prev,
+      );
+      setStatusAnnouncement(
+        t("nakama.announced.replay_deleted", { replayId: target.replayId }),
+      );
+    });
+  };
+
+  const handleReplayPackFilterChange = (nextPackId: string) => {
+    setReplayPackFilter(nextPackId);
+    replayPackFilterRef.current = nextPackId;
+    setReplayFormatFilter("");
+    replayFormatFilterRef.current = "";
+    setPendingDeleteReplay(null);
+    void reloadReplays(true, undefined, { packId: nextPackId, formatId: "" });
+  };
+
+  const handleReplayFormatFilterChange = (nextFormatId: string) => {
+    setReplayFormatFilter(nextFormatId);
+    replayFormatFilterRef.current = nextFormatId;
+    setPendingDeleteReplay(null);
+    void reloadReplays(true, undefined, {
+      packId: replayPackFilterRef.current,
+      formatId: nextFormatId,
+    });
+  };
+
+  const handleResetReplayFilters = () => {
+    setReplayPackFilter("");
+    replayPackFilterRef.current = "";
+    setReplayFormatFilter("");
+    replayFormatFilterRef.current = "";
+    setPendingDeleteReplay(null);
+    void reloadReplays(true, undefined, { packId: "", formatId: "" });
+  };
+
   const copyValue = async (val: string) => {
     try {
       await navigator.clipboard.writeText(val);
@@ -314,7 +394,50 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
 
   useEffect(() => {
     replayRowRefs.current.length = replays.length;
-  }, [replays.length]);
+    const pendingFocus = pendingReplayFocusRef.current;
+    if (pendingFocus) {
+      pendingReplayFocusRef.current = null;
+      if (replays.length === 0) {
+        setFocusedReplayId(null);
+        reloadReplaysBtnRef.current?.focus();
+      } else {
+        const idx = Math.min(replays.length - 1, pendingFocus.nextIdx);
+        const nextId = String(replays[idx]?.replayId ?? "");
+        setFocusedReplayId(nextId);
+        replayRowRefs.current[idx]?.focus();
+      }
+    }
+  }, [replays]);
+
+  const replayPackOptions = useMemo(() => {
+    const ids = new Set<string>();
+    for (const p of status?.packs ?? []) ids.add(p.packId);
+    for (const rep of replays) {
+      if (typeof rep.packId === "string" && rep.packId) ids.add(rep.packId);
+    }
+    if (replayPackFilter) ids.add(replayPackFilter);
+    return Array.from(ids);
+  }, [status?.packs, replays, replayPackFilter]);
+
+  const replayFormatOptions = useMemo(() => {
+    const ids = new Set<string>();
+    for (const p of status?.packs ?? []) {
+      if (!replayPackFilter || p.packId === replayPackFilter) {
+        for (const f of p.formats ?? []) ids.add(f.formatId);
+      }
+    }
+    for (const rep of replays) {
+      if (
+        typeof rep.formatId === "string" &&
+        rep.formatId &&
+        (!replayPackFilter || rep.packId === replayPackFilter)
+      ) {
+        ids.add(rep.formatId);
+      }
+    }
+    if (replayFormatFilter) ids.add(replayFormatFilter);
+    return Array.from(ids);
+  }, [status?.packs, replays, replayPackFilter, replayFormatFilter]);
 
   const selectedReplayId =
     typeof selectedReplay?.replayId === "string"
@@ -394,7 +517,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
 
         {loading && !status && (
           <div className="muted" role="status" aria-live="polite">
-            Checking Nakama endpoint status...
+            {t("nakama.checking_endpoint")}
           </div>
         )}
 
@@ -577,11 +700,14 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                   <button
                     type="button"
                     className="sm"
+                    aria-label={t("nakama.copy_code_aria", {
+                      code: createdRoom.roomCode,
+                    })}
                     onClick={() => void copyValue(String(createdRoom.roomCode))}
                   >
                     {copiedText === createdRoom.roomCode
-                      ? "Copied"
-                      : "Copy Code"}
+                      ? t("common.copied")
+                      : t("nakama.copy_code")}
                   </button>
                 )}
               </div>
@@ -595,13 +721,16 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                     <button
                       type="button"
                       className="sm"
+                      aria-label={t("nakama.copy_match_id_aria", {
+                        matchId: createdRoom.matchId,
+                      })}
                       onClick={() =>
                         void copyValue(String(createdRoom.matchId))
                       }
                     >
                       {copiedText === createdRoom.matchId
-                        ? "Copied"
-                        : "Copy Match ID"}
+                        ? t("common.copied")
+                        : t("nakama.copy_match_id")}
                     </button>
                   </div>
                 )}
@@ -644,7 +773,10 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
               {t("nakama.inspector.inspect_room")}
             </button>
           </div>
-          <JsonPreviewPanel data={roomResult} label="Room Inspection JSON" />
+          <JsonPreviewPanel
+            data={roomResult}
+            label={t("nakama.inspector.room_json_aria")}
+          />
 
           <div className="row">
             <input
@@ -681,7 +813,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
           </div>
           <JsonPreviewPanel
             data={seriesResult}
-            label="Team Series Inspection JSON"
+            label={t("nakama.inspector.series_json_aria")}
           />
         </div>
       </div>
@@ -725,7 +857,10 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
             )}
           </div>
         </div>
-        <JsonPreviewPanel data={inspectedPack} label="Mounted Pack JSON" />
+        <JsonPreviewPanel
+          data={inspectedPack}
+          label={t("nakama.mounted.json_aria")}
+        />
       </div>
 
       <div className="panel stack">
@@ -733,19 +868,113 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
           <h3 className="panel-title">
             {t("nakama.replays.title", { count: replays.length })}
           </h3>
-          <button
-            type="button"
-            className="sm"
-            aria-disabled={actionBusy || loading || !status?.online}
-            onClick={() => {
-              if (!actionBusy && !loading && status?.online) {
-                void reloadReplays(true);
+          <div className="row">
+            <select
+              aria-label={t("nakama.replays.filter_pack_aria")}
+              style={{ width: "auto", minWidth: 140 }}
+              disabled={actionBusy || loading || !status?.online}
+              value={replayPackFilter}
+              onChange={(e) => handleReplayPackFilterChange(e.target.value)}
+            >
+              <option value="">{t("nakama.replays.all_packs")}</option>
+              {replayPackOptions.map((id) => (
+                <option key={id} value={id}>
+                  {id}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label={t("nakama.replays.filter_format_aria")}
+              style={{ width: "auto", minWidth: 130 }}
+              disabled={actionBusy || loading || !status?.online}
+              value={replayFormatFilter}
+              onChange={(e) => handleReplayFormatFilterChange(e.target.value)}
+            >
+              <option value="">{t("nakama.replays.all_formats")}</option>
+              {replayFormatOptions.map((id) => (
+                <option key={id} value={id}>
+                  {id}
+                </option>
+              ))}
+            </select>
+            {(replayPackFilter || replayFormatFilter) && (
+              <button
+                type="button"
+                className="sm ghost"
+                aria-disabled={actionBusy || loading || !status?.online}
+                onClick={() => {
+                  if (!actionBusy && !loading && status?.online) {
+                    handleResetReplayFilters();
+                  }
+                }}
+              >
+                {t("nakama.replays.reset_filters")}
+              </button>
+            )}
+            <button
+              ref={reloadReplaysBtnRef}
+              type="button"
+              className="sm"
+              aria-disabled={actionBusy || loading || !status?.online}
+              onClick={() => {
+                if (!actionBusy && !loading && status?.online) {
+                  void reloadReplays(true);
+                }
+              }}
+            >
+              {t("nakama.replays.reload")}
+            </button>
+          </div>
+        </div>
+
+        {pendingDeleteReplay && (
+          <div
+            className="banner warn row-between"
+            role="alertdialog"
+            aria-label={t("nakama.replays.delete_aria", {
+              replayId: pendingDeleteReplay.replayId,
+            })}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                const trigger =
+                  deleteBtnRefs.current[pendingDeleteReplay.replayId];
+                setPendingDeleteReplay(null);
+                trigger?.focus();
               }
             }}
           >
-            {t("nakama.replays.reload")}
-          </button>
-        </div>
+            <span>
+              {t("nakama.replays.delete_confirm", pendingDeleteReplay)}
+            </span>
+            <div className="row" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="sm"
+                autoFocus
+                disabled={actionBusy}
+                onClick={() => {
+                  const trigger =
+                    deleteBtnRefs.current[pendingDeleteReplay.replayId];
+                  setPendingDeleteReplay(null);
+                  trigger?.focus();
+                }}
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                className="sm danger"
+                disabled={actionBusy}
+                onClick={() =>
+                  void handleConfirmDeleteReplay(pendingDeleteReplay)
+                }
+              >
+                {t("nakama.replays.delete_confirm_btn")}
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="grid-2">
           <div className="table-wrap">
@@ -819,18 +1048,42 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                       </td>
                       <td>{String(rep.actionCount ?? 0)}</td>
                       <td>
-                        <button
-                          type="button"
-                          className="sm"
-                          aria-label={`${t("nakama.replays.inspect_btn")} ${id}`}
-                          disabled={actionBusy}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleInspectReplay(id);
-                          }}
-                        >
-                          {t("nakama.replays.inspect_btn")}
-                        </button>
+                        <div className="row" style={{ gap: 6 }}>
+                          <button
+                            type="button"
+                            className="sm"
+                            aria-label={`${t("nakama.replays.inspect_btn")} ${id}`}
+                            disabled={actionBusy}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleInspectReplay(id);
+                            }}
+                          >
+                            {t("nakama.replays.inspect_btn")}
+                          </button>
+                          <button
+                            ref={(el) => {
+                              if (el) deleteBtnRefs.current[id] = el;
+                              else delete deleteBtnRefs.current[id];
+                            }}
+                            type="button"
+                            className="sm danger"
+                            aria-label={t("nakama.replays.delete_aria", {
+                              replayId: id,
+                            })}
+                            disabled={actionBusy}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPendingDeleteReplay({
+                                replayId: id,
+                                packId: String(rep.packId ?? ""),
+                                formatId: String(rep.formatId ?? ""),
+                              });
+                            }}
+                          >
+                            {t("nakama.replays.delete_btn")}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );

@@ -50,6 +50,8 @@ type Props = {
   activeCardId: string | null;
   previewLocale: LocaleCode;
   batchCount: number;
+  selectFilteredProgress: { loaded: number; total: number } | null;
+  filterSelectionNotice: boolean;
   llmDryRun: boolean;
   importTriggerRef: RefObject<HTMLButtonElement | null>;
   emitTriggerRef: RefObject<HTMLButtonElement | null>;
@@ -67,6 +69,7 @@ type Props = {
   onToggleSelectPage: (checked: boolean) => void;
   onSelectPage: () => void;
   onSelectAllFiltered: () => void;
+  onCancelSelectFiltered: () => void;
   onClearSelection: () => void;
   onCompile: () => void;
   onLlmGenerate: () => void;
@@ -106,6 +109,8 @@ export const CardCatalogPane = memo(function CardCatalogPane({
   activeCardId,
   previewLocale,
   batchCount,
+  selectFilteredProgress,
+  filterSelectionNotice,
   llmDryRun,
   importTriggerRef,
   emitTriggerRef,
@@ -123,6 +128,7 @@ export const CardCatalogPane = memo(function CardCatalogPane({
   onToggleSelectPage,
   onSelectPage,
   onSelectAllFiltered,
+  onCancelSelectFiltered,
   onClearSelection,
   onCompile,
   onLlmGenerate,
@@ -512,15 +518,39 @@ export const CardCatalogPane = memo(function CardCatalogPane({
           <button
             type="button"
             className="sm ghost"
-            aria-disabled={busy || filteredTotalCount === 0}
+            aria-disabled={
+              busy ||
+              filteredTotalCount === 0 ||
+              selectFilteredProgress !== null
+            }
             onClick={() => {
-              if (!busy && filteredTotalCount > 0) onSelectAllFiltered();
+              if (
+                !busy &&
+                filteredTotalCount > 0 &&
+                selectFilteredProgress === null
+              ) {
+                onSelectAllFiltered();
+              }
             }}
           >
-            {t("studio.catalog.select_filtered", {
-              count: filteredTotalCount,
-            })}
+            {selectFilteredProgress
+              ? t("studio.catalog.selecting_progress", {
+                  loaded: selectFilteredProgress.loaded,
+                  total: selectFilteredProgress.total,
+                })
+              : t("studio.catalog.select_filtered", {
+                  count: filteredTotalCount,
+                })}
           </button>
+          {selectFilteredProgress && (
+            <button
+              type="button"
+              className="sm danger"
+              onClick={onCancelSelectFiltered}
+            >
+              {t("studio.catalog.cancel_select")}
+            </button>
+          )}
           <button
             type="button"
             className="sm ghost"
@@ -533,6 +563,14 @@ export const CardCatalogPane = memo(function CardCatalogPane({
           </button>
         </div>
       </div>
+
+      {filterSelectionNotice && selectedIds.size > 0 && (
+        <div className="muted" role="status" style={{ fontSize: 11.5 }}>
+          {t("studio.catalog.off_filter_notice", {
+            selected: selectedIds.size,
+          })}
+        </div>
+      )}
 
       <div
         className="sr-only"

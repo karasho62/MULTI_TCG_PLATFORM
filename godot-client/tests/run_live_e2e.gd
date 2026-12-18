@@ -186,6 +186,13 @@ func _run_suite() -> void:
 		var ns := str(manifest.get("assetNamespace", pid))
 		var asset_dir := ProjectSettings.globalize_path("%s/%s" % [shell.assets.asset_root, ns])
 		if DirAccess.dir_exists_absolute(asset_dir):
+			var preload_ids: Array = []
+			for cid in cards.keys():
+				preload_ids.append(str(cid))
+			var sample_preload := preload_ids.slice(0, mini(64, preload_ids.size()))
+			shell.assets.clear_texture_cache()
+			shell.assets.queue_pack_art_preload(pid, sample_preload, 8)
+			await _wait_until(func() -> bool: return shell.assets.get_preload_queue_size() == 0, 6.0)
 			var art_ok := true
 			var missing_ids: PackedStringArray = []
 			for cid in cards.keys():
@@ -193,7 +200,8 @@ func _run_suite() -> void:
 				if tex == null or tex.get_width() <= 0:
 					art_ok = false
 					missing_ids.append(str(cid))
-			_assert(art_ok, "PackAssetLoader loaded ALL %d textures (width > 0) for '%s' (missing: %s)" % [cards.size(), pid, ", ".join(missing_ids)])
+			_assert(art_ok and shell.assets.get_texture_cache_bytes() <= shell.assets.max_texture_cache_bytes,
+				"PackAssetLoader loaded ALL %d textures (width > 0, cache <= max_bytes) for '%s' (missing: %s)" % [cards.size(), pid, ", ".join(missing_ids)])
 
 	# 3. Live DeckLabScene RPCs (save draft, save legal, list, delete)
 	var primary_pid := str((packs[0] as Dictionary).get("packId", ""))
@@ -290,10 +298,10 @@ func _run_suite() -> void:
 		var bot_match_id := str((bot_room_res["value"] as Dictionary).get("matchId", ""))
 		_assert(bot_match_id != "", "Bot room '%s' launched matchId=%s" % [pid, bot_match_id])
 
-		tabletop._last_projection = {}
+		tabletop.reset_for_match()
 		session.join_match(bot_match_id, false, false)
 		var got_bot_proj := await _wait_until(func() -> bool:
-			return not tabletop._last_projection.is_empty()
+			return not tabletop._last_projection.is_empty() and str(tabletop._last_projection.get("matchId", "")) == bot_match_id
 		, 10.0)
 		_assert(got_bot_proj, "TabletopScene received live 1v1 Bot projection for '%s'" % pid)
 
@@ -450,9 +458,11 @@ func _run_suite() -> void:
 				_assert(bool(hs2v2["ok"]), "Created 2v2 Hotseat room for '%s' (%s)" % [pid, fid])
 				if bool(hs2v2["ok"]) and hs2v2["value"] is Dictionary:
 					var mid2 := str((hs2v2["value"] as Dictionary).get("matchId", ""))
-					tabletop._last_projection = {}
+					tabletop.reset_for_match()
 					session.join_match(mid2, false, true)
-					var ok2 := await _wait_until(func() -> bool: return not tabletop._last_projection.is_empty(), 10.0)
+					var ok2 := await _wait_until(func() -> bool:
+						return not tabletop._last_projection.is_empty() and str(tabletop._last_projection.get("matchId", "")) == mid2
+					, 10.0)
 					_assert(ok2, "Joined 2v2 Hotseat match '%s' (%s)" % [mid2, pid])
 					if ok2:
 						_assert(tabletop._inspector._hotseat_box.visible and tabletop._inspector._hotseat_box.get_child_count() == 4, "2v2 Hotseat shows P1..P4 seat switcher buttons (%s)" % pid)
@@ -493,22 +503,25 @@ func _run_suite() -> void:
 
 			if not tested_ffa and room_kind == "single_table" and seats_n >= 3 and (not fmt.has("teams") or (fmt.get("teams") is Array and (fmt.get("teams") as Array).is_empty())):
 				tested_ffa = true
-				var ffa_seats := 3 if min_seats_n <= 3 else seats_n
+				var ffa_seats := 4 if seats_n >= 4 else (3 if min_seats_n <= 3 else seats_n)
 				var hs_ffa := await _rpc_await(session, "tcg_room_create", {
 					"packId": pid,
 					"formatId": fid,
 					"roomMode": "hotseat",
 					"seatCount": ffa_seats,
+					"allowSpectators": true,
 				})
 				_assert(bool(hs_ffa["ok"]), "Created %dP FFA Hotseat room for '%s' (%s)" % [ffa_seats, pid, fid])
 				if bool(hs_ffa["ok"]) and hs_ffa["value"] is Dictionary:
 					var mid_ffa := str((hs_ffa["value"] as Dictionary).get("matchId", ""))
-					tabletop._last_projection = {}
+					tabletop.reset_for_match()
 					session.join_match(mid_ffa, false, true)
-					var ok_ffa := await _wait_until(func() -> bool: return not tabletop._last_projection.is_empty(), 10.0)
-					_assert(ok_ffa, "Joined 3P FFA Hotseat match '%s'" % mid_ffa)
+					var ok_ffa := await _wait_until(func() -> bool:
+						return not tabletop._last_projection.is_empty() and str(tabletop._last_projection.get("matchId", "")) == mid_ffa
+					, 10.0)
+					_assert(ok_ffa, "Joined %dP FFA Hotseat match '%s'" % [ffa_seats, mid_ffa])
 					if ok_ffa:
-						_assert(tabletop._surface._opponents_box.get_child_count() == ffa_seats - 1, "3P FFA renders %d opponent panels" % (ffa_seats - 1))
+						_assert(tabletop._surface._opponents_box.get_child_count() == ffa_seats - 1, "%dP FFA renders %d opponent panels" % [ffa_seats, ffa_seats - 1])
 						# If a direction prompt exists, pick CCW option to verify CCW badge live
 						if tabletop._prompt_overlay.visible and str(tabletop._prompt_overlay._prompt.get("kind", "")) == "choose_option":
 							for child in tabletop._prompt_overlay._options_box.get_children():
@@ -519,6 +532,38 @@ func _run_suite() -> void:
 									break
 						var badge_txt := tabletop._surface._direction_badge.text
 						_assert(badge_txt.find("CW") >= 0 or badge_txt.find("CCW") >= 0, "FFA Ring direction badge active ('%s')" % badge_txt)
+
+						# Separate live spectator session + perspective rotation opacity verification
+						var spec_sess := TcgSession.new()
+						spec_sess.profile_path = "user://live-spec-%d.cfg" % Time.get_ticks_usec()
+						root.add_child(spec_sess)
+						spec_sess.authenticate_device(http_url, server_key, "e2e-spec-%d" % Time.get_ticks_usec())
+						var spec_authed := await _wait_until(func() -> bool: return spec_sess.auth_token != "" and spec_sess._ws_connected, 10.0)
+						if spec_authed:
+							spec_sess.join_match(mid_ffa, true, false)
+							var got_spec_proj := await _wait_until(func() -> bool:
+								return not spec_sess.last_projection.is_empty() and str(spec_sess.last_projection.get("matchId", "")) == mid_ffa
+							, 10.0)
+							_assert(got_spec_proj, "Separate spectator session received live projection for '%s'" % mid_ffa)
+							if got_spec_proj:
+								var sv := TcgUtils.as_dict(spec_sess.last_projection.get("viewer"))
+								var s_legal := TcgUtils.as_dict(spec_sess.last_projection.get("legalActions"))
+								_assert(TcgUtils.as_string(sv.get("kind")) == "spectator" and TcgUtils.as_array(s_legal.get("actions")).is_empty() and TcgUtils.as_dict(s_legal.get("prompt")).is_empty(),
+									"Live spectator projection exposes zero legal actions or prompts")
+								var spec_surf := CardTableSurface.new()
+								root.add_child(spec_surf)
+								spec_surf.render_projection(spec_sess.last_projection, shell.i18n, shell.assets, shell.cosmetics, [], {})
+								_assert(not spec_surf._hand_panel.visible, "Spectator CardTableSurface hides hand panel")
+								spec_surf.set_spectator_focus_seat(ffa_seats - 1)
+								_assert(not spec_surf._hand_panel.visible and spec_surf._opponents_box.get_child_count() == ffa_seats - 1,
+									"Spectator seat rotation preserves hidden hands and opponent ring count")
+								root.remove_child(spec_surf)
+								spec_surf.queue_free()
+							spec_sess.leave_match()
+						root.remove_child(spec_sess)
+						spec_sess.queue_free()
+						if FileAccess.file_exists(spec_sess.profile_path):
+							DirAccess.remove_absolute(ProjectSettings.globalize_path(spec_sess.profile_path))
 					session.leave_match()
 
 	# 6. Live 3on3 Team Series RPCs (tcg_series_create + tcg_series_status)
@@ -550,7 +595,13 @@ func _run_suite() -> void:
 	var got_replays := await _wait_until(func() -> bool: return rp._replays.size() > 0, 8.0)
 	_assert(got_replays, "ReplayPlayerScene fetched live replay list (%d replays)" % rp._replays.size())
 	if got_replays:
-		rp._on_replay_selected(0)
+		var pick_idx := 0
+		for ri in range(rp._filtered_replays.size()):
+			var entry := TcgUtils.as_dict(rp._filtered_replays[ri])
+			if TcgUtils.as_int(entry.get("actionCount", 0)) >= 2:
+				pick_idx = ri
+				break
+		rp._on_replay_selected(pick_idx)
 		var got_frames := await _wait_until(func() -> bool: return rp._frames.size() >= 2, 8.0)
 		_assert(got_frames, "ReplayPlayerScene loaded %d live replay frames" % rp._frames.size())
 		if got_frames:
@@ -559,6 +610,17 @@ func _run_suite() -> void:
 			_assert(rp._current_index == 1, "ReplayPlayerScene steps forward to frame 1")
 			rp.step_back()
 			_assert(rp._current_index == 0, "ReplayPlayerScene steps back to frame 0")
+			if rp._viewer_opt.item_count > 1:
+				var pre_rc := rp._render_count
+				rp._viewer_opt.select(1)
+				rp._viewer_opt.item_selected.emit(1)
+				var got_p1_view := await _wait_until(func() -> bool: return rp._render_count > pre_rc and not rp._frames.is_empty(), 8.0)
+				_assert(got_p1_view and rp._surface._hand_panel.visible, "ReplayPlayerScene Seat P1 switch reveals P1 hand panel")
+				var pre_rc2 := rp._render_count
+				rp._viewer_opt.select(0)
+				rp._viewer_opt.item_selected.emit(0)
+				var got_spec_view := await _wait_until(func() -> bool: return rp._render_count > pre_rc2 and not rp._frames.is_empty(), 8.0)
+				_assert(got_spec_view and not rp._surface._hand_panel.visible, "ReplayPlayerScene Spectator switch hides hand panel")
 
 	# 8. Live EN -> JA -> ZH Locale Switching
 	shell.set_language("ja")

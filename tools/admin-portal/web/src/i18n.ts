@@ -268,6 +268,26 @@ const UI_STRINGS = {
     ja: "API キー未設定",
     zh: "缺少 API 密钥",
   },
+  "app.settings_modal.theme_label": {
+    en: "UI Contrast Theme",
+    ja: "UI コントラストテーマ",
+    zh: "界面对比度主题",
+  },
+  "app.settings_modal.theme_default": {
+    en: "Default Dark",
+    ja: "標準ダーク",
+    zh: "默认深色",
+  },
+  "app.settings_modal.theme_high_contrast": {
+    en: "High Contrast",
+    ja: "ハイコントラスト",
+    zh: "高对比度",
+  },
+  "app.settings_modal.nakama_env_hint": {
+    en: "Nakama connection fields marked env-managed are injected by container environment variables and read-only here.",
+    ja: "環境変数で管理されている Nakama 接続項目はコンテナ環境変数から注入されるため、ここでは読み取り専用です。",
+    zh: "由容器环境变量注入的 Nakama 连接字段在此为只读。",
+  },
   "common.clipboard_unavailable": {
     en: "Clipboard unavailable — copy text directly from the view.",
     ja: "クリップボードを利用できません。画面から直接コピーしてください。",
@@ -580,10 +600,85 @@ const UI_STRINGS = {
     ja: "キャッシュ: ファイル {files} · インデックス {indexes} · ストア {stores}",
     zh: "缓存: 文件 {files} · 索引 {indexes} · 存储 {stores}",
   },
+  "doctor.runtime.llm_stats": {
+    en: "LLM: {requests} req · {retries} retry · {rateLimited} 429",
+    ja: "LLM: リクエスト {requests} · リトライ {retries} · 429 {rateLimited}",
+    zh: "LLM: 请求 {requests} · 重试 {retries} · 限流 {rateLimited}",
+  },
+  "doctor.runtime.llm_circuit_open": {
+    en: "LLM Circuit Open ({count})",
+    ja: "LLM 遮断中 ({count})",
+    zh: "LLM 熔断开启 ({count})",
+  },
+  "doctor.runtime.llm_circuit_ok": {
+    en: "LLM Circuit: Ready",
+    ja: "LLM 回線: 正常",
+    zh: "LLM 熔断器: 正常",
+  },
+  "doctor.aria.run_task": {
+    en: "Run {task} for {packId}",
+    ja: "{packId} の {task} を実行",
+    zh: "为 {packId} 运行 {task}",
+  },
+  "doctor.gate.ci_fast": {
+    en: "Run ci:fast",
+    ja: "ci:fast を実行",
+    zh: "运行 ci:fast",
+  },
+  "doctor.gate.stage_packs": {
+    en: "stage:packs (All Built Packs)",
+    ja: "stage:packs (全ビルド済みパック)",
+    zh: "stage:packs（全部已构建卡包）",
+  },
+  "doctor.matrix.untrusted_prefix": {
+    en: "Untrusted: {reason}",
+    ja: "未信頼: {reason}",
+    zh: "未信任: {reason}",
+  },
+  "doctor.matrix.trust_default_reason": {
+    en: "Click Trust Pack Scripts to enable pack gates.",
+    ja: "パック検証を有効にするにはスクリプトを信頼してください。",
+    zh: "点击“信任卡包脚本”以启用卡包校验。",
+  },
+  "doctor.matrix.dist_hint": {
+    en: "dist/ {freshness}: run pack:build{suffix}.",
+    ja: "dist/ {freshness}: pack:build を実行してください{suffix}。",
+    zh: "dist/ {freshness}: 请运行 pack:build{suffix}。",
+  },
+  "doctor.matrix.dist_trust_suffix": {
+    en: " (after trusting scripts)",
+    ja: " (スクリプト信頼後)",
+    zh: "（信任脚本后）",
+  },
+  "doctor.matrix.unstaged_hint": {
+    en: "Built dist/ is unstaged: run stage:packs above.",
+    ja: "ビルド済み dist/ が未ステージです: 上の stage:packs を実行してください。",
+    zh: "已构建的 dist/ 尚未同步: 请运行上方 stage:packs。",
+  },
+  "doctor.matrix.matches_hint": {
+    en: "Matches {protocol} / SDK {sdk}",
+    ja: "{protocol} / SDK {sdk} と一致",
+    zh: "兼容 {protocol} / SDK {sdk}",
+  },
   "packs.job_output_aria": {
     en: "Pack Job Output",
     ja: "パックジョブ出力",
     zh: "卡包任务输出",
+  },
+  "packs.aria.build_pack": {
+    en: "Build {packId}",
+    ja: "{packId} をビルド",
+    zh: "构建 {packId}",
+  },
+  "packs.aria.test_pack": {
+    en: "Test {packId}",
+    ja: "{packId} をテスト",
+    zh: "测试 {packId}",
+  },
+  "packs.aria.unmount_pack": {
+    en: "Unmount {packId}",
+    ja: "{packId} をマウント解除",
+    zh: "卸载 {packId}",
   },
   "packs.announced.saved_format": {
     en: "Saved format {formatId}.",
@@ -1157,6 +1252,96 @@ const UI_STRINGS = {
     ja: "リプレイを選択してシードとアクション列を確認できます。",
     zh: "选择一条录像以查看其随机种子与操作序列。",
   },
+  "nakama.copy_code": {
+    en: "Copy Code",
+    ja: "コードをコピー",
+    zh: "复制房间码",
+  },
+  "nakama.copy_code_aria": {
+    en: "Copy Room Code {code}",
+    ja: "ルームコード {code} をコピー",
+    zh: "复制房间码 {code}",
+  },
+  "nakama.copy_match_id": {
+    en: "Copy Match ID",
+    ja: "マッチ ID をコピー",
+    zh: "复制对局 ID",
+  },
+  "nakama.copy_match_id_aria": {
+    en: "Copy Match ID {matchId}",
+    ja: "マッチ ID {matchId} をコピー",
+    zh: "复制对局 ID {matchId}",
+  },
+  "nakama.checking_endpoint": {
+    en: "Checking Nakama endpoint status...",
+    ja: "Nakama エンドポイントの状態を確認中...",
+    zh: "正在检查 Nakama 服务端状态...",
+  },
+  "nakama.inspector.room_json_aria": {
+    en: "Room Inspection JSON",
+    ja: "ルーム調査 JSON",
+    zh: "房间检查 JSON",
+  },
+  "nakama.inspector.series_json_aria": {
+    en: "Team Series Inspection JSON",
+    ja: "チームシリーズ調査 JSON",
+    zh: "团队系列赛检查 JSON",
+  },
+  "nakama.mounted.json_aria": {
+    en: "Mounted Pack JSON",
+    ja: "マウント済みパック JSON",
+    zh: "已挂载卡包 JSON",
+  },
+  "nakama.replays.filter_pack_aria": {
+    en: "Filter replays by pack",
+    ja: "パックでリプレイを絞り込み",
+    zh: "按卡包筛选录像",
+  },
+  "nakama.replays.all_packs": {
+    en: "All Packs",
+    ja: "すべてのパック",
+    zh: "全部卡包",
+  },
+  "nakama.replays.filter_format_aria": {
+    en: "Filter replays by format",
+    ja: "フォーマットでリプレイを絞り込み",
+    zh: "按赛制筛选录像",
+  },
+  "nakama.replays.all_formats": {
+    en: "All Formats",
+    ja: "すべてのフォーマット",
+    zh: "全部赛制",
+  },
+  "nakama.replays.reset_filters": {
+    en: "Reset Filters",
+    ja: "フィルタをリセット",
+    zh: "重置筛选",
+  },
+  "nakama.replays.delete_btn": {
+    en: "Delete",
+    ja: "削除",
+    zh: "删除",
+  },
+  "nakama.replays.delete_aria": {
+    en: "Delete replay {replayId}",
+    ja: "リプレイ {replayId} を削除",
+    zh: "删除录像 {replayId}",
+  },
+  "nakama.replays.delete_confirm": {
+    en: "Delete replay {replayId} ({packId} / {formatId})? This cannot be undone.",
+    ja: "リプレイ {replayId} ({packId} / {formatId}) を削除しますか？この操作は取り消せません。",
+    zh: "确定删除录像 {replayId} ({packId} / {formatId}) 吗？此操作无法撤销。",
+  },
+  "nakama.replays.delete_confirm_btn": {
+    en: "Confirm Delete",
+    ja: "削除を実行",
+    zh: "确认删除",
+  },
+  "nakama.announced.replay_deleted": {
+    en: "Deleted replay {replayId}.",
+    ja: "リプレイ {replayId} を削除しました。",
+    zh: "已删除录像 {replayId}。",
+  },
   "studio.attention_filters": {
     en: "Quick Attention Filters",
     ja: "クイック注目フィルタ",
@@ -1392,6 +1577,31 @@ const UI_STRINGS = {
     ja: "一致分をすべて選択 ({count})",
     zh: "全选筛选结果 ({count})",
   },
+  "studio.catalog.selecting_progress": {
+    en: "Selecting {loaded} / {total}...",
+    ja: "選択中 {loaded} / {total}...",
+    zh: "正在选择 {loaded} / {total}...",
+  },
+  "studio.catalog.cancel_select": {
+    en: "Cancel Select",
+    ja: "選択を中止",
+    zh: "取消全选",
+  },
+  "studio.catalog.off_filter_notice": {
+    en: "{selected} card(s) remain selected across active filters.",
+    ja: "現在のフィルタ外を含め {selected} 件が選択されたままです。",
+    zh: "已保留 {selected} 张已选卡牌（可能包含当前筛选之外的卡牌）。",
+  },
+  "studio.catalog.large_batch_confirm": {
+    en: "Run {action} on {count} selected cards? Large batches may take a moment.",
+    ja: "選択中の {count} 件に対して「{action}」を実行しますか？件数が多いため時間がかかる場合があります。",
+    zh: "确定对已选的 {count} 张卡牌执行“{action}”吗？大批量操作可能需要较长时间。",
+  },
+  "studio.catalog.large_batch_proceed": {
+    en: "Proceed ({count})",
+    ja: "続行 ({count})",
+    zh: "继续执行 ({count})",
+  },
   "studio.catalog.clear": {
     en: "Clear",
     ja: "解除",
@@ -1621,6 +1831,16 @@ const UI_STRINGS = {
     en: "Rate limited by upstream provider; wait a moment and retry.",
     ja: "上流プロバイダーでレート制限中です。しばらくしてから再試行してください。",
     zh: "上游提供商触发限流，请稍后再试。",
+  },
+  "err.circuit_open_hint": {
+    en: "Upstream LLM circuit breaker open; retry after {seconds}s.",
+    ja: "上流 LLM サーキットブレーカーが開いています。{seconds}秒後に再試行してください。",
+    zh: "上游 LLM 熔断器已开启，请在 {seconds} 秒后重试。",
+  },
+  "err.circuit_open_generic": {
+    en: "Upstream LLM circuit breaker open; wait briefly and retry.",
+    ja: "上流 LLM サーキットブレーカーが開いています。少し待ってから再試行してください。",
+    zh: "上游 LLM 熔断器已开启，请稍后再试。",
   },
   "studio.inbox.title": {
     en: "Card Inbox ({count})",
@@ -2152,6 +2372,11 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     ja: "LLM リクエストが中断されました。",
     zh: "LLM 请求已中止。",
   },
+  LLM_CIRCUIT_OPEN: {
+    en: "Upstream LLM circuit breaker is temporarily open after repeated failures.",
+    ja: "連続エラーのため上流 LLM サーキットブレーカーが一時的に開放されています。",
+    zh: "由于连续请求失败，上游 LLM 熔断器已暂时开启。",
+  },
   LLM_EMPTY_RESPONSE: {
     en: "LLM provider returned an empty response.",
     ja: "LLM プロバイダーから空の応答が返されました。",
@@ -2281,6 +2506,11 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     en: "This pack is mounted read-only and cannot be modified.",
     ja: "このパックは読み取り専用でマウントされているため変更できません。",
     zh: "此卡包以只读方式挂载，无法修改。",
+  },
+  REPLAY_NOT_FOUND: {
+    en: "Requested replay was not found or is no longer accessible.",
+    ja: "指定されたリプレイが見つからないか、アクセスできません。",
+    zh: "未找到指定的录像或无权访问。",
   },
   REQUEST_ABORTED: {
     en: "Request was aborted before completion.",

@@ -27,6 +27,7 @@ export type EffectStep =
       strictMin?: boolean;
       candidateRefs: EntityRef[];
       cancelable?: boolean;
+      abortOnCancel?: boolean;
     }
   | {
       step: "choose_option";
@@ -39,6 +40,7 @@ export type EffectStep =
         description?: LocalizedText;
       }[];
       cancelable?: boolean;
+      abortOnCancel?: boolean;
     }
   | {
       step: "action";
@@ -63,6 +65,44 @@ export type ContinuationFrame = {
   bindings: Record<string, unknown>;
   waitingPrompt: PromptSpec | null;
   waitingBind: string | null;
+  waitingAbortOnCancel?: boolean;
+};
+
+/**
+ * Serializable multi-frame LIFO stack for nested triggered continuations.
+ */
+export type ContinuationStack = {
+  frames: ContinuationFrame[];
+};
+
+export type ContinuationErrorCode =
+  "MAX_STEPS_EXCEEDED" | "OP_EXECUTION_FAILED" | "INVALID_CONTINUATION_STATE";
+
+/**
+ * Structured error raised by continuation execution when step budgets overflow
+ * or an effect op throws, without embedding non-serializable stack state.
+ */
+export type ContinuationError = Error & {
+  readonly code: ContinuationErrorCode;
+  readonly frameId: string;
+  readonly cardId: string;
+  readonly abilityId: string;
+  readonly stepIndex: number;
+  readonly promptId?: string;
+  readonly opType?: string;
+  readonly cause?: unknown;
+};
+
+export type ChooseEntitiesOptions = {
+  ordered?: boolean;
+  strictMin?: boolean;
+  cancelable?: boolean;
+  abortOnCancel?: boolean;
+};
+
+export type ChooseOptionOptions = {
+  cancelable?: boolean;
+  abortOnCancel?: boolean;
 };
 
 export type ContinuationRunnerContext<TState> = {
@@ -137,15 +177,66 @@ function isFiniteInt(value: unknown): value is number {
 }
 
 /**
- * Advances the top continuation frame until it either completes (`done: true`)
- * or pauses on a player prompt (`done: false`, `prompt !== null`).
+ * Constructs a pure-ES5 `Error` carrying typed continuation diagnostics so both
+ * Node and Goja runtimes preserve stack traces and error metadata cleanly.
  */
-export function advanceContinuation<TState>(
+export function createContinuationError(
+  code: ContinuationErrorCode,
+  message: string,
+  diagnostics: {
+    frameId: string;
+    cardId: string;
+    abilityId: string;
+    stepIndex: number;
+    promptId?: string;
+    opType?: string;
+    cause?: unknown;
+  },
+): ContinuationError {
+  const err = new Error(message) as Error & Record<string, unknown>;
+  err.name = "ContinuationError";
+  err.code = code;
+  err.frameId = diagnostics.frameId;
+  err.cardId = diagnostics.cardId;
+  err.abilityId = diagnostics.abilityId;
+  err.stepIndex = diagnostics.stepIndex;
+  if (diagnostics.promptId !== undefined) err.promptId = diagnostics.promptId;
+  if (diagnostics.opType !== undefined) err.opType = diagnostics.opType;
+  if (diagnostics.cause !== undefined) err.cause = diagnostics.cause;
+  return err as unknown as ContinuationError;
+}
+
+/**
+ * Narrows unknown thrown values to `ContinuationError`.
+ */
+export function isContinuationError(
+  value: unknown,
+): value is ContinuationError {
+  return (
+    value instanceof Error &&
+    value.name === "ContinuationError" &&
+    typeof (value as { code?: unknown }).code === "string"
+  );
+}
+
+function advanceFrameInternal<TState>(
   frame: ContinuationFrame,
   ctx: ContinuationRunnerContext<TState>,
-): { done: boolean; prompt: PromptSpec | null } {
+  stepLimit: number,
+  shouldYieldAfterOp?: () => boolean,
+): {
+  done: boolean;
+  prompt: PromptSpec | null;
+  stepsExecuted: number;
+  yielded: boolean;
+} {
   if (frame.waitingPrompt) {
-    return { done: false, prompt: frame.waitingPrompt };
+    return {
+      done: false,
+      prompt: frame.waitingPrompt,
+      stepsExecuted: 0,
+      yielded: false,
+    };
   }
 
   let stepsExecuted = 0;
@@ -158,10 +249,17 @@ export function advanceContinuation<TState>(
     }
   }
   while (cursor < frame.remaining.length) {
-    if (++stepsExecuted > MAX_CONTINUATION_STEPS) {
+    if (++stepsExecuted > stepLimit) {
       flushRemaining();
-      throw new RangeError(
+      throw createContinuationError(
+        "MAX_STEPS_EXCEEDED",
         `Continuation exceeded MAX_CONTINUATION_STEPS (${MAX_CONTINUATION_STEPS})`,
+        {
+          frameId: frame.frameId,
+          cardId: frame.cardId,
+          abilityId: frame.abilityId,
+          stepIndex: stepsExecuted - 1,
+        },
       );
     }
     const next = frame.remaining[cursor++]!;
@@ -220,7 +318,17 @@ export function advanceContinuation<TState>(
       flushRemaining();
       frame.waitingPrompt = prompt;
       frame.waitingBind = next.bind;
-      return { done: false, prompt };
+      if (next.abortOnCancel === true) {
+        frame.waitingAbortOnCancel = true;
+      } else {
+        delete frame.waitingAbortOnCancel;
+      }
+      return {
+        done: false,
+        prompt,
+        stepsExecuted,
+        yielded: false,
+      };
     }
 
     if (next.step === "choose_option") {
@@ -251,7 +359,17 @@ export function advanceContinuation<TState>(
       flushRemaining();
       frame.waitingPrompt = prompt;
       frame.waitingBind = next.bind;
-      return { done: false, prompt };
+      if (next.abortOnCancel === true) {
+        frame.waitingAbortOnCancel = true;
+      } else {
+        delete frame.waitingAbortOnCancel;
+      }
+      return {
+        done: false,
+        prompt,
+        stepsExecuted,
+        yielded: false,
+      };
     }
 
     if (next.step === "if_truthy") {
@@ -273,13 +391,55 @@ export function advanceContinuation<TState>(
 
     if (next.step === "action") {
       flushRemaining();
-      const res = ctx.executeOp(ctx.state, next.op, next.params, frame);
+      let res: unknown;
+      try {
+        res = ctx.executeOp(ctx.state, next.op, next.params, frame);
+      } catch (err) {
+        if (isContinuationError(err)) throw err;
+        throw createContinuationError(
+          "OP_EXECUTION_FAILED",
+          `Continuation op '${next.op}' failed: ${err instanceof Error ? err.message : String(err)}`,
+          {
+            frameId: frame.frameId,
+            cardId: frame.cardId,
+            abilityId: frame.abilityId,
+            stepIndex: stepsExecuted - 1,
+            opType: next.op,
+            cause: err,
+          },
+        );
+      }
       if (next.bind) frame.bindings[next.bind] = res;
+      if (shouldYieldAfterOp && shouldYieldAfterOp()) {
+        return {
+          done: false,
+          prompt: null,
+          stepsExecuted,
+          yielded: true,
+        };
+      }
     }
   }
 
   frame.remaining = [];
-  return { done: true, prompt: null };
+  return {
+    done: true,
+    prompt: null,
+    stepsExecuted,
+    yielded: false,
+  };
+}
+
+/**
+ * Advances the top continuation frame until it either completes (`done: true`)
+ * or pauses on a player prompt (`done: false`, `prompt !== null`).
+ */
+export function advanceContinuation<TState>(
+  frame: ContinuationFrame,
+  ctx: ContinuationRunnerContext<TState>,
+): { done: boolean; prompt: PromptSpec | null } {
+  const res = advanceFrameInternal(frame, ctx, MAX_CONTINUATION_STEPS);
+  return { done: res.done, prompt: res.prompt };
 }
 
 export function resumeContinuation(
@@ -394,10 +554,201 @@ export function resumeContinuation(
     }
     value = refs;
   }
+  const shouldAbort = canceled && frame.waitingAbortOnCancel === true;
   if (frame.waitingBind !== null) frame.bindings[frame.waitingBind] = value;
   frame.waitingPrompt = null;
   frame.waitingBind = null;
+  delete frame.waitingAbortOnCancel;
+  if (shouldAbort) frame.remaining = [];
   return true;
+}
+
+function isContinuationStack(
+  target: ContinuationFrame | ContinuationStack,
+): target is ContinuationStack {
+  return Array.isArray((target as ContinuationStack).frames);
+}
+
+function resolveActiveFrame(
+  target: ContinuationFrame | ContinuationStack,
+): ContinuationFrame | undefined {
+  if (isContinuationStack(target)) {
+    const len = target.frames.length;
+    return len > 0 ? target.frames[len - 1] : undefined;
+  }
+  return target;
+}
+
+/**
+ * Cancels an active cancelable continuation prompt (`null` answer).
+ * Clears remaining frame steps when `abortOnCancel` was enabled on that step.
+ */
+export function cancelContinuation(
+  target: ContinuationFrame | ContinuationStack,
+  promptId: string,
+): { ok: boolean; canceled: boolean; aborted: boolean } {
+  const frame = resolveActiveFrame(target);
+  if (
+    !frame ||
+    !frame.waitingPrompt ||
+    frame.waitingPrompt.promptId !== promptId ||
+    frame.waitingPrompt.cancelable !== true
+  ) {
+    return { ok: false, canceled: false, aborted: false };
+  }
+  const abortedOnCancel = frame.waitingAbortOnCancel === true;
+  const resumed = resumeContinuation(frame, promptId, null);
+  if (!resumed) return { ok: false, canceled: false, aborted: false };
+  if (abortedOnCancel && isContinuationStack(target)) {
+    target.frames.pop();
+  }
+  return { ok: true, canceled: true, aborted: abortedOnCancel };
+}
+
+/**
+ * Resolves a stalled `waitingPrompt` when a host decision clock expires:
+ * applies valid `fallbackAnswer` first, cancels if cancelable, or cleanly
+ * aborts the stalled frame (and pops it from a `ContinuationStack`).
+ */
+export function timeoutContinuation(
+  target: ContinuationFrame | ContinuationStack,
+  promptId: string,
+  fallbackAnswer?: unknown,
+): { resolved: boolean; mode: "none" | "fallback" | "canceled" | "aborted" } {
+  const frame = resolveActiveFrame(target);
+  if (
+    !frame ||
+    !frame.waitingPrompt ||
+    frame.waitingPrompt.promptId !== promptId
+  ) {
+    return { resolved: false, mode: "none" };
+  }
+  if (
+    fallbackAnswer !== undefined &&
+    resumeContinuation(frame, promptId, fallbackAnswer)
+  ) {
+    return { resolved: true, mode: "fallback" };
+  }
+  if (
+    frame.waitingPrompt.cancelable === true &&
+    resumeContinuation(frame, promptId, null)
+  ) {
+    if (frame.remaining.length === 0 && isContinuationStack(target)) {
+      target.frames.pop();
+    }
+    return { resolved: true, mode: "canceled" };
+  }
+  frame.waitingPrompt = null;
+  frame.waitingBind = null;
+  delete frame.waitingAbortOnCancel;
+  frame.remaining = [];
+  if (isContinuationStack(target)) {
+    target.frames.pop();
+  }
+  return { resolved: true, mode: "aborted" };
+}
+
+/**
+ * Creates a JSON-serializable multi-frame continuation stack.
+ */
+export function createContinuationStack(
+  initialFrames?: readonly ContinuationFrame[],
+): ContinuationStack {
+  return {
+    frames: initialFrames ? initialFrames.slice() : [],
+  };
+}
+
+/**
+ * Pushes a continuation frame (or frame config) onto the top of a `ContinuationStack`.
+ */
+export function pushContinuationFrame(
+  stack: ContinuationStack,
+  frameOrParams:
+    | ContinuationFrame
+    | {
+        frameId: string;
+        sourceRef: EntityRef;
+        controllerSeat: number;
+        cardId: string;
+        abilityId: string;
+        steps: EffectStep[];
+        initialBindings?: Record<string, unknown>;
+      },
+): ContinuationFrame {
+  const frame =
+    "remaining" in frameOrParams
+      ? frameOrParams
+      : createContinuationFrame(frameOrParams);
+  stack.frames.push(frame);
+  return frame;
+}
+
+/**
+ * Advances the top frame of a `ContinuationStack` in LIFO order, yielding
+ * transparently if an effect op pushes a nested child frame and enforcing one
+ * combined step cap (`maxTotalSteps`) across frames.
+ */
+export function advanceContinuationStack<TState>(
+  stack: ContinuationStack,
+  ctx: ContinuationRunnerContext<TState>,
+  maxTotalSteps = MAX_CONTINUATION_STEPS,
+): { done: boolean; prompt: PromptSpec | null; activeFrameId: string | null } {
+  if (!isFiniteInt(maxTotalSteps) || maxTotalSteps < 1) {
+    throw createContinuationError(
+      "INVALID_CONTINUATION_STATE",
+      `maxTotalSteps must be a positive integer, got ${String(maxTotalSteps)}`,
+      {
+        frameId: stack.frames[stack.frames.length - 1]?.frameId ?? "",
+        cardId: stack.frames[stack.frames.length - 1]?.cardId ?? "",
+        abilityId: stack.frames[stack.frames.length - 1]?.abilityId ?? "",
+        stepIndex: 0,
+      },
+    );
+  }
+  let totalSteps = 0;
+  while (stack.frames.length > 0) {
+    const top = stack.frames[stack.frames.length - 1]!;
+    if (top.waitingPrompt) {
+      return {
+        done: false,
+        prompt: top.waitingPrompt,
+        activeFrameId: top.frameId,
+      };
+    }
+    const res = advanceFrameInternal(
+      top,
+      ctx,
+      maxTotalSteps - totalSteps,
+      () => stack.frames[stack.frames.length - 1] !== top,
+    );
+    totalSteps += res.stepsExecuted;
+    if (res.prompt) {
+      return {
+        done: false,
+        prompt: res.prompt,
+        activeFrameId: top.frameId,
+      };
+    }
+    if (res.yielded) continue;
+    if (stack.frames[stack.frames.length - 1] === top) {
+      stack.frames.pop();
+    }
+  }
+  return { done: true, prompt: null, activeFrameId: null };
+}
+
+/**
+ * Delivers a player prompt answer to the top waiting frame of a `ContinuationStack`.
+ */
+export function resumeContinuationStack(
+  stack: ContinuationStack,
+  promptId: string,
+  answer: unknown,
+): boolean {
+  if (stack.frames.length === 0) return false;
+  const top = stack.frames[stack.frames.length - 1]!;
+  return resumeContinuation(top, promptId, answer);
 }
 
 /** Composable ergonomic helpers for writing crisp TypeScript card scripts. */
@@ -409,18 +760,40 @@ export const fx = {
     candidateRefs: EntityRef[],
     min = 1,
     max = 1,
-    ordered = false,
+    orderedOrOptions: boolean | ChooseEntitiesOptions = false,
   ): EffectStep {
-    return {
+    if (typeof orderedOrOptions === "boolean") {
+      return {
+        step: "choose_entities",
+        bind,
+        seatIndex,
+        label,
+        min,
+        max,
+        ordered: orderedOrOptions,
+        candidateRefs,
+      };
+    }
+    const step: EffectStep = {
       step: "choose_entities",
       bind,
       seatIndex,
       label,
       min,
       max,
-      ordered,
+      ordered: orderedOrOptions.ordered === true,
       candidateRefs,
     };
+    if (orderedOrOptions.strictMin !== undefined) {
+      step.strictMin = orderedOrOptions.strictMin;
+    }
+    if (orderedOrOptions.cancelable !== undefined) {
+      step.cancelable = orderedOrOptions.cancelable;
+    }
+    if (orderedOrOptions.abortOnCancel !== undefined) {
+      step.abortOnCancel = orderedOrOptions.abortOnCancel;
+    }
+    return step;
   },
   chooseOption(
     bind: string,
@@ -431,8 +804,22 @@ export const fx = {
       label: LocalizedText;
       description?: LocalizedText;
     }[],
+    stepOptions?: ChooseOptionOptions,
   ): EffectStep {
-    return { step: "choose_option", bind, seatIndex, label, options };
+    const step: EffectStep = {
+      step: "choose_option",
+      bind,
+      seatIndex,
+      label,
+      options,
+    };
+    if (stepOptions?.cancelable !== undefined) {
+      step.cancelable = stepOptions.cancelable;
+    }
+    if (stepOptions?.abortOnCancel !== undefined) {
+      step.abortOnCancel = stepOptions.abortOnCancel;
+    }
+    return step;
   },
   op(
     op: string,

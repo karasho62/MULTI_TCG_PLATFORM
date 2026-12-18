@@ -1568,6 +1568,112 @@ describe("room and series safeguards", () => {
     nk.storageWrite = origWrite;
     assert.equal(getRoomServiceMetrics().casRetries - beforeMetrics, 4);
   });
+
+  it("recovers stale launching and running series via recoverTeamSeries from non-board0-A caller and finalizes completed boards", () => {
+    resetRoomServiceMetricsForTests();
+    const h = createMockNakama();
+    const nk = h.nk;
+
+    const origMatchCreate = nk.matchCreate;
+    nk.matchCreate = (name, params) => {
+      const id = origMatchCreate(name, params);
+      h.setMatchSignal(id, () =>
+        JSON.stringify({ revision: 0, gameOver: null }),
+      );
+      return id;
+    };
+
+    const s = createTeamSeries(nk, "sa0", {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      boardCount: 2,
+    });
+    joinTeamSeries(nk, "sb0", {
+      seriesCode: s.seriesCode,
+      team: "B",
+      boardIndex: 0,
+    });
+    joinTeamSeries(nk, "sa1", {
+      seriesCode: s.seriesCode,
+      team: "A",
+      boardIndex: 1,
+    });
+
+    // Put series in stale "launching" with all 4 seats occupied, then recover as sb1 (not Board 0 Team A!)
+    const sKey = Array.from(h.storage.keys()).find((k) =>
+      k.endsWith(`::tcg_team_series::${s.seriesCode}`),
+    )!;
+    const origNow = Date.now;
+    let fakeNow = 20_000_000;
+    Date.now = () => fakeNow;
+    let launched: ReturnType<typeof recoverTeamSeries>;
+    try {
+      const runningInit = joinTeamSeries(nk, "sb1", {
+        seriesCode: s.seriesCode,
+        team: "B",
+        boardIndex: 1,
+      });
+      assert.equal(runningInit.status, "running");
+
+      const stored = h.storage.get(sKey)!.value as {
+        status: string;
+        launchingAtMs?: number;
+        boards: Array<{ matchId: string | null }>;
+      };
+      stored.status = "launching";
+      stored.launchingAtMs = fakeNow - STALE_LAUNCH_TTL_MS - 250;
+      for (const b of stored.boards) b.matchId = null;
+
+      assert.throws(
+        () => recoverTeamSeries(nk, "intruder", s.seriesCode),
+        /SERIES_ALREADY_STARTED/,
+      );
+
+      launched = recoverTeamSeries(nk, "sb1", s.seriesCode);
+      assert.equal(launched.status, "running");
+      assert.ok(launched.boards[0]?.matchId);
+      assert.ok(launched.boards[1]?.matchId);
+      assert.equal(getRoomServiceMetrics().staleLaunchRecoveries, 1);
+    } finally {
+      Date.now = origNow;
+    }
+
+    // Board 0 finished terminally via matchSignal while unreported, Board 1 vanished -> recoverTeamSeries finalizes Board 0 & relaunches Board 1 only
+    const b0MatchId = launched.boards[0]!.matchId!;
+    const b1MatchId = launched.boards[1]!.matchId!;
+    h.setMatchSignal(b0MatchId, () =>
+      JSON.stringify({
+        revision: 4,
+        gameOver: { reason: "ko", winningSeats: [0], losingSeats: [1] },
+      }),
+    );
+    h.setMatchSignal(b1MatchId, () => {
+      throw new Error("Match not found");
+    });
+
+    const afterHalf = recoverTeamSeries(nk, "sb1", s.seriesCode);
+    assert.equal(afterHalf.status, "running");
+    assert.equal(afterHalf.scoreA, 1);
+    assert.equal(afterHalf.boards[0]?.winnerTeam, "A");
+    assert.equal(afterHalf.boards[0]?.matchId, b0MatchId);
+    assert.notEqual(afterHalf.boards[1]?.matchId, b1MatchId);
+    assert.equal(getRoomServiceMetrics().seriesRestartRecoveries, 1);
+
+    // Board 1 finishes terminally via matchSignal -> recoverTeamSeries finalizes series without launching anything
+    const relaunchedB1 = afterHalf.boards[1]!.matchId!;
+    const countBeforeFinal = h.createdMatches.length;
+    h.setMatchSignal(relaunchedB1, () =>
+      JSON.stringify({
+        revision: 6,
+        gameOver: { reason: "ko", winningSeats: [0], losingSeats: [1] },
+      }),
+    );
+    const finalized = recoverTeamSeries(nk, "sb1", s.seriesCode);
+    assert.equal(finalized.status, "finished");
+    assert.equal(finalized.scoreA, 2);
+    assert.equal(finalized.winnerTeam, "A");
+    assert.equal(h.createdMatches.length, countBeforeFinal);
+  });
 });
 
 function seriesCodeForRetry(code: string): string {

@@ -15,6 +15,55 @@ import { SUPPORTED_UI_LOCALES, useI18n } from "./i18n.js";
 import { useDialogFocus } from "./useDialogFocus.js";
 
 type ActiveTab = "doctor" | "packs" | "studio" | "nakama";
+export type UiTheme = "default" | "high-contrast";
+export const UI_THEME_STORAGE_KEY = "studio.ui.theme";
+const SHELL_TAB_STORAGE_KEY = "studio.ui.tab";
+const SHELL_PACK_STORAGE_KEY = "studio.ui.activePack";
+
+function readInitialTheme(): UiTheme {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      if (
+        window.localStorage.getItem(UI_THEME_STORAGE_KEY) === "high-contrast"
+      ) {
+        return "high-contrast";
+      }
+    }
+  } catch {
+    /* ignore storage restriction */
+  }
+  return "default";
+}
+
+function readInitialTab(): ActiveTab {
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) {
+      const saved = window.sessionStorage.getItem(SHELL_TAB_STORAGE_KEY);
+      if (
+        saved === "doctor" ||
+        saved === "packs" ||
+        saved === "studio" ||
+        saved === "nakama"
+      ) {
+        return saved;
+      }
+    }
+  } catch {
+    /* ignore storage restriction */
+  }
+  return "doctor";
+}
+
+function readInitialPackId(): string | null {
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) {
+      return window.sessionStorage.getItem(SHELL_PACK_STORAGE_KEY) || null;
+    }
+  } catch {
+    /* ignore storage restriction */
+  }
+  return null;
+}
 
 const defaults = {
   "openai-compatible": ["https://api.openai.com/v1", "OPENAI_API_KEY"],
@@ -94,9 +143,12 @@ export function StudioErrorBoundary({
 
 export function App() {
   const { locale, setLocale, t } = useI18n();
-  const [tab, setTab] = useState<ActiveTab>("doctor");
+  const [theme, setThemeState] = useState<UiTheme>(() => readInitialTheme());
+  const [tab, setTab] = useState<ActiveTab>(() => readInitialTab());
   const [packs, setPacks] = useState<PackSummary[]>([]);
-  const [activePackId, setActivePackId] = useState<string | null>(null);
+  const [activePackId, setActivePackId] = useState<string | null>(() =>
+    readInitialPackId(),
+  );
   const [settings, setSettings] = useState<PublicStudioSettings | null>(null);
   const [nakamaStatus, setNakamaStatus] = useState<NakamaStatusReport | null>(
     null,
@@ -130,6 +182,47 @@ export function App() {
   const [workspaceError, setWorkspaceError] = useState<BannerState | null>(
     null,
   );
+  const changeTheme = (next: UiTheme) => {
+    setThemeState(next);
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        window.localStorage.setItem(UI_THEME_STORAGE_KEY, next);
+      }
+    } catch {
+      /* ignore storage restriction */
+    }
+  };
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      if (theme === "high-contrast") {
+        document.documentElement.dataset.theme = "high-contrast";
+      } else {
+        delete document.documentElement.dataset.theme;
+      }
+    }
+  }, [theme]);
+  useEffect(() => {
+    try {
+      if (typeof window !== "undefined" && window.sessionStorage) {
+        window.sessionStorage.setItem(SHELL_TAB_STORAGE_KEY, tab);
+      }
+    } catch {
+      /* ignore storage restriction */
+    }
+  }, [tab]);
+  useEffect(() => {
+    try {
+      if (typeof window !== "undefined" && window.sessionStorage) {
+        if (activePackId) {
+          window.sessionStorage.setItem(SHELL_PACK_STORAGE_KEY, activePackId);
+        } else {
+          window.sessionStorage.removeItem(SHELL_PACK_STORAGE_KEY);
+        }
+      }
+    } catch {
+      /* ignore storage restriction */
+    }
+  }, [activePackId]);
   const mountedRef = useRef(true);
   const loadRef = useRef<AbortController | null>(null);
   const mountDialogRef = useRef<HTMLDivElement | null>(null);
@@ -262,16 +355,19 @@ export function App() {
     setSettingsMsg(null);
     setSavingSettings(true);
     try {
+      const nakamaEnv = settings?.nakama.fromEnv;
+      const nakamaPatch: Record<string, unknown> = {};
+      if (!nakamaEnv?.httpUrl) nakamaPatch.httpUrl = nakamaUrl;
+      if (!nakamaEnv?.consoleUrl) nakamaPatch.consoleUrl = nakamaConsoleUrl;
+      if (!nakamaEnv?.serverKey) {
+        nakamaPatch.clearServerKey = clearServerKey;
+        if (!clearServerKey && nakamaServerKey.trim()) {
+          nakamaPatch.serverKey = nakamaServerKey;
+        }
+      }
       const updated = await studioApi.updateSettings({
         godotAssetDir,
-        nakama: {
-          httpUrl: nakamaUrl,
-          consoleUrl: nakamaConsoleUrl,
-          clearServerKey,
-          ...(!clearServerKey && nakamaServerKey.trim()
-            ? { serverKey: nakamaServerKey }
-            : {}),
-        },
+        ...(Object.keys(nakamaPatch).length > 0 ? { nakama: nakamaPatch } : {}),
         llm: {
           provider: llmProvider,
           baseUrl: llmBaseUrl,
@@ -689,23 +785,42 @@ export function App() {
                 />
               )}
 
-              <div className="field">
-                <label htmlFor="settings-ui-locale">
-                  {t("app.locale_label")}
-                </label>
-                <select
-                  id="settings-ui-locale"
-                  value={locale}
-                  onChange={(e) =>
-                    setLocale(e.target.value as "en" | "ja" | "zh")
-                  }
-                >
-                  {SUPPORTED_UI_LOCALES.map((item) => (
-                    <option key={item.code} value={item.code}>
-                      {item.label}
+              <div className="grid-2">
+                <div className="field">
+                  <label htmlFor="settings-ui-locale">
+                    {t("app.locale_label")}
+                  </label>
+                  <select
+                    id="settings-ui-locale"
+                    value={locale}
+                    onChange={(e) =>
+                      setLocale(e.target.value as "en" | "ja" | "zh")
+                    }
+                  >
+                    {SUPPORTED_UI_LOCALES.map((item) => (
+                      <option key={item.code} value={item.code}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="settings-ui-theme">
+                    {t("app.settings_modal.theme_label")}
+                  </label>
+                  <select
+                    id="settings-ui-theme"
+                    value={theme}
+                    onChange={(e) => changeTheme(e.target.value as UiTheme)}
+                  >
+                    <option value="default">
+                      {t("app.settings_modal.theme_default")}
                     </option>
-                  ))}
-                </select>
+                    <option value="high-contrast">
+                      {t("app.settings_modal.theme_high_contrast")}
+                    </option>
+                  </select>
+                </div>
               </div>
 
               <div className="field">
@@ -721,6 +836,18 @@ export function App() {
                 />
               </div>
 
+              {(settings?.nakama.fromEnv?.httpUrl ||
+                settings?.nakama.fromEnv?.consoleUrl ||
+                settings?.nakama.fromEnv?.serverKey) && (
+                <div
+                  className="banner info"
+                  role="status"
+                  style={{ fontSize: 12 }}
+                >
+                  {t("app.settings_modal.nakama_env_hint")}
+                </div>
+              )}
+
               <div className="grid-2">
                 <div className="field">
                   <label htmlFor="settings-nakama-url">
@@ -729,6 +856,7 @@ export function App() {
                   <input
                     id="settings-nakama-url"
                     type="text"
+                    disabled={Boolean(settings?.nakama.fromEnv?.httpUrl)}
                     value={nakamaUrl}
                     onChange={(e) => setNakamaUrl(e.target.value)}
                   />
@@ -740,6 +868,7 @@ export function App() {
                   <input
                     id="settings-nakama-console"
                     type="text"
+                    disabled={Boolean(settings?.nakama.fromEnv?.consoleUrl)}
                     value={nakamaConsoleUrl}
                     onChange={(e) => setNakamaConsoleUrl(e.target.value)}
                   />
@@ -758,13 +887,18 @@ export function App() {
                       ? t("app.settings_modal.key_saved")
                       : t("app.settings_modal.key_empty")
                   }
-                  disabled={clearServerKey}
+                  disabled={
+                    clearServerKey ||
+                    Boolean(settings?.nakama.fromEnv?.serverKey)
+                  }
                   value={nakamaServerKey}
                   onChange={(e) => setNakamaServerKey(e.target.value)}
                 />
                 <label className="row" style={{ gap: 6 }}>
                   <input
+                    id="settings-nakama-clear"
                     type="checkbox"
+                    disabled={Boolean(settings?.nakama.fromEnv?.serverKey)}
                     checked={clearServerKey}
                     onChange={(e) => setClearServerKey(e.target.checked)}
                   />

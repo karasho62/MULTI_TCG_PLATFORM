@@ -12,12 +12,17 @@ import type {
   NakamaStatusReport,
   StudioErrorCode,
 } from "./studio-types.js";
-import type { WorkspaceRegistry } from "./workspace-registry.js";
+import {
+  VALID_PACK_ID_RE,
+  type WorkspaceRegistry,
+} from "./workspace-registry.js";
 
 const STUDIO_DEVICE_ID = "multi-tcg-pack-studio-ops-v1";
 const NAKAMA_TIMEOUT_MS = 8_000;
 const JWT_EXPIRY_SKEW_MS = 15_000;
 const FALLBACK_TOKEN_TTL_MS = 45_000;
+const REPLAY_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const FORMAT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 
 type TokenCacheEntry = {
   endpointKey: string;
@@ -218,12 +223,15 @@ export async function callNakamaRpc<T>(
   const inner = parseUpstreamJson(
     outer.payload,
     "NAKAMA_RPC_MALFORMED",
-  ) as Partial<RpcEnvelope<T>>;
+  ) as Partial<RpcEnvelope<T>> & { errorCode?: unknown };
   if (inner.ok !== true) {
     const errMsg =
       "error" in inner && typeof inner.error === "string"
         ? sanitizeErrorText(inner.error, [cfg.serverKey, token])
         : "Unknown RPC error";
+    if (inner.errorCode === "INVALID_REPLAY_ID") {
+      throw new StudioError(400, "INVALID_REPLAY_ID", errMsg);
+    }
     throw new StudioError(
       400,
       "NAKAMA_RPC_ERROR",
@@ -415,14 +423,46 @@ export async function getNakamaSeriesStatus(
   });
 }
 
+function validateStrictReplayId(replayId: string): string {
+  const trimmed = validateNakamaIdentifier(
+    replayId,
+    "INVALID_REPLAY_ID",
+    "replayId",
+  );
+  if (!REPLAY_ID_RE.test(trimmed)) {
+    throw new StudioError(
+      400,
+      "INVALID_REPLAY_ID",
+      "replayId contains invalid characters or exceeds 128 characters",
+    );
+  }
+  return trimmed;
+}
+
 export async function listNakamaReplays(
   registry: WorkspaceRegistry,
+  filters?: { packId?: string; formatId?: string },
 ): Promise<{ replays: Array<Record<string, unknown>> }> {
+  const payload: Record<string, string> = {};
+  if (filters?.packId !== undefined && filters.packId.trim() !== "") {
+    const packId = filters.packId.trim();
+    if (!VALID_PACK_ID_RE.test(packId)) {
+      throw new StudioError(400, "INVALID_PACK_ID", "Invalid packId filter");
+    }
+    payload.packId = packId;
+  }
+  if (filters?.formatId !== undefined && filters.formatId.trim() !== "") {
+    const formatId = filters.formatId.trim();
+    if (!FORMAT_ID_RE.test(formatId)) {
+      throw new StudioError(422, "VALIDATION_ERROR", "Invalid formatId filter");
+    }
+    payload.formatId = formatId;
+  }
   const cfg = registry.getSettings().nakama;
   return callNakamaRpc<{ replays: Array<Record<string, unknown>> }>(
     cfg,
     "tcg_replay_list",
-    {},
+    payload,
   );
 }
 
@@ -430,13 +470,30 @@ export async function getNakamaReplay(
   registry: WorkspaceRegistry,
   replayId: string,
 ): Promise<Record<string, unknown>> {
-  const trimmed = validateNakamaIdentifier(
-    replayId,
-    "INVALID_REPLAY_ID",
-    "replayId",
-  );
+  const trimmed = validateStrictReplayId(replayId);
   const cfg = registry.getSettings().nakama;
   return callNakamaRpc<Record<string, unknown>>(cfg, "tcg_replay_get", {
     replayId: trimmed,
   });
+}
+
+export async function deleteNakamaReplay(
+  registry: WorkspaceRegistry,
+  replayId: string,
+): Promise<{ deleted: true; replayId: string }> {
+  const trimmed = validateStrictReplayId(replayId);
+  const cfg = registry.getSettings().nakama;
+  const result = await callNakamaRpc<{ deleted?: boolean }>(
+    cfg,
+    "tcg_replay_delete",
+    { replayId: trimmed },
+  );
+  if (result?.deleted !== true) {
+    throw new StudioError(
+      404,
+      "REPLAY_NOT_FOUND",
+      `Replay '${trimmed}' was not found or is not owned by the Studio user`,
+    );
+  }
+  return { deleted: true, replayId: trimmed };
 }

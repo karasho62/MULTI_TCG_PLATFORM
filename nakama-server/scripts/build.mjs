@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import esbuild from "esbuild";
 import ts from "typescript";
 import * as acorn from "acorn";
+import { parseAndValidateEs5 } from "@tcg/sdk/es5-ast-guard";
 
 const DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ENTRY = path.join(DIR, "src", "index.ts");
@@ -22,7 +23,7 @@ const bundled = await esbuild.build({
   format: "iife",
   globalName: "TcgPlatformHost",
   platform: "browser",
-  target: "es2015",
+  target: "es2018",
 });
 
 const transpiled = ts.transpileModule(bundled.outputFiles[0].text, {
@@ -51,6 +52,7 @@ var rpcRoomRematch = function(ctx, logger, nk, payload) { return TcgPlatformHost
 var rpcSeriesCreate = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcSeriesCreate(ctx, logger, nk, payload); };
 var rpcSeriesJoin = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcSeriesJoin(ctx, logger, nk, payload); };
 var rpcSeriesStatus = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcSeriesStatus(ctx, logger, nk, payload); };
+var rpcSeriesRecover = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcSeriesRecover(ctx, logger, nk, payload); };
 var rpcDeckSave = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcDeckSave(ctx, logger, nk, payload); };
 var rpcDeckList = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcDeckList(ctx, logger, nk, payload); };
 var rpcDeckDelete = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcDeckDelete(ctx, logger, nk, payload); };
@@ -79,6 +81,7 @@ var InitModule = function(ctx, logger, nk, initializer) {
   initializer.registerRpc("tcg_series_create", rpcSeriesCreate);
   initializer.registerRpc("tcg_series_join", rpcSeriesJoin);
   initializer.registerRpc("tcg_series_status", rpcSeriesStatus);
+  initializer.registerRpc("tcg_series_recover", rpcSeriesRecover);
   initializer.registerRpc("tcg_deck_save", rpcDeckSave);
   initializer.registerRpc("tcg_deck_list", rpcDeckList);
   initializer.registerRpc("tcg_deck_delete", rpcDeckDelete);
@@ -100,7 +103,9 @@ var InitModule = function(ctx, logger, nk, initializer) {
 `;
 
 const finalBundle = minified.code + "\n" + globalWrapper;
-acorn.parse(finalBundle, { ecmaVersion: 5, sourceType: "script" });
+parseAndValidateEs5(finalBundle, acorn.parse, {
+  label: "Nakama bundle dist/index.js",
+});
 
 const bytes = Buffer.byteLength(finalBundle, "utf8");
 if (bytes >= 1572864) {

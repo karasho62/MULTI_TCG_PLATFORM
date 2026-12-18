@@ -10,7 +10,12 @@ import {
   readBoundedResponseText,
   sanitizeErrorText,
 } from "./command-utils.js";
-import type { LlmProviderConfig, LlmRetryStats } from "./studio-types.js";
+import type {
+  LlmProviderConfig,
+  LlmRetryStats,
+  LlmTokenUsage,
+  StudioLlmStats,
+} from "./studio-types.js";
 import { resolveEffectiveLlmApiKey } from "./workspace-registry.js";
 
 const LLM_TIMEOUT_MS = 30_000;
@@ -20,6 +25,37 @@ const LLM_MAX_RETRY_AFTER_MS = 5_000;
 const MAX_SCRIPT_SNIPPET_CHARS = 65_536;
 const MAX_NOTES_CHARS = 8_192;
 const MAX_UNPARSED_CLAUSES = 64;
+const LLM_CIRCUIT_FAILURE_THRESHOLD = 3;
+const LLM_CIRCUIT_COOLDOWN_MS = 30_000;
+const MAX_CIRCUIT_BREAKER_ENTRIES = 32;
+
+type CircuitBreakerEntry = {
+  consecutiveFailures: number;
+  openUntilMs: number;
+};
+
+const circuitBreakers = new Map<string, CircuitBreakerEntry>();
+let llmRequestsTotal = 0;
+let llmRetriesTotal = 0;
+let llmRateLimitedTotal = 0;
+
+export function getLlmRuntimeStats(): StudioLlmStats {
+  const now = Date.now();
+  let llmCircuitOpen = 0;
+  for (const entry of circuitBreakers.values()) {
+    if (entry.openUntilMs > now) llmCircuitOpen++;
+  }
+  return {
+    llmRequests: llmRequestsTotal,
+    llmRetries: llmRetriesTotal,
+    llmRateLimited: llmRateLimitedTotal,
+    llmCircuitOpen,
+  };
+}
+
+export function resetLlmCircuitBreakersForTests(): void {
+  circuitBreakers.clear();
+}
 
 export type LlmRuleGenerationOutput = {
   engineMode: "declarative" | "script" | "hybrid";
@@ -28,6 +64,8 @@ export type LlmRuleGenerationOutput = {
   unparsedClauses: string[];
   notes?: string;
   retryStats?: LlmRetryStats;
+  tokenUsage?: LlmTokenUsage;
+  resolvedModel?: string;
 };
 
 export type LlmGenerateRequest = {
@@ -195,6 +233,104 @@ async function sleepWithAbort(
   });
 }
 
+function toNonNegInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : undefined;
+}
+
+function buildTokenUsage(
+  inputRaw: unknown,
+  outputRaw: unknown,
+  totalRaw?: unknown,
+): LlmTokenUsage | undefined {
+  const inputTokens = toNonNegInt(inputRaw);
+  const outputTokens = toNonNegInt(outputRaw);
+  const totalFromParts =
+    inputTokens !== undefined && outputTokens !== undefined
+      ? inputTokens + outputTokens
+      : undefined;
+  const totalTokens = toNonNegInt(totalRaw) ?? totalFromParts;
+  if (
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    totalTokens === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+  };
+}
+
+function touchCircuitEntry(key: string): CircuitBreakerEntry {
+  let entry = circuitBreakers.get(key);
+  if (!entry) {
+    entry = { consecutiveFailures: 0, openUntilMs: 0 };
+  }
+  circuitBreakers.delete(key);
+  circuitBreakers.set(key, entry);
+  if (circuitBreakers.size > MAX_CIRCUIT_BREAKER_ENTRIES) {
+    const oldestKey = circuitBreakers.keys().next().value;
+    if (oldestKey !== undefined) circuitBreakers.delete(oldestKey);
+  }
+  return entry;
+}
+
+function assertCircuitClosed(
+  provider: LlmProviderConfig["provider"],
+  key: string,
+): void {
+  const entry = circuitBreakers.get(key);
+  if (!entry) return;
+  const now = Date.now();
+  if (entry.openUntilMs > now) {
+    const retryAfterSec = Math.max(
+      1,
+      Math.ceil((entry.openUntilMs - now) / 1000),
+    );
+    throw new StudioError(
+      503,
+      "LLM_CIRCUIT_OPEN",
+      `LLM circuit breaker is open for provider '${provider}'; retry in ${retryAfterSec}s`,
+      [
+        {
+          field: "retryAfterSec",
+          code: "RETRY_AFTER",
+          message: String(retryAfterSec),
+        },
+      ],
+      { "Retry-After": String(retryAfterSec) },
+    );
+  }
+}
+
+function recordCircuitSuccess(key: string): void {
+  const entry = touchCircuitEntry(key);
+  entry.consecutiveFailures = 0;
+  entry.openUntilMs = 0;
+}
+
+function recordCircuitFailure(key: string, err: unknown): void {
+  if (err instanceof StudioError) {
+    if (
+      err.code === "LLM_ABORTED" ||
+      err.code === "LLM_NOT_CONFIGURED" ||
+      err.code === "VALIDATION_ERROR" ||
+      err.code === "LLM_CIRCUIT_OPEN"
+    ) {
+      return;
+    }
+  }
+  const entry = touchCircuitEntry(key);
+  entry.consecutiveFailures++;
+  if (entry.consecutiveFailures >= LLM_CIRCUIT_FAILURE_THRESHOLD) {
+    entry.openUntilMs = Date.now() + LLM_CIRCUIT_COOLDOWN_MS;
+  }
+}
+
 function throwUpstreamLlmError(
   providerLabel: string,
   res: Response,
@@ -203,6 +339,7 @@ function throwUpstreamLlmError(
 ): never {
   const snippet = sanitizeErrorText(text, [apiKey]).slice(0, 400);
   if (res.status === 429) {
+    llmRateLimitedTotal++;
     const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
     const retryAfterSec =
       retryAfterMs !== null
@@ -252,6 +389,7 @@ async function fetchLlmText(
       throw new StudioError(408, "LLM_ABORTED", "LLM API request aborted");
     }
     attempts++;
+    llmRequestsTotal++;
     const timeoutSignal = AbortSignal.timeout(LLM_TIMEOUT_MS);
     const combinedSignal = signal
       ? AbortSignal.any([timeoutSignal, signal])
@@ -319,6 +457,7 @@ async function fetchLlmText(
               LLM_RETRY_BASE_MS * (1 << attempt),
             );
       retriedRequests++;
+      llmRetriesTotal++;
       totalRetryDelayMs += delayMs;
       await sleepWithAbort(delayMs, signal);
       continue;
@@ -366,147 +505,206 @@ export async function generateCardRulesWithLlm(
     );
   }
 
+  const circuitKey = `${req.config.provider}|${baseUrl}`;
+  assertCircuitClosed(req.config.provider, circuitKey);
+
   const systemPrompt = buildSystemPrompt();
   const userPrompt = buildUserPrompt(req);
 
-  if (req.config.provider === "openai-compatible") {
-    const endpoint = baseUrl.endsWith("/chat/completions")
+  try {
+    if (req.config.provider === "openai-compatible") {
+      const endpoint = baseUrl.endsWith("/chat/completions")
+        ? baseUrl
+        : `${baseUrl}/chat/completions`;
+      const { res, text, retryStats } = await fetchLlmText(
+        endpoint,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model,
+            temperature: 0.1,
+            response_format: { type: "json_object" },
+            messages: [
+              { role: "system", content: systemPrompt },
+              { role: "user", content: userPrompt },
+            ],
+          }),
+        },
+        apiKey,
+        req.signal,
+      );
+      if (!res.ok) {
+        throwUpstreamLlmError("OpenAI-compatible", res, text, apiKey);
+      }
+      const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {
+        model?: unknown;
+        usage?: {
+          prompt_tokens?: unknown;
+          completion_tokens?: unknown;
+          total_tokens?: unknown;
+        };
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const content = payload.choices?.[0]?.message?.content;
+      if (!content) {
+        throw new StudioError(
+          502,
+          "LLM_EMPTY_RESPONSE",
+          "LLM provider returned no message content",
+        );
+      }
+      const tokenUsage = buildTokenUsage(
+        payload.usage?.prompt_tokens,
+        payload.usage?.completion_tokens,
+        payload.usage?.total_tokens,
+      );
+      const resolvedModel =
+        typeof payload.model === "string" && payload.model.trim() !== ""
+          ? payload.model.trim()
+          : undefined;
+      recordCircuitSuccess(circuitKey);
+      return {
+        ...normalizeLlmOutput(extractJsonObject(content, [apiKey])),
+        retryStats,
+        ...(tokenUsage ? { tokenUsage } : {}),
+        ...(resolvedModel ? { resolvedModel } : {}),
+      };
+    }
+
+    if (req.config.provider === "gemini") {
+      const root =
+        baseUrl || "https://generativelanguage.googleapis.com/v1beta";
+      const endpoint = `${root}/models/${encodeURIComponent(model)}:generateContent`;
+      const { res, text, retryStats } = await fetchLlmText(
+        endpoint,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+            generationConfig: {
+              temperature: 0.1,
+              responseMimeType: "application/json",
+            },
+          }),
+        },
+        apiKey,
+        req.signal,
+      );
+      if (!res.ok) {
+        throwUpstreamLlmError("Gemini", res, text, apiKey);
+      }
+      const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {
+        modelVersion?: unknown;
+        usageMetadata?: {
+          promptTokenCount?: unknown;
+          candidatesTokenCount?: unknown;
+          totalTokenCount?: unknown;
+        };
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: string }> };
+        }>;
+      };
+      const content = payload.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!content) {
+        throw new StudioError(
+          502,
+          "LLM_EMPTY_RESPONSE",
+          "Gemini provider returned no candidate text",
+        );
+      }
+      const tokenUsage = buildTokenUsage(
+        payload.usageMetadata?.promptTokenCount,
+        payload.usageMetadata?.candidatesTokenCount,
+        payload.usageMetadata?.totalTokenCount,
+      );
+      const resolvedModel =
+        typeof payload.modelVersion === "string" &&
+        payload.modelVersion.trim() !== ""
+          ? payload.modelVersion.trim()
+          : undefined;
+      recordCircuitSuccess(circuitKey);
+      return {
+        ...normalizeLlmOutput(extractJsonObject(content, [apiKey])),
+        retryStats,
+        ...(tokenUsage ? { tokenUsage } : {}),
+        ...(resolvedModel ? { resolvedModel } : {}),
+      };
+    }
+
+    if (req.config.provider !== "anthropic") {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `Unsupported LLM provider '${String(req.config.provider)}'`,
+      );
+    }
+
+    // Anthropic Messages API
+    const endpoint = baseUrl.endsWith("/messages")
       ? baseUrl
-      : `${baseUrl}/chat/completions`;
+      : `${baseUrl}/messages`;
     const { res, text, retryStats } = await fetchLlmText(
       endpoint,
       {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${apiKey}`,
+          "x-api-key": apiKey,
+          "anthropic-version": "2023-06-01",
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
           model,
+          max_tokens: 2048,
           temperature: 0.1,
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
+          system: systemPrompt,
+          messages: [{ role: "user", content: userPrompt }],
         }),
       },
       apiKey,
       req.signal,
     );
     if (!res.ok) {
-      throwUpstreamLlmError("OpenAI-compatible", res, text, apiKey);
+      throwUpstreamLlmError("Anthropic", res, text, apiKey);
     }
     const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {
-      choices?: Array<{ message?: { content?: string } }>;
+      model?: unknown;
+      usage?: { input_tokens?: unknown; output_tokens?: unknown };
+      content?: Array<{ type?: string; text?: string }>;
     };
-    const content = payload.choices?.[0]?.message?.content;
-    if (!content) {
+    const textBlock = payload.content?.find((b) => b.type === "text")?.text;
+    if (!textBlock) {
       throw new StudioError(
         502,
         "LLM_EMPTY_RESPONSE",
-        "LLM provider returned no message content",
+        "Anthropic provider returned no text block",
       );
     }
+    const tokenUsage = buildTokenUsage(
+      payload.usage?.input_tokens,
+      payload.usage?.output_tokens,
+    );
+    const resolvedModel =
+      typeof payload.model === "string" && payload.model.trim() !== ""
+        ? payload.model.trim()
+        : undefined;
+    recordCircuitSuccess(circuitKey);
     return {
-      ...normalizeLlmOutput(extractJsonObject(content, [apiKey])),
+      ...normalizeLlmOutput(extractJsonObject(textBlock, [apiKey])),
       retryStats,
+      ...(tokenUsage ? { tokenUsage } : {}),
+      ...(resolvedModel ? { resolvedModel } : {}),
     };
+  } catch (err) {
+    recordCircuitFailure(circuitKey, err);
+    throw err;
   }
-
-  if (req.config.provider === "gemini") {
-    const root = baseUrl || "https://generativelanguage.googleapis.com/v1beta";
-    const endpoint = `${root}/models/${encodeURIComponent(model)}:generateContent`;
-    const { res, text, retryStats } = await fetchLlmText(
-      endpoint,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey,
-        },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-          generationConfig: {
-            temperature: 0.1,
-            responseMimeType: "application/json",
-          },
-        }),
-      },
-      apiKey,
-      req.signal,
-    );
-    if (!res.ok) {
-      throwUpstreamLlmError("Gemini", res, text, apiKey);
-    }
-    const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-    };
-    const content = payload.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!content) {
-      throw new StudioError(
-        502,
-        "LLM_EMPTY_RESPONSE",
-        "Gemini provider returned no candidate text",
-      );
-    }
-    return {
-      ...normalizeLlmOutput(extractJsonObject(content, [apiKey])),
-      retryStats,
-    };
-  }
-
-  if (req.config.provider !== "anthropic") {
-    throw new StudioError(
-      422,
-      "VALIDATION_ERROR",
-      `Unsupported LLM provider '${String(req.config.provider)}'`,
-    );
-  }
-
-  // Anthropic Messages API
-  const endpoint = baseUrl.endsWith("/messages")
-    ? baseUrl
-    : `${baseUrl}/messages`;
-  const { res, text, retryStats } = await fetchLlmText(
-    endpoint,
-    {
-      method: "POST",
-      headers: {
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: 2048,
-        temperature: 0.1,
-        system: systemPrompt,
-        messages: [{ role: "user", content: userPrompt }],
-      }),
-    },
-    apiKey,
-    req.signal,
-  );
-  if (!res.ok) {
-    throwUpstreamLlmError("Anthropic", res, text, apiKey);
-  }
-  const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {
-    content?: Array<{ type?: string; text?: string }>;
-  };
-  const textBlock = payload.content?.find((b) => b.type === "text")?.text;
-  if (!textBlock) {
-    throw new StudioError(
-      502,
-      "LLM_EMPTY_RESPONSE",
-      "Anthropic provider returned no text block",
-    );
-  }
-  return {
-    ...normalizeLlmOutput(extractJsonObject(textBlock, [apiKey])),
-    retryStats,
-  };
 }

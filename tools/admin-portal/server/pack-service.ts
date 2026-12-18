@@ -479,6 +479,14 @@ const distFreshnessCache = new Map<
     result: { hasDist: boolean; distFreshness: DistFreshness };
   }
 >();
+const distContentSha256Cache = new Map<
+  string,
+  {
+    distSig: string;
+    checkedAtMs: number;
+    sha256: string | null;
+  }
+>();
 
 export function getPackCacheStats(): {
   cardFiles: number;
@@ -492,10 +500,68 @@ export function getPackCacheStats(): {
 
 export function clearDistFreshnessCache(packDir?: string): void {
   if (packDir) {
-    distFreshnessCache.delete(packLockKey(packDir));
+    const key = packLockKey(packDir);
+    distFreshnessCache.delete(key);
+    distContentSha256Cache.delete(key);
+    distContentSha256Cache.delete(packLockKey(path.join(packDir, "dist")));
   } else {
     distFreshnessCache.clear();
+    distContentSha256Cache.clear();
   }
+}
+
+export function getDirectoryContentSha256(targetDir: string): string | null {
+  const cacheKey = packLockKey(targetDir);
+  const filePaths = DIST_REQUIRED_FILES.map((file) =>
+    resolveInsideDir(targetDir, file),
+  );
+  const sig = filePaths.map(statSignature).join("|");
+  const nowMs = Date.now();
+  const cached = distContentSha256Cache.get(cacheKey);
+  if (
+    cached &&
+    cached.distSig === sig &&
+    nowMs - cached.checkedAtMs < DIST_FRESHNESS_TTL_MS
+  ) {
+    distContentSha256Cache.delete(cacheKey);
+    distContentSha256Cache.set(cacheKey, cached);
+    return cached.sha256;
+  }
+
+  let sha256: string | null = null;
+  try {
+    const hasher = crypto.createHash("sha256");
+    for (let i = 0; i < DIST_REQUIRED_FILES.length; i++) {
+      const file = DIST_REQUIRED_FILES[i]!;
+      const filePath = filePaths[i]!;
+      if (!fs.statSync(filePath).isFile()) {
+        throw new Error("missing");
+      }
+      hasher.update(file);
+      hasher.update("\0");
+      hasher.update(fs.readFileSync(filePath));
+      hasher.update("\0");
+    }
+    sha256 = hasher.digest("hex");
+  } catch {
+    sha256 = null;
+  }
+
+  distContentSha256Cache.delete(cacheKey);
+  distContentSha256Cache.set(cacheKey, {
+    distSig: sig,
+    checkedAtMs: nowMs,
+    sha256,
+  });
+  if (distContentSha256Cache.size > MAX_DIST_FRESHNESS_CACHE) {
+    const oldestKey = distContentSha256Cache.keys().next().value;
+    if (oldestKey !== undefined) distContentSha256Cache.delete(oldestKey);
+  }
+  return sha256;
+}
+
+export function getDistContentSha256(packDir: string): string | null {
+  return getDirectoryContentSha256(resolveInsideDir(packDir, "dist"));
 }
 
 function statSignature(filePath: string): string {

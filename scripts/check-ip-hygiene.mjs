@@ -277,13 +277,19 @@ function isAllowedInternalComposeUrl(rawUrl) {
   } catch {
     return false;
   }
-  return (
-    parsed.protocol === "http:" &&
-    parsed.hostname.toLowerCase() === "nakama" &&
-    !parsed.username &&
-    !parsed.password &&
-    (parsed.port === "7349" || parsed.port === "7350" || parsed.port === "7351")
-  );
+  const host = parsed.hostname.toLowerCase();
+  if (parsed.protocol !== "http:" || parsed.username || parsed.password) {
+    return false;
+  }
+  if (host === "nakama") {
+    return (
+      parsed.port === "7349" || parsed.port === "7350" || parsed.port === "7351"
+    );
+  }
+  if (host === "studio") {
+    return parsed.port === "4173";
+  }
+  return false;
 }
 
 function isAllowedUrl(rawUrl) {
@@ -548,6 +554,17 @@ function checkStagedPacksDir(root, relOrAbsDir, hashes) {
         check: "stage-schema",
         file: `${dirLabel}/${packId}/manifest.json`,
         detail: `Invalid staged packVersion "${String(packVersion)}"`,
+      });
+    }
+    if (
+      entry?.contentSha256 !== undefined &&
+      (typeof entry.contentSha256 !== "string" ||
+        !/^[a-f0-9]{64}$/.test(entry.contentSha256))
+    ) {
+      violations.push({
+        check: "stage-schema",
+        file: `${dirLabel}/index.json`,
+        detail: `Invalid contentSha256 for staged pack "${packId}"`,
       });
     }
     const packDir = path.join(targetDir, packId);

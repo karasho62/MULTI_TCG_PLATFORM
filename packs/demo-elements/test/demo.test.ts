@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import * as acorn from "acorn";
+import { parseAndValidateEs5 } from "@tcg/sdk/es5-ast-guard";
 import {
   AuthorityOwner,
   buildReplayTimeline,
@@ -19,6 +21,7 @@ import {
 } from "@tcg/platform-kernel";
 import { createRuntimeSdk } from "@tcg/sdk";
 import demoElementsModule, {
+  cloneDemoState,
   type DemoUnit,
   type DemoState,
   type DemoIntent,
@@ -591,6 +594,9 @@ test("localized metadata and executable ES5 bundle agree with pack sources", () 
   assert.deepEqual(built.cards, catalog.cards);
   assert.equal(catalog.cards["EL-001"]!.name.ja, "エンバースカウト");
   const code = fs.readFileSync(path.join(DIR, "dist/rules.es5.js"), "utf8");
+  parseAndValidateEs5(code, acorn.parse, {
+    label: "demo-elements rules.es5.js",
+  });
   assert.doesNotMatch(
     code,
     /getOwnPropertyDescriptors|Object\.assign|new Set\(/,
@@ -1824,5 +1830,81 @@ test("Wave 9: compiled ES5 bundle runs under ES5-only VM without ES6+ globals ac
       0,
       "support pruned on concede",
     );
+  }
+});
+
+test("Wave 11: cloneDemoState shallow COW isolates nested zones, units, modifiers, prompts, and gameOver across 1v1, 2v2, and 4P FFA", () => {
+  for (const mode of ["1v1", "2v2", "ffa"] as const) {
+    const f = fixture(mode, mode === "ffa" ? 4 : undefined);
+    if (f.state.phase === "setup") {
+      f.state.phase = "main";
+      f.state.pending = null;
+    }
+    const u0 = unit(f.state, 0, "EL-001");
+    u0.attachment = {
+      ref: { entityId: "att-1", generation: 1 },
+      cardId: "EL-008",
+      ownerSeat: 0,
+    };
+    f.state.modifiers.push({
+      id: "m-while",
+      targetRef: { entityId: u0.ref.entityId, generation: u0.ref.generation },
+      stat: "ap",
+      delta: 1,
+      sourceRef: { entityId: u0.ref.entityId, generation: u0.ref.generation },
+      abilityId: "sup",
+      expiry: {
+        kind: "while_source_exists",
+        sourceRef: { entityId: u0.ref.entityId, generation: u0.ref.generation },
+      },
+    });
+    f.state.pending = {
+      kind: "choose_guard",
+      promptId: "p-guard",
+      seatIndex: 1,
+      attackerRef: { entityId: u0.ref.entityId, generation: u0.ref.generation },
+      defender: { kind: "team", teamId: f.state.teams[1]!.teamId },
+      guardRefs: [{ entityId: "g-1", generation: 0 }],
+    };
+    f.state.gameOver = {
+      reason: "test",
+      winningSeats: [0],
+      winningTeamId: f.state.teams[0]!.teamId,
+      losingSeats: [1],
+    };
+
+    const snapshotBefore = JSON.stringify(f.state);
+    const cloned = cloneDemoState(f.state);
+    assert.deepEqual(cloned, f.state);
+
+    // Mutate every mutable structure in cloned and confirm f.state stays untouched
+    cloned.seats[0]!.eliminated = true;
+    cloned.teams[0]!.seats.push(99);
+    cloned.activeSeats.push(99);
+    cloned.readyToEndSeats.push(99);
+    cloned.hands[0]![0]!.cardId = "MUTATED";
+    cloned.hands[0]![0]!.ref.generation = 99;
+    cloned.decks[0]!.pop();
+    cloned.graves[0]!.push({
+      ref: { entityId: "g-mut", generation: 1 },
+      cardId: "EL-001",
+      ownerSeat: 0,
+    });
+    if (cloned.resources[1]!.length > 0)
+      cloned.resources[1]![0]!.active = false;
+    cloned.shields[cloned.teams[0]!.teamId]!.pop();
+    cloned.bastions[cloned.teams[0]!.teamId]!.damage = 99;
+    cloned.units[0]!.damage = 99;
+    cloned.units[0]!.attachment!.cardId = "MUTATED";
+    cloned.modifiers[0]!.delta = 99;
+    if (cloned.modifiers[0]!.expiry.kind === "while_source_exists") {
+      cloned.modifiers[0]!.expiry.sourceRef.generation = 99;
+    }
+    if (cloned.pending?.kind === "choose_guard") {
+      cloned.pending.guardRefs[0]!.generation = 99;
+    }
+    cloned.gameOver!.winningSeats.push(99);
+
+    assert.equal(JSON.stringify(f.state), snapshotBefore);
   }
 });

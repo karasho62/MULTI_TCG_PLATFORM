@@ -3,13 +3,13 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StudioApiError } from "../api.js";
 import { ErrorBanner } from "../components/ErrorBanner.js";
-import { ERROR_MESSAGES, I18nProvider } from "../i18n.js";
+import { ERROR_MESSAGES, I18nProvider, UI_STRINGS } from "../i18n.js";
 
 describe("ErrorBanner", () => {
   it("renders ok/warn banners as status and error banners as alert", async () => {
     const user = userEvent.setup();
     const onDismiss = vi.fn();
-    const { rerender } = render(
+    const { rerender, unmount } = render(
       <I18nProvider initialLocale="en">
         <ErrorBanner
           banner={{ kind: "ok", text: "Saved changes." }}
@@ -152,7 +152,7 @@ describe("ErrorBanner", () => {
     const onOpenSettings = vi.fn();
     const onRetry = vi.fn();
 
-    const { rerender } = render(
+    const { rerender, unmount } = render(
       <I18nProvider initialLocale="en">
         <ErrorBanner
           banner={{
@@ -255,5 +255,45 @@ describe("ErrorBanner", () => {
     ).not.toBeInTheDocument();
     await user.click(within(rateAlert).getByRole("button", { name: "Retry" }));
     expect(onRetry).toHaveBeenCalledTimes(2);
+
+    unmount();
+    render(
+      <I18nProvider initialLocale="ja">
+        <ErrorBanner
+          banner={{
+            kind: "error",
+            text: "circuit open",
+            error: new StudioApiError({
+              status: 503,
+              code: "LLM_CIRCUIT_OPEN",
+              message: "circuit open",
+              details: [
+                { field: "retryAfterSec", code: "RETRY_AFTER", message: "30" },
+              ],
+            }),
+          }}
+          onDismiss={vi.fn()}
+          onOpenSettings={onOpenSettings}
+          onRetry={onRetry}
+        />
+      </I18nProvider>,
+    );
+
+    const circuitAlert = screen.getByRole("alert");
+    expect(circuitAlert).toHaveTextContent("[LLM_CIRCUIT_OPEN]");
+    expect(circuitAlert).toHaveTextContent(
+      UI_STRINGS["err.circuit_open_hint"].ja.replace("{seconds}", "30"),
+    );
+    expect(
+      within(circuitAlert).queryByRole("button", {
+        name: UI_STRINGS["err.cta.open_settings"].ja,
+      }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      within(circuitAlert).getByRole("button", {
+        name: UI_STRINGS["common.retry"].ja,
+      }),
+    );
+    expect(onRetry).toHaveBeenCalledTimes(3);
   });
 });

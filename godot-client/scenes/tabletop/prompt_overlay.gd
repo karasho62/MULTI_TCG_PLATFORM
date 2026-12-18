@@ -137,7 +137,7 @@ func show_prompt(
 		if was_visible:
 			var restore: Control = _pre_prompt_focus
 			_pre_prompt_focus = null
-			if restore != null and is_instance_valid(restore) and restore.is_visible_in_tree() and restore.focus_mode != Control.FOCUS_NONE and not (restore is BaseButton and (restore as BaseButton).disabled):
+			if restore != null and is_instance_valid(restore) and restore.is_inside_tree() and restore.is_visible_in_tree() and restore.focus_mode != Control.FOCUS_NONE and not (restore is BaseButton and (restore as BaseButton).disabled):
 				restore.grab_focus()
 		return
 

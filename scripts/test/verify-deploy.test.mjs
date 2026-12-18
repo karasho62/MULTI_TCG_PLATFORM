@@ -323,3 +323,57 @@ test("verifyNakamaHealth supports --health-only, --expect-packs, and fail-closed
   });
   assert.equal(derivedReport.nakamaHealth?.httpBase, srv.url);
 });
+
+test("runVerifyDeploy supports --max-backup-age-hours and --backup-dir for cron-safe ops checks", async (t) => {
+  const parsed = parseVerifyArgs([
+    "--skip-nakama-smoke",
+    "--max-backup-age-hours",
+    "26",
+    "--backup-dir",
+    "custom-backups",
+  ]);
+  assert.equal(parsed.maxBackupAgeHours, 26);
+  assert.equal(parsed.backupDir, "custom-backups");
+  assert.throws(
+    () => parseVerifyArgs(["--max-backup-age-hours", "0"]),
+    /positive number/,
+  );
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "verify-backup-age-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const { runBackup } = await import("../nas-backup.mjs");
+  const backup = runBackup({
+    root: tmp,
+    backupDir: "custom-backups",
+    execFn: (_cmd, _args, opts) => {
+      fs.writeSync(opts.stdio[1], Buffer.from("PGDMP-OPS"));
+      return { status: 0, stdout: "", stderr: "" };
+    },
+    nowFn: () => new Date("2026-12-19T00:00:00.000Z"),
+  });
+  const t0 = new Date("2026-12-19T00:00:00.000Z").getTime() / 1000;
+  fs.utimesSync(backup.dumpPath, t0, t0);
+
+  const ok = await runVerifyDeploy({
+    root: tmp,
+    skipNakamaSmoke: true,
+    backupDir: "custom-backups",
+    maxBackupAgeHours: 24,
+    nowFn: () => new Date("2026-12-19T10:00:00.000Z"),
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.backupHealth?.latest, path.basename(backup.dumpPath));
+  assert.equal(ok.backupHealth?.ageHours, 10);
+
+  await assert.rejects(
+    () =>
+      runVerifyDeploy({
+        root: tmp,
+        skipNakamaSmoke: true,
+        backupDir: "custom-backups",
+        maxBackupAgeHours: 24,
+        nowFn: () => new Date("2026-12-20T02:00:00.000Z"),
+      }),
+    /stale/,
+  );
+});

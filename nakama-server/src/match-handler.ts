@@ -108,6 +108,7 @@ type MatchRuntimeClosure = {
   replaySaveAttempts: number;
   replayId: string | null;
   terminalAtMs: number | null;
+  completionRecorded: boolean;
   seriesReported: boolean;
   seriesReportAttempts: number;
   seriesReportCooldownTicks: number;
@@ -121,19 +122,43 @@ type MatchRuntimeClosure = {
 // exchange stays tiny.
 const closures = Object.create(null) as Record<string, MatchRuntimeClosure>;
 let syncRateLimitedCount = 0;
+let matchesInitializedCount = 0;
+let matchesCompletedCount = 0;
+let matchLoopMaxMs = 0;
+let waitingTimeoutForfeitsCount = 0;
+let replaySaveFailuresCount = 0;
+let seriesReportFailuresCount = 0;
 
 export function getMatchRuntimeMetrics(): {
   activeMatches: number;
   syncRateLimited: number;
+  matchesInitialized: number;
+  matchesCompleted: number;
+  matchLoopMaxMs: number;
+  waitingTimeoutForfeits: number;
+  replaySaveFailures: number;
+  seriesReportFailures: number;
 } {
   return {
     activeMatches: Object.keys(closures).length,
     syncRateLimited: syncRateLimitedCount,
+    matchesInitialized: matchesInitializedCount,
+    matchesCompleted: matchesCompletedCount,
+    matchLoopMaxMs,
+    waitingTimeoutForfeits: waitingTimeoutForfeitsCount,
+    replaySaveFailures: replaySaveFailuresCount,
+    seriesReportFailures: seriesReportFailuresCount,
   };
 }
 
 export function resetMatchRuntimeMetricsForTests(): void {
   syncRateLimitedCount = 0;
+  matchesInitializedCount = 0;
+  matchesCompletedCount = 0;
+  matchLoopMaxMs = 0;
+  waitingTimeoutForfeitsCount = 0;
+  replaySaveFailuresCount = 0;
+  seriesReportFailuresCount = 0;
 }
 
 function matchIdOf(ctx: nkruntime.Context): string {
@@ -404,6 +429,7 @@ function flushPendingSeriesReport(
     );
     closure.seriesReported = true;
   } catch (error) {
+    seriesReportFailuresCount++;
     logStructured(logger, "error", "series_report_flush_failed", {
       matchId: closure.matchId,
       seriesCode: closure.seriesCode,
@@ -423,6 +449,10 @@ function finalizeMatchIfTerminal(
 ): void {
   const gameOver = closure.authority.getGameOver();
   if (!gameOver) return;
+  if (!closure.completionRecorded) {
+    closure.completionRecorded = true;
+    matchesCompletedCount++;
+  }
   if (closure.clocks.getPhase() !== "closing")
     closure.clocks.setPhase("closing", nowMs);
   closure.terminalAtMs ??= nowMs;
@@ -453,6 +483,7 @@ function finalizeMatchIfTerminal(
 
       closure.replaySaved = true;
     } catch (error) {
+      replaySaveFailuresCount++;
       logStructured(logger, "error", "replay_save_failed", {
         matchId: closure.matchId,
         replayId,
@@ -485,6 +516,7 @@ function finalizeMatchIfTerminal(
         );
         closure.seriesReported = true;
       } catch (error) {
+        seriesReportFailuresCount++;
         closure.seriesReportCooldownTicks =
           closure.seriesReportAttempts <= 1
             ? 0
@@ -631,6 +663,7 @@ export const matchInit: nkruntime.MatchInitFunction = (
     replaySaveAttempts: 0,
     replayId: null,
     terminalAtMs: null,
+    completionRecorded: false,
     seriesReported: false,
     seriesReportAttempts: 0,
     seriesReportCooldownTicks: 0,
@@ -665,6 +698,7 @@ export const matchInit: nkruntime.MatchInitFunction = (
     closingTicks: 0,
     lastClockBroadcastMs: nowMs,
   };
+  matchesInitializedCount++;
 
   return {
     state: { matchId, packId, formatId, roomCode },
@@ -1012,25 +1046,128 @@ function advanceClocks(
   return true;
 }
 
+function handleWaitingTimeout(
+  closure: MatchRuntimeClosure,
+  nowMs: number,
+): boolean {
+  const connectedHumanSeats: number[] = [];
+  const seenSeats = Object.create(null) as Record<number, boolean>;
+  for (const sid of Object.keys(closure.presences)) {
+    if (closure.spectatorSessionIds[sid]) continue;
+    const p = closure.presences[sid];
+    if (!p) continue;
+    const seat = closure.authority.getSeatForUser(p.userId);
+    if (
+      seat !== null &&
+      closure.botSeats.indexOf(seat) < 0 &&
+      !seenSeats[seat]
+    ) {
+      seenSeats[seat] = true;
+      connectedHumanSeats.push(seat);
+    }
+  }
+  connectedHumanSeats.sort((a, b) => a - b);
+
+  const isSeriesBoard = Boolean(closure.seriesCode) && closure.boardIndex >= 0;
+  const allSeats = closure.authority.seed.seats.map((s) => s.seatIndex);
+  const shouldForfeit =
+    isSeriesBoard ||
+    (closure.roomMode !== "hotseat" &&
+      allSeats.length > 2 &&
+      connectedHumanSeats.length > 0);
+  if (!shouldForfeit) {
+    return false;
+  }
+
+  const teams = closure.authority.format.teams;
+  let winningSeats: number[] = [];
+  let losingSeats: number[] = allSeats.slice();
+  let winningTeamId: string | undefined;
+
+  if (teams?.length) {
+    const completeTeams =
+      connectedHumanSeats.length > 0
+        ? teams.filter((t) =>
+            t.seats
+              .filter((s) => closure.botSeats.indexOf(s) < 0)
+              .every((s) => connectedHumanSeats.indexOf(s) >= 0),
+          )
+        : [];
+    if (completeTeams.length === 1) {
+      const winner = completeTeams[0]!;
+      winningSeats = winner.seats.slice();
+      losingSeats = allSeats.filter((s) => winningSeats.indexOf(s) < 0);
+      winningTeamId = winner.teamId;
+    }
+  } else if (connectedHumanSeats.length === 1) {
+    const winnerSeat = connectedHumanSeats[0]!;
+    winningSeats = [winnerSeat];
+    losingSeats = allSeats.filter((s) => s !== winnerSeat);
+  }
+
+  closure.authority.forceTerminal(
+    {
+      reason: "waiting_timeout_forfeit",
+      winningSeats,
+      losingSeats,
+      ...(winningTeamId ? { winningTeamId } : {}),
+    },
+    nowMs,
+  );
+  waitingTimeoutForfeitsCount++;
+  return true;
+}
+
 export const matchLoop: nkruntime.MatchLoopFunction = (
   ctx,
   logger,
   nk,
   dispatcher,
-  _tick,
+  tick,
   state,
   messages,
 ) => {
+  const loopStartMs = Date.now();
+  try {
+    return runMatchLoopBody(
+      ctx,
+      logger,
+      nk,
+      dispatcher,
+      tick,
+      state,
+      messages,
+      loopStartMs,
+    );
+  } finally {
+    const elapsed = Date.now() - loopStartMs;
+    if (elapsed > matchLoopMaxMs) matchLoopMaxMs = elapsed;
+  }
+};
+
+function runMatchLoopBody(
+  ctx: nkruntime.Context,
+  logger: nkruntime.Logger,
+  nk: nkruntime.Nakama,
+  dispatcher: nkruntime.MatchDispatcher,
+  _tick: number,
+  state: nkruntime.MatchState,
+  messages: nkruntime.MatchMessage[],
+  nowMs: number,
+): { state: nkruntime.MatchState } | null {
   const closure = closures[matchIdOf(ctx)];
   if (!closure) return null;
-  const nowMs = Date.now();
   let stateChanged = false;
 
   if (
     closure.clocks.getPhase() === "waiting_for_players" &&
     nowMs - closure.createdAtMs >= closure.waitingTimeoutMs
-  )
-    return closeMatch(closure, dispatcher);
+  ) {
+    if (!handleWaitingTimeout(closure, nowMs)) {
+      return closeMatch(closure, dispatcher, nk, logger);
+    }
+    stateChanged = true;
+  }
   if (
     (closure.roomMode === "hotseat" || closure.roomMode === "bot") &&
     !closure.authority.getGameOver() &&
@@ -1320,7 +1457,7 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
       return closeMatch(closure, dispatcher, nk, logger);
   }
   return { state };
-};
+}
 
 export const matchTerminate: nkruntime.MatchTerminateFunction = (
   ctx,

@@ -53,9 +53,14 @@ var _pack_opt: OptionButton
 var _format_opt: OptionButton
 var _deck_opt: OptionButton
 var _room_code_edit: LineEdit
+var _copy_room_btn: Button
 var _spectate_match_edit: LineEdit
 var _room_info_label: Label
 var _series_code_edit: LineEdit
+var _copy_series_btn: Button
+var _copy_feedback_timer: Timer
+var _copied_target: String = ""
+var _last_copied_text: String = ""
 var _series_info_label: Label
 
 var _packs_summary: Array = []
@@ -201,6 +206,7 @@ func _build_ui() -> void:
 	_room_code_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_room_code_edit.placeholder_text = "Enter 6-char room code..."
 	TcgThemeFactory.style_input(_room_code_edit)
+	_room_code_edit.text_changed.connect(func(_t: String) -> void: _update_copy_buttons())
 	_room_code_edit.text_submitted.connect(func(_t: String) -> void: _on_join_room())
 	join_row.add_child(_room_code_edit)
 	var join_btn := Button.new()
@@ -211,6 +217,14 @@ func _build_ui() -> void:
 	TcgThemeFactory.style_button(join_btn, false)
 	join_btn.pressed.connect(_on_join_room)
 	join_row.add_child(join_btn)
+	_copy_room_btn = Button.new()
+	_copy_room_btn.text = "Copy Code"
+	_copy_room_btn.custom_minimum_size = Vector2(88, 0)
+	_copy_room_btn.clip_text = true
+	_copy_room_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	TcgThemeFactory.style_button(_copy_room_btn, false)
+	_copy_room_btn.pressed.connect(func() -> void: _copy_to_clipboard(_current_room_code_for_copy(), "room"))
+	join_row.add_child(_copy_room_btn)
 	v2.add_child(join_row)
 
 	var spec_row := HBoxContainer.new()
@@ -285,6 +299,7 @@ func _build_ui() -> void:
 	_series_code_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_series_code_edit.placeholder_text = "Series code..."
 	TcgThemeFactory.style_input(_series_code_edit)
+	_series_code_edit.text_changed.connect(func(_t: String) -> void: _update_copy_buttons())
 	_series_code_edit.text_submitted.connect(func(_t: String) -> void: _on_inspect_series())
 	s_row.add_child(_series_code_edit)
 	var s_check_btn := Button.new()
@@ -296,7 +311,25 @@ func _build_ui() -> void:
 	s_check_btn.pressed.connect(_on_inspect_series)
 	s_row.add_child(s_check_btn)
 	_inspect_series_btn = s_check_btn
+	_copy_series_btn = Button.new()
+	_copy_series_btn.text = "Copy"
+	_copy_series_btn.custom_minimum_size = Vector2(68, 0)
+	_copy_series_btn.clip_text = true
+	_copy_series_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	TcgThemeFactory.style_button(_copy_series_btn, false)
+	_copy_series_btn.pressed.connect(func() -> void: _copy_to_clipboard(_series_code_edit.text.strip_edges().to_upper(), "series"))
+	s_row.add_child(_copy_series_btn)
 	v3.add_child(s_row)
+
+	_copy_feedback_timer = Timer.new()
+	_copy_feedback_timer.one_shot = true
+	_copy_feedback_timer.wait_time = 1.5
+	_copy_feedback_timer.timeout.connect(func() -> void:
+		_copied_target = ""
+		_update_copy_buttons()
+	)
+	add_child(_copy_feedback_timer)
+	_update_copy_buttons()
 
 	_series_info_label = Label.new()
 	_series_info_label.text = "Create a Team Series, or enter a code and click Join Team Series first (Inspect requires membership)."
@@ -377,6 +410,38 @@ func _update_status_label() -> void:
 			_status_label.tooltip_text = ""
 			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK if _status_arg == "dropped" else TcgThemeFactory.TEXT_MUTED)
 
+func _current_room_code_for_copy() -> String:
+	if _waiting_room_code != "":
+		return _waiting_room_code
+	if _room_info_state in ["matched", "waiting"] and _room_info_args.size() > 0:
+		var arg_code := str(_room_info_args[0]).strip_edges().to_upper()
+		if arg_code != "":
+			return arg_code
+	return _room_code_edit.text.strip_edges().to_upper() if _room_code_edit != null else ""
+
+func _copy_to_clipboard(value: String, target: String) -> void:
+	if value == "":
+		return
+	_last_copied_text = value
+	if not DisplayServer.get_name().to_lower().contains("headless"):
+		DisplayServer.clipboard_set(value)
+	_copied_target = target
+	_update_copy_buttons()
+	if _copy_feedback_timer != null and is_inside_tree():
+		_copy_feedback_timer.start()
+
+func _update_copy_buttons() -> void:
+	if _copy_room_btn != null:
+		var room_code := _current_room_code_for_copy()
+		_copy_room_btn.disabled = room_code == ""
+		_copy_room_btn.text = _tr("lobby.copied_code", "Copied!") if _copied_target == "room" else _tr("lobby.copy_room_code", "Copy Code")
+		_copy_room_btn.tooltip_text = _copy_room_btn.text
+	if _copy_series_btn != null:
+		var series_code := _series_code_edit.text.strip_edges().to_upper() if _series_code_edit != null else ""
+		_copy_series_btn.disabled = series_code == ""
+		_copy_series_btn.text = _tr("lobby.copied_code", "Copied!") if _copied_target == "series" else _tr("lobby.copy_series_code", "Copy")
+		_copy_series_btn.tooltip_text = _copy_series_btn.text
+
 func _update_room_info_label() -> void:
 	match _room_info_state:
 		"left":
@@ -394,6 +459,7 @@ func _update_room_info_label() -> void:
 			_room_info_label.text = _tr("lobby.err_rpc_prefix", "Server error [%s]: %s") % _room_info_args
 		_:
 			_room_info_label.text = ""
+	_update_copy_buttons()
 
 func _refresh_series_selectors() -> void:
 	var prev_count := _series_board_count_opt.selected
@@ -484,6 +550,7 @@ func refresh_locale() -> void:
 		_refresh_series_selectors()
 		_update_status_label()
 		_update_room_info_label()
+		_update_copy_buttons()
 		if not _last_series_val.is_empty():
 			_render_series_status(_last_series_val)
 		elif not _series_error_args.is_empty():
@@ -957,6 +1024,7 @@ func _render_series_status(val: Dictionary) -> void:
 	_series_error_args = []
 	var code := TcgUtils.as_nonempty_string(val.get("seriesCode"))
 	_series_code_edit.text = code
+	_update_copy_buttons()
 	var count := TcgUtils.as_int(val.get("boardCount"), 3)
 	_series_board_idx_opt.set_item_disabled(2, count == 2)
 	if count == 2 and _series_board_idx_opt.selected == 2:

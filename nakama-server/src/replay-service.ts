@@ -21,6 +21,7 @@ export const MAX_REPLAY_ACTIONS = 2048;
 export const MAX_REPLAY_FRAMES_PER_CHUNK = 200;
 export const MAX_REPLAY_FRAME_RESPONSE_BYTES = 2 * 1024 * 1024;
 export const MAX_USER_REPLAYS_RETAINED = 100;
+export const MAX_REPLAY_BATCH_DELETE = 25;
 export const DEFAULT_REPLAY_BUILD_BUDGET_MS = 4500;
 const REPLAY_COLLECTION = "tcg_replays";
 const USER_REPLAYS_COLLECTION = "tcg_user_replays";
@@ -61,6 +62,20 @@ function touchCheckpointOrder(cacheKey: string): void {
 
 function replayCacheKey(replay: ReplayRecord): string {
   return `${replay.replayId}:${replay.packId}:${replay.packVersion}:${replay.recordedAtMs}:${replay.actions.length}`;
+}
+
+function disposeReplayCheckpointsById(replayId: string): number {
+  const prefix = `${replayId}:`;
+  let removed = 0;
+  for (const key of Object.keys(checkpointCache)) {
+    if (key.indexOf(prefix) !== 0) continue;
+    disposeReplayCheckpoint(checkpointCache[key]?.checkpoint);
+    delete checkpointCache[key];
+    const idx = checkpointOrder.indexOf(key);
+    if (idx >= 0) checkpointOrder.splice(idx, 1);
+    removed++;
+  }
+  return removed;
 }
 
 function getCachedCheckpoint(
@@ -278,6 +293,7 @@ function pruneUserReplays(nk: nkruntime.Nakama, userId: string): void {
   for (let i = 0; i < overflow.length; i++) {
     const rid = overflow[i]!.replayId;
     if (!rid) continue;
+    disposeReplayCheckpointsById(rid);
     try {
       detachParticipantFromReplay(nk, userId, rid);
     } catch {
@@ -339,7 +355,42 @@ export function deleteMatchReplay(
   }
   nk.storageDelete(deletes);
   detachParticipantFromReplay(nk, userId, replayId);
+  disposeReplayCheckpointsById(replayId);
   return { deleted: true };
+}
+
+export function deleteMatchReplaysBatch(
+  nk: nkruntime.Nakama,
+  userId: string,
+  replayIds: readonly string[],
+): { deletedIds: string[]; missingIds: string[] } {
+  if (
+    !userId ||
+    !Array.isArray(replayIds) ||
+    replayIds.length === 0 ||
+    replayIds.length > MAX_REPLAY_BATCH_DELETE
+  ) {
+    throw new Error("INVALID_REPLAY_IDS");
+  }
+  for (let i = 0; i < replayIds.length; i++) {
+    if (!isIdentifier(replayIds[i], 160)) {
+      throw new Error("INVALID_REPLAY_ID");
+    }
+  }
+  const deletedIds: string[] = [];
+  const missingIds: string[] = [];
+  const seen = Object.create(null) as Record<string, boolean>;
+  for (let i = 0; i < replayIds.length; i++) {
+    const replayId = replayIds[i]!;
+    if (seen[replayId]) continue;
+    seen[replayId] = true;
+    if (deleteMatchReplay(nk, userId, replayId).deleted) {
+      deletedIds.push(replayId);
+    } else {
+      missingIds.push(replayId);
+    }
+  }
+  return { deletedIds, missingIds };
 }
 
 type ReplayOptions = {

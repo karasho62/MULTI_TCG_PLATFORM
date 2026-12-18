@@ -11,6 +11,7 @@ import {
   type BenchCaseSpec,
 } from "../../packages/platform-kernel/test/perf-harness.js";
 import { listUserDecksPage, saveUserDeck } from "../src/deck-service.js";
+import { rpcHealth } from "../src/index.js";
 import {
   MAX_SYNC_PER_SEC,
   OP_INTENT,
@@ -33,7 +34,9 @@ import {
 import {
   buildMatchReplayFrames,
   clearReplayCheckpointCacheForTests,
+  deleteMatchReplaysBatch,
   getRedactedMatchReplay,
+  getReplayCheckpointCacheStats,
   listUserReplaysPage,
   saveMatchReplay,
 } from "../src/replay-service.js";
@@ -874,6 +877,161 @@ async function main() {
               throw new Error(`Unexpected B5j report: ${JSON.stringify(rep)}`);
             }
           }
+        };
+      })(),
+    },
+    {
+      id: "B5k",
+      name: "16 checkpointed replays saved, framed, and batch-deleted (checkpointCache sweep)",
+      softWarnMs: 40,
+      hardFailMs: 160,
+      warmupRuns: 1,
+      samples: 5,
+      fn: (() => {
+        const hDel = createMockNakama({ includeDemoElements: false });
+        registerFast4pPack(hDel);
+        const fastActions = replay500.actions.slice(0, 2);
+        return () => {
+          loadPack(hDel.nk, "fast-4p");
+          clearReplayCheckpointCacheForTests();
+          const ids: string[] = [];
+          for (let i = 0; i < 16; i++) {
+            const rid = `b5k-${i}`;
+            ids.push(rid);
+            saveMatchReplay(
+              hDel.nk,
+              {
+                ...replay500,
+                replayId: rid,
+                actions: fastActions,
+                recordedAtMs: 80_000 + i,
+              },
+              ["u-b5k"],
+            );
+            buildMatchReplayFrames(
+              hDel.nk,
+              "u-b5k",
+              rid,
+              { kind: "seat", seatIndex: 0 },
+              { startStep: 1, maxFrames: 1 },
+            );
+          }
+          const res = deleteMatchReplaysBatch(hDel.nk, "u-b5k", ids);
+          if (res.deletedIds.length !== 16) {
+            throw new Error(
+              `Expected 16 deletedIds, got ${res.deletedIds.length}`,
+            );
+          }
+        };
+      })(),
+      check: () => {
+        const st = getReplayCheckpointCacheStats();
+        if (st.count !== 0) {
+          throw new Error(
+            `Expected checkpointCache count === 0 after delete sweep, got ${st.count}`,
+          );
+        }
+        return { remainingCheckpoints: st.count };
+      },
+    },
+    {
+      id: "B5l",
+      name: "listInstalledPacksReport (16 contentSha256-indexed packs) x50",
+      softWarnMs: 5,
+      hardFailMs: 25,
+      fn: (() => {
+        const hSha = createMockNakama({ includeDemoElements: false });
+        for (let i = 0; i < 16; i++) {
+          register2kSyntheticPack(hSha, `sha-pack-${i}`, 20);
+        }
+        const rawIdx = JSON.parse(hSha.nk.fileRead("packs/index.json")) as {
+          packs: Array<Record<string, unknown>>;
+        };
+        const stamped = rawIdx.packs.map((e, i) => ({
+          ...e,
+          contentSha256: `sha256-pack-${i}`,
+        }));
+        hSha.setFile("packs/index.json", JSON.stringify({ packs: stamped }));
+        const log = createMockLogger();
+        return () => {
+          for (let i = 0; i < 50; i++) {
+            const rep = listInstalledPacksReport(hSha.nk, log);
+            if (rep.packs.length !== 16 || rep.skippedCount !== 0) {
+              throw new Error(`Unexpected B5l report: ${JSON.stringify(rep)}`);
+            }
+          }
+        };
+      })(),
+    },
+    {
+      id: "B5m",
+      name: "rpcHealth telemetry serialization with 32 active matches",
+      softWarnMs: 2,
+      hardFailMs: 10,
+      warmupRuns: 2,
+      samples: 8,
+      ...(() => {
+        const logger = createMockLogger();
+        const ctxHealth = createMockContext();
+        const active: Array<{
+          ctx: ReturnType<typeof createMockContext>;
+          disp: ReturnType<typeof createMockDispatcher>;
+          state: nkruntime.MatchState;
+        }> = [];
+        return {
+          fn: () => {
+            if (active.length === 0) {
+              for (let i = 0; i < 32; i++) {
+                const matchId = `b5m-${i}.test`;
+                const mCtx = createMockContext({ matchId });
+                const disp = createMockDispatcher();
+                const init = matchInit(mCtx, logger, hDemo.nk, {
+                  packId: "demo-elements",
+                  formatId: "demo-1v1",
+                  roomCode: `BM${i}`,
+                  roomMode: "multiplayer",
+                  hostUserId: "u0",
+                  randomSeed: `b5m-seed-${i}`,
+                  seats: [
+                    {
+                      seatIndex: 0,
+                      userId: "u0",
+                      displayName: "P0",
+                      isBot: false,
+                      deck: ember,
+                    },
+                    {
+                      seatIndex: 1,
+                      userId: "u1",
+                      displayName: "P1",
+                      isBot: false,
+                      deck: tide,
+                    },
+                  ],
+                });
+                active.push({ ctx: mCtx, disp, state: init.state });
+              }
+            }
+            const raw = rpcHealth(ctxHealth, logger, hDemo.nk, "") as string;
+            const parsed = JSON.parse(raw) as {
+              ok: boolean;
+              value?: { metrics?: { activeMatches?: number } };
+            };
+            if (
+              !parsed.ok ||
+              (parsed.value?.metrics?.activeMatches ?? 0) < 32
+            ) {
+              throw new Error(`Unexpected B5m rpcHealth: ${raw}`);
+            }
+          },
+          check: () => {
+            const count = active.length;
+            while (active.length > 0) {
+              const m = active.pop()!;
+              matchTerminate(m.ctx, logger, hDemo.nk, m.disp, 1, m.state, 0);
+            }
+            return { activeMatchesCleared: count };
+          },
         };
       })(),
     },

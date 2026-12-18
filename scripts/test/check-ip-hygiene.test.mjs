@@ -190,7 +190,7 @@ test("runHygieneCheck permits internal Compose nakama ports only and rejects ext
   const git = initTempGitRepo(tmp);
   fs.writeFileSync(
     path.join(tmp, "compose.yml"),
-    "NAKAMA_HTTP_URL=http://nakama:7350\nNAKAMA_CONSOLE_URL=http://nakama:7351\n",
+    "NAKAMA_HTTP_URL=http://nakama:7350\nNAKAMA_CONSOLE_URL=http://nakama:7351\nSTUDIO_UPSTREAM=http://studio:4173\n",
   );
   git(["add", "."]);
   git(["commit", "-m", "chore: add compose"]);
