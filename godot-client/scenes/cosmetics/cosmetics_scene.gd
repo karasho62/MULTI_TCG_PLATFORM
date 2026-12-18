@@ -127,7 +127,11 @@ func _build_ui() -> void:
 	v.add_child(_feedback_label)
 
 func bind_services(p_cosmetics: CosmeticsManager, p_assets: PackAssetLoader, p_i18n: TcgI18n) -> void:
+	if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_sync_from_state):
+		cosmetics.cosmetics_changed.disconnect(_sync_from_state)
 	cosmetics = p_cosmetics
+	if cosmetics != null:
+		cosmetics.cosmetics_changed.connect(_sync_from_state)
 	assets = p_assets
 	i18n = p_i18n
 	refresh_locale()

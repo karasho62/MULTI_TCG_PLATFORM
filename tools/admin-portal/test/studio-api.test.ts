@@ -2856,4 +2856,39 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
       else process.env.GODOT_BIN = prevGodotBin;
     }
   });
+
+  test("validates Wave 4 authoring batch-verify cardIds and agent-batch import items shapes", async () => {
+    const missingIds = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-core/drafts/batch-verify",
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    );
+    assert.equal(missingIds.status, 400);
+    assert.equal(missingIds.data.error.code, "INVALID_CARD_ID");
+
+    const nonArrayIds = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-core/drafts/batch-verify",
+      {
+        method: "POST",
+        body: JSON.stringify({ cardIds: ["FX-001", 42] }),
+      },
+    );
+    assert.equal(nonArrayIds.status, 400);
+    assert.equal(nonArrayIds.data.error.code, "INVALID_CARD_ID");
+
+    const badImportItems = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-core/authoring/agent-batch/import",
+      {
+        method: "POST",
+        body: JSON.stringify({ items: "not-an-array" }),
+      },
+    );
+    assert.equal(badImportItems.status, 422);
+    assert.equal(badImportItems.data.error.code, "VALIDATION_ERROR");
+  });
 });

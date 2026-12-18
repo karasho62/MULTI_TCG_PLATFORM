@@ -648,4 +648,64 @@ describe("deck versions and paging", () => {
       );
     }
   });
+
+  it("ignores corrupted non-object deck rows and stops on stuck identical cursors", () => {
+    const h = createMockNakama();
+    const { ember } = getPresetDecks(h);
+    saveUserDeck(h.nk, "u-corrupt", {
+      deckId: "good-deck",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      deck: ember,
+    });
+    h.storage.set("u-corrupt::tcg_decks::bad-null", {
+      collection: "tcg_decks",
+      key: "bad-null",
+      userId: "u-corrupt",
+      value: null as unknown as Record<string, unknown>,
+      version: "v-null",
+      permissionRead: 1,
+      permissionWrite: 0,
+      createTime: 0,
+      updateTime: 0,
+    });
+    h.storage.set("u-corrupt::tcg_decks::bad-str", {
+      collection: "tcg_decks",
+      key: "bad-str",
+      userId: "u-corrupt",
+      value: "corrupted" as unknown as Record<string, unknown>,
+      version: "v-str",
+      permissionRead: 1,
+      permissionWrite: 0,
+      createTime: 0,
+      updateTime: 0,
+    });
+
+    const filtered = listUserDecksPage(h.nk, "u-corrupt", {
+      packId: "demo-elements",
+    });
+    assert.deepEqual(
+      filtered.decks.map((d) => d.deckId),
+      ["good-deck"],
+    );
+    const unfiltered = listUserDecksPage(h.nk, "u-corrupt");
+    assert.deepEqual(
+      unfiltered.decks.map((d) => d.deckId),
+      ["good-deck"],
+    );
+
+    let listCalls = 0;
+    const origList = h.nk.storageList;
+    h.nk.storageList = () => {
+      listCalls++;
+      return { objects: [], cursor: "stuck-cursor" };
+    };
+    const stuck = listUserDecksPage(h.nk, "u-corrupt", {
+      packId: "demo-elements",
+      cursor: "stuck-cursor",
+    });
+    assert.equal(stuck.decks.length, 0);
+    assert.equal(listCalls, 1);
+    h.nk.storageList = origList;
+  });
 });

@@ -1,6 +1,7 @@
 import {
   buildReplayTimelineChunk,
   clone,
+  isPlainObject,
   utf8ByteLength,
   type BoardTopologySpec,
   type ReplayFrame,
@@ -107,9 +108,9 @@ export function listUserReplaysPage(
   );
   const out: ReplaySummary[] = [];
   for (const r of rows.objects ?? []) {
-    if (r?.value) out.push(r.value as ReplaySummary);
+    if (isPlainObject(r?.value)) out.push(r.value as ReplaySummary);
   }
-  out.sort((a, b) => b.recordedAtMs - a.recordedAtMs);
+  out.sort((a, b) => (b.recordedAtMs || 0) - (a.recordedAtMs || 0));
   return { replays: out, ...(rows.cursor ? { cursor: rows.cursor } : {}) };
 }
 

@@ -530,23 +530,57 @@ export function CardStudioTab({
       void loadAll(packId);
     }
   }, [busy, reloadAfterHook, packId]);
+  const isCurrentPack = (targetPackId: string | null) =>
+    Boolean(
+      targetPackId &&
+      mountedRef.current &&
+      activePackRef.current === targetPackId,
+    );
+
+  const perform = async (
+    action: (targetPackId: string) => Promise<void>,
+    options?: { clearBanner?: boolean; onError?: (msg: string) => void },
+  ) => {
+    const targetPackId = packId;
+    if (!targetPackId || !isCurrentPack(targetPackId)) return;
+    if (options?.clearBanner !== false) setBanner(null);
+    setBusy(true);
+    try {
+      await action(targetPackId);
+    } catch (err) {
+      if (isCurrentPack(targetPackId)) {
+        const msg = err instanceof Error ? err.message : String(err);
+        options?.onError?.(msg);
+        setBanner({ kind: "error", text: msg });
+      }
+    } finally {
+      if (isCurrentPack(targetPackId)) setBusy(false);
+    }
+  };
+
   const watchHookJob = (job: JobRecord) => {
     const jobPackId = packId;
-    if (!jobPackId || activePackRef.current !== jobPackId) return;
+    if (!isCurrentPack(jobPackId)) return;
     hookUnsubRef.current?.();
     hookUnsubRef.current = null;
     setHookJob(job);
     setHookLog(appendBoundedLog("", job.output));
     hookUnsubRef.current = subscribeToJobStream(job.jobId, {
-      onSnapshot: (snap) => setHookLog(appendBoundedLog("", snap.output)),
-      onChunk: (chunk) => setHookLog((prev) => appendBoundedLog(prev, chunk)),
+      onSnapshot: (snap) => {
+        if (isCurrentPack(jobPackId))
+          setHookLog(appendBoundedLog("", snap.output));
+      },
+      onChunk: (chunk) => {
+        if (isCurrentPack(jobPackId))
+          setHookLog((prev) => appendBoundedLog(prev, chunk));
+      },
       onError: (err) => {
-        if (activePackRef.current !== jobPackId) return;
+        if (!isCurrentPack(jobPackId)) return;
         setBanner({ kind: "warn", text: err.message });
         setHookJob((prev) => (prev ? { ...prev, status: "failed" } : null));
       },
       onDone: (done) => {
-        if (activePackRef.current !== jobPackId) return;
+        if (!isCurrentPack(jobPackId)) return;
         setHookJob((prev) =>
           prev
             ? { ...prev, status: done.status, exitCode: done.exitCode }
@@ -562,56 +596,32 @@ export function CardStudioTab({
   };
 
   const hookBusy = busy || hookJob?.status === "running";
-  const handleRunFetch = async (checkUpdates = false) => {
-    if (!packId) return;
-    setBusy(true);
-    setBanner(null);
-    try {
+  const handleRunFetch = (checkUpdates = false) =>
+    perform(async (targetPackId) => {
       const sets = fetchSetsInput
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
-      const job = await studioApi.runFetchHook(packId, {
+      const job = await studioApi.runFetchHook(targetPackId, {
         ...(sets.length > 0 ? { sets } : {}),
         withArt: fetchHook?.supportsWithArt !== false && fetchWithArt,
         checkUpdates,
       });
-      watchHookJob(job);
-    } catch (err) {
-      setBanner({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
+      if (isCurrentPack(targetPackId)) watchHookJob(job);
+    });
 
-  const handleRunArtExtract = async () => {
-    if (!packId) return;
-    setBusy(true);
-    setBanner(null);
-    try {
-      const job = await studioApi.runArtExtractHook(packId, {});
-      watchHookJob(job);
-    } catch (err) {
-      setBanner({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
+  const handleRunArtExtract = () =>
+    perform(async (targetPackId) => {
+      const job = await studioApi.runArtExtractHook(targetPackId, {});
+      if (isCurrentPack(targetPackId)) watchHookJob(job);
+    });
 
-  const handleCompile = async (cardIds?: string[]) => {
-    if (!packId) return;
-    setBusy(true);
-    setBanner(null);
-    try {
+  const handleCompile = (cardIds?: string[]) =>
+    perform(async (targetPackId) => {
       const ids = cardIds ?? targetBatchIds();
-      const res = await studioApi.compileCards(packId, { cardIds: ids });
+      const res = await studioApi.compileCards(targetPackId, { cardIds: ids });
       await refreshDraftsAndAudit();
+      if (!isCurrentPack(targetPackId)) return;
       if (res.exitCode !== 0) {
         const detail = (res.stderr || res.stdout).trim().slice(0, 400);
         setBanner({
@@ -624,31 +634,21 @@ export function CardStudioTab({
           text: `Compile (${res.mode}): ${res.updatedCount} updated, ${res.proposedCount} queued as pendingProposals (locked).`,
         });
       }
-    } catch (err) {
-      setBanner({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
-  const handleLlmGenerate = async (cardIds?: string[]) => {
-    if (!packId) return;
-    setBusy(true);
-    setBanner(null);
+  const handleLlmGenerate = (cardIds?: string[]) => {
     setLlmPreview(null);
-    try {
+    return perform(async (targetPackId) => {
       const ids = cardIds ?? targetBatchIds();
-      const res = await studioApi.llmGenerate(packId, {
+      const res = await studioApi.llmGenerate(targetPackId, {
         cardIds: ids,
         dryRun: llmDryRun,
       });
+      if (!isCurrentPack(targetPackId)) return;
       if (llmDryRun) {
         if (
           syncedKeyRef.current ===
-          (activeCardId ? `${packId}:${activeCardId}` : null)
+          (activeCardId ? `${targetPackId}:${activeCardId}` : null)
         )
           setLlmPreview(JSON.stringify(res.outcomes, null, 2));
         setBanner({
@@ -657,6 +657,7 @@ export function CardStudioTab({
         });
       } else {
         await refreshDraftsAndAudit();
+        if (!isCurrentPack(targetPackId)) return;
         const updated = res.outcomes.filter(
           (o) => o.action === "updated",
         ).length;
@@ -668,140 +669,117 @@ export function CardStudioTab({
           text: `LLM (${res.provider}/${res.model}): ${updated} updated, ${proposed} queued as pendingProposals.`,
         });
       }
-    } catch (err) {
-      setBanner({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
-  const handleExportAgentBatch = async () => {
-    if (!packId) return;
-    setBusy(true);
-    setBanner(null);
-    try {
+  const handleExportAgentBatch = () =>
+    perform(async (targetPackId) => {
       const ids = targetBatchIds();
-      const res = await studioApi.exportAgentBatch(packId, { cardIds: ids });
+      const res = await studioApi.exportAgentBatch(targetPackId, {
+        cardIds: ids,
+      });
       await refreshDraftsAndAudit();
+      if (!isCurrentPack(targetPackId)) return;
       setImportBatchId(res.batchId);
       setBanner({
         kind: "ok",
         text: `Exported Agent Batch ${res.batchId} (${res.cardCount} cards) -> ${res.jsonPath}`,
       });
-    } catch (err) {
-      setBanner({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
-  const handleImportAgentBatch = async () => {
-    if (!packId) return;
-    setBusy(true);
-    setBanner(null);
+  const handleImportAgentBatch = () => {
     setImportError(null);
-    try {
-      let payload: { batchId?: string; items?: AgentBatchImportEntry[] };
-      if (importJsonText.trim()) {
-        const parsed: unknown = JSON.parse(importJsonText);
-        const items = Array.isArray(parsed)
-          ? parsed
-          : parsed !== null &&
-              typeof parsed === "object" &&
-              Array.isArray((parsed as { items?: unknown }).items)
-            ? (parsed as { items: unknown[] }).items
-            : null;
-        if (!items) {
-          throw new Error("Expected a JSON array or { items: [...] } object");
+    return perform(
+      async (targetPackId) => {
+        let payload: { batchId?: string; items?: AgentBatchImportEntry[] };
+        if (importJsonText.trim()) {
+          const parsed: unknown = JSON.parse(importJsonText);
+          const items = Array.isArray(parsed)
+            ? parsed
+            : parsed !== null &&
+                typeof parsed === "object" &&
+                Array.isArray((parsed as { items?: unknown }).items)
+              ? (parsed as { items: unknown[] }).items
+              : null;
+          if (!items) {
+            throw new Error("Expected a JSON array or { items: [...] } object");
+          }
+          payload = {
+            items: items as AgentBatchImportEntry[],
+          };
+        } else {
+          payload = { batchId: importBatchId };
         }
-        payload = {
-          items: items as AgentBatchImportEntry[],
-        };
-      } else {
-        payload = { batchId: importBatchId };
-      }
-      const res = await studioApi.importAgentBatch(packId, payload);
-      await refreshDraftsAndAudit();
-      setShowImportModal(false);
-      setImportJsonText("");
-      setImportError(null);
-      setBanner({
-        kind: "ok",
-        text: `Agent Batch imported: ${res.applied.length} applied, ${res.proposed.length} queued as pendingProposals, ${res.skipped.length} skipped.`,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setImportError(msg);
-      setBanner({
-        kind: "error",
-        text: msg,
-      });
-    } finally {
-      setBusy(false);
-    }
+        const res = await studioApi.importAgentBatch(targetPackId, payload);
+        await refreshDraftsAndAudit();
+        if (!isCurrentPack(targetPackId)) return;
+        setShowImportModal(false);
+        setImportJsonText("");
+        setImportError(null);
+        setBanner({
+          kind: "ok",
+          text: `Agent Batch imported: ${res.applied.length} applied, ${res.proposed.length} queued as pendingProposals, ${res.skipped.length} skipped.`,
+        });
+      },
+      { onError: (msg) => setImportError(msg) },
+    );
   };
 
   const handleBatchVerify = async () => {
-    if (!packId) return;
+    const targetPackId = packId;
+    if (!targetPackId || !isCurrentPack(targetPackId)) return;
     const ids = targetBatchIds();
     if (ids.length === 0) return;
     setBusy(true);
     setBanner(null);
     try {
-      const { verified, rejected } = await studioApi.batchVerifyDrafts(packId, {
-        cardIds: ids,
-      });
-      setBanner({
-        kind: rejected.length ? "warn" : "ok",
-        text: [
-          verified.length + " verified",
-          ...rejected.map((x) => x.cardId + ": " + x.reason),
-        ].join(" · "),
-      });
+      const { verified, rejected } = await studioApi.batchVerifyDrafts(
+        targetPackId,
+        {
+          cardIds: ids,
+        },
+      );
+      if (isCurrentPack(targetPackId)) {
+        setBanner({
+          kind: rejected.length ? "warn" : "ok",
+          text: [
+            verified.length + " verified",
+            ...rejected.map((x) => x.cardId + ": " + x.reason),
+          ].join(" · "),
+        });
+      }
     } catch (err) {
-      setBanner({ kind: "error", text: String(err) });
+      if (isCurrentPack(targetPackId)) {
+        setBanner({ kind: "error", text: String(err) });
+      }
     } finally {
       try {
-        await refreshDraftsAndAudit();
+        if (isCurrentPack(targetPackId)) await refreshDraftsAndAudit();
       } catch (err) {
-        setBanner((prev) => ({
-          kind: "error",
-          text: (prev?.text ?? "") + " Refresh failed: " + String(err),
-        }));
+        if (isCurrentPack(targetPackId)) {
+          setBanner((prev) => ({
+            kind: "error",
+            text: (prev?.text ?? "") + " Refresh failed: " + String(err),
+          }));
+        }
       }
-      setBusy(false);
+      if (isCurrentPack(targetPackId)) setBusy(false);
     }
   };
-  const handleEmitPackCode = async () => {
-    if (!packId) return;
-    setBusy(true);
-    setBanner(null);
-    try {
+  const handleEmitPackCode = () =>
+    perform(async (targetPackId) => {
       const payload =
         selectedIds.size > 0
           ? { cardIds: Array.from(selectedIds) }
           : { includeDrafts: false };
-      const res = await studioApi.emitPackCode(packId, payload);
+      const res = await studioApi.emitPackCode(targetPackId, payload);
+      if (!isCurrentPack(targetPackId)) return;
       setEmitResult(res);
       setBanner({
         kind: "ok",
         text: `Emitted ${res.cardCount} card draft(s) -> ${res.outputPath}`,
       });
-    } catch (err) {
-      setBanner({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
   const handleSaveLocalization = async () => {
     if (!packId || !activeCardView || detail?.summary.packId !== packId) return;
@@ -812,9 +790,8 @@ export function CardStudioTab({
       });
       return;
     }
-    setBusy(true);
-    setBanner(null);
-    try {
+    const targetCardId = activeCardView.card.cardId;
+    await perform(async (targetPackId) => {
       const name = {
         en: locNameEn.trim(),
         ...(locNameJa.trim() ? { ja: locNameJa.trim() } : {}),
@@ -828,32 +805,26 @@ export function CardStudioTab({
               ...(locTextZh.trim() ? { zh: locTextZh.trim() } : {}),
             }
           : undefined;
-      await studioApi.updateCard(packId, activeCardView.card.cardId, {
+      await studioApi.updateCard(targetPackId, targetCardId, {
         name,
         ...(text !== undefined ? { text } : {}),
       });
-      if (syncedKeyRef.current === `${packId}:${activeCardView.card.cardId}`)
+      if (!isCurrentPack(targetPackId)) return;
+      if (syncedKeyRef.current === `${targetPackId}:${targetCardId}`)
         setLocDirty(false);
       await refreshDraftsAndAudit();
+      if (!isCurrentPack(targetPackId)) return;
       setBanner({
         kind: "ok",
-        text: `Saved EN/JA/ZH metadata for ${activeCardView.card.cardId} and refreshed SHA-256 digest.`,
+        text: `Saved EN/JA/ZH metadata for ${targetCardId} and refreshed SHA-256 digest.`,
       });
-    } catch (err) {
-      setBanner({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
   const handleSaveDraft = async () => {
     if (!packId || !activeCardView || detail?.summary.packId !== packId) return;
-    setBusy(true);
-    setBanner(null);
-    try {
+    const targetCardId = activeCardView.card.cardId;
+    await perform(async (targetPackId) => {
       if (!draftDirtyFields.size && !locksDirty && !ackSourceChange) {
         setBanner({ kind: "warn", text: "No draft changes to save." });
         return;
@@ -885,28 +856,23 @@ export function CardStudioTab({
       if (locksDirty) payload.lockedFields = lockedFields;
       if (ackSourceChange) payload.acknowledgeSourceChange = true;
       const savedDraft = await studioApi.saveDraft(
-        packId,
-        activeCardView.card.cardId,
+        targetPackId,
+        targetCardId,
         payload,
       );
-      if (syncedKeyRef.current === `${packId}:${activeCardView.card.cardId}`) {
+      if (!isCurrentPack(targetPackId)) return;
+      if (syncedKeyRef.current === `${targetPackId}:${targetCardId}`) {
         setDraftDirtyFields(new Set());
         setLocksDirty(false);
         setAckSourceChange(false);
       }
       await refreshDraftsAndAudit();
+      if (!isCurrentPack(targetPackId)) return;
       setBanner({
         kind: "ok",
-        text: `Saved draft for ${activeCardView.card.cardId} (locks: ${savedDraft.manualOverrides.lockedFields.join(", ") || "none"}).`,
+        text: `Saved draft for ${targetCardId} (locks: ${savedDraft.manualOverrides.lockedFields.join(", ") || "none"}).`,
       });
-    } catch (err) {
-      setBanner({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
   const handleResolveProposal = async (
@@ -914,16 +880,16 @@ export function CardStudioTab({
     action: "accept" | "dismiss",
   ) => {
     if (!packId || !activeCardView || detail?.summary.packId !== packId) return;
-    setBusy(true);
-    setBanner(null);
-    try {
+    const targetCardId = activeCardView.card.cardId;
+    await perform(async (targetPackId) => {
       const payload: Record<string, unknown> =
         action === "accept"
           ? { acceptProposalIndex: index }
           : { dismissProposalIndex: index };
       payload.expectedRevision = storeRevision;
-      await studioApi.saveDraft(packId, activeCardView.card.cardId, payload);
+      await studioApi.saveDraft(targetPackId, targetCardId, payload);
       await refreshDraftsAndAudit();
+      if (!isCurrentPack(targetPackId)) return;
       setBanner({
         kind: "ok",
         text:
@@ -931,35 +897,25 @@ export function CardStudioTab({
             ? "Accepted pending proposal into active draft."
             : "Dismissed pending proposal.",
       });
-    } catch (err) {
-      setBanner({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
   const handleRunCardTest = async () => {
     if (!packId || !activeCardView || detail?.summary.packId !== packId) return;
-    setBusy(true);
+    const targetCardId = activeCardView.card.cardId;
     setCardTestResult(null);
-    try {
-      const res = await studioApi.runCardTest(
-        packId,
-        activeCardView.card.cardId,
-      );
-      if (syncedKeyRef.current === `${packId}:${activeCardView.card.cardId}`)
-        setCardTestResult(res);
-    } catch (err) {
-      setBanner({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setBusy(false);
-    }
+    await perform(
+      async (targetPackId) => {
+        const res = await studioApi.runCardTest(targetPackId, targetCardId);
+        if (
+          isCurrentPack(targetPackId) &&
+          syncedKeyRef.current === `${targetPackId}:${targetCardId}`
+        ) {
+          setCardTestResult(res);
+        }
+      },
+      { clearBanner: false },
+    );
   };
 
   const toggleLockField = (field: string) => {
@@ -987,17 +943,6 @@ export function CardStudioTab({
   }
 
   const trusted = detail?.summary.trust.trusted ?? false;
-  const perform = async (action: () => Promise<void>) => {
-    setBanner(null);
-    setBusy(true);
-    try {
-      await action();
-    } catch (err) {
-      setBanner({ kind: "error", text: String(err) });
-    } finally {
-      setBusy(false);
-    }
-  };
   const fetchHook = detail?.summary.studioConfig?.hooks?.fetch;
   const artExtractHook = detail?.summary.studioConfig?.hooks?.artExtract;
   const compileHook = detail?.summary.studioConfig?.hooks?.compile;
@@ -1261,9 +1206,10 @@ export function CardStudioTab({
                   : "Run pack audit"
               }
               onClick={() =>
-                void perform(async () =>
-                  setAudit(await studioApi.runPackAudit(packId)),
-                )
+                void perform(async (targetPackId) => {
+                  const report = await studioApi.runPackAudit(targetPackId);
+                  if (isCurrentPack(targetPackId)) setAudit(report);
+                })
               }
             >
               Run Audit
@@ -2489,7 +2435,15 @@ export function CardStudioTab({
               </button>
               <button
                 className="primary"
-                disabled={busy || (!importBatchId && !importJsonText.trim())}
+                disabled={
+                  busy ||
+                  (!importBatchId && !importJsonText.trim()) ||
+                  Boolean(
+                    importJsonText.trim() &&
+                    importPreview &&
+                    !importPreview.valid,
+                  )
+                }
                 onClick={() => void handleImportAgentBatch()}
               >
                 Import into drafts.json

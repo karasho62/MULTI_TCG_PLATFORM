@@ -740,18 +740,25 @@ export function PacksTab({
                     value={banLimit}
                     onChange={(e) => setBanLimit(e.target.value)}
                   />
-                  <button className="sm" onClick={handleApplyBanEntry}>
+                  <button
+                    className="sm"
+                    disabled={saving}
+                    onClick={handleApplyBanEntry}
+                  >
                     Apply Banlist Entry
                   </button>
                 </div>
                 <button
                   className="primary"
+                  disabled={saving}
                   onClick={() => void handleSaveFormat()}
                 >
-                  Save Format to manifest.json
+                  {saving ? "Saving..." : "Save Format to manifest.json"}
                 </button>
               </div>
               <textarea
+                id="pack-format-json"
+                aria-label="Edit Format JSON"
                 className="code"
                 rows={18}
                 value={formatJson}
@@ -838,14 +845,18 @@ export function PacksTab({
                   ))}
                 </select>
                 <div className="row">
-                  <button onClick={() => void handleValidateEditedPreset()}>
+                  <button
+                    disabled={saving}
+                    onClick={() => void handleValidateEditedPreset()}
+                  >
                     Validate JSON Against Format
                   </button>
                   <button
                     className="primary"
+                    disabled={saving}
                     onClick={() => void handleSavePreset()}
                   >
-                    Save Preset to manifest.json
+                    {saving ? "Saving..." : "Save Preset to manifest.json"}
                   </button>
                 </div>
               </div>
@@ -863,6 +874,8 @@ export function PacksTab({
               )}
 
               <textarea
+                id="pack-preset-json"
+                aria-label="Edit Preset JSON"
                 className="code"
                 rows={14}
                 value={presetJson}
@@ -899,9 +912,12 @@ export function PacksTab({
                 </div>
                 <button
                   className="primary"
+                  disabled={saving}
                   onClick={() => void handleSaveBoard()}
                 >
-                  Save Board to {detail.manifest.boardFile}
+                  {saving
+                    ? "Saving..."
+                    : `Save Board to ${detail.manifest.boardFile}`}
                 </button>
               </div>
               <div className="table-wrap">

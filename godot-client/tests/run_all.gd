@@ -72,6 +72,7 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 	await _test_large_deck_lab_catalog()
 	await _test_wave2_hardening(assets)
 	await _test_wave3_ux_and_stress(assets)
+	await _test_wave4_a11y_and_sync(assets)
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -2614,3 +2615,89 @@ func _test_wave3_ux_and_stress(assets: PackAssetLoader) -> void:
 		"ReplayPlayerScene _action_label clips cleanly inside 1280x720 transport bar")
 	rp_vp.queue_free()
 	rps.queue_free()
+
+func _wcag_lum(col: Color) -> float:
+	var lin := func(c: float) -> float:
+		return c / 12.92 if c <= 0.04045 else pow((c + 0.055) / 1.055, 2.4)
+	return 0.2126 * lin.call(col.r) + 0.7152 * lin.call(col.g) + 0.0722 * lin.call(col.b)
+
+func _contrast_ratio(a: Color, b: Color) -> float:
+	var la := _wcag_lum(a)
+	var lb := _wcag_lum(b)
+	return (maxf(la, lb) + 0.05) / (minf(la, lb) + 0.05)
+
+func _test_wave4_a11y_and_sync(assets: PackAssetLoader) -> void:
+	# 1. Two-way Square Cards sync between CosmeticsScene and InspectorPanel via CosmeticsManager
+	var w4_cos := CosmeticsManager.new()
+	w4_cos.settings_path = SETTINGS
+	var w4_i18n := TcgI18n.new()
+	var w4_cos_scene := CosmeticsScene.new()
+	var w4_insp := InspectorPanel.new()
+	root.add_child(w4_cos_scene)
+	root.add_child(w4_insp)
+	w4_cos_scene.bind_services(w4_cos, assets, w4_i18n)
+	w4_insp.configure(w4_i18n, assets, w4_cos)
+	# Rebind once to assert zero duplicate connections
+	w4_cos_scene.bind_services(w4_cos, assets, w4_i18n)
+	w4_insp.configure(w4_i18n, assets, w4_cos)
+	_assert(w4_cos.cosmetics_changed.get_connections().size() == 2,
+		"CosmeticsScene and InspectorPanel each maintain a single cosmetics_changed connection")
+
+	# Toggle ON in Inspector -> CosmeticsManager -> CosmeticsScene
+	w4_cos.set_square_cards(true)
+	_assert(w4_cos_scene._square_check.button_pressed and w4_insp._square_toggle.button_pressed,
+		"Square-cards true syncs across both CosmeticsScene and InspectorPanel")
+	# Toggle OFF via CosmeticsScene checkbox -> InspectorPanel
+	w4_cos_scene._square_check.button_pressed = false
+	_assert(not w4_cos.square_cards_mode and not w4_insp._square_toggle.button_pressed,
+		"Toggling CosmeticsScene checkbox off immediately updates InspectorPanel toggle")
+	w4_cos_scene.queue_free()
+	w4_insp.queue_free()
+
+	# 2. AnimationAudioBus banner stays bounded within 1280x720 on long error strings
+	var b_vp := SubViewport.new()
+	b_vp.size = Vector2i(1280, 720)
+	root.add_child(b_vp)
+	var bus := AnimationAudioBus.new()
+	b_vp.add_child(bus)
+	bus.show_banner("[WS Error] 409 STALE_REVISION: Synthetic authoritative state mismatch after concurrent replay/hotseat turn handoff exceeding viewport width", TcgThemeFactory.GLOW_ATTACK)
+	await process_frame
+	await process_frame
+	_assert(bus._banner_label.autowrap_mode == TextServer.AUTOWRAP_WORD_SMART
+		and bus._banner.position.x >= 0.0
+		and bus._banner.position.x + bus._banner.size.x <= 1280.0,
+		"AnimationAudioBus wraps long toast banners inside 1280x720 (x=%.1f, w=%.1f)" % [bus._banner.position.x, bus._banner.size.x])
+	b_vp.queue_free()
+
+	# 3. WCAG AA contrast across all 13 FACTION_COLORS (hdr text + seat chip + black header rim)
+	var w4_pack := {
+		"manifest": {"packId": "syn-wcag", "name": {"en": "Synthetic WCAG"}},
+		"catalog": {"cards": {}},
+	}
+	for f in TcgThemeFactory.FACTION_COLORS.keys():
+		w4_pack["catalog"]["cards"]["WC-" + str(f)] = {
+			"cardId": "WC-" + str(f),
+			"cardType": "unit",
+			"colors": [str(f)],
+			"level": 1,
+			"cost": 1,
+			"name": {"en": "Card " + str(f)},
+		}
+	assets.register_client_pack(w4_pack)
+	for f in TcgThemeFactory.FACTION_COLORS.keys():
+		var cv := CardView.new()
+		root.add_child(cv)
+		cv.setup("syn-wcag", {"ref": {"entityId": "wc-" + str(f)}, "cardId": "WC-" + str(f), "controllerSeat": 0}, w4_i18n, assets, w4_cos, false, false, [], false, false, true)
+		var hdr_sb := cv._header_bar.get_theme_stylebox("panel") as StyleBoxFlat
+		var cost_col := cv._cost_label.get_theme_color("font_color")
+		var chip_col := cv._seat_chip.get_theme_color("font_color")
+		var cost_cr := _contrast_ratio(hdr_sb.bg_color, cost_col)
+		var chip_cr := _contrast_ratio(hdr_sb.bg_color, chip_col)
+		_assert(cost_cr >= 4.5 and chip_cr >= 4.5,
+			"CardView %s header passes WCAG AA >= 4.5:1 (cost=%.2f, chip=%.2f)" % [str(f), cost_cr, chip_cr])
+		if str(f) == "black":
+			var rim_vs_fill := _contrast_ratio(hdr_sb.bg_color, hdr_sb.border_color)
+			var rim_vs_card := _contrast_ratio(TcgThemeFactory.BG_PANEL_ELEVATED, hdr_sb.border_color)
+			_assert(rim_vs_fill >= 3.0 and rim_vs_card >= 3.0,
+				"Black faction header uses visible steel rim >= 3.0:1 (vs fill=%.2f, vs card=%.2f)" % [rim_vs_fill, rim_vs_card])
+		cv.queue_free()

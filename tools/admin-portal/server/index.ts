@@ -96,6 +96,17 @@ const STATIC_MIME_TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
+function validateCardIdArray(val: unknown): string[] {
+  if (!Array.isArray(val) || !val.every((id) => typeof id === "string")) {
+    throw new StudioError(
+      400,
+      "INVALID_CARD_ID",
+      "Expected an array of card IDs",
+    );
+  }
+  return val;
+}
+
 function sendJson(
   res: http.ServerResponse,
   statusCode: number,
@@ -728,7 +739,7 @@ export function createStudioApp(
           res,
           200,
           await batchVerifyDrafts(pack, {
-            cardIds: body.cardIds as string[],
+            cardIds: validateCardIdArray(body.cardIds),
             acknowledgeSourceChange: body.acknowledgeSourceChange === true,
           }),
         );
@@ -768,19 +779,12 @@ export function createStudioApp(
         sub[1] === "emit"
       ) {
         const body = await readJsonBody(req);
-        if (
-          body.cardIds !== undefined &&
-          (!Array.isArray(body.cardIds) ||
-            !body.cardIds.every((id) => typeof id === "string"))
-        ) {
-          throw new StudioError(
-            400,
-            "INVALID_CARD_ID",
-            "Expected an array of card IDs",
-          );
-        }
+        const cardIds =
+          body.cardIds !== undefined
+            ? validateCardIdArray(body.cardIds)
+            : undefined;
         const result = await emitPackCode(pack, {
-          ...(body.cardIds !== undefined ? { cardIds: body.cardIds } : {}),
+          ...(cardIds !== undefined ? { cardIds } : {}),
           includeDrafts: body.includeDrafts === true,
           force: body.force === true,
         });
@@ -880,7 +884,14 @@ export function createStudioApp(
         if (typeof body.batchId === "string" && body.batchId.trim() !== "") {
           importInput.batchId = body.batchId.trim();
         }
-        if (Array.isArray(body.items)) {
+        if (body.items !== undefined) {
+          if (!Array.isArray(body.items)) {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              "items must be an array",
+            );
+          }
           importInput.items = body.items as AgentBatchImportEntry[];
         }
         const result = await importAgentBatch(pack, importInput);

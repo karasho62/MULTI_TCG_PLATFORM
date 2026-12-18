@@ -230,13 +230,22 @@ func _build_ui() -> void:
 func configure(i18n: TcgI18n, assets: PackAssetLoader, cosmetics: CosmeticsManager) -> void:
 	_i18n = i18n
 	_assets = assets
+	if _cosmetics != null and _cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+		_cosmetics.cosmetics_changed.disconnect(_on_cosmetics_changed)
 	_cosmetics = cosmetics
-	_square_toggle.set_pressed_no_signal(cosmetics.square_cards_mode)
+	if _cosmetics != null:
+		_cosmetics.cosmetics_changed.connect(_on_cosmetics_changed)
+	_on_cosmetics_changed()
 	refresh_locale()
+
+func _on_cosmetics_changed() -> void:
+	if _cosmetics != null:
+		_square_toggle.set_pressed_no_signal(_cosmetics.square_cards_mode)
 
 func refresh_locale() -> void:
 	if _i18n == null:
 		return
+	_on_cosmetics_changed()
 	_insp_title.text = _i18n.tr_key("table.inspector")
 	_enlarge.tooltip_text = _i18n.tr_key("art.enlarge")
 	_rematch_btn.text = _i18n.tr_key("table.rematch")

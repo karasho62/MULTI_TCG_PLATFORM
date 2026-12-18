@@ -2249,3 +2249,290 @@ test("deterministic replay edge cases (0-action replay, teammate vs opponent red
     10,
   );
 });
+
+test("deterministic property sweep: multi-seat projection isolation, omitTopology/skipLegalActions parity, redaction, and chunked replay across seeds", () => {
+  type FuzzState = { step: number; lastActor: number; log: string[] };
+  type FuzzIntent = { kind: "act"; payloadTag: string; secretNote: string };
+  const fuzzModule: GameModule<FuzzState, FuzzIntent> = {
+    packId: "fuzz-prop",
+    packVersion: "1.0.0",
+    boardTopology: { layoutMode: "team_2v2", cardZones: [] },
+    validateDeck: () => ok(true),
+    createInitialState: () => ok({ step: 0, lastActor: -1, log: [] }),
+    dispatch(state, seatIndex, intent) {
+      const nextStep = state.step + 1;
+      const teamId = seatIndex < 2 ? "team-a" : "team-b";
+      return ok({
+        state: {
+          step: nextStep,
+          lastActor: seatIndex,
+          log: [...state.log, `${seatIndex}:${intent.payloadTag}`],
+        },
+        events: [
+          {
+            seq: 0,
+            kind: "pub_ev",
+            actorSeat: seatIndex,
+            payload: { tag: intent.payloadTag },
+            visibility: { kind: "public" },
+          },
+          {
+            seq: 0,
+            kind: "team_ev",
+            actorSeat: seatIndex,
+            payload: { note: intent.secretNote, teamId },
+            visibility: { kind: "team", teamId },
+          },
+          {
+            seq: 0,
+            kind: "seat_ev",
+            actorSeat: seatIndex,
+            payload: { note: intent.secretNote, seatIndex },
+            visibility: { kind: "seat", seatIndex },
+          },
+        ],
+        gameOver: null,
+      });
+    },
+    projectForSeat(state, viewer, ctx) {
+      const viewerSeat = viewer.kind === "seat" ? viewer.seatIndex : -1;
+      const teamId =
+        viewerSeat >= 0 ? (viewerSeat < 2 ? "team-a" : "team-b") : "";
+      return {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: "fuzz-m",
+        packId: "fuzz-prop",
+        packVersion: "1.0.0",
+        formatId: "fuzz-f",
+        revision: state.step,
+        turnNumber: state.step + 1,
+        phase: "main",
+        viewer,
+        seats: [0, 1, 2, 3].map((seatIndex) => ({
+          seatIndex,
+          playerId: `p${seatIndex}`,
+          teamId: seatIndex < 2 ? "team-a" : "team-b",
+          eliminated: false,
+        })),
+        teams: [
+          { teamId: "team-a", seats: [0, 1], leaderSeat: 0 },
+          { teamId: "team-b", seats: [2, 3], leaderSeat: 2 },
+        ],
+        turn: {
+          activeSeats: [state.step % 4],
+          turnDirection: "clockwise",
+          prioritySeats: [state.step % 4],
+        },
+        topology: this.boardTopology,
+        zones: [
+          {
+            zoneId: "hand",
+            ownerScope: "seat",
+            ownerSeat: 0,
+            visibility:
+              viewerSeat === 0 || teamId === "team-a" ? "team" : "hidden",
+            count: state.step,
+            entities: [],
+          },
+        ],
+        combat: null,
+        recentEvents: [],
+        legalActions: ctx.skipLegalActions
+          ? null
+          : {
+              seatIndex: viewerSeat,
+              revision: state.step,
+              actions: [],
+              prompt: null,
+              canConcede: true,
+            },
+        gameOver: null,
+      };
+    },
+    queryLegalActions: (_s, seatIndex) => ({
+      seatIndex,
+      revision: 0,
+      actions: [],
+      prompt: null,
+      canConcede: true,
+    }),
+    extractClockFacts: (s) => ({
+      terminal: false,
+      turnNumber: s.step + 1,
+      turnOwnerSeats: [s.step % 4],
+      decisionSeats: [],
+      turnClockRunning: true,
+      decisionClockRunning: false,
+    }),
+  };
+  const base = scenario();
+  const format: FormatPolicy = {
+    ...base.format,
+    formatId: "fuzz-f",
+    seatCount: 4,
+    teams: [
+      { teamId: "team-a", seats: [0, 1], leaderSeat: 0 },
+      { teamId: "team-b", seats: [2, 3], leaderSeat: 2 },
+    ],
+  };
+  const viewers = [
+    { kind: "spectator" as const },
+    { kind: "seat" as const, seatIndex: 0 },
+    { kind: "seat" as const, seatIndex: 1 },
+    { kind: "seat" as const, seatIndex: 2 },
+    { kind: "seat" as const, seatIndex: 3 },
+  ];
+
+  for (const seedNum of [17, 42, 99]) {
+    let rng = seedNum >>> 0;
+    const nextRand = () => {
+      rng = (Math.imul(1664525, rng) + 1013904223) >>> 0;
+      return rng;
+    };
+    const seed = {
+      ...base.seed,
+      matchId: `fuzz-m-${seedNum}`,
+      packId: "fuzz-prop",
+      packVersion: "1.0.0",
+      formatId: "fuzz-f",
+      randomSeed: `seed-${seedNum}`,
+      seats: [0, 1, 2, 3].map((seatIndex) => ({
+        seatIndex,
+        playerId: `p${seatIndex}`,
+        teamId: seatIndex < 2 ? "team-a" : "team-b",
+        deck: { sections: {} },
+      })),
+    };
+    const created = AuthorityOwner.create({
+      module: fuzzModule,
+      seed,
+      format,
+      catalog: { ...base.catalog, packId: "fuzz-prop", packVersion: "1.0.0" },
+      membership: [0, 1, 2, 3].map((seatIndex) => ({
+        userId: `u${seatIndex}`,
+        seatIndex,
+      })),
+    });
+    assert.equal(created.ok, true);
+    if (!created.ok) return;
+    const auth = created.value;
+
+    for (let step = 0; step < 36; step++) {
+      const actor = nextRand() % 4;
+      const secret = `sec-${seedNum}-${step}`;
+      const res = auth.dispatch(`u${actor}`, {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: seed.matchId,
+        requestId: `req-${seedNum}-${step}`,
+        expectedRevision: auth.getRevision(),
+        intent: {
+          kind: "act",
+          payloadTag: `tag-${nextRand() % 100}`,
+          secretNote: secret,
+        },
+      });
+      assert.equal(res.receipt.result, "accepted");
+
+      // Projection isolation & omitTopology / skipLegalActions parity on sampled steps
+      if (step % 9 === 0) {
+        for (const viewer of viewers) {
+          const full = auth.project(viewer);
+          const compact = auth.project(viewer, {
+            skipLegalActions: true,
+            omitTopology: true,
+          });
+          assert.equal("topology" in compact, false);
+          assert.equal(compact.legalActions, null);
+          assert.deepEqual(
+            {
+              ...compact,
+              topology: full.topology,
+              legalActions: full.legalActions,
+            },
+            full,
+          );
+          // Mutate returned projection and confirm AuthorityOwner state is untouched
+          compact.zones.push({
+            zoneId: "tamper",
+            ownerScope: "shared",
+            visibility: "public",
+            count: 99,
+            entities: [],
+          });
+          assert.deepEqual(auth.project(viewer), full);
+        }
+      }
+    }
+
+    const replay: ReplayRecord = {
+      schema: "tcg-replay-1",
+      replayId: `r-fuzz-${seedNum}`,
+      packId: seed.packId,
+      packVersion: seed.packVersion,
+      formatId: seed.formatId,
+      recordedAtMs: 1000,
+      seed,
+      actions: auth.getActionLog(),
+      gameOver: auth.getGameOver(),
+    };
+    const chunkSize = (seedNum % 7) + 3;
+    for (const viewer of viewers) {
+      const fullRes = buildReplayTimeline({
+        module: fuzzModule,
+        format,
+        catalog: { ...base.catalog, packId: "fuzz-prop", packVersion: "1.0.0" },
+        replay,
+        viewer,
+      });
+      assert.equal(fullRes.ok, true);
+      if (!fullRes.ok) return;
+      const stitched: ReplayFrame[] = [];
+      let cursor = 0;
+      while (true) {
+        const chunkRes = buildReplayTimelineChunk({
+          module: fuzzModule,
+          format,
+          catalog: {
+            ...base.catalog,
+            packId: "fuzz-prop",
+            packVersion: "1.0.0",
+          },
+          replay,
+          viewer,
+          startStep: cursor,
+          maxFrames: chunkSize,
+          includeLegalActions: false,
+          omitFrameTopology: true,
+        });
+        assert.equal(chunkRes.ok, true);
+        if (!chunkRes.ok) return;
+        for (const f of chunkRes.value.frames) {
+          const expected: ReplayFrame = fullRes.value[f.stepIndex]!;
+          assert.deepEqual(f.action, expected.action);
+          if (f.action) {
+            const actorTeam = f.action.seatIndex < 2 ? "team-a" : "team-b";
+            const vSeat = viewer.kind === "seat" ? viewer.seatIndex : -1;
+            const vTeam = vSeat >= 0 ? (vSeat < 2 ? "team-a" : "team-b") : "";
+            const canSeeTeam = vTeam === actorTeam;
+            const canSeeSeat = vSeat === f.action.seatIndex;
+            assert.equal(
+              f.action.events.some((e) => e.kind === "team_ev"),
+              canSeeTeam,
+            );
+            assert.equal(
+              f.action.events.some((e) => e.kind === "seat_ev"),
+              canSeeSeat,
+            );
+            if (!canSeeTeam) {
+              assert.deepEqual(f.action.intent, { kind: "act" });
+            }
+          }
+          stitched.push(f);
+        }
+        if (!chunkRes.value.truncated) break;
+        cursor = chunkRes.value.nextStartStep;
+      }
+      assert.equal(stitched.length, fullRes.value.length);
+    }
+  }
+});
