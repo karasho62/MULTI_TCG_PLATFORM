@@ -271,24 +271,30 @@ test("connectSocket reports connection failures and timeouts cleanly without lea
   );
 });
 
-test("fetchRawRpcText unwraps JSON string payloads, accepts plain text, and fails cleanly on timeout", async (t) => {
+test("fetchRawRpcText double-encodes JSON string body for Nakama RPC, unwraps JSON string payloads, accepts plain text, and fails cleanly on timeout", async (t) => {
+  const seenBodies = [];
   const srv = await startHttpServer((req, res) => {
-    if (req.url === "/v2/rpc/tcg_metrics") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          payload: "# TYPE tcg_active_matches gauge\ntcg_active_matches 0\n",
-        }),
-      );
-      return;
-    }
-    if (req.url === "/v2/rpc/plain_text") {
-      res.writeHead(200, { "content-type": "text/plain" });
-      res.end("# TYPE raw_metric gauge\nraw_metric 1\n");
-      return;
-    }
-    res.writeHead(500);
-    res.end("boom");
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      seenBodies.push(Buffer.concat(chunks).toString("utf8"));
+      if (req.url === "/v2/rpc/tcg_metrics") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            payload: "# TYPE tcg_active_matches gauge\ntcg_active_matches 0\n",
+          }),
+        );
+        return;
+      }
+      if (req.url === "/v2/rpc/plain_text") {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("# TYPE raw_metric gauge\nraw_metric 1\n");
+        return;
+      }
+      res.writeHead(500);
+      res.end("boom");
+    });
   });
   t.after(() => srv.close());
 
@@ -298,8 +304,14 @@ test("fetchRawRpcText unwraps JSON string payloads, accepts plain text, and fail
   });
   const prom = await fetchRawRpcText("tok-a", "tcg_metrics", {}, cfg);
   assert.match(prom, /# TYPE tcg_active_matches gauge/);
-  const plain = await fetchRawRpcText("tok-a", "plain_text", {}, cfg);
+  const plain = await fetchRawRpcText("tok-a", "plain_text", '{"ping":1}', cfg);
   assert.match(plain, /raw_metric 1/);
+  assert.equal(seenBodies.length, 2);
+  for (const rawBody of seenBodies) {
+    assert.equal(typeof JSON.parse(rawBody), "string");
+  }
+  assert.equal(JSON.parse(seenBodies[0]), "{}");
+  assert.equal(JSON.parse(seenBodies[1]), '{"ping":1}');
 
   const slowSrv = await startHttpServer(() => {});
   t.after(() => slowSrv.close());

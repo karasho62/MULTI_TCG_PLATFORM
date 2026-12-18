@@ -61,7 +61,9 @@ export async function fetchRawRpcText(token, id, body = {}, config) {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify(
+        typeof body === "string" ? body : JSON.stringify(body),
+      ),
       signal: AbortSignal.timeout(config.httpTimeoutMs),
     });
   } catch (err) {
