@@ -149,8 +149,14 @@ export function nextTurnSeats(params: {
       if (currentTeamIdx >= 0) break;
     }
     const step = direction === "clockwise" ? 1 : -1;
-    const baseIdx = Math.max(0, currentTeamIdx);
-    for (let offset = 1; offset <= teams.length; offset++) {
+    const hasCurrent = currentTeamIdx >= 0;
+    const baseIdx = hasCurrent ? currentTeamIdx : 0;
+    const startOffset = hasCurrent ? 1 : 0;
+    for (
+      let offset = startOffset;
+      offset < teams.length + startOffset;
+      offset++
+    ) {
       const nextIdx =
         (baseIdx + offset * step + teams.length * 2) % teams.length;
       const team = teams[nextIdx]!;
@@ -171,13 +177,17 @@ export function nextTurnSeats(params: {
     const order = buildNPatternOrder(teams ?? []);
     if (!order.length) return { activeSeats: [] };
     const step = direction === "clockwise" ? 1 : -1;
-    const curr = currentActiveSeats[0] ?? order[0] ?? 0;
-    const pos = order.indexOf(curr);
-    for (let offset = 1; offset <= order.length; offset++) {
+    const hasCurr = currentActiveSeats.length > 0;
+    const pos = hasCurr ? order.indexOf(currentActiveSeats[0]!) : -1;
+    const basePos = pos >= 0 ? pos : 0;
+    const startOffset = pos >= 0 ? 1 : 0;
+    for (
+      let offset = startOffset;
+      offset < order.length + startOffset;
+      offset++
+    ) {
       const candidate =
-        order[
-          (Math.max(0, pos) + offset * step + order.length * 2) % order.length
-        ]!;
+        order[(basePos + offset * step + order.length * 2) % order.length]!;
       const st = findSeatByIndex(seats, candidate);
       if (st && !st.eliminated) {
         const team = teamOfSeat(teams, candidate);
@@ -190,8 +200,17 @@ export function nextTurnSeats(params: {
   }
 
   // alternating_seat (1v1, 3-4P FFA, Battle Royale)
-  const curr = currentActiveSeats[0] ?? seats[0]?.seatIndex ?? 0;
-  const next = nextActiveSeat(seats, curr, direction);
+  if (!seats.length) return { activeSeats: [] };
+  const curr = currentActiveSeats[0];
+  let next: number | null = null;
+  if (curr !== undefined && seatPosition(seats, curr) >= 0) {
+    next = nextActiveSeat(seats, curr, direction);
+  } else {
+    const first = seats[0]!;
+    next = !first.eliminated
+      ? first.seatIndex
+      : nextActiveSeat(seats, first.seatIndex, direction);
+  }
   if (next === null) return { activeSeats: [] };
   const team = teamOfSeat(teams, next);
   return team
@@ -219,13 +238,32 @@ export function validateSeatRing(
       return fail("INVALID_SEAT_RING", "Invalid or duplicate seat");
     assigned[id] = false;
   }
-  for (const team of teams ?? []) {
-    if (team.seats.indexOf(team.leaderSeat) < 0)
-      return fail("INVALID_SEAT_RING", "Team must include its leader");
-    for (const id of team.seats) {
-      if (!isSafeNonNegativeInt(id) || assigned[id] !== false)
-        return fail("INVALID_SEAT_RING", "Unknown or repeated team seat");
-      assigned[id] = true;
+  if (teams && teams.length > 0) {
+    const seenTeamIds: Record<string, boolean> = Object.create(null);
+    for (const team of teams) {
+      if (
+        typeof team.teamId !== "string" ||
+        team.teamId.length === 0 ||
+        seenTeamIds[team.teamId]
+      ) {
+        return fail("INVALID_SEAT_RING", "Invalid or duplicate teamId");
+      }
+      seenTeamIds[team.teamId] = true;
+      if (team.seats.indexOf(team.leaderSeat) < 0)
+        return fail("INVALID_SEAT_RING", "Team must include its leader");
+      for (const id of team.seats) {
+        if (!isSafeNonNegativeInt(id) || assigned[id] !== false)
+          return fail("INVALID_SEAT_RING", "Unknown or repeated team seat");
+        assigned[id] = true;
+      }
+    }
+    for (const seat of seats) {
+      if (assigned[seat.seatIndex] !== true) {
+        return fail(
+          "INVALID_SEAT_RING",
+          "All seats must be assigned to a team",
+        );
+      }
     }
   }
   return ok(true);

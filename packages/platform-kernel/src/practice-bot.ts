@@ -1,7 +1,10 @@
 import { sha256 } from "./facilities.js";
+import { isPlainObject, isSafeNonNegativeInt } from "./json.js";
+import { isEntityRef, type EntityRef } from "./types.js";
 import type {
   LegalAction,
   LegalActionSet,
+  PromptOption,
   PromptSpec,
   RecipientProjection,
 } from "./topology.js";
@@ -25,6 +28,96 @@ function deterministicPick<T>(items: readonly T[], seed: string): T | null {
   return items[hash % items.length]!;
 }
 
+function filterEntityRefs(refs: readonly EntityRef[] | undefined): EntityRef[] {
+  if (!Array.isArray(refs)) return [];
+  const out: EntityRef[] = [];
+  for (let i = 0; i < refs.length; i++) {
+    const ref = refs[i];
+    if (isEntityRef(ref)) out.push(ref);
+  }
+  return out;
+}
+
+function filterNonEmptyStrings(items: readonly string[] | undefined): string[] {
+  if (!Array.isArray(items)) return [];
+  const out: string[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const s = items[i];
+    if (typeof s === "string" && s.length > 0) out.push(s);
+  }
+  return out;
+}
+
+function filterSafeSeats(items: readonly number[] | undefined): number[] {
+  if (!Array.isArray(items)) return [];
+  const out: number[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const n = items[i];
+    if (isSafeNonNegativeInt(n)) out.push(n);
+  }
+  return out;
+}
+
+function resolvePaymentRefs(
+  amount: number,
+  suggestedRefs: readonly EntityRef[],
+  poolRefs: readonly EntityRef[],
+): EntityRef[] | null {
+  if (!isSafeNonNegativeInt(amount)) return null;
+  const validSuggested = filterEntityRefs(suggestedRefs);
+  if (validSuggested.length >= amount) return validSuggested.slice(0, amount);
+  const validPool = filterEntityRefs(poolRefs);
+  if (validPool.length >= amount) return validPool.slice(0, amount);
+  return null;
+}
+
+function isUsableAction(action: LegalAction): boolean {
+  if (
+    !isPlainObject(action) ||
+    typeof action.actionId !== "string" ||
+    action.actionId.length === 0 ||
+    typeof action.intentKind !== "string" ||
+    action.intentKind.length === 0
+  ) {
+    return false;
+  }
+  if (action.kind === "pass_or_advance") return true;
+  if (action.kind !== "play_or_act") return false;
+  if (action.sourceRef !== undefined && !isEntityRef(action.sourceRef)) {
+    return false;
+  }
+  if (action.requiresCost) {
+    const req = action.requiresCost;
+    if (
+      !isPlainObject(req) ||
+      !resolvePaymentRefs(req.amount, req.suggestedRefs, req.poolRefs)
+    ) {
+      return false;
+    }
+  }
+  const hasTargetRefs =
+    Array.isArray(action.validTargetRefs) && action.validTargetRefs.length > 0;
+  const hasTargetTeams =
+    Array.isArray(action.validTargetTeams) &&
+    action.validTargetTeams.length > 0;
+  const hasTargetSeats =
+    Array.isArray(action.validTargetSeats) &&
+    action.validTargetSeats.length > 0;
+  if (hasTargetRefs || hasTargetTeams || hasTargetSeats) {
+    const validRefs = filterEntityRefs(action.validTargetRefs);
+    const validTeams = filterNonEmptyStrings(action.validTargetTeams);
+    const validSeats = filterSafeSeats(action.validTargetSeats);
+    if (
+      validRefs.length === 0 &&
+      validTeams.length === 0 &&
+      validSeats.length === 0
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Hidden-info-respecting generic heuristic practice bot: inspects ONLY
  * `projection` (viewer's own view) and `legal` (server-emitted LegalActionSet).
@@ -35,16 +128,35 @@ export function chooseDefaultBotAction(
   legal: LegalActionSet,
   seed: string,
 ): BotDecision | null {
+  if (!isPlainObject(projection) || !isPlainObject(legal)) return null;
   if (projection.gameOver) return null;
+  if (
+    projection.viewer?.kind === "seat" &&
+    legal.seatIndex !== projection.viewer.seatIndex
+  ) {
+    return null;
+  }
+  if (
+    Array.isArray(projection.seats) &&
+    projection.seats.some(
+      (s) => s.seatIndex === legal.seatIndex && s.eliminated,
+    )
+  ) {
+    return null;
+  }
 
   if (legal.prompt) {
+    if (legal.prompt.seatIndex !== legal.seatIndex) return null;
     return answerPrompt(legal.prompt, `${seed}:r${legal.revision}`);
   }
 
-  if (legal.actions.length === 0) return null;
+  if (!Array.isArray(legal.actions) || legal.actions.length === 0) return null;
+
+  const usable = legal.actions.filter(isUsableAction);
+  if (usable.length === 0) return null;
 
   // Prefer proactive plays/attacks over passive pass/end actions.
-  const scored = legal.actions.map((action, idx) => ({
+  const scored = usable.map((action, idx) => ({
     action,
     score: scoreAction(action),
     idx,
@@ -83,82 +195,93 @@ function buildIntentFromAction(
   action: LegalAction,
   targetSeed: string,
 ): Record<string, unknown> {
+  const payload = isPlainObject(action.payload) ? action.payload : {};
   const intent: Record<string, unknown> = {
+    ...payload,
     kind: action.intentKind,
     actionId: action.actionId,
-    ...(action.payload ?? {}),
   };
   if (action.kind === "play_or_act") {
-    if (action.sourceRef) intent.sourceRef = action.sourceRef;
-    if (action.targetZoneId) intent.targetZoneId = action.targetZoneId;
-    if (action.validTargetRefs && action.validTargetRefs.length > 0) {
+    if (isEntityRef(action.sourceRef)) intent.sourceRef = action.sourceRef;
+    if (
+      typeof action.targetZoneId === "string" &&
+      action.targetZoneId.length > 0
+    ) {
+      intent.targetZoneId = action.targetZoneId;
+    }
+    const validRefs = filterEntityRefs(action.validTargetRefs);
+    const validTeams = filterNonEmptyStrings(action.validTargetTeams);
+    const validSeats = filterSafeSeats(action.validTargetSeats);
+    if (validRefs.length > 0) {
       intent.targetRef =
-        deterministicPick(action.validTargetRefs, targetSeed) ??
-        action.validTargetRefs[0];
-    } else if (action.validTargetTeams && action.validTargetTeams.length > 0) {
+        deterministicPick(validRefs, targetSeed) ?? validRefs[0];
+    } else if (validTeams.length > 0) {
       intent.targetTeamId =
-        deterministicPick(action.validTargetTeams, targetSeed) ??
-        action.validTargetTeams[0];
-    } else if (action.validTargetSeats && action.validTargetSeats.length > 0) {
+        deterministicPick(validTeams, targetSeed) ?? validTeams[0];
+    } else if (validSeats.length > 0) {
       intent.targetSeat =
-        deterministicPick(action.validTargetSeats, targetSeed) ??
-        action.validTargetSeats[0];
+        deterministicPick(validSeats, targetSeed) ?? validSeats[0];
     }
     if (action.requiresCost) {
       const req = action.requiresCost;
-      intent.paymentRefs =
-        req.suggestedRefs.length >= req.amount
-          ? req.suggestedRefs.slice(0, req.amount)
-          : req.poolRefs.slice(0, req.amount);
+      const paymentRefs = resolvePaymentRefs(
+        req.amount,
+        req.suggestedRefs,
+        req.poolRefs,
+      );
+      if (paymentRefs) intent.paymentRefs = paymentRefs;
     }
   }
   return intent;
 }
 
+function cancelPrompt(prompt: PromptSpec, kind: string): BotDecision | null {
+  if (!prompt.cancelable) return null;
+  return {
+    intent: {
+      kind: "prompt_response",
+      promptId: prompt.promptId,
+      cancelled: true,
+    },
+    reason: `prompt:${kind}:cancel`,
+  };
+}
+
 function answerPrompt(prompt: PromptSpec, seed: string): BotDecision | null {
+  if (
+    !isPlainObject(prompt) ||
+    typeof prompt.promptId !== "string" ||
+    prompt.promptId.length === 0
+  ) {
+    return null;
+  }
   if (prompt.kind === "choose_option") {
-    const opt = deterministicPick(prompt.options, seed);
-    if (!opt) {
-      if (prompt.cancelable) {
-        return {
-          intent: {
-            kind: "prompt_response",
-            promptId: prompt.promptId,
-            cancelled: true,
-          },
-          reason: "prompt:choose_option:cancel",
-        };
-      }
-      return null;
-    }
+    const validOptions: PromptOption[] = Array.isArray(prompt.options)
+      ? prompt.options.filter(
+          (o): o is PromptOption =>
+            isPlainObject(o) && typeof o.id === "string" && o.id.length > 0,
+        )
+      : [];
+    const opt = deterministicPick(validOptions, seed);
+    if (!opt) return cancelPrompt(prompt, "choose_option");
+    const payload = isPlainObject(opt.payload) ? opt.payload : {};
     return {
       intent: {
+        ...payload,
         kind: "prompt_response",
         promptId: prompt.promptId,
         optionId: opt.id,
-        ...(opt.payload ?? {}),
       },
       reason: `prompt:choose_option:${opt.id}`,
     };
   }
   if (prompt.kind === "pay_cost") {
-    const paymentRefs =
-      prompt.suggestedRefs.length >= prompt.amount
-        ? prompt.suggestedRefs.slice(0, prompt.amount)
-        : prompt.poolRefs.slice(0, prompt.amount);
-    if (paymentRefs.length < prompt.amount) {
-      if (prompt.cancelable) {
-        return {
-          intent: {
-            kind: "prompt_response",
-            promptId: prompt.promptId,
-            cancelled: true,
-          },
-          reason: "prompt:pay_cost:cancel",
-        };
-      }
-      return null;
-    }
+    const paymentRefs = resolvePaymentRefs(
+      prompt.amount,
+      prompt.suggestedRefs,
+      prompt.poolRefs,
+    );
+    if (!paymentRefs) return cancelPrompt(prompt, "pay_cost");
     return {
       intent: {
         kind: "prompt_response",
@@ -168,25 +291,27 @@ function answerPrompt(prompt: PromptSpec, seed: string): BotDecision | null {
       reason: `prompt:pay_cost:${paymentRefs.length}`,
     };
   }
-  if (prompt.candidateRefs.length < prompt.min) {
-    if (prompt.cancelable) {
-      return {
-        intent: {
-          kind: "prompt_response",
-          promptId: prompt.promptId,
-          cancelled: true,
-        },
-        reason: "prompt:select_entities:cancel",
-      };
-    }
-    return null;
+  if (prompt.kind !== "select_entities") return null;
+  const candidates = filterEntityRefs(prompt.candidateRefs);
+  if (
+    !isSafeNonNegativeInt(prompt.min) ||
+    typeof prompt.max !== "number" ||
+    (Number.isFinite(prompt.max) &&
+      prompt.max >= 0 &&
+      prompt.min > prompt.max) ||
+    candidates.length < prompt.min
+  ) {
+    return cancelPrompt(prompt, "select_entities");
   }
   // select_entities: pick min (or 1 if min=0 and max>0 and candidates exist)
+  const clampedMax = Number.isFinite(prompt.max)
+    ? Math.max(0, Math.floor(prompt.max))
+    : candidates.length;
   const count = Math.min(
-    prompt.candidateRefs.length,
-    prompt.min > 0 ? prompt.min : Math.min(1, Math.max(0, prompt.max)),
+    candidates.length,
+    prompt.min > 0 ? prompt.min : Math.min(1, clampedMax),
   );
-  const selected = prompt.candidateRefs.slice(0, count);
+  const selected = candidates.slice(0, count);
   return {
     intent: {
       kind: "prompt_response",

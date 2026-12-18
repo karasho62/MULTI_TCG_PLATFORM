@@ -1,5 +1,6 @@
 import { validateSeatRing } from "./seat-ring.js";
 import { canonicalJson, clone, utf8ByteLength } from "./facilities.js";
+import { isPlainObject } from "./json.js";
 import {
   PLATFORM_PROTOCOL_VERSION,
   type ClockFacts,
@@ -237,7 +238,16 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       for (const k in src) {
         if (!Object.prototype.hasOwnProperty.call(src, k) || k === "topology")
           continue;
-        partial[k] = clone(src[k]);
+        if (k === "__proto__") {
+          Object.defineProperty(partial, k, {
+            value: clone(src[k]),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          partial[k] = clone(src[k]);
+        }
       }
       proj = partial as RecipientProjection;
     } else {
@@ -393,6 +403,14 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       seatIndex = env.actingSeat ?? this.seed.seats[0]?.seatIndex ?? 0;
       if (!this.seed.seats.some((s) => s.seatIndex === seatIndex))
         return unchanged(reject("INVALID_REQUEST"));
+    } else if (
+      seatIndex !== null &&
+      env.actingSeat !== undefined &&
+      env.actingSeat !== seatIndex
+    ) {
+      return unchanged(
+        reject("INVALID_REQUEST", "actingSeat does not match assigned seat"),
+      );
     }
     if (seatIndex === null) return unchanged(reject("NOT_MEMBER"));
     const canonical = canonicalJson(env);
@@ -513,6 +531,15 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     if (this.busy) return fail("BUSY", "Authority is busy");
     if (!this.seed.seats.some((s) => s.seatIndex === step.seatIndex)) {
       return fail("INVALID_REQUEST", `Invalid seat ${step.seatIndex}`);
+    }
+    if (step.intent !== undefined && !isPlainObject(step.intent)) {
+      return fail("INVALID_REQUEST", "Replay step intent must be an object");
+    }
+    if (!step.concede && !isPlainObject(step.intent)) {
+      return fail(
+        "INVALID_REQUEST",
+        "Replay step requires an intent object or concede",
+      );
     }
     if (this.gameOver) {
       return fail("TERMINAL_STATE", "Match is already terminal");

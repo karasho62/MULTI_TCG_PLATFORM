@@ -2536,3 +2536,439 @@ test("deterministic property sweep: multi-seat projection isolation, omitTopolog
     }
   }
 });
+
+test("validation and authority reject malformed concede intents, negative banlist limits, and actingSeat spoofing", () => {
+  const badConcede = parseWireIntentEnvelope({
+    ...request("bad-concede"),
+    concede: true,
+    intent: "not-an-object",
+  });
+  assert.equal(badConcede.ok, false);
+  if (!badConcede.ok) assert.equal(badConcede.code, "INVALID_REQUEST");
+
+  const validConcede = parseWireIntentEnvelope({
+    ...request("ok-concede"),
+    concede: true,
+    intent: undefined,
+  });
+  assert.equal(validConcede.ok, true);
+
+  const { catalog, format } = deckFixture();
+  const negBanFormat: FormatPolicy = {
+    ...format,
+    banlist: { "C-02": -1 },
+  };
+  const banCheck = validateDeckAgainstFormat(
+    { sections: { main: ["C-01", "C-02"] } },
+    negBanFormat,
+    catalog,
+  );
+  assert.equal(banCheck.ok, false);
+  if (!banCheck.ok) assert.equal(banCheck.errors[0]?.code, "BANNED_CARD");
+
+  // Non-hotseat user cannot spoof actingSeat for another seat
+  const { miniModule, seed, format: mFmt, catalog: mCat } = miniFixture();
+  const created = AuthorityOwner.create({
+    module: miniModule,
+    seed,
+    format: mFmt,
+    catalog: mCat,
+    membership: [
+      { userId: "u0", seatIndex: 0 },
+      { userId: "u1", seatIndex: 1 },
+    ],
+  });
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+  const auth = created.value;
+  const spoof = auth.dispatch("u0", {
+    ...request("spoof", 0, 1),
+  });
+  assert.equal(spoof.receipt.result, "rejected");
+  if (spoof.receipt.result === "rejected") {
+    assert.equal(spoof.receipt.code, "INVALID_REQUEST");
+  }
+  assert.equal(auth.getRevision(), 0);
+
+  // Replay step without concede or intent must fail INVALID_REQUEST
+  const badStep = auth.dispatchReplayStep({ seatIndex: 0 });
+  assert.equal(badStep.ok, false);
+  if (!badStep.ok) assert.equal(badStep.errors[0]?.code, "INVALID_REQUEST");
+});
+
+test("SeatRing handles multi-seat elimination, empty/unknown currentActiveSeats, and partial team validation", () => {
+  const seats: SeatStatus[] = [
+    { seatIndex: 0, playerId: "p0", teamId: "A", eliminated: false },
+    { seatIndex: 1, playerId: "p1", teamId: "A", eliminated: false },
+    { seatIndex: 2, playerId: "p2", teamId: "B", eliminated: false },
+    { seatIndex: 3, playerId: "p3", teamId: "B", eliminated: false },
+  ];
+  const teams: TeamConfig[] = [
+    { teamId: "A", seats: [0, 1], leaderSeat: 0 },
+    { teamId: "B", seats: [2, 3], leaderSeat: 2 },
+  ];
+
+  // Unassigned seat when teams are present, and duplicate teamId, fail validateSeatRing
+  assert.equal(
+    validateSeatRing(seats, [{ teamId: "A", seats: [0, 1], leaderSeat: 0 }]).ok,
+    false,
+  );
+  assert.equal(
+    validateSeatRing(seats, [
+      { teamId: "A", seats: [0, 1], leaderSeat: 0 },
+      { teamId: "A", seats: [2, 3], leaderSeat: 2 },
+    ]).ok,
+    false,
+  );
+
+  // Empty currentActiveSeats starts from the first alive seat/team without skipping index 0
+  assert.deepEqual(
+    nextTurnSeats({
+      seats,
+      teams,
+      schedule: "simultaneous_team",
+      currentActiveSeats: [],
+      direction: "clockwise",
+    }),
+    { activeSeats: [0, 1], activeTeamId: "A" },
+  );
+  assert.deepEqual(
+    nextTurnSeats({
+      seats,
+      teams,
+      schedule: "n_pattern_team",
+      currentActiveSeats: [],
+      direction: "clockwise",
+    }),
+    { activeSeats: [0], activeTeamId: "A" },
+  );
+  assert.deepEqual(
+    nextTurnSeats({
+      seats,
+      schedule: "alternating_seat",
+      currentActiveSeats: [],
+      direction: "clockwise",
+    }),
+    { activeSeats: [0] },
+  );
+  assert.deepEqual(
+    nextTurnSeats({
+      seats,
+      schedule: "alternating_seat",
+      currentActiveSeats: [999],
+      direction: "clockwise",
+    }),
+    { activeSeats: [0] },
+  );
+
+  // Multi-seat elimination across 3 teams (eliminated middle team skipped in both CW and CCW)
+  const seats6: SeatStatus[] = [0, 1, 2, 3, 4, 5].map((i) => ({
+    seatIndex: i,
+    playerId: `p${i}`,
+    teamId: i < 2 ? "A" : i < 4 ? "B" : "C",
+    eliminated: i === 2 || i === 3 || i === 1,
+  }));
+  const teams3: TeamConfig[] = [
+    { teamId: "A", seats: [0, 1], leaderSeat: 0 },
+    { teamId: "B", seats: [2, 3], leaderSeat: 2 },
+    { teamId: "C", seats: [4, 5], leaderSeat: 4 },
+  ];
+  assert.deepEqual(
+    nextTurnSeats({
+      seats: seats6,
+      teams: teams3,
+      schedule: "simultaneous_team",
+      currentActiveSeats: [0],
+      direction: "clockwise",
+    }),
+    { activeSeats: [4, 5], activeTeamId: "C" },
+  );
+  assert.deepEqual(
+    nextTurnSeats({
+      seats: seats6,
+      teams: teams3,
+      schedule: "n_pattern_team",
+      currentActiveSeats: [0],
+      direction: "clockwise",
+    }),
+    { activeSeats: [4], activeTeamId: "C" },
+  );
+});
+
+test("PracticeBot rejects mismatched prompt/viewer seats, sanitizes malformed payloads/targets, and falls back deterministically", () => {
+  const { miniModule, seed, format, catalog } = miniFixture();
+  const authRes = AuthorityOwner.create({
+    module: miniModule,
+    seed,
+    format,
+    catalog,
+    membership: [
+      { userId: "u0", seatIndex: 0 },
+      { userId: "u1", seatIndex: 1 },
+    ],
+  });
+  assert.equal(authRes.ok, true);
+  if (!authRes.ok) return;
+  const proj1 = authRes.value.project({ kind: "seat", seatIndex: 1 });
+  const r1 = { entityId: "R-1", generation: 0 };
+  const badRef = { entityId: "", generation: -1 };
+
+  // Bot must not act on another seat's prompt (e.g. human's first prompt at seat 0)
+  const foreignPromptDecision = chooseDefaultBotAction(
+    proj1,
+    {
+      seatIndex: 1,
+      revision: 0,
+      actions: [],
+      prompt: {
+        kind: "choose_option",
+        promptId: "human-first",
+        seatIndex: 0,
+        label: { en: "Choose" },
+        options: [{ id: "clockwise", label: { en: "CW" } }],
+        cancelable: false,
+      },
+      canConcede: true,
+    },
+    "seed-foreign",
+  );
+  assert.equal(foreignPromptDecision, null);
+
+  // Unpayable play_or_act and malformed-target action are skipped in favor of pass_or_advance
+  const fallbackDecision = chooseDefaultBotAction(
+    proj1,
+    {
+      seatIndex: 1,
+      revision: 0,
+      prompt: null,
+      canConcede: true,
+      actions: [
+        {
+          kind: "play_or_act",
+          actionId: "unpayable",
+          intentKind: "cast_spell",
+          label: { en: "Cast" },
+          sourceRef: r1,
+          requiresCost: {
+            amount: 2,
+            poolRefs: [r1],
+            suggestedRefs: [],
+            allowManualOverride: true,
+          },
+        },
+        {
+          kind: "play_or_act",
+          actionId: "bad-targets",
+          intentKind: "attack",
+          label: { en: "Attack" },
+          sourceRef: r1,
+          validTargetRefs: [badRef],
+        },
+        {
+          kind: "pass_or_advance",
+          actionId: "pass-1",
+          intentKind: "end_turn",
+          label: { en: "End Turn" },
+          payload: { kind: "hijack", actionId: "hijack", tag: "ok" },
+        },
+      ],
+    },
+    "seed-fallback",
+  );
+  assert.deepEqual(fallbackDecision?.intent, {
+    tag: "ok",
+    kind: "end_turn",
+    actionId: "pass-1",
+  });
+
+  // Out-of-bounds prompt amounts / min>max / negative amount cancel or return null cleanly
+  const negPay = chooseDefaultBotAction(
+    proj1,
+    {
+      seatIndex: 1,
+      revision: 0,
+      prompt: {
+        kind: "pay_cost",
+        promptId: "neg-pay",
+        seatIndex: 1,
+        label: { en: "Pay" },
+        amount: -1,
+        poolRefs: [r1],
+        suggestedRefs: [r1],
+        allowManualOverride: false,
+        cancelable: true,
+      },
+      actions: [],
+      canConcede: true,
+    },
+    "seed-neg-pay",
+  );
+  assert.deepEqual(negPay?.intent, {
+    kind: "prompt_response",
+    promptId: "neg-pay",
+    cancelled: true,
+  });
+
+  const badBoundsSel = chooseDefaultBotAction(
+    proj1,
+    {
+      seatIndex: 1,
+      revision: 0,
+      prompt: {
+        kind: "select_entities",
+        promptId: "bad-sel",
+        seatIndex: 1,
+        label: { en: "Select" },
+        min: 2,
+        max: 1,
+        ordered: false,
+        candidateRefs: [r1, { entityId: "R-2", generation: 0 }],
+        cancelable: false,
+      },
+      actions: [],
+      canConcede: true,
+    },
+    "seed-bad-sel",
+  );
+  assert.equal(badBoundsSel, null);
+
+  // choose_option payload cannot overwrite kind/promptId/optionId
+  const optSafe = chooseDefaultBotAction(
+    proj1,
+    {
+      seatIndex: 1,
+      revision: 0,
+      prompt: {
+        kind: "choose_option",
+        promptId: "opt-safe",
+        seatIndex: 1,
+        label: { en: "Choose" },
+        options: [
+          {
+            id: "o1",
+            label: { en: "One" },
+            payload: { kind: "evil", promptId: "evil", optionId: "evil", x: 7 },
+          },
+        ],
+        cancelable: false,
+      },
+      actions: [],
+      canConcede: true,
+    },
+    "seed-opt-safe",
+  );
+  assert.deepEqual(optSafe?.intent, {
+    x: 7,
+    kind: "prompt_response",
+    promptId: "opt-safe",
+    optionId: "o1",
+  });
+});
+
+test("LifecycleClockManager handles NaN timestamps, duplicate seat indices, negative/zero budgets, and tick-driven turn transitions", () => {
+  const clock = new LifecycleClockManager([0, 0, 2], 0, {
+    turnBudgetMs: -50,
+    decisionBudgetMs: 0,
+    reconnectBudgetMs: 100,
+  });
+  assert.equal(clock.snapshot(turnFacts, Number.NaN).seats.length, 2);
+  clock.markConnected(0, 0);
+  clock.markConnected(2, 0);
+  clock.setPhase("playing", 0);
+  // Zero/clamped-zero budget expires immediately and latches expiredAtMs
+  const expZero = clock.tick(turnFacts, 25);
+  assert.deepEqual(expZero, [{ kind: "turn", seatIndex: 0, expiredAtMs: 0 }]);
+  assert.deepEqual(clock.tick(turnFacts, 50), [
+    { kind: "turn", seatIndex: 0, expiredAtMs: 0 },
+  ]);
+
+  // Duplicate seat indices in turnOwnerSeats must not double-deduct delta
+  const clock2 = new LifecycleClockManager(2, 0, { turnBudgetMs: 100 });
+  clock2.markConnected(0, 0);
+  clock2.markConnected(1, 0);
+  clock2.setPhase("playing", 0);
+  clock2.syncFacts({ ...turnFacts, turnOwnerSeats: [0, 0] }, 0);
+  assert.deepEqual(
+    clock2.tick({ ...turnFacts, turnOwnerSeats: [0, 0] }, Number.NaN),
+    [],
+  );
+  assert.deepEqual(
+    clock2.tick({ ...turnFacts, turnOwnerSeats: [0, 0] }, 30),
+    [],
+  );
+  assert.equal(clock2.snapshot(turnFacts, 30).seats[0]!.turnRemainingMs, 70);
+
+  // Turn transition observed directly in tick() settles prior turn and resets new turn budget
+  assert.deepEqual(
+    clock2.tick({ ...turnFacts, turnNumber: 2, turnOwnerSeats: [1] }, 60),
+    [],
+  );
+  const snapT2 = clock2.snapshot({ ...turnFacts, turnNumber: 2 }, 60);
+  assert.equal(snapT2.seats[0]!.turnRemainingMs, 100);
+  assert.equal(snapT2.seats[1]!.turnRemainingMs, 100);
+  assert.deepEqual(
+    clock2.tick({ ...turnFacts, turnNumber: 2, turnOwnerSeats: [1] }, 80),
+    [],
+  );
+  assert.equal(
+    clock2.snapshot({ ...turnFacts, turnNumber: 2 }, 80).seats[1]!
+      .turnRemainingMs,
+    80,
+  );
+});
+
+test("buildReplayTimelineChunk handles malformed replays and maxFrames/maxBuildMs boundary slices", () => {
+  const config = scenario();
+  const auth = start(config);
+  for (let i = 0; i < 4; i++) {
+    assert.equal(
+      auth.dispatch("u0", {
+        ...request(`m-${i}`, i, i % 2),
+        intent: { kind: "end" },
+      }).receipt.result,
+      "accepted",
+    );
+  }
+  const replay = replayOf(auth);
+
+  // maxFrames === totalFrames (5) completes with truncated=false
+  const exact = buildReplayTimelineChunk({
+    ...config,
+    replay,
+    viewer: spectator,
+    startStep: 0,
+    maxFrames: 5,
+  });
+  assert.equal(exact.ok, true);
+  if (exact.ok) {
+    assert.equal(exact.value.frames.length, 5);
+    assert.equal(exact.value.truncated, false);
+    assert.equal(exact.value.nextStartStep, 5);
+  }
+
+  // maxFrames === 1 from startStep=0 emits frame 0 with truncated=true
+  const firstOnly = buildReplayTimelineChunk({
+    ...config,
+    replay,
+    viewer: spectator,
+    startStep: 0,
+    maxFrames: 1,
+  });
+  assert.equal(firstOnly.ok, true);
+  if (firstOnly.ok) {
+    assert.equal(firstOnly.value.frames.length, 1);
+    assert.equal(firstOnly.value.frames[0]!.stepIndex, 0);
+    assert.equal(firstOnly.value.truncated, true);
+    assert.equal(firstOnly.value.nextStartStep, 1);
+  }
+
+  // Malformed replay record fails with INVALID_REPLAY_PARAMS rather than throwing
+  const malformed = buildReplayTimelineChunk({
+    ...config,
+    replay: { ...replay, actions: null as unknown as ReplayRecord["actions"] },
+    viewer: spectator,
+  });
+  assert.equal(malformed.ok, false);
+  if (!malformed.ok)
+    assert.equal(malformed.errors[0]?.code, "INVALID_REPLAY_PARAMS");
+});
