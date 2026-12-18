@@ -102,8 +102,10 @@ export function App() {
   const loadRef = useRef<AbortController | null>(null);
   const mountDialogRef = useRef<HTMLDivElement | null>(null);
   const mountInputRef = useRef<HTMLInputElement | null>(null);
+  const mountBtnRef = useRef<HTMLButtonElement | null>(null);
   const settingsDialogRef = useRef<HTMLDivElement | null>(null);
   const settingsInputRef = useRef<HTMLInputElement | null>(null);
+  const settingsBtnRef = useRef<HTMLButtonElement | null>(null);
   const loadWorkspace = async () => {
     loadRef.current?.abort();
     const controller = new AbortController();
@@ -162,6 +164,7 @@ export function App() {
     open: showMountModal,
     containerRef: mountDialogRef,
     initialFocusRef: mountInputRef,
+    fallbackFocusRef: mountBtnRef,
     onEscape: () => {
       if (!mounting) setShowMountModal(false);
     },
@@ -170,6 +173,7 @@ export function App() {
     open: showSettingsModal,
     containerRef: settingsDialogRef,
     initialFocusRef: settingsInputRef,
+    fallbackFocusRef: settingsBtnRef,
     onEscape: () => {
       if (!savingSettings) closeSettings();
     },
@@ -349,6 +353,7 @@ export function App() {
               ))}
             </select>
             <button
+              ref={mountBtnRef}
               type="button"
               className="sm"
               onClick={() => {
@@ -360,7 +365,12 @@ export function App() {
             </button>
           </div>
 
-          <button type="button" className="sm" onClick={openSettings}>
+          <button
+            ref={settingsBtnRef}
+            type="button"
+            className="sm"
+            onClick={openSettings}
+          >
             Settings
           </button>
 
@@ -410,6 +420,7 @@ export function App() {
               <DoctorTab
                 activePackId={activePackId}
                 onPacksChanged={() => void loadWorkspace()}
+                onOpenSettings={openSettings}
               />
             )}
             {tab === "packs" && (
@@ -419,6 +430,7 @@ export function App() {
                 activePackId={activePackId}
                 onSelectPack={(id) => setActivePackId(id)}
                 onRefreshPacks={() => void loadWorkspace()}
+                onOpenSettings={openSettings}
               />
             )}
             {tab === "studio" && (
@@ -431,7 +443,10 @@ export function App() {
               />
             )}
             {tab === "nakama" && (
-              <NakamaOpsTab onStatusUpdated={(s) => setNakamaStatus(s)} />
+              <NakamaOpsTab
+                onStatusUpdated={(s) => setNakamaStatus(s)}
+                onOpenSettings={openSettings}
+              />
             )}
           </div>
         </StudioErrorBoundary>

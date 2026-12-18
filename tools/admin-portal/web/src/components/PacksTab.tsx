@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type {
   DeckSubmission,
   FormatPolicy,
@@ -9,12 +9,9 @@ import type {
   PackDetail,
   PackSummary,
 } from "../../../server/studio-types.js";
-import {
-  appendBoundedLog,
-  isAbortError,
-  studioApi,
-  subscribeToJobStream,
-} from "../api.js";
+import { isAbortError, studioApi } from "../api.js";
+import { useJobStream } from "../useJobStream.js";
+import { ErrorBanner, type BannerState } from "./ErrorBanner.js";
 
 function parseJsonObject(raw: string, label: string): Record<string, unknown> {
   const parsed: unknown = JSON.parse(raw);
@@ -29,16 +26,123 @@ type Props = {
   activePackId: string | null;
   onSelectPack: (packId: string) => void;
   onRefreshPacks: () => void;
+  onOpenSettings?: () => void;
 };
 
 type SubView = "formats" | "presets" | "board";
 const SUBVIEW_ORDER: SubView[] = ["formats", "presets", "board"];
+
+type PackJobConsoleProps = {
+  job: JobRecord;
+  cancelingJob: boolean;
+  onCancelJob: () => void;
+  onJobDone: (done: {
+    jobId: string;
+    status: JobRecord["status"];
+    exitCode: number;
+  }) => void;
+  onStreamError: (err: Error) => void;
+};
+
+const PackJobConsole = memo(function PackJobConsole({
+  job,
+  cancelingJob,
+  onCancelJob,
+  onJobDone,
+  onStreamError,
+}: PackJobConsoleProps) {
+  const {
+    output,
+    status,
+    reconnectingAttempt,
+    streamError,
+    isAtBottom,
+    announcement,
+    scrollRef,
+    handleScroll,
+    jumpToLatest,
+    reconnect,
+  } = useJobStream({
+    job,
+    onDone: onJobDone,
+    onError: onStreamError,
+  });
+
+  const displayStatus = status ?? job.status;
+
+  return (
+    <div style={{ marginTop: 12 }}>
+      <div className="row-between" style={{ marginBottom: 6 }}>
+        <span className="mono">{job.label}</span>
+        <div className="row">
+          {displayStatus === "running" && (
+            <button
+              type="button"
+              className="sm danger"
+              disabled={cancelingJob}
+              onClick={onCancelJob}
+            >
+              {cancelingJob ? "Cancelling..." : "Cancel Job"}
+            </button>
+          )}
+          {reconnectingAttempt > 0 && (
+            <span className="pill warn">
+              Reconnecting ({reconnectingAttempt}/3)...
+            </span>
+          )}
+          {streamError && (
+            <button type="button" className="sm" onClick={reconnect}>
+              Reconnect Stream
+            </button>
+          )}
+          {!isAtBottom && output && (
+            <button type="button" className="sm ghost" onClick={jumpToLatest}>
+              Jump to Latest
+            </button>
+          )}
+          <span
+            className={`pill ${
+              displayStatus === "succeeded"
+                ? "ok"
+                : displayStatus === "failed"
+                  ? "error"
+                  : "info"
+            }`}
+          >
+            {displayStatus}
+          </span>
+        </div>
+      </div>
+      <div
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {announcement}
+      </div>
+      <div
+        className="console"
+        ref={scrollRef}
+        onScroll={handleScroll}
+        role="log"
+        tabIndex={0}
+        aria-label="Pack Job Output"
+        aria-live="off"
+        aria-busy={displayStatus === "running"}
+      >
+        {output}
+      </div>
+    </div>
+  );
+});
 
 export function PacksTab({
   packs,
   activePackId,
   onSelectPack,
   onRefreshPacks,
+  onOpenSettings,
 }: Props) {
   const [saving, setSaving] = useState(false);
   const [validating, setValidating] = useState(false);
@@ -60,13 +164,15 @@ export function PacksTab({
     legal: boolean;
     errors: Array<{ code: string; message: string; path?: string }>;
   } | null>(null);
-  const [message, setMessage] = useState<{
-    kind: "ok" | "error";
-    text: string;
-  } | null>(null);
-  const [jobLog, setJobLog] = useState<string>("");
+  const [message, setMessage] = useState<BannerState | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [activeJob, setActiveJob] = useState<JobRecord | null>(null);
-  const jobUnsubRef = useRef<(() => void) | null>(null);
+  const [focusedPackId, setFocusedPackId] = useState<string | null>(
+    activePackId,
+  );
+  const [focusedPresetKey, setFocusedPresetKey] = useState<string | null>(null);
+  const packRowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
+  const presetRowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
 
   const mountedRef = useRef(true);
   const loadAbortRef = useRef<AbortController | null>(null);
@@ -78,7 +184,7 @@ export function PacksTab({
   const formatDirty = useRef(false);
   const presetDirty = useRef(false);
   const boardDirty = useRef(false);
-  const loadDetail = async (packId: string) => {
+  const loadDetail = useCallback(async (packId: string) => {
     if (activePackRef.current !== packId) return;
     loadAbortRef.current?.abort();
     const controller = new AbortController();
@@ -100,6 +206,7 @@ export function PacksTab({
       setMessage({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
+        error: err,
       });
     } finally {
       if (
@@ -110,11 +217,14 @@ export function PacksTab({
         setLoadingDetail(false);
       }
     }
-  };
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     activePackRef.current = activePackId;
+    setFocusedPackId(activePackId ?? packs[0]?.packId ?? null);
+    setFocusedPresetKey(null);
+    setFieldErrors({});
     syncedPackRef.current = null;
     formatDirty.current = false;
     presetDirty.current = false;
@@ -128,7 +238,6 @@ export function PacksTab({
     setValidateResult(null);
     setMessage(null);
     setActiveJob(null);
-    setJobLog("");
     if (activePackId) void loadDetail(activePackId);
     return () => {
       mountedRef.current = false;
@@ -136,10 +245,8 @@ export function PacksTab({
       loadGenRef.current++;
       jobGenRef.current++;
       loadAbortRef.current?.abort();
-      jobUnsubRef.current?.();
-      jobUnsubRef.current = null;
     };
-  }, [activePackId]);
+  }, [activePackId, loadDetail]);
 
   useEffect(() => {
     if (!detail || detail.summary.packId !== activePackId) return;
@@ -180,44 +287,65 @@ export function PacksTab({
     setMessage(null);
     setStartingJob(true);
     try {
-      jobUnsubRef.current?.();
-      jobUnsubRef.current = null;
       const job = await studioApi.runDoctorTask(task, packId);
       if (stale()) return;
       setActiveJob(job);
-      setJobLog(appendBoundedLog("", job.output));
-      jobUnsubRef.current = subscribeToJobStream(job.jobId, {
-        onSnapshot: (snap) => {
-          if (!stale()) setJobLog(appendBoundedLog("", snap.output));
-        },
-        onChunk: (chunk) => {
-          if (!stale()) setJobLog((prev) => appendBoundedLog(prev, chunk));
-        },
-        onError: (err) => {
-          if (!stale()) setMessage({ kind: "error", text: err.message });
-        },
-        onDone: (done) => {
-          if (stale()) return;
-          setActiveJob((prev) =>
-            prev
-              ? { ...prev, status: done.status, exitCode: done.exitCode }
-              : null,
-          );
-          onRefreshPacks();
-          if (activePackId) void loadDetail(activePackId);
-        },
-      });
     } catch (err) {
       if (!stale())
         setMessage({
           kind: "error",
           text: err instanceof Error ? err.message : String(err),
+          error: err,
         });
     } finally {
       if (mountedRef.current && gen === jobGenRef.current)
         setStartingJob(false);
     }
   };
+
+  const handlePackJobDone = useCallback(
+    (done: {
+      jobId: string;
+      status: JobRecord["status"];
+      exitCode: number;
+    }) => {
+      setActiveJob((prev) =>
+        prev?.jobId === done.jobId
+          ? { ...prev, status: done.status, exitCode: done.exitCode }
+          : prev,
+      );
+      onRefreshPacks();
+      if (activePackRef.current) void loadDetail(activePackRef.current);
+    },
+    [onRefreshPacks, loadDetail],
+  );
+
+  const handlePackStreamError = useCallback((err: Error) => {
+    setMessage({ kind: "error", text: err.message, error: err });
+  }, []);
+
+  const handleCancelPackJob = useCallback(async () => {
+    if (!activeJob || cancelingJob) return;
+    setCancelingJob(true);
+    try {
+      const job = await studioApi.cancelJob(activeJob.jobId);
+      if (mountedRef.current) {
+        setActiveJob((prev) =>
+          prev?.jobId === job.jobId && prev.status === "running" ? job : prev,
+        );
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setMessage({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+          error: err,
+        });
+      }
+    } finally {
+      if (mountedRef.current) setCancelingJob(false);
+    }
+  }, [activeJob, cancelingJob]);
   const handleSelectFormat = (formatId: string) => {
     formatDirty.current = false;
     setSelectedFormatId(formatId);
@@ -241,9 +369,12 @@ export function PacksTab({
       setFormatJson(JSON.stringify(parsed, null, 2));
       setBanCardId("");
     } catch (err) {
+      const msg = `Format JSON is invalid: ${err instanceof Error ? err.message : String(err)}`;
+      setFieldErrors((prev) => ({ ...prev, formatJson: msg }));
       setMessage({
         kind: "error",
-        text: `Format JSON is invalid: ${err instanceof Error ? err.message : String(err)}`,
+        text: msg,
+        error: err,
       });
     }
   };
@@ -253,6 +384,10 @@ export function PacksTab({
     const targetPackId = detail.summary.packId;
     setSaving(true);
     setMessage(null);
+    setFieldErrors((prev) => {
+      const { formatJson: _, ...rest } = prev;
+      return rest;
+    });
     try {
       const edited = parseJsonObject(formatJson, "Format JSON") as FormatPolicy;
       const nextFormats = detail.manifest.formats.map((f) =>
@@ -279,9 +414,14 @@ export function PacksTab({
       onRefreshPacks();
     } catch (err) {
       if (mountedRef.current && activePackRef.current === targetPackId) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (err instanceof SyntaxError || msg.includes("Format JSON")) {
+          setFieldErrors((prev) => ({ ...prev, formatJson: msg }));
+        }
         setMessage({
           kind: "error",
-          text: err instanceof Error ? err.message : String(err),
+          text: msg,
+          error: err,
         });
       }
     } finally {
@@ -293,6 +433,10 @@ export function PacksTab({
     presetDirty.current = false;
     setSelectedPresetId(presetId);
     setValidateResult(null);
+    setFieldErrors((prev) => {
+      const { presetJson: _, ...rest } = prev;
+      return rest;
+    });
     const found = detail?.manifest.presets.find((p) => p.id === presetId);
     setPresetJson(found ? JSON.stringify(found, null, 2) : "");
   };
@@ -302,6 +446,10 @@ export function PacksTab({
     const targetPackId = detail.summary.packId;
     setSaving(true);
     setMessage(null);
+    setFieldErrors((prev) => {
+      const { presetJson: _, ...rest } = prev;
+      return rest;
+    });
     try {
       const edited = parseJsonObject(
         presetJson,
@@ -331,9 +479,14 @@ export function PacksTab({
       onRefreshPacks();
     } catch (err) {
       if (mountedRef.current && activePackRef.current === targetPackId) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (err instanceof SyntaxError || msg.includes("Preset JSON")) {
+          setFieldErrors((prev) => ({ ...prev, presetJson: msg }));
+        }
         setMessage({
           kind: "error",
-          text: err instanceof Error ? err.message : String(err),
+          text: msg,
+          error: err,
         });
       }
     } finally {
@@ -346,6 +499,10 @@ export function PacksTab({
     const targetPackId = detail.summary.packId;
     setMessage(null);
     setValidateResult(null);
+    setFieldErrors((prev) => {
+      const { presetJson: _, ...rest } = prev;
+      return rest;
+    });
     setValidating(true);
     try {
       const edited = parseJsonObject(
@@ -365,9 +522,14 @@ export function PacksTab({
       setValidateResult(res);
     } catch (err) {
       if (mountedRef.current && activePackRef.current === targetPackId) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (err instanceof SyntaxError || msg.includes("Preset JSON")) {
+          setFieldErrors((prev) => ({ ...prev, presetJson: msg }));
+        }
         setMessage({
           kind: "error",
-          text: err instanceof Error ? err.message : String(err),
+          text: msg,
+          error: err,
         });
       }
     } finally {
@@ -380,6 +542,10 @@ export function PacksTab({
     const targetPackId = detail.summary.packId;
     setSaving(true);
     setMessage(null);
+    setFieldErrors((prev) => {
+      const { boardJson: _, ...rest } = prev;
+      return rest;
+    });
     try {
       const parsed = parseJsonObject(boardJson, "Board JSON");
       const updated = await studioApi.updateBoard(targetPackId, parsed);
@@ -397,9 +563,14 @@ export function PacksTab({
       onRefreshPacks();
     } catch (err) {
       if (mountedRef.current && activePackRef.current === targetPackId) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (err instanceof SyntaxError || msg.includes("Board JSON")) {
+          setFieldErrors((prev) => ({ ...prev, boardJson: msg }));
+        }
         setMessage({
           kind: "error",
-          text: err instanceof Error ? err.message : String(err),
+          text: msg,
+          error: err,
         });
       }
     } finally {
@@ -419,6 +590,7 @@ export function PacksTab({
         setMessage({
           kind: "error",
           text: err instanceof Error ? err.message : String(err),
+          error: err,
         });
       }
     } finally {
@@ -426,34 +598,34 @@ export function PacksTab({
     }
   };
 
+  const effectiveFocusedPackId =
+    focusedPackId && packs.some((p) => p.packId === focusedPackId)
+      ? focusedPackId
+      : (activePackId ?? packs[0]?.packId ?? null);
+
+  const effectiveFocusedPresetKey =
+    focusedPresetKey &&
+    detail?.presetValidations.some(
+      (pv) => `${pv.presetId}:${pv.formatId}` === focusedPresetKey,
+    )
+      ? focusedPresetKey
+      : detail?.presetValidations[0]
+        ? `${detail.presetValidations[0].presetId}:${detail.presetValidations[0].formatId}`
+        : null;
+
   return (
     <div className="stack">
       {message && (
-        <div
-          className={`banner ${message.kind} row-between`}
-          role={message.kind === "error" ? "alert" : "status"}
-          aria-live={message.kind === "error" ? "assertive" : "polite"}
-        >
-          <span>{message.text}</span>
-          <div className="row">
-            {message.kind === "error" && activePackId && !detail && (
-              <button
-                type="button"
-                className="sm"
-                onClick={() => void loadDetail(activePackId)}
-              >
-                Retry
-              </button>
-            )}
-            <button
-              type="button"
-              className="sm"
-              onClick={() => setMessage(null)}
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
+        <ErrorBanner
+          banner={message}
+          onDismiss={() => setMessage(null)}
+          onRetry={
+            message.kind === "error" && activePackId && !detail
+              ? () => void loadDetail(activePackId)
+              : undefined
+          }
+          onOpenSettings={onOpenSettings}
+        />
       )}
 
       <div className="panel">
@@ -488,18 +660,41 @@ export function PacksTab({
               </tr>
             </thead>
             <tbody>
-              {packs.map((p) => (
+              {packs.map((p, idx) => (
                 <tr
                   key={p.packId}
-                  tabIndex={0}
+                  ref={(el) => {
+                    packRowRefs.current[idx] = el;
+                  }}
+                  tabIndex={p.packId === effectiveFocusedPackId ? 0 : -1}
                   aria-selected={p.packId === activePackId}
                   className={`selectable ${p.packId === activePackId ? "selected" : ""}`}
-                  onClick={() => onSelectPack(p.packId)}
+                  onFocus={() => setFocusedPackId(p.packId)}
+                  onClick={() => {
+                    setFocusedPackId(p.packId);
+                    onSelectPack(p.packId);
+                  }}
                   onKeyDown={(e) => {
                     if (e.target !== e.currentTarget) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
                       onSelectPack(p.packId);
+                      return;
+                    }
+                    let nextIdx = -1;
+                    if (e.key === "ArrowDown") {
+                      nextIdx = Math.min(packs.length - 1, idx + 1);
+                    } else if (e.key === "ArrowUp") {
+                      nextIdx = Math.max(0, idx - 1);
+                    } else if (e.key === "Home") {
+                      nextIdx = 0;
+                    } else if (e.key === "End") {
+                      nextIdx = packs.length - 1;
+                    }
+                    if (nextIdx >= 0 && packs[nextIdx]) {
+                      e.preventDefault();
+                      setFocusedPackId(packs[nextIdx]!.packId);
+                      packRowRefs.current[nextIdx]?.focus();
                     }
                   }}
                 >
@@ -650,67 +845,13 @@ export function PacksTab({
         </div>
 
         {activeJob && (
-          <div style={{ marginTop: 12 }}>
-            <div className="row-between" style={{ marginBottom: 6 }}>
-              <span className="mono">{activeJob.label}</span>
-              <div className="row">
-                {activeJob.status === "running" && (
-                  <button
-                    type="button"
-                    className="sm danger"
-                    disabled={cancelingJob}
-                    onClick={async () => {
-                      setCancelingJob(true);
-                      try {
-                        const job = await studioApi.cancelJob(activeJob.jobId);
-                        if (mountedRef.current) {
-                          setActiveJob((prev) =>
-                            prev?.jobId === job.jobId &&
-                            prev.status === "running"
-                              ? job
-                              : prev,
-                          );
-                        }
-                      } catch (err) {
-                        if (mountedRef.current)
-                          setMessage({
-                            kind: "error",
-                            text:
-                              err instanceof Error ? err.message : String(err),
-                          });
-                      } finally {
-                        if (mountedRef.current) setCancelingJob(false);
-                      }
-                    }}
-                  >
-                    {cancelingJob ? "Cancelling..." : "Cancel Job"}
-                  </button>
-                )}
-                <span
-                  role="status"
-                  aria-live="polite"
-                  className={`pill ${
-                    activeJob.status === "succeeded"
-                      ? "ok"
-                      : activeJob.status === "failed"
-                        ? "error"
-                        : "info"
-                  }`}
-                >
-                  {activeJob.status}
-                </span>
-              </div>
-            </div>
-            <div
-              className="console"
-              role="log"
-              tabIndex={0}
-              aria-label="Pack Job Output"
-              aria-live="polite"
-            >
-              {jobLog}
-            </div>
-          </div>
+          <PackJobConsole
+            job={activeJob}
+            cancelingJob={cancelingJob}
+            onCancelJob={() => void handleCancelPackJob()}
+            onJobDone={handlePackJobDone}
+            onStreamError={handlePackStreamError}
+          />
         )}
       </div>
 
@@ -871,14 +1012,28 @@ export function PacksTab({
               <textarea
                 id="pack-format-json"
                 aria-label="Edit Format JSON"
+                aria-invalid={Boolean(fieldErrors.formatJson) || undefined}
+                aria-describedby={
+                  fieldErrors.formatJson ? "pack-format-json-error" : undefined
+                }
                 className="code"
                 rows={18}
                 value={formatJson}
                 onChange={(e) => {
                   formatDirty.current = true;
                   setFormatJson(e.target.value);
+                  setFieldErrors((prev) => {
+                    if (!prev.formatJson) return prev;
+                    const { formatJson: _, ...rest } = prev;
+                    return rest;
+                  });
                 }}
               />
+              {fieldErrors.formatJson && (
+                <div id="pack-format-json-error" className="field-error">
+                  {fieldErrors.formatJson}
+                </div>
+              )}
             </div>
           )}
 
@@ -901,46 +1056,80 @@ export function PacksTab({
                     </tr>
                   </thead>
                   <tbody>
-                    {detail.presetValidations.map((pv) => (
-                      <tr
-                        key={`${pv.presetId}:${pv.formatId}`}
-                        tabIndex={0}
-                        aria-selected={pv.presetId === selectedPresetId}
-                        className={`selectable ${pv.presetId === selectedPresetId ? "selected" : ""}`}
-                        onClick={() => handleSelectPreset(pv.presetId)}
-                        onKeyDown={(e) => {
-                          if (e.target !== e.currentTarget) return;
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            handleSelectPreset(pv.presetId);
+                    {detail.presetValidations.map((pv, idx) => {
+                      const rowKey = `${pv.presetId}:${pv.formatId}`;
+                      return (
+                        <tr
+                          key={rowKey}
+                          ref={(el) => {
+                            presetRowRefs.current[idx] = el;
+                          }}
+                          tabIndex={
+                            rowKey === effectiveFocusedPresetKey ? 0 : -1
                           }
-                        }}
-                      >
-                        <td className="mono">{pv.presetId}</td>
-                        <td className="mono">{pv.formatId}</td>
-                        <td>
-                          <span className={`pill ${pv.legal ? "ok" : "error"}`}>
-                            {pv.legal ? "LEGAL" : "ILLEGAL"}
-                          </span>
-                        </td>
-                        <td>
-                          {pv.errors.length === 0 ? (
-                            <span className="muted">
-                              Deck meets all format rules
+                          aria-selected={pv.presetId === selectedPresetId}
+                          className={`selectable ${pv.presetId === selectedPresetId ? "selected" : ""}`}
+                          onFocus={() => setFocusedPresetKey(rowKey)}
+                          onClick={() => {
+                            setFocusedPresetKey(rowKey);
+                            handleSelectPreset(pv.presetId);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.target !== e.currentTarget) return;
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              handleSelectPreset(pv.presetId);
+                              return;
+                            }
+                            const rows = detail.presetValidations;
+                            let nextIdx = -1;
+                            if (e.key === "ArrowDown") {
+                              nextIdx = Math.min(rows.length - 1, idx + 1);
+                            } else if (e.key === "ArrowUp") {
+                              nextIdx = Math.max(0, idx - 1);
+                            } else if (e.key === "Home") {
+                              nextIdx = 0;
+                            } else if (e.key === "End") {
+                              nextIdx = rows.length - 1;
+                            }
+                            if (nextIdx >= 0 && rows[nextIdx]) {
+                              e.preventDefault();
+                              const nextItem = rows[nextIdx]!;
+                              setFocusedPresetKey(
+                                `${nextItem.presetId}:${nextItem.formatId}`,
+                              );
+                              presetRowRefs.current[nextIdx]?.focus();
+                            }
+                          }}
+                        >
+                          <td className="mono">{pv.presetId}</td>
+                          <td className="mono">{pv.formatId}</td>
+                          <td>
+                            <span
+                              className={`pill ${pv.legal ? "ok" : "error"}`}
+                            >
+                              {pv.legal ? "LEGAL" : "ILLEGAL"}
                             </span>
-                          ) : (
-                            pv.errors.map((e, idx) => (
-                              <div
-                                key={idx}
-                                style={{ color: "var(--err)", fontSize: 12 }}
-                              >
-                                [{e.code}] {e.message}
-                              </div>
-                            ))
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                          <td>
+                            {pv.errors.length === 0 ? (
+                              <span className="muted">
+                                Deck meets all format rules
+                              </span>
+                            ) : (
+                              pv.errors.map((e, idx) => (
+                                <div
+                                  key={idx}
+                                  style={{ color: "var(--err)", fontSize: 12 }}
+                                >
+                                  [{e.code}] {e.message}
+                                </div>
+                              ))
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -996,14 +1185,28 @@ export function PacksTab({
               <textarea
                 id="pack-preset-json"
                 aria-label="Edit Preset JSON"
+                aria-invalid={Boolean(fieldErrors.presetJson) || undefined}
+                aria-describedby={
+                  fieldErrors.presetJson ? "pack-preset-json-error" : undefined
+                }
                 className="code"
                 rows={14}
                 value={presetJson}
                 onChange={(e) => {
                   presetDirty.current = true;
                   setPresetJson(e.target.value);
+                  setFieldErrors((prev) => {
+                    if (!prev.presetJson) return prev;
+                    const { presetJson: _, ...rest } = prev;
+                    return rest;
+                  });
                 }}
               />
+              {fieldErrors.presetJson && (
+                <div id="pack-preset-json-error" className="field-error">
+                  {fieldErrors.presetJson}
+                </div>
+              )}
             </div>
           )}
 
@@ -1092,14 +1295,28 @@ export function PacksTab({
                 </label>
                 <textarea
                   id="pack-board-json"
+                  aria-invalid={Boolean(fieldErrors.boardJson) || undefined}
+                  aria-describedby={
+                    fieldErrors.boardJson ? "pack-board-json-error" : undefined
+                  }
                   className="code"
                   rows={16}
                   value={boardJson}
                   onChange={(e) => {
                     boardDirty.current = true;
                     setBoardJson(e.target.value);
+                    setFieldErrors((prev) => {
+                      if (!prev.boardJson) return prev;
+                      const { boardJson: _, ...rest } = prev;
+                      return rest;
+                    });
                   }}
                 />
+                {fieldErrors.boardJson && (
+                  <div id="pack-board-json-error" className="field-error">
+                    {fieldErrors.boardJson}
+                  </div>
+                )}
               </div>
             </div>
           )}

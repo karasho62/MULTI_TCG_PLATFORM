@@ -1,0 +1,243 @@
+import { memo, useMemo, useRef, useState, type RefObject } from "react";
+import type {
+  AgentBatchSummary,
+  DraftCardView,
+} from "../../../../server/studio-types.js";
+import { useDebouncedValue } from "../../useDebouncedValue.js";
+import { useDialogFocus } from "../../useDialogFocus.js";
+
+const LARGE_IMPORT_PREVIEW_BYTES = 50_000;
+
+type Props = {
+  open: boolean;
+  busy: boolean;
+  batches: AgentBatchSummary[];
+  importBatchId: string;
+  importJsonText: string;
+  importError: string | null;
+  cardById: Map<string, DraftCardView>;
+  allCardsLoaded: boolean;
+  fallbackFocusRef: RefObject<HTMLButtonElement | null>;
+  onBatchIdChange: (batchId: string) => void;
+  onJsonTextChange: (jsonText: string) => void;
+  onClose: () => void;
+  onImport: () => void;
+};
+
+/**
+ * Memoized Agent Batch Import modal with debounced JSON preview (`250ms`),
+ * >50 KB synchronous-parse guard, and focus-trapped dialog lifecycle.
+ */
+export const AgentBatchImportModal = memo(function AgentBatchImportModal({
+  open,
+  busy,
+  batches,
+  importBatchId,
+  importJsonText,
+  importError,
+  cardById,
+  allCardsLoaded,
+  fallbackFocusRef,
+  onBatchIdChange,
+  onJsonTextChange,
+  onClose,
+  onImport,
+}: Props) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const selectRef = useRef<HTMLSelectElement | null>(null);
+  const [forceLargePreview, setForceLargePreview] = useState(false);
+
+  useDialogFocus({
+    open,
+    containerRef: dialogRef,
+    initialFocusRef: selectRef,
+    fallbackFocusRef,
+    onEscape: () => {
+      if (!busy) onClose();
+    },
+  });
+
+  const debouncedText = useDebouncedValue(importJsonText, 250);
+  const isTooLargeForAutoPreview =
+    debouncedText.length > LARGE_IMPORT_PREVIEW_BYTES && !forceLargePreview;
+
+  const importPreview = useMemo(() => {
+    const raw = debouncedText.trim();
+    if (!raw || isTooLargeForAutoPreview) return null;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      const items = Array.isArray(parsed)
+        ? parsed
+        : parsed &&
+            typeof parsed === "object" &&
+            Array.isArray((parsed as { items?: unknown }).items)
+          ? (parsed as { items: unknown[] }).items
+          : null;
+      if (!items) {
+        return {
+          valid: false as const,
+          error: "Expected a JSON array or { items: [...] } object.",
+        };
+      }
+      let lockedOrVerified = 0;
+      let unknown = 0;
+      for (const entry of items) {
+        const id =
+          entry && typeof entry === "object"
+            ? (entry as { cardId?: unknown }).cardId
+            : undefined;
+        if (typeof id !== "string" || !cardById.has(id)) {
+          if (allCardsLoaded) unknown++;
+          continue;
+        }
+        const draft = cardById.get(id)?.draft;
+        if (
+          draft &&
+          (draft.manualOverrides.lockedFields.length > 0 ||
+            draft.status === "verified")
+        ) {
+          lockedOrVerified++;
+        }
+      }
+      return {
+        valid: true as const,
+        total: items.length,
+        lockedOrVerified,
+        unknown,
+      };
+    } catch (err) {
+      return {
+        valid: false as const,
+        error: err instanceof Error ? err.message : "Invalid JSON",
+      };
+    }
+  }, [debouncedText, isTooLargeForAutoPreview, cardById, allCardsLoaded]);
+
+  if (!open) return null;
+
+  return (
+    <div
+      className="modal-backdrop"
+      onClick={() => {
+        if (!busy) onClose();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        className="modal stack"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="import-modal-title"
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="row-between">
+          <h3 id="import-modal-title" className="panel-title">
+            Import Agent Collaboration Batch
+          </h3>
+          <button
+            type="button"
+            className="sm ghost"
+            disabled={busy}
+            onClick={onClose}
+          >
+            Close
+          </button>
+        </div>
+        <div className="muted">
+          Import an edited batch file from{" "}
+          <span className="mono">authoring/agent-batches/</span> or paste Agent
+          JSON directly. Locked fields remain protected and become{" "}
+          <span className="mono">pendingProposals</span>.
+        </div>
+        {importError && (
+          <div className="banner error" role="alert">
+            {importError}
+          </div>
+        )}
+        <div className="field">
+          <label htmlFor="import-batch-select">Existing Batch File</label>
+          <select
+            ref={selectRef}
+            id="import-batch-select"
+            value={importBatchId}
+            onChange={(e) => onBatchIdChange(e.target.value)}
+          >
+            <option value="">Select exported batch...</option>
+            {batches.map((b) => (
+              <option key={b.batchId} value={b.batchId}>
+                {b.batchId} ({b.cardCount} cards)
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="import-batch-json">
+            Or Paste Reviewed Agent JSON Payload
+          </label>
+          <textarea
+            id="import-batch-json"
+            aria-invalid={
+              Boolean(importError || (importPreview && !importPreview.valid)) ||
+              undefined
+            }
+            className="code"
+            rows={10}
+            placeholder='{"items": [{"cardId": "CARD-001", "engineMode": "declarative", "declarativeSpec": {}}]}'
+            value={importJsonText}
+            onChange={(e) => {
+              setForceLargePreview(false);
+              onJsonTextChange(e.target.value);
+            }}
+          />
+        </div>
+        {isTooLargeForAutoPreview && (
+          <div className="banner info row-between" style={{ fontSize: 12 }}>
+            <span>
+              Large JSON payload ({(debouncedText.length / 1024).toFixed(1)} KB)
+              — live preview paused for typing responsiveness.
+            </span>
+            <button
+              type="button"
+              className="sm"
+              onClick={() => setForceLargePreview(true)}
+            >
+              Preview JSON
+            </button>
+          </div>
+        )}
+        {importPreview && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`banner ${importPreview.valid ? "info" : "warn"}`}
+            style={{ fontSize: 12 }}
+          >
+            {importPreview.valid
+              ? `Preview: ${importPreview.total} item(s) — ${importPreview.lockedOrVerified} targeting loaded locked/verified cards (will queue pendingProposals)${importPreview.unknown > 0 ? `, ${importPreview.unknown} unknown cardId(s)` : ""}.`
+              : `JSON preview invalid: ${importPreview.error}`}
+          </div>
+        )}
+        <div className="row-between">
+          <button type="button" disabled={busy} onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="primary"
+            disabled={
+              busy ||
+              (!importBatchId && !importJsonText.trim()) ||
+              Boolean(
+                importJsonText.trim() && importPreview && !importPreview.valid,
+              )
+            }
+            onClick={onImport}
+          >
+            Import into drafts.json
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});

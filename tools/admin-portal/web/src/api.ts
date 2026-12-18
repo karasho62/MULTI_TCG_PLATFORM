@@ -25,6 +25,61 @@ import type {
   ReviewStatus,
 } from "../../server/studio-types.js";
 
+export type ApiErrorDetail = NonNullable<
+  ApiErrorBody["error"]["details"]
+>[number];
+
+export class StudioApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details: ApiErrorDetail[] | undefined;
+  readonly retryable: boolean;
+
+  constructor(options: {
+    status: number;
+    code: string;
+    message: string;
+    details?: ApiErrorDetail[] | undefined;
+    retryable?: boolean;
+  }) {
+    super(options.message);
+    this.name = "StudioApiError";
+    this.status = options.status;
+    this.code = options.code;
+    this.details = options.details;
+    this.retryable =
+      options.retryable ??
+      (options.status === 429 ||
+        options.status >= 502 ||
+        options.code === "NETWORK_ERROR");
+  }
+}
+
+export function getApiErrorInfo(err: unknown): {
+  status: number;
+  code: string;
+  message: string;
+  details: ApiErrorDetail[] | undefined;
+  retryable: boolean;
+} {
+  if (err instanceof StudioApiError) {
+    return {
+      status: err.status,
+      code: err.code,
+      message: err.message,
+      details: err.details,
+      retryable: err.retryable,
+    };
+  }
+  return {
+    status: 0,
+    code: "CLIENT_ERROR",
+    message: err instanceof Error ? err.message : String(err),
+    details: undefined,
+    retryable: false,
+  };
+}
+
 export function isSafeHttpUrl(raw: string) {
   try {
     const url = new URL(raw);
@@ -42,16 +97,147 @@ export function isAbortError(err: unknown) {
     err.name === "AbortError"
   );
 }
+
+const LOG_TRUNCATED_MARKER = "\n[output truncated]\n";
+
+export class LogRingBuffer {
+  private chunks: string[] = [];
+  private head = 0;
+  private totalChars = 0;
+  private lineCount = 0;
+  private truncated = false;
+  private cachedRender: string | null = null;
+  readonly maxChars: number;
+  readonly maxLines: number;
+
+  constructor(maxChars = 250_000, maxLines = 2_000) {
+    this.maxChars = maxChars;
+    this.maxLines = maxLines;
+  }
+
+  private countLines(text: string): number {
+    let count = 0;
+    for (let i = 0; i < text.length; i++) {
+      if (text.charCodeAt(i) === 10) count++;
+    }
+    return count;
+  }
+
+  reset(initialText = ""): void {
+    this.chunks = [];
+    this.head = 0;
+    this.totalChars = 0;
+    this.lineCount = 0;
+    this.truncated = false;
+    this.cachedRender = null;
+    if (initialText) this.push(initialText);
+  }
+
+  push(chunk: string): void {
+    if (!chunk) return;
+    this.chunks.push(chunk);
+    this.totalChars += chunk.length;
+    this.lineCount += this.countLines(chunk);
+    this.cachedRender = null;
+    this.trim();
+  }
+
+  private trim(): void {
+    if (this.totalChars <= this.maxChars && this.lineCount <= this.maxLines) {
+      return;
+    }
+    this.truncated = true;
+    const budget = Math.max(0, this.maxChars - LOG_TRUNCATED_MARKER.length);
+    // Drop whole leading chunks only when the remaining tail still fills the budget/line limit.
+    while (this.head < this.chunks.length - 1) {
+      const dropped = this.chunks[this.head];
+      if (dropped === undefined) break;
+      const droppedLines = this.countLines(dropped);
+      const remChars = this.totalChars - dropped.length;
+      const remLines = this.lineCount - droppedLines;
+      if (remChars < budget && remLines < this.maxLines) {
+        break;
+      }
+      this.head++;
+      this.totalChars = remChars;
+      this.lineCount = remLines;
+    }
+    const headChunk = this.chunks[this.head];
+    if (
+      headChunk !== undefined &&
+      (this.totalChars > budget || this.lineCount > this.maxLines)
+    ) {
+      let trimmed = headChunk;
+      let curChars = this.totalChars;
+      let curLines = this.lineCount;
+      if (curChars > budget) {
+        const prevLen = trimmed.length;
+        const prevLines = this.countLines(trimmed);
+        const excessChars = curChars - budget;
+        trimmed =
+          excessChars >= trimmed.length ? "" : trimmed.slice(excessChars);
+        curChars -= prevLen - trimmed.length;
+        curLines -= prevLines - this.countLines(trimmed);
+      }
+      if (curLines > this.maxLines && trimmed.length > 0) {
+        const prevLen = trimmed.length;
+        const prevLines = this.countLines(trimmed);
+        let linesToDrop = curLines - this.maxLines;
+        let pos = 0;
+        while (linesToDrop > 0) {
+          const nl = trimmed.indexOf("\n", pos);
+          if (nl === -1) {
+            pos = trimmed.length;
+            break;
+          }
+          pos = nl + 1;
+          linesToDrop--;
+        }
+        trimmed = trimmed.slice(pos);
+        curChars -= prevLen - trimmed.length;
+        curLines -= prevLines - this.countLines(trimmed);
+      }
+      this.chunks[this.head] = trimmed;
+      this.totalChars = Math.max(0, curChars);
+      this.lineCount = Math.max(0, curLines);
+      if (trimmed.length === 0 && this.head < this.chunks.length - 1) {
+        this.head++;
+      }
+    }
+    if (this.head > 64) {
+      this.chunks = this.chunks.slice(this.head);
+      this.head = 0;
+    }
+  }
+
+  render(): string {
+    if (this.cachedRender !== null) return this.cachedRender;
+    if (this.head >= this.chunks.length) {
+      this.cachedRender = this.truncated ? LOG_TRUNCATED_MARKER : "";
+      return this.cachedRender;
+    }
+    const body =
+      this.head === 0
+        ? this.chunks.join("")
+        : this.chunks.slice(this.head).join("");
+    this.cachedRender = this.truncated ? LOG_TRUNCATED_MARKER + body : body;
+    return this.cachedRender;
+  }
+}
+
 export function appendBoundedLog(
   prev: string,
   chunk: string,
   maxChars = 250_000,
 ) {
-  const marker = "\n[output truncated]\n";
   const output = prev + chunk;
   if (output.length <= maxChars) return output;
-  if (maxChars <= marker.length) return marker.slice(0, Math.max(0, maxChars));
-  return marker + output.slice(marker.length - maxChars);
+  if (maxChars <= LOG_TRUNCATED_MARKER.length) {
+    return LOG_TRUNCATED_MARKER.slice(0, Math.max(0, maxChars));
+  }
+  return (
+    LOG_TRUNCATED_MARKER + output.slice(LOG_TRUNCATED_MARKER.length - maxChars)
+  );
 }
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const method = (init?.method ?? "GET").toUpperCase();
@@ -60,33 +246,91 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     method === "PUT" ||
     method === "PATCH" ||
     method === "DELETE";
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      ...(isMutating ? { "Content-Type": "application/json" } : {}),
-      ...(init?.headers ?? {}),
-    },
-    ...(isMutating && init?.body === undefined ? { body: "{}" } : {}),
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      headers: {
+        ...(isMutating ? { "Content-Type": "application/json" } : {}),
+        ...(init?.headers ?? {}),
+      },
+      ...(isMutating && init?.body === undefined ? { body: "{}" } : {}),
+    });
+  } catch (err) {
+    if (isAbortError(err)) throw err;
+    throw new StudioApiError({
+      status: 0,
+      code: "NETWORK_ERROR",
+      message:
+        err instanceof Error
+          ? err.message
+          : "Network request failed while reaching studio server",
+      retryable: true,
+    });
+  }
   const text = await res.text();
   let data: unknown;
   try {
     data = JSON.parse(text);
   } catch {
-    throw new Error(
-      res.ok
+    throw new StudioApiError({
+      status: res.status,
+      code: res.ok ? "INVALID_RESPONSE" : "HTTP_ERROR",
+      message: res.ok
         ? "Received invalid JSON response from studio server"
         : `Request failed with HTTP ${res.status}`,
-    );
+      retryable: res.status >= 502 || res.status === 429,
+    });
   }
   if (!res.ok) {
     const errBody = data as Partial<ApiErrorBody>;
     const msg =
       errBody?.error?.message || `Request failed with HTTP ${res.status}`;
-    throw new Error(msg);
+    const code = errBody?.error?.code || "HTTP_ERROR";
+    throw new StudioApiError({
+      status: res.status,
+      code,
+      message: msg,
+      details: errBody?.error?.details,
+    });
   }
   return data as T;
 }
+
+export type DraftsQueryParams = {
+  offset?: number;
+  limit?: number;
+  q?: string;
+  setId?: string;
+  cardType?: string;
+  color?: string;
+  status?: ReviewStatus;
+  flag?: "stale" | "proposals" | "locked";
+};
+
+export type DraftsResponse = {
+  store: Omit<AuthoringStore, "drafts"> & {
+    drafts?: AuthoringStore["drafts"];
+  };
+  cards: DraftCardView[];
+  total?: number;
+  filteredTotal?: number;
+  offset?: number;
+  limit?: number;
+};
+
+export type CardUpdateResponse = CardRecordWithSource & {
+  cardView?: DraftCardView;
+  revision?: number;
+};
+
+export type DraftSaveResponse = AuthoringCardDraft & {
+  draft?: AuthoringCardDraft;
+  cardView?: DraftCardView;
+  revision?: number;
+  currentDigest?: string;
+  staleDigest?: boolean;
+};
 
 export const studioApi = {
   // Settings & Packs Mounting
@@ -184,7 +428,7 @@ export const studioApi = {
     packId: string,
     cardId: string,
     patch: Partial<Omit<CardMetadata, "cardId">>,
-  ): Promise<CardRecordWithSource> {
+  ): Promise<CardUpdateResponse> {
     return requestJson(
       `/api/packs/${encodeURIComponent(packId)}/cards/${encodeURIComponent(cardId)}`,
       {
@@ -241,15 +485,38 @@ export const studioApi = {
   },
   getDrafts(
     packId: string,
-    signal?: AbortSignal,
-  ): Promise<{
-    store: Omit<AuthoringStore, "drafts"> & {
-      drafts?: AuthoringStore["drafts"];
-    };
-    cards: DraftCardView[];
-  }> {
+    paramsOrSignal?: DraftsQueryParams | AbortSignal,
+    maybeSignal?: AbortSignal,
+  ): Promise<DraftsResponse> {
+    const isSignal =
+      paramsOrSignal !== undefined &&
+      typeof AbortSignal !== "undefined" &&
+      paramsOrSignal instanceof AbortSignal;
+    const params: DraftsQueryParams | undefined = isSignal
+      ? undefined
+      : (paramsOrSignal as DraftsQueryParams | undefined);
+    const signal: AbortSignal | undefined = isSignal
+      ? (paramsOrSignal as AbortSignal)
+      : maybeSignal;
+    const qs = new URLSearchParams();
+    if (params) {
+      if (params.offset !== undefined) qs.set("offset", String(params.offset));
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      if (params.q) qs.set("q", params.q);
+      if (params.setId) qs.set("setId", params.setId);
+      if (params.cardType) qs.set("cardType", params.cardType);
+      if (params.color) qs.set("color", params.color);
+      if (params.status) qs.set("status", params.status);
+      if (params.flag) {
+        qs.set(
+          "flag",
+          params.flag === "proposals" ? "pendingProposals" : params.flag,
+        );
+      }
+    }
+    const queryStr = qs.toString();
     return requestJson(
-      `/api/packs/${encodeURIComponent(packId)}/drafts`,
+      `/api/packs/${encodeURIComponent(packId)}/drafts${queryStr ? `?${queryStr}` : ""}`,
       signal ? { signal } : undefined,
     );
   },
@@ -257,7 +524,7 @@ export const studioApi = {
     packId: string,
     cardId: string,
     payload: Record<string, unknown>,
-  ): Promise<AuthoringCardDraft> {
+  ): Promise<DraftSaveResponse> {
     return requestJson(
       `/api/packs/${encodeURIComponent(packId)}/drafts/${encodeURIComponent(cardId)}`,
       {
@@ -448,15 +715,20 @@ export const studioApi = {
   },
 };
 
+const SSE_RECONNECT_BACKOFF_MS = [500, 1500, 3000] as const;
+
 export function subscribeToJobStream(
   jobId: string,
   callbacks: {
     onError?: (err: Error) => void;
+    onReconnecting?: (attempt: number) => void;
     onSnapshot: (data: {
       jobId: string;
       status: JobRecord["status"];
       exitCode: number | null;
       output: string;
+      offset?: number;
+      resumed?: boolean;
     }) => void;
     onChunk: (chunk: string) => void;
     onDone: (data: { status: JobRecord["status"]; exitCode: number }) => void;
@@ -464,85 +736,179 @@ export function subscribeToJobStream(
 ): () => void {
   let closed = false,
     finished = false,
-    recovering = false;
+    recovering = false,
+    reconnectAttempts = 0,
+    receivedChars = 0;
+  let activeEs: EventSource | null = null;
+  let retryTimer: number | null = null;
+  let rafId: number | null = null;
+  let flushTimer: number | null = null;
+  const pendingChunks: string[] = [];
   const recoveryController = new AbortController();
+
   const isObj = (v: unknown): v is Record<string, unknown> =>
     v !== null && typeof v === "object" && !Array.isArray(v);
-  const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/stream`);
-  es.addEventListener("snapshot", (ev) => {
-    if (closed || finished || recovering) return;
-    try {
-      const data: unknown = JSON.parse((ev as MessageEvent<string>).data);
-      if (
-        isObj(data) &&
-        typeof data.jobId === "string" &&
-        typeof data.status === "string" &&
-        typeof data.output === "string"
-      ) {
-        callbacks.onSnapshot({
-          jobId: data.jobId,
-          status: data.status as JobRecord["status"],
-          exitCode: typeof data.exitCode === "number" ? data.exitCode : null,
-          output: data.output,
-        });
-      }
-    } catch {
-      /* ignore malformed SSE frame */
+
+  const flushPendingChunks = () => {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
     }
-  });
-  es.addEventListener("chunk", (ev) => {
-    if (closed || finished || recovering) return;
-    try {
-      const data: unknown = JSON.parse((ev as MessageEvent<string>).data);
-      if (isObj(data) && typeof data.chunk === "string") {
-        callbacks.onChunk(data.chunk);
-      }
-    } catch {
-      /* ignore malformed SSE frame */
+    if (flushTimer !== null) {
+      window.clearTimeout(flushTimer);
+      flushTimer = null;
     }
-  });
-  es.addEventListener("done", (ev) => {
-    if (closed || finished || recovering) return;
-    try {
-      const data: unknown = JSON.parse((ev as MessageEvent<string>).data);
-      if (isObj(data) && typeof data.status === "string") {
-        finished = true;
-        callbacks.onDone({
-          status: data.status as JobRecord["status"],
-          exitCode: typeof data.exitCode === "number" ? data.exitCode : -1,
-        });
-        es.close();
-      }
-    } catch {
-      /* ignore malformed SSE frame */
+    if (pendingChunks.length === 0 || closed || finished) {
+      pendingChunks.length = 0;
+      return;
     }
-  });
-  es.onerror = () => {
-    es.close();
-    if (closed || finished || recovering) return;
-    recovering = true;
-    void studioApi.getJob(jobId, recoveryController.signal).then(
-      (job) => {
-        if (closed || finished) return;
-        finished = true;
-        if (job.status === "running") {
-          callbacks.onError?.(new Error("Job stream disconnected"));
-          return;
-        }
-        callbacks.onSnapshot(job);
-        callbacks.onDone({ status: job.status, exitCode: job.exitCode ?? -1 });
-      },
-      (err) => {
-        if (!closed && !finished && !isAbortError(err))
-          callbacks.onError?.(
-            err instanceof Error ? err : new Error(String(err)),
-          );
-      },
-    );
+    const merged = pendingChunks.join("");
+    pendingChunks.length = 0;
+    callbacks.onChunk(merged);
   };
+
+  const scheduleFlush = () => {
+    if (rafId !== null || flushTimer !== null) return;
+    rafId = window.requestAnimationFrame(() => {
+      flushPendingChunks();
+    });
+    flushTimer = window.setTimeout(() => {
+      flushPendingChunks();
+    }, 50);
+  };
+
+  const connect = (offset: number) => {
+    if (closed || finished) return;
+    const url =
+      offset > 0
+        ? `/api/jobs/${encodeURIComponent(jobId)}/stream?offset=${offset}`
+        : `/api/jobs/${encodeURIComponent(jobId)}/stream`;
+    const es = new EventSource(url);
+    activeEs = es;
+
+    es.addEventListener("snapshot", (ev) => {
+      if (closed || finished || activeEs !== es) return;
+      try {
+        const data: unknown = JSON.parse((ev as MessageEvent<string>).data);
+        if (
+          isObj(data) &&
+          typeof data.jobId === "string" &&
+          typeof data.status === "string" &&
+          typeof data.output === "string"
+        ) {
+          pendingChunks.length = 0;
+          const snapOffset =
+            typeof data.offset === "number" ? data.offset : undefined;
+          const resumed = data.resumed === true;
+          receivedChars =
+            snapOffset !== undefined ? snapOffset : data.output.length;
+          reconnectAttempts = 0;
+          callbacks.onSnapshot({
+            jobId: data.jobId,
+            status: data.status as JobRecord["status"],
+            exitCode: typeof data.exitCode === "number" ? data.exitCode : null,
+            output: data.output,
+            ...(snapOffset !== undefined ? { offset: snapOffset } : {}),
+            ...(resumed ? { resumed: true } : {}),
+          });
+        }
+      } catch {
+        /* ignore malformed SSE frame */
+      }
+    });
+
+    es.addEventListener("chunk", (ev) => {
+      if (closed || finished || activeEs !== es) return;
+      try {
+        const data: unknown = JSON.parse((ev as MessageEvent<string>).data);
+        if (isObj(data) && typeof data.chunk === "string") {
+          receivedChars += data.chunk.length;
+          reconnectAttempts = 0;
+          pendingChunks.push(data.chunk);
+          scheduleFlush();
+        }
+      } catch {
+        /* ignore malformed SSE frame */
+      }
+    });
+
+    es.addEventListener("done", (ev) => {
+      if (closed || finished || activeEs !== es) return;
+      try {
+        const data: unknown = JSON.parse((ev as MessageEvent<string>).data);
+        if (isObj(data) && typeof data.status === "string") {
+          flushPendingChunks();
+          finished = true;
+          callbacks.onDone({
+            status: data.status as JobRecord["status"],
+            exitCode: typeof data.exitCode === "number" ? data.exitCode : -1,
+          });
+          es.close();
+        }
+      } catch {
+        /* ignore malformed SSE frame */
+      }
+    });
+
+    es.onerror = () => {
+      es.close();
+      if (closed || finished || recovering || activeEs !== es) return;
+      recovering = true;
+      flushPendingChunks();
+      void studioApi.getJob(jobId, recoveryController.signal).then(
+        (job) => {
+          recovering = false;
+          if (closed || finished) return;
+          if (job.status !== "running") {
+            finished = true;
+            callbacks.onSnapshot(job);
+            callbacks.onDone({
+              status: job.status,
+              exitCode: job.exitCode ?? -1,
+            });
+            return;
+          }
+          const delay = SSE_RECONNECT_BACKOFF_MS[reconnectAttempts];
+          if (delay !== undefined) {
+            reconnectAttempts++;
+            callbacks.onReconnecting?.(reconnectAttempts);
+            retryTimer = window.setTimeout(() => {
+              retryTimer = null;
+              connect(receivedChars);
+            }, delay);
+            return;
+          }
+          finished = true;
+          callbacks.onError?.(
+            new StudioApiError({
+              status: 0,
+              code: "SSE_DISCONNECTED",
+              message: "Job stream disconnected after reconnect attempts",
+              retryable: true,
+            }),
+          );
+        },
+        (err) => {
+          recovering = false;
+          if (!closed && !finished && !isAbortError(err)) {
+            finished = true;
+            callbacks.onError?.(
+              err instanceof Error ? err : new Error(String(err)),
+            );
+          }
+        },
+      );
+    };
+  };
+
+  connect(0);
+
   return () => {
     closed = true;
+    if (rafId !== null) window.cancelAnimationFrame(rafId);
+    if (flushTimer !== null) window.clearTimeout(flushTimer);
+    if (retryTimer !== null) window.clearTimeout(retryTimer);
     recoveryController.abort();
-    es.close();
+    activeEs?.close();
   };
 }
