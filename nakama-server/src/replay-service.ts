@@ -11,6 +11,7 @@ import { getFormatOrThrow, loadPack } from "./pack-registry.js";
 
 export const MAX_REPLAY_BYTES = 1024 * 1024;
 export const MAX_REPLAY_ACTIONS = 2048;
+export const MAX_REPLAY_FRAMES_PER_CHUNK = 200;
 export const DEFAULT_REPLAY_BUILD_BUDGET_MS = 4500;
 const REPLAY_COLLECTION = "tcg_replays";
 const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000000";
@@ -32,13 +33,19 @@ export function saveMatchReplay(
   replay: ReplayRecord,
   participantUserIds: string[],
 ): ReplaySummary {
+  if (typeof replay?.replayId !== "string" || !replay.replayId.trim())
+    throw new Error("INVALID_REPLAY_ID");
+  const max = 9999999999999;
+  const safeRecordedAtMs = Number.isFinite(replay.recordedAtMs)
+    ? Math.min(max, Math.max(0, Math.floor(replay.recordedAtMs)))
+    : 0;
   const summary: ReplaySummary = {
     replayId: replay.replayId,
     packId: replay.packId,
     packVersion: replay.packVersion,
     formatId: replay.formatId,
     seatCount: replay.seed.seats.length,
-    recordedAtMs: replay.recordedAtMs,
+    recordedAtMs: safeRecordedAtMs,
     actionCount: replay.actions.length,
     participants: participantUserIds.slice(),
     gameOver: replay.gameOver,
@@ -49,11 +56,7 @@ export function saveMatchReplay(
     utf8ByteLength(JSON.stringify({ summary, replay })) > MAX_REPLAY_BYTES
   )
     throw new Error("REPLAY_TOO_LARGE");
-  const max = 9999999999999;
-  const revTs = (
-    "0000000000000" +
-    (max - Math.min(max, Math.max(0, Math.floor(replay.recordedAtMs))))
-  ).slice(-13);
+  const revTs = ("0000000000000" + (max - safeRecordedAtMs)).slice(-13);
   const writes: nkruntime.StorageWriteRequest[] = [
     {
       collection: REPLAY_COLLECTION,
@@ -104,7 +107,7 @@ export function listUserReplaysPage(
   );
   const out: ReplaySummary[] = [];
   for (const r of rows.objects ?? []) {
-    out.push(r.value as ReplaySummary);
+    if (r?.value) out.push(r.value as ReplaySummary);
   }
   out.sort((a, b) => b.recordedAtMs - a.recordedAtMs);
   return { replays: out, ...(rows.cursor ? { cursor: rows.cursor } : {}) };
@@ -182,7 +185,7 @@ export function buildMatchReplayFrames(
     options.maxFrames !== undefined &&
     (!Number.isInteger(options.maxFrames) ||
       options.maxFrames < 1 ||
-      options.maxFrames > 200)
+      options.maxFrames > MAX_REPLAY_FRAMES_PER_CHUNK)
   ) {
     throw new Error("INVALID_MAX_FRAMES");
   }
@@ -202,6 +205,21 @@ export function buildMatchReplayFrames(
       !replay.seed.seats.some((s) => s.seatIndex === viewer.seatIndex))
   )
     throw new Error("INVALID_VIEWER_SEAT");
+  const totalFrames = replay.actions.length + 1;
+  const startStep = options.startStep ?? 0;
+  if (startStep >= totalFrames) {
+    return {
+      replayId: replay.replayId,
+      packId: replay.packId,
+      formatId: replay.formatId,
+      seatCount: replay.seed.seats.length,
+      totalFrames,
+      startStep,
+      nextStartStep: startStep,
+      truncated: false,
+      frames: [],
+    };
+  }
   const pack = loadPack(nk, replay.packId, replay.packVersion);
   const { format, effectiveCatalog } = getFormatOrThrow(pack, replay.formatId);
   const timeline = buildReplayTimelineChunk({
@@ -215,9 +233,7 @@ export function buildMatchReplayFrames(
     ...(options.startStep !== undefined
       ? { startStep: options.startStep }
       : {}),
-    ...(options.maxFrames !== undefined
-      ? { maxFrames: options.maxFrames }
-      : {}),
+    maxFrames: options.maxFrames ?? MAX_REPLAY_FRAMES_PER_CHUNK,
     maxBuildMs: options.maxBuildMs ?? DEFAULT_REPLAY_BUILD_BUDGET_MS,
     includeLegalActions: options.includeLegalActions ?? false,
     omitFrameTopology: options.compactTopology ?? false,

@@ -326,6 +326,11 @@ export function joinPrivateRoom(
     );
     const existing = room.seats.find((s) => s.userId === userId);
     if (existing) {
+      if (
+        input.seatIndex !== undefined &&
+        existing.seatIndex !== input.seatIndex
+      )
+        throw new Error("ALREADY_SEATED");
       existing.deck = deck;
       existing.ready = true;
       existing.displayName = displayName || existing.displayName;

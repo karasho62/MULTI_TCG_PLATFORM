@@ -2572,6 +2572,9 @@ describe("bot-first cooldown, reject backoff, and human disconnect pause", () =>
       matchId: "m-spec-chunk",
     });
     saveMatchReplay(h.nk, replay, ["u0", "u1"]);
+    // Past-end startStep short-circuits without calling loadPack (even on cold cache)
+    clearPackCacheForTests();
+    const readsBeforePastEnd = h.fileReadCalls.length;
     const pastEnd = buildMatchReplayFrames(
       h.nk,
       "u0",
@@ -2579,8 +2582,409 @@ describe("bot-first cooldown, reject backoff, and human disconnect pause", () =>
       { kind: "spectator" },
       { startStep: 99 },
     );
+    assert.equal(h.fileReadCalls.length, readsBeforePastEnd);
     assert.equal(pastEnd.frames.length, 0);
     assert.equal(pastEnd.truncated, false);
     assert.equal(pastEnd.totalFrames, 3);
+    assert.equal(pastEnd.nextStartStep, 99);
+
+    // saveMatchReplay validates replayId and clamps non-finite recordedAtMs
+    assert.throws(
+      () => saveMatchReplay(h.nk, { ...replay, replayId: "   " }, ["u0", "u1"]),
+      /INVALID_REPLAY_ID/,
+    );
+    const nanSummary = saveMatchReplay(
+      h.nk,
+      { ...replay, replayId: "rep-nan-ts", recordedAtMs: Number.NaN },
+      ["u0"],
+    );
+    assert.equal(nanSummary.recordedAtMs, 0);
+  });
+
+  it("caps omitted maxFrames at 200 and expires bot matches when only spectators remain", (t) => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const d = createMockDispatcher();
+    const deck = { sections: { main: ["F-1"] } };
+    h.registerVirtualPack({
+      manifest: {
+        schema: "tcg-pack-manifest-1",
+        packId: "cap-ffa4",
+        packVersion: "1.0.0",
+        engineCompat: {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          minSdkVersion: "1.0.0",
+        },
+        name: { en: "Cap FFA4" },
+        locales: ["en"],
+        defaultLocale: "en",
+        formats: [
+          {
+            formatId: "ffa-4",
+            name: { en: "FFA 4" },
+            seatCount: 4,
+            turnSchedule: "alternating_seat",
+            roomKind: "single_table",
+            deckRules: {
+              sections: [
+                {
+                  sectionId: "main",
+                  label: { en: "Main" },
+                  minCards: 1,
+                  maxCards: 4,
+                  maxCopiesPerCard: 4,
+                  allowedCardTypes: ["unit"],
+                },
+              ],
+            },
+            banlist: {},
+          },
+        ],
+        presets: [
+          {
+            id: "p",
+            name: { en: "P" },
+            colors: ["red"],
+            formatIds: ["ffa-4"],
+            deck,
+          },
+        ],
+        cardFiles: ["cards.json"],
+        boardFile: "board.json",
+        rulesEntry: "rules.ts",
+      },
+      board: { layoutMode: "ffa_ring", cardZones: [] },
+      catalog: {
+        packId: "cap-ffa4",
+        packVersion: "1.0.0",
+        cards: {
+          "F-1": {
+            cardId: "F-1",
+            setId: "S1",
+            name: { en: "Unit" },
+            cardType: "unit",
+            colors: ["red"],
+            cost: 1,
+            stats: { ap: 1, hp: 1 },
+            traits: [],
+            keywords: [],
+          },
+        },
+      },
+      rulesSource: `
+        var k = sdk.kernel;
+        exports.default = {
+          packId: "cap-ffa4",
+          packVersion: "1.0.0",
+          boardTopology: { layoutMode: "ffa_ring", cardZones: [] },
+          validateDeck: function() { return k.ok(true); },
+          createInitialState: function() { return k.ok({ active: 0, step: 0 }); },
+          dispatch: function(state, seat) {
+            var next = { active: (seat + 1) % 4, step: state.step + 1 };
+            return k.ok({ state: next, events: [], gameOver: null });
+          },
+          projectForSeat: function(state, viewer) {
+            return {
+              protocolVersion: k.PLATFORM_PROTOCOL_VERSION,
+              matchId: "ffa-250",
+              packId: "cap-ffa4",
+              packVersion: "1.0.0",
+              formatId: "ffa-4",
+              revision: 0,
+              turnNumber: 1,
+              phase: "main",
+              viewer: viewer,
+              seats: [0, 1, 2, 3].map(function(i) { return { seatIndex: i, playerId: "u" + i, eliminated: false }; }),
+              turn: { activeSeats: [state.active], turnDirection: "clockwise", prioritySeats: [state.active] },
+              topology: { layoutMode: "ffa_ring", cardZones: [] },
+              zones: [],
+              combat: null,
+              recentEvents: [],
+              legalActions: null,
+              gameOver: null
+            };
+          },
+          queryLegalActions: function() { return null; },
+          extractClockFacts: function(state) {
+            return { terminal: false, turnNumber: 1, turnOwnerSeats: [state.active], decisionSeats: [], turnClockRunning: true, decisionClockRunning: false };
+          }
+        };
+      `,
+    });
+
+    const bigPack = loadPack(h.nk, "cap-ffa4");
+    const bigFormat = getFormatOrThrow(bigPack, "ffa-4");
+    const bigSeed = {
+      matchId: "ffa-250",
+      packId: bigPack.manifest.packId,
+      packVersion: bigPack.manifest.packVersion,
+      formatId: bigFormat.format.formatId,
+      randomSeed: "ffa-seed-250",
+      seats: [0, 1, 2, 3].map((i) => ({
+        seatIndex: i,
+        playerId: `u${i}`,
+        displayName: `P${i}`,
+        deck,
+      })),
+    };
+    const bigAuthRes = AuthorityOwner.create({
+      module: bigPack.module,
+      seed: bigSeed,
+      format: bigFormat.format,
+      catalog: bigFormat.effectiveCatalog,
+      catalogAlreadyOverridden: true,
+      membership: [0, 1, 2, 3].map((i) => ({ userId: `u${i}`, seatIndex: i })),
+    });
+    assert.equal(bigAuthRes.ok, true);
+    if (!bigAuthRes.ok) throw new Error("init failed");
+    const bigAuth = bigAuthRes.value;
+    for (let step = 0; step < 250; step++) {
+      const seat = step % 4;
+      const receiptOut = bigAuth.dispatch(`u${seat}`, {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: "ffa-250",
+        requestId: `big-${step}`,
+        expectedRevision: step,
+        intent: { kind: "step" },
+      });
+      assert.equal(receiptOut.receipt.result, "accepted");
+    }
+    saveMatchReplay(
+      h.nk,
+      {
+        schema: "tcg-replay-1",
+        replayId: "rep-ffa-250",
+        packId: bigPack.manifest.packId,
+        packVersion: bigPack.manifest.packVersion,
+        formatId: bigFormat.format.formatId,
+        recordedAtMs: 8_000,
+        seed: bigSeed,
+        actions: bigAuth.getActionLog(),
+        gameOver: null,
+      },
+      ["u0", "u1", "u2", "u3"],
+    );
+    const chunk1 = buildMatchReplayFrames(h.nk, "u0", "rep-ffa-250", {
+      kind: "spectator",
+    });
+    assert.equal(chunk1.totalFrames, 251);
+    assert.equal(chunk1.frames.length, 200);
+    assert.equal(chunk1.truncated, true);
+    assert.equal(chunk1.nextStartStep, 200);
+    const chunk2 = buildMatchReplayFrames(
+      h.nk,
+      "u0",
+      "rep-ffa-250",
+      { kind: "spectator" },
+      { startStep: chunk1.nextStartStep },
+    );
+    assert.equal(chunk2.frames.length, 51);
+    assert.equal(chunk2.truncated, false);
+    assert.equal(chunk2.nextStartStep, 251);
+
+    // Bot match abandoned by human while spectator lingers still closes after emptyAbandonTimeoutMs
+    let botAbandonNow = 4_000_000;
+    t.mock.method(Date, "now", () => botAbandonNow);
+    const abCtx = createMockContext({
+      matchId: "bot-spec-abandon.test",
+      executionMode: "match",
+    });
+    const abInit = matchInit(abCtx, logger, h.nk, {
+      ...makeMatchInitParams(h, { roomMode: "bot", hostUserId: "human-0" }),
+      allowSpectators: true,
+      emptyAbandonTimeoutMs: 500,
+    });
+    const abArgs = [abCtx, logger, h.nk, d, 1, abInit.state] as const;
+    try {
+      const h0 = createMockPresence("human-0", { sessionId: "s-h0-ab" });
+      const sp = createMockPresence("spec-ab", { sessionId: "s-sp-ab" });
+      matchJoin(...abArgs, [h0]);
+      matchJoinAttempt(...abArgs, sp, { spectator: "true" });
+      matchJoin(...abArgs, [sp]);
+      matchLeave(...abArgs, [h0]);
+      const sp2 = createMockPresence("spec-ab2", { sessionId: "s-sp2-ab" });
+      matchJoinAttempt(...abArgs, sp2, { spectator: "true" });
+      matchJoin(...abArgs, [sp2]);
+      botAbandonNow += 499;
+      assert.ok(matchLoop(...abArgs, []) !== null);
+      botAbandonNow += 1;
+      assert.equal(matchLoop(...abArgs, []), null);
+    } finally {
+      matchTerminate(...abArgs, 0);
+    }
+
+    // Closing-phase OP_SYNC, OP_INTENT rejection, MATCH_CLOSING join rejection, and matchLeave cleanup
+    const clCtx = createMockContext({
+      matchId: "closing-phase.test",
+      executionMode: "match",
+    });
+    const clInit = matchInit(
+      clCtx,
+      logger,
+      h.nk,
+      makeMatchInitParams(h, { roomMode: "multiplayer" }),
+    );
+    const clArgs = [clCtx, logger, h.nk, d, 1, clInit.state] as const;
+    try {
+      const p0 = createMockPresence("u0", { sessionId: "s-cl-0" });
+      const p1 = createMockPresence("u1", { sessionId: "s-cl-1" });
+      matchJoin(...clArgs, [p0, p1]);
+      matchLoop(...clArgs, [
+        createMatchMessage(p0, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "closing-phase.test",
+          requestId: "cl-concede",
+          expectedRevision: 0,
+          concede: true,
+        }),
+      ]);
+      // Now in closing phase: OP_SYNC delivers terminal projection, OP_INTENT is rejected, reconnect is rejected
+      d.clear();
+      matchLoop(...clArgs, [
+        createMatchMessage(p1, OP_SYNC, {}),
+        createMatchMessage(p1, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "closing-phase.test",
+          requestId: "cl-late-intent",
+          expectedRevision: 1,
+          intent: { kind: "end_turn" },
+        }),
+      ]);
+      const clProj = d.parseJson<RecipientProjection>(
+        d.byOpCode(OP_PROJECTION)[0]!,
+      );
+      assert.equal(clProj.phase, "terminal");
+      assert.ok(clProj.gameOver !== null);
+      const clReject = d.parseJson<{ result: string; code: string }>(
+        d.byOpCode(OP_RECEIPT)[0]!,
+      );
+      assert.equal(clReject.result, "rejected");
+      assert.equal(clReject.code, "INVALID_REQUEST");
+      assert.equal(
+        matchJoinAttempt(...clArgs, p0, {})?.rejectMessage,
+        "MATCH_CLOSING",
+      );
+      // Player leaving during closing phase updates remaining player without re-starting disconnect clock
+      d.clear();
+      matchLeave(...clArgs, [p0]);
+      assert.equal(d.byOpCode(OP_PROJECTION).length, 1);
+      assert.equal(
+        d.parseJson<ClockSnapshot>(d.byOpCode(OP_CLOCKS)[0]!).phase,
+        "closing",
+      );
+    } finally {
+      matchTerminate(...clArgs, 0);
+    }
+
+    // Idle bot scan short-circuits on unchanged revision & broadcastProjections hoists clock snapshot
+    const { ember: bEmber, tide: bTide } = demoDecks(h);
+    const bCtx = createMockContext({
+      matchId: "bot-idle-rev.test",
+      executionMode: "match",
+    });
+    const bInit = matchInit(bCtx, logger, h.nk, {
+      packId: "demo-elements",
+      formatId: "demo-ffa",
+      roomCode: "BOTIDLE",
+      roomMode: "bot",
+      hostUserId: "human-0",
+      allowSpectators: true,
+      randomSeed: "bot-idle-seed",
+      seats: [
+        {
+          seatIndex: 0,
+          userId: "human-0",
+          displayName: "Human 0",
+          isBot: false,
+          deck: bEmber,
+        },
+        {
+          seatIndex: 1,
+          userId: "bot-seat-1",
+          displayName: "Bot 1",
+          isBot: true,
+          deck: bTide,
+        },
+        {
+          seatIndex: 2,
+          userId: "bot-seat-2",
+          displayName: "Bot 2",
+          isBot: true,
+          deck: bEmber,
+        },
+        {
+          seatIndex: 3,
+          userId: "bot-seat-3",
+          displayName: "Bot 3",
+          isBot: true,
+          deck: bTide,
+        },
+      ],
+    });
+    const bArgs = [bCtx, logger, h.nk, d, 1, bInit.state] as const;
+    try {
+      const h0 = createMockPresence("human-0", { sessionId: "s-h0-idle" });
+      const sp = createMockPresence("spec-idle", { sessionId: "s-sp-idle" });
+      matchJoinAttempt(...bArgs, sp, { spectator: "true" });
+      matchJoin(...bArgs, [sp]);
+      const clockSpy = t.mock.method(AuthorityOwner.prototype, "getClockFacts");
+      matchJoin(...bArgs, [h0]);
+      // syncClocks calls getClockFacts once, broadcastProjections hoists buildClockJson once (not per presence)
+      assert.equal(clockSpy.mock.callCount(), 2);
+      clockSpy.mock.restore();
+
+      const h0Proj = d
+        .byOpCode(OP_PROJECTION)
+        .map((m) => d.parseJson<RecipientProjection>(m))
+        .filter((p) => p.viewer.kind === "seat" && p.viewer.seatIndex === 0)
+        .pop();
+      const dirPrompt = h0Proj?.legalActions?.prompt;
+      assert.ok(dirPrompt);
+
+      // Drain initial 4-tick cooldown
+      for (let i = 0; i < 4; i++) matchLoop(...bArgs, []);
+
+      // First idle scan projects once per bot seat (3 bots) and caches lastBotIdleRevision = 0
+      const projSpy = t.mock.method(AuthorityOwner.prototype, "project");
+      matchLoop(...bArgs, []);
+      assert.equal(projSpy.mock.callCount(), 3);
+
+      // Next 20 idle ticks at revision 0 make ZERO project() calls
+      for (let i = 0; i < 20; i++) matchLoop(...bArgs, []);
+      assert.equal(projSpy.mock.callCount(), 3);
+      projSpy.mock.restore();
+
+      // Once human answers turn_direction prompt and ends turn (rev 0 -> 1 -> 2), bot seat 1 acts on tick 5 (rev 3)
+      matchLoop(...bArgs, [
+        createMatchMessage(h0, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "bot-idle-rev.test",
+          requestId: "idle-dir-0",
+          expectedRevision: 0,
+          intent: {
+            kind: "prompt_response",
+            promptId: dirPrompt.promptId,
+            optionId: "clockwise",
+          },
+        }),
+      ]);
+      matchLoop(...bArgs, [
+        createMatchMessage(h0, OP_INTENT, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "bot-idle-rev.test",
+          requestId: "idle-end-0",
+          expectedRevision: 1,
+          intent: { kind: "end_turn" },
+        }),
+      ]);
+      for (let i = 0; i < 3; i++) matchLoop(...bArgs, []);
+      matchLoop(...bArgs, []);
+      const bSig = JSON.parse(matchSignal(...bArgs, "")!.data!) as {
+        revision: number;
+      };
+      assert.equal(bSig.revision, 3);
+    } finally {
+      matchTerminate(...bArgs, 0);
+    }
   });
 });

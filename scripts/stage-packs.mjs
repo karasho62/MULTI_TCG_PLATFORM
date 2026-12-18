@@ -11,6 +11,14 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT = path.join(ROOT, ".local-packs");
 
+if (process.argv.includes("--help") || process.argv.includes("-h")) {
+  console.log(
+    "Usage: [TCG_PACKS=dir1,dir2] node scripts/stage-packs.mjs\n" +
+      "Stages built demo-elements plus optional comma-separated external pack dist/ dirs into .local-packs/.",
+  );
+  process.exit(0);
+}
+
 const SAFE_PACK_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const REQUIRED_FILES = [
   "manifest.json",
@@ -155,12 +163,19 @@ function preflightDir(src) {
         acorn.parse(data, { ecmaVersion: 5, sourceType: "script" });
       else {
         const parsed = JSON.parse(data);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+          throw new Error("Expected JSON object");
         if (name === "manifest.json") manifest = parsed;
         if (name === "catalog.json") catalog = parsed;
       }
     } catch (err) {
       throw new Error(`Invalid ${file}: ${err.message}`, { cause: err });
     }
+  }
+  if (!Array.isArray(manifest?.formats) || !Array.isArray(manifest?.presets)) {
+    throw new Error(
+      `Invalid manifest.json in ${src}: formats and presets must be arrays`,
+    );
   }
   if (
     catalog?.packId !== undefined &&
@@ -169,6 +184,15 @@ function preflightDir(src) {
   ) {
     throw new Error(
       `catalog.json packId "${catalog.packId}" does not match manifest.json packId "${manifest.packId}" in ${src}`,
+    );
+  }
+  if (
+    catalog?.packVersion !== undefined &&
+    manifest?.packVersion !== undefined &&
+    catalog.packVersion !== manifest.packVersion
+  ) {
+    throw new Error(
+      `catalog.json packVersion "${catalog.packVersion}" does not match manifest.json packVersion "${manifest.packVersion}" in ${src}`,
     );
   }
   return manifest;

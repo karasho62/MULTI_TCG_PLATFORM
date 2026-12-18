@@ -196,7 +196,7 @@ export const rpcGetPack: nkruntime.RpcFunction = (
     const body = parseJsonPayload(payload);
     const packId = requireString(body, "packId");
     const pack = loadPack(nk, packId);
-    return rpcOk(JSON.parse(pack.clientPackJson));
+    return pack.clientPackRpcResponse;
   } catch (err) {
     return rpcErr(err, _logger);
   }
