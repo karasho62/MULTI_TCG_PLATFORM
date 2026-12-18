@@ -31,13 +31,29 @@ export function suggestResourcePayment(
   )
     return null;
   if (cost === 0) return [];
-  const active = resources.filter((r) => r.active);
-  if (active.length < cost) return null;
-  const sorted = active.slice().sort((a, b) => {
-    if (a.consumable === b.consumable) return 0;
-    return preferConsumable ? (a.consumable ? -1 : 1) : a.consumable ? 1 : -1;
-  });
-  return sorted.slice(0, cost).map((r) => ({ ...r.ref }));
+  if (resources.length < cost) return null;
+  const normal: EntityRef[] = [];
+  const consumable: EntityRef[] = [];
+  for (let i = 0; i < resources.length; i++) {
+    const r = resources[i]!;
+    if (!r.active) continue;
+    if (r.consumable) consumable.push(r.ref);
+    else normal.push(r.ref);
+  }
+  if (normal.length + consumable.length < cost) return null;
+  const primary = preferConsumable ? consumable : normal;
+  const secondary = preferConsumable ? normal : consumable;
+  const out: EntityRef[] = new Array(cost);
+  const pLen = Math.min(cost, primary.length);
+  for (let i = 0; i < pLen; i++) {
+    const ref = primary[i]!;
+    out[i] = { entityId: ref.entityId, generation: ref.generation };
+  }
+  for (let i = pLen; i < cost; i++) {
+    const ref = secondary[i - pLen]!;
+    out[i] = { entityId: ref.entityId, generation: ref.generation };
+  }
+  return out;
 }
 
 export function validateResourcePayment(
@@ -45,33 +61,59 @@ export function validateResourcePayment(
   chosenRefs: readonly EntityRef[],
   cost: number,
 ): boolean {
-  if (chosenRefs.length !== cost) return false;
-  const seen: Record<string, boolean> = Object.create(null);
-  for (let i = 0; i < chosenRefs.length; i++) {
+  if (chosenRefs.length !== cost || resources.length < cost) return false;
+  if (cost === 0) return true;
+  const seen: Record<string, boolean> | null =
+    cost > 8 ? Object.create(null) : null;
+  for (let i = 0; i < cost; i++) {
     const ref = chosenRefs[i]!;
     if (!isEntityRef(ref)) return false;
-    const key = `${ref.entityId}@${ref.generation}`;
-    if (seen[key]) return false;
-    seen[key] = true;
-    if (!resources.some((r) => r.active && sameEntityRef(r.ref, ref)))
-      return false;
+    if (seen) {
+      const key = `${ref.entityId}@${ref.generation}`;
+      if (seen[key]) return false;
+      seen[key] = true;
+    } else {
+      for (let j = 0; j < i; j++) {
+        if (sameEntityRef(chosenRefs[j]!, ref)) return false;
+      }
+    }
+    let found = false;
+    for (let k = 0; k < resources.length; k++) {
+      const r = resources[k]!;
+      if (r.active && sameEntityRef(r.ref, ref)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
   }
   return true;
 }
 
 /**
- * Interleaves cards 1-by-1 from each teammate's deck into a shared team shield/life stack.
+ * Interleaves cards 1-by-1 from each teammate's deck into a shared team shield/life stack,
+ * consuming the dealt prefix from each member deck in a single splice per deck.
  */
 export function buildInterleavedTeamStack<T>(
   memberDecks: T[][],
   cardsPerMember: number,
 ): T[] {
   const stack: T[] = [];
+  if (cardsPerMember <= 0 || memberDecks.length === 0) return stack;
+  const taken: number[] = [];
+  for (let m = 0; m < memberDecks.length; m++) taken.push(0);
   for (let round = 0; round < cardsPerMember; round++) {
     for (let m = 0; m < memberDecks.length; m++) {
-      const card = memberDecks[m]!.shift();
-      if (card !== undefined) stack.push(card);
+      const deck = memberDecks[m]!;
+      if (round < deck.length) {
+        stack.push(deck[round]!);
+        taken[m]!++;
+      }
     }
+  }
+  for (let m = 0; m < memberDecks.length; m++) {
+    const count = taken[m]!;
+    if (count > 0) memberDecks[m]!.splice(0, count);
   }
   return stack;
 }

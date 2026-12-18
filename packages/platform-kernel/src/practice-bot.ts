@@ -64,6 +64,14 @@ export function chooseDefaultBotAction(
 function scoreAction(action: LegalAction): number {
   if (action.kind === "pass_or_advance") return 1;
   const k = action.intentKind.toLowerCase();
+  if (
+    k === "pass" ||
+    k === "end_turn" ||
+    k === "end_phase" ||
+    k === "decline" ||
+    k === "skip"
+  )
+    return 2;
   if (k.indexOf("attack") >= 0) return 90;
   if (k.indexOf("pair") >= 0 || k.indexOf("attach") >= 0) return 80;
   if (k.indexOf("deploy") >= 0 || k.indexOf("play") >= 0) return 70;
@@ -97,7 +105,19 @@ function buildIntentFromAction(action: LegalAction): Record<string, unknown> {
 function answerPrompt(prompt: PromptSpec, seed: string): BotDecision | null {
   if (prompt.kind === "choose_option") {
     const opt = deterministicPick(prompt.options, seed);
-    if (!opt) return null;
+    if (!opt) {
+      if (prompt.cancelable) {
+        return {
+          intent: {
+            kind: "prompt_response",
+            promptId: prompt.promptId,
+            cancelled: true,
+          },
+          reason: "prompt:choose_option:cancel",
+        };
+      }
+      return null;
+    }
     return {
       intent: {
         kind: "prompt_response",
@@ -109,14 +129,44 @@ function answerPrompt(prompt: PromptSpec, seed: string): BotDecision | null {
     };
   }
   if (prompt.kind === "pay_cost") {
+    const paymentRefs =
+      prompt.suggestedRefs.length >= prompt.amount
+        ? prompt.suggestedRefs.slice(0, prompt.amount)
+        : prompt.poolRefs.slice(0, prompt.amount);
+    if (paymentRefs.length < prompt.amount) {
+      if (prompt.cancelable) {
+        return {
+          intent: {
+            kind: "prompt_response",
+            promptId: prompt.promptId,
+            cancelled: true,
+          },
+          reason: "prompt:pay_cost:cancel",
+        };
+      }
+      return null;
+    }
     return {
       intent: {
         kind: "prompt_response",
         promptId: prompt.promptId,
-        paymentRefs: prompt.suggestedRefs.slice(),
+        paymentRefs,
       },
-      reason: `prompt:pay_cost:${prompt.suggestedRefs.length}`,
+      reason: `prompt:pay_cost:${paymentRefs.length}`,
     };
+  }
+  if (prompt.candidateRefs.length < prompt.min) {
+    if (prompt.cancelable) {
+      return {
+        intent: {
+          kind: "prompt_response",
+          promptId: prompt.promptId,
+          cancelled: true,
+        },
+        reason: "prompt:select_entities:cancel",
+      };
+    }
+    return null;
   }
   // select_entities: pick min (or 1 if min=0 and max>0 and candidates exist)
   const count = Math.min(

@@ -6,8 +6,11 @@ import { fileURLToPath } from "node:url";
 import {
   AuthorityOwner,
   buildReplayTimeline,
+  buildReplayTimelineChunk,
   type Outcome,
   type EntityRef,
+  type ReplayFrame,
+  type ReplayRecord,
   PLATFORM_PROTOCOL_VERSION,
   chooseDefaultBotAction,
   type CardCatalog,
@@ -626,3 +629,113 @@ test("deck-out interrupts a multi-draw spell and simultaneous turn startup", () 
   assert.deepEqual(ended.state.hands[3], state.hands[3]);
   assert.ok(!ended.events.some((e) => e.kind === "turn_started"));
 });
+
+for (const [mode, count] of [
+  ["1v1", 2],
+  ["2v2", 4],
+  ["ffa", 3],
+  ["ffa", 4],
+] as const) {
+  test(`deterministic bot-vs-bot stress (${mode}, ${count} seats) reaches terminal and verifies chunked replay parity for all viewers`, () => {
+    const { owner, seed, ctx } = fixture(mode, count);
+    const auth = owner();
+    const order = seed.seats.map((s) => s.seatIndex);
+    let steps = 0;
+    while (!auth.getGameOver() && steps < 1000) {
+      let acted = false;
+      for (const seat of order) {
+        const proj = auth.project({ kind: "seat", seatIndex: seat });
+        if (!proj.legalActions) continue;
+        if (!proj.legalActions.prompt && proj.legalActions.actions.length === 0)
+          continue;
+        const decision = chooseDefaultBotAction(
+          proj,
+          proj.legalActions,
+          `stress:${mode}:${count}:s${seat}:${steps}`,
+        );
+        if (!decision) continue;
+        const res = auth.dispatch(`bot-${seat}`, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: seed.matchId,
+          requestId: `stress-${steps}`,
+          expectedRevision: auth.getRevision(),
+          intent: decision.intent,
+        });
+        assert.equal(res.receipt.result, "accepted");
+        acted = true;
+        break;
+      }
+      assert.ok(acted, `Stuck at step ${steps}`);
+      steps++;
+    }
+    assert.ok(auth.getGameOver() !== null, "Expected terminal state");
+
+    const replay: ReplayRecord = {
+      schema: "tcg-replay-1",
+      replayId: `stress-${mode}-${count}`,
+      packId: seed.packId,
+      packVersion: seed.packVersion,
+      formatId: seed.formatId,
+      recordedAtMs: 1000,
+      seed,
+      actions: auth.getActionLog(),
+      gameOver: auth.getGameOver(),
+    };
+
+    const viewers = [
+      { kind: "spectator" as const },
+      ...order.map((seatIndex) => ({ kind: "seat" as const, seatIndex })),
+    ];
+    for (const viewer of viewers) {
+      const full = unwrap(
+        buildReplayTimeline({
+          module: rules,
+          ...ctx,
+          replay,
+          viewer,
+        }),
+      );
+      assert.equal(full.length, replay.actions.length + 1);
+
+      const stitched: ReplayFrame[] = [];
+      let cursor = 0;
+      while (true) {
+        const chunk = unwrap(
+          buildReplayTimelineChunk({
+            module: rules,
+            ...ctx,
+            replay,
+            viewer,
+            startStep: cursor,
+            maxFrames: 25,
+            includeLegalActions: false,
+            omitFrameTopology: true,
+          }),
+        );
+        assert.equal(chunk.totalFrames, full.length);
+        assert.ok(chunk.topology);
+        for (const frame of chunk.frames) {
+          assert.equal("topology" in frame.projection, false);
+          assert.equal(frame.projection.legalActions, null);
+          const expected = full[frame.stepIndex]!;
+          assert.deepEqual(frame.action, expected.action);
+          assert.deepEqual(
+            {
+              ...frame.projection,
+              topology: chunk.topology,
+              legalActions: expected.projection.legalActions,
+            },
+            expected.projection,
+          );
+          stitched.push(frame);
+        }
+        if (!chunk.truncated) {
+          assert.equal(chunk.nextStartStep, full.length);
+          break;
+        }
+        cursor = chunk.nextStartStep;
+      }
+      assert.equal(stitched.length, full.length);
+    }
+  });
+}
