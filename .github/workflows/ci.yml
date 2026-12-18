@@ -58,6 +58,7 @@ jobs:
             packs/demo-elements/dist/
 
   godot-headless:
+    needs: [fast-checks]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -65,6 +66,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+      - name: Download Nakama runtime and staged packs
+        uses: actions/download-artifact@v4
+        with:
+          name: nakama-runtime
       - name: Restore Godot 4.3 headless cache
         id: godot-cache
         uses: actions/cache@v4
