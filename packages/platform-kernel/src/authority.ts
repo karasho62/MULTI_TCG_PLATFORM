@@ -1,6 +1,6 @@
 import { validateSeatRing } from "./seat-ring.js";
 import { canonicalJson, clone, utf8ByteLength } from "./facilities.js";
-import { isPlainObject } from "./json.js";
+import { isIdentifier, isPlainObject } from "./json.js";
 import {
   PLATFORM_PROTOCOL_VERSION,
   type ClockFacts,
@@ -13,6 +13,7 @@ import {
   fail,
   ok,
   type CardCatalog,
+  type DiagnosticError,
   type FormatPolicy,
   type GameOverSummary,
   type MatchSeed,
@@ -41,6 +42,7 @@ export type AuthorityErrorCode =
   | "ADMISSION_CAPACITY_REACHED"
   | "TERMINAL_STATE"
   | "RULE_REJECTED"
+  | "MODULE_INTERNAL_ERROR"
   | "BUSY";
 
 export type AuthorityReceipt =
@@ -58,7 +60,34 @@ export type AuthorityReceipt =
       result: "rejected";
       code: AuthorityErrorCode;
       message?: string;
+      serverRevision?: number;
+      details?: DiagnosticError[];
     };
+
+export function createRejectedReceipt(params: {
+  code: AuthorityErrorCode;
+  matchId?: string;
+  requestId?: string;
+  message?: string;
+  serverRevision?: number;
+  details?: DiagnosticError[];
+}): Extract<AuthorityReceipt, { result: "rejected" }> {
+  const receipt: Extract<AuthorityReceipt, { result: "rejected" }> = {
+    protocolVersion: PLATFORM_PROTOCOL_VERSION,
+    result: "rejected",
+    code: params.code,
+  };
+  if (params.matchId !== undefined) receipt.matchId = params.matchId;
+  if (params.requestId !== undefined) receipt.requestId = params.requestId;
+  if (params.message !== undefined) receipt.message = params.message;
+  if (params.serverRevision !== undefined) {
+    receipt.serverRevision = params.serverRevision;
+  }
+  if (params.details !== undefined) {
+    receipt.details = clone(params.details);
+  }
+  return receipt;
+}
 
 export type SeatMembership = {
   userId: string;
@@ -77,6 +106,15 @@ export type AuthorityConfig<TState, TIntent> = {
   maxLedgerBytes?: number;
   hotseatOwnerUserId?: string;
   replayMode?: boolean;
+  /** Opt-in fast path when the module guarantees it never mutates input state/intent. */
+  trustedPureModule?: boolean;
+};
+
+export type AuthorityCheckpoint<TState = unknown> = {
+  revision: number;
+  eventSeq: number;
+  gameOver: GameOverSummary | null;
+  state: TState;
 };
 
 type LedgerEntry = {
@@ -123,6 +161,7 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
   private readonly membership: SeatMembership[];
   private readonly hotseatOwnerUserId: string | undefined;
   private readonly replayMode: boolean;
+  private readonly trustedPureModule: boolean;
   private state: TState;
   private revision = 0;
   private eventSeq = 0;
@@ -154,17 +193,61 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     this.membership = clone(config.membership);
     this.hotseatOwnerUserId = config.hotseatOwnerUserId;
     this.replayMode = config.replayMode === true;
+    this.trustedPureModule = config.trustedPureModule === true;
     this.state = initialState;
+  }
+
+  private static validateConfig<TState, TIntent>(
+    config: AuthorityConfig<TState, TIntent>,
+  ): Outcome<CardCatalog> {
+    if (
+      config.seed.packId !== config.module.packId ||
+      config.seed.packVersion !== config.module.packVersion
+    ) {
+      return fail(
+        "INVALID_REQUEST",
+        "Seed packId/packVersion does not match module",
+      );
+    }
+    if (config.seed.formatId !== config.format.formatId) {
+      return fail("INVALID_REQUEST", "Seed formatId does not match format");
+    }
+    const ring = validateSeatRing(config.seed.seats, config.format.teams);
+    if (!ring.ok) return ring;
+    const seatSet: Record<number, boolean> = Object.create(null);
+    for (let i = 0; i < config.seed.seats.length; i++) {
+      seatSet[config.seed.seats[i]!.seatIndex] = true;
+    }
+    const seenUsers: Record<string, boolean> = Object.create(null);
+    for (let i = 0; i < config.membership.length; i++) {
+      const m = config.membership[i]!;
+      const isHotseatOwner =
+        config.hotseatOwnerUserId !== undefined &&
+        m.userId === config.hotseatOwnerUserId;
+      if (
+        !isIdentifier(m.userId) ||
+        seenUsers[m.userId] ||
+        (!isHotseatOwner && !seatSet[m.seatIndex])
+      ) {
+        return fail(
+          "INVALID_REQUEST",
+          "Invalid, duplicate, or out-of-ring membership entry",
+        );
+      }
+      seenUsers[m.userId] = true;
+    }
+    const effectiveCatalog = config.catalogAlreadyOverridden
+      ? config.catalog
+      : applyFormatOverrides(config.catalog, config.format.overrides);
+    return ok(effectiveCatalog);
   }
 
   static create<TState, TIntent>(
     config: AuthorityConfig<TState, TIntent>,
   ): Outcome<AuthorityOwner<TState, TIntent>> {
-    const ring = validateSeatRing(config.seed.seats, config.format.teams);
-    if (!ring.ok) return ring;
-    const effectiveCatalog = config.catalogAlreadyOverridden
-      ? config.catalog
-      : applyFormatOverrides(config.catalog, config.format.overrides);
+    const validated = AuthorityOwner.validateConfig(config);
+    if (!validated.ok) return validated;
+    const effectiveCatalog = validated.value;
     const created = config.module.createInitialState(
       config.seed,
       config.format,
@@ -172,6 +255,31 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     );
     if (!created.ok) return created;
     return ok(new AuthorityOwner(config, effectiveCatalog, created.value));
+  }
+
+  static restoreFromCheckpoint<TState, TIntent>(
+    config: AuthorityConfig<TState, TIntent>,
+    checkpoint: AuthorityCheckpoint<TState>,
+  ): Outcome<AuthorityOwner<TState, TIntent>> {
+    const validated = AuthorityOwner.validateConfig(config);
+    if (!validated.ok) return validated;
+    const initialState = config.trustedPureModule
+      ? checkpoint.state
+      : clone(checkpoint.state);
+    const owner = new AuthorityOwner(config, validated.value, initialState);
+    owner.revision = checkpoint.revision;
+    owner.eventSeq = checkpoint.eventSeq;
+    owner.gameOver = checkpoint.gameOver ? clone(checkpoint.gameOver) : null;
+    return ok(owner);
+  }
+
+  exportCheckpoint(): AuthorityCheckpoint<TState> {
+    return {
+      revision: this.revision,
+      eventSeq: this.eventSeq,
+      gameOver: this.gameOver ? clone(this.gameOver) : null,
+      state: clone(this.state),
+    };
   }
 
   private ctx(nowMs?: number): DispatchContext {
@@ -224,15 +332,42 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
 
   project(
     viewer: SeatViewer,
-    opts?: { skipLegalActions?: boolean; omitTopology?: boolean },
+    opts?: {
+      skipLegalActions?: boolean;
+      omitTopology?: boolean;
+      skipClone?: boolean;
+    },
   ): RecipientProjection {
     const skipLegalActions = opts?.skipLegalActions === true;
     const omitTopology = opts?.omitTopology === true;
+    const skipClone = opts?.skipClone === true;
     const ctx = this.ctx();
     if (skipLegalActions) ctx.skipLegalActions = true;
     const raw = this.module.projectForSeat(this.state, viewer, ctx);
     let proj: RecipientProjection;
-    if (omitTopology) {
+    if (skipClone) {
+      if (omitTopology) {
+        const partial: Record<string, unknown> = {};
+        const src = raw as Record<string, unknown>;
+        for (const k in src) {
+          if (!Object.prototype.hasOwnProperty.call(src, k) || k === "topology")
+            continue;
+          if (k === "__proto__") {
+            Object.defineProperty(partial, k, {
+              value: src[k],
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          } else {
+            partial[k] = src[k];
+          }
+        }
+        proj = partial as RecipientProjection;
+      } else {
+        proj = { ...raw };
+      }
+    } else if (omitTopology) {
       const partial: Record<string, unknown> = {};
       const src = raw as Record<string, unknown>;
       for (const k in src) {
@@ -257,10 +392,13 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       if (!proj.gameOver) proj.phase = "terminal";
       proj.gameOver = this.getGameOver();
       proj.legalActions = null;
+      if (proj.turn) proj.turn = { ...proj.turn, prioritySeats: [] };
     } else if (skipLegalActions) {
       proj.legalActions = null;
     } else if (proj.legalActions) {
-      proj.legalActions.revision = this.revision;
+      proj.legalActions = skipClone
+        ? { ...proj.legalActions, revision: this.revision }
+        : ((proj.legalActions.revision = this.revision), proj.legalActions);
     }
     proj.protocolVersion = PLATFORM_PROTOCOL_VERSION;
     proj.matchId = this.matchId;
@@ -274,6 +412,11 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
   projectForUser(
     userId: string,
     hotseatViewSeat?: number,
+    opts?: {
+      skipLegalActions?: boolean;
+      omitTopology?: boolean;
+      skipClone?: boolean;
+    },
   ): RecipientProjection {
     if (
       this.hotseatOwnerUserId &&
@@ -281,11 +424,12 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       hotseatViewSeat !== undefined &&
       this.seed.seats.some((s) => s.seatIndex === hotseatViewSeat)
     ) {
-      return this.project({ kind: "seat", seatIndex: hotseatViewSeat });
+      return this.project({ kind: "seat", seatIndex: hotseatViewSeat }, opts);
     }
     const seat = this.getSeatForUser(userId);
-    if (seat !== null) return this.project({ kind: "seat", seatIndex: seat });
-    return this.project({ kind: "spectator" });
+    if (seat !== null)
+      return this.project({ kind: "seat", seatIndex: seat }, opts);
+    return this.project({ kind: "spectator" }, opts);
   }
 
   /** Force a terminal outcome from server lifecycle clocks (e.g. timeout forfeit). */
@@ -446,16 +590,18 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     this.busy = true;
     try {
       // Isolate even a module that mutates its input before rejection or failure.
-      const state = clone(this.state);
-      const result =
-        env.concede && this.module.concede
-          ? this.module.concede(state, seatIndex, this.ctx(nowMs))
-          : this.module.dispatch(
-              state,
-              seatIndex,
-              clone(env.intent ?? { kind: "concede" }) as TIntent,
-              this.ctx(nowMs),
-            );
+      const state = this.trustedPureModule ? this.state : clone(this.state);
+      const useModuleConcede = Boolean(env.concede && this.module.concede);
+      const result = useModuleConcede
+        ? this.module.concede!(state, seatIndex, this.ctx(nowMs))
+        : this.module.dispatch(
+            state,
+            seatIndex,
+            (this.trustedPureModule
+              ? (env.intent ?? { kind: "concede" })
+              : clone(env.intent ?? { kind: "concede" })) as TIntent,
+            this.ctx(nowMs),
+          );
       if (!result.ok)
         return cacheRejection(
           "RULE_REJECTED",
@@ -479,14 +625,6 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
         events[i] = ev;
       }
       const gameOver = clone(result.value.gameOver ?? null);
-      const action: ReplayActionRecord = {
-        revision,
-        seatIndex,
-        events,
-        timestampMs: nowMs,
-      };
-      if (env.concede) action.concede = true;
-      if (env.intent) action.intent = clone(env.intent);
       if (!this.record(ledgers.accepted, requestId, canonical, receipt))
         return unchanged(reject("ADMISSION_CAPACITY_REACHED"));
       this.ledgers[userId] = ledgers;
@@ -494,14 +632,24 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       this.revision = revision;
       this.eventSeq = baseSeq + events.length;
       this.gameOver = gameOver;
-      for (const ev of events) this.allEvents.push(ev);
-      this.actionLog.push(action);
+      if (!this.replayMode) {
+        const action: ReplayActionRecord = {
+          revision,
+          seatIndex,
+          events,
+          timestampMs: nowMs,
+        };
+        if (env.concede) action.concede = true;
+        if (env.intent && !useModuleConcede) action.intent = clone(env.intent);
+        for (const ev of events) this.allEvents.push(ev);
+        this.actionLog.push(action);
+      }
       return {
         receipt,
         replayed: false,
         changed: true,
         events: clone(events),
-        gameOver: this.getGameOver(),
+        gameOver: gameOver ? clone(gameOver) : null,
       };
     } catch {
       return cacheRejection(
@@ -548,16 +696,18 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     this.busy = true;
     try {
       // Isolate even a module that mutates its input before rejection or failure.
-      const state = clone(this.state);
-      const result =
-        step.concede && this.module.concede
-          ? this.module.concede(state, step.seatIndex, this.ctx(nowMs))
-          : this.module.dispatch(
-              state,
-              step.seatIndex,
-              clone(step.intent ?? { kind: "concede" }) as TIntent,
-              this.ctx(nowMs),
-            );
+      const state = this.trustedPureModule ? this.state : clone(this.state);
+      const useModuleConcede = Boolean(step.concede && this.module.concede);
+      const result = useModuleConcede
+        ? this.module.concede!(state, step.seatIndex, this.ctx(nowMs))
+        : this.module.dispatch(
+            state,
+            step.seatIndex,
+            (this.trustedPureModule
+              ? (step.intent ?? { kind: "concede" })
+              : clone(step.intent ?? { kind: "concede" })) as TIntent,
+            this.ctx(nowMs),
+          );
       if (!result.ok) {
         return fail(
           "RULE_REJECTED",
@@ -569,7 +719,10 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       const rawEvents = result.value.events;
       const events: MatchEvent[] = new Array(rawEvents.length);
       for (let i = 0; i < rawEvents.length; i++) {
-        const ev = clone(rawEvents[i]!);
+        const ev =
+          this.trustedPureModule && this.replayMode
+            ? { ...rawEvents[i]!, seq: baseSeq + i + 1 }
+            : clone(rawEvents[i]!);
         ev.seq = baseSeq + i + 1;
         events[i] = ev;
       }
@@ -587,7 +740,8 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
           timestampMs: nowMs,
         };
         if (step.concede) action.concede = true;
-        if (step.intent) action.intent = clone(step.intent);
+        if (step.intent && !useModuleConcede)
+          action.intent = clone(step.intent);
         this.actionLog.push(action);
       }
       return ok({

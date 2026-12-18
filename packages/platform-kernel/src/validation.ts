@@ -1,4 +1,4 @@
-import { canonicalJson, utf8ByteLength } from "./facilities.js";
+import { utf8ByteLength } from "./facilities.js";
 import {
   decodeBoundedJson,
   validateBoundedJsonValue,
@@ -53,7 +53,7 @@ export function parseWireIntentEnvelope(
   } else {
     const res = validateBoundedJsonValue(raw);
     if (!res.ok) return { ...res, message: "Invalid JSON envelope" };
-    if (utf8ByteLength(canonicalJson(raw)) > MAX_INPUT_BYTES)
+    if (utf8ByteLength(JSON.stringify(raw) ?? "") > MAX_INPUT_BYTES)
       return { ok: false, code: "INPUT_LIMIT", message: "Envelope too large" };
   }
   if (!isPlainObject(obj)) {

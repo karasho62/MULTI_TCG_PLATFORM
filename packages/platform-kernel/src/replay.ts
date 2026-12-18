@@ -1,6 +1,8 @@
 import {
   MAX_LEDGER_RECORDS,
   AuthorityOwner,
+  type AuthorityCheckpoint,
+  type AuthorityConfig,
   type ReplayActionRecord,
 } from "./authority.js";
 import { isDeepStrictEqual, clone } from "./facilities.js";
@@ -41,12 +43,51 @@ export type ReplayFrame = {
   projection: RecipientProjection;
 };
 
+export type ReplayCheckpoint = {
+  readonly replayId: string;
+  readonly completedActions: number;
+  readonly revision: number;
+};
+
+type InternalReplayCheckpoint = {
+  replayId: string;
+  packId: string;
+  packVersion: string;
+  formatId: string;
+  seed: MatchSeed;
+  overrides: FormatPolicy["overrides"];
+  catalogAlreadyOverridden: boolean;
+  actionsPrefix: ReplayActionRecord[];
+  completedActions: number;
+  authority: AuthorityCheckpoint;
+};
+
+function actionsPrefixMatches(
+  prefix: ReplayActionRecord[],
+  actions: ReplayActionRecord[],
+  count: number,
+): boolean {
+  if (prefix.length !== count || actions.length < count) return false;
+  for (let i = 0; i < count; i++) {
+    const a = prefix[i];
+    const b = actions[i];
+    if (a !== b && !isDeepStrictEqual(a, b)) return false;
+  }
+  return true;
+}
+
+const CHECKPOINT_STORE =
+  typeof WeakMap === "function"
+    ? new WeakMap<ReplayCheckpoint, InternalReplayCheckpoint>()
+    : null;
+
 export type ReplayTimelineChunk = {
   totalFrames: number;
   startStep: number;
   nextStartStep: number;
   truncated: boolean;
   topology?: BoardTopologySpec;
+  checkpoint?: ReplayCheckpoint;
   frames: ReplayFrame[];
 };
 
@@ -67,6 +108,8 @@ export type BuildReplayTimelineChunkParams<TState, TIntent> =
     maxBuildMs?: number;
     includeLegalActions?: boolean;
     omitFrameTopology?: boolean;
+    checkpoint?: ReplayCheckpoint;
+    trustedPureModule?: boolean;
   };
 
 /**
@@ -109,6 +152,12 @@ export function buildReplayTimelineChunk<TState, TIntent>(
     replay.formatId !== format.formatId
   )
     return fail("REPLAY_MISMATCH", "Replay pack or format mismatch");
+  if (replay.seed.randomSeed === "[REDACTED]") {
+    return fail(
+      "INVALID_REPLAY_PARAMS",
+      "Replay seed is redacted and cannot be simulated",
+    );
+  }
 
   const startStep = params.startStep ?? 0;
   if (!Number.isInteger(startStep) || startStep < 0) {
@@ -163,7 +212,7 @@ export function buildReplayTimelineChunk<TState, TIntent>(
   const seatSet: Record<number, boolean> = Object.create(null);
   for (const s of replay.seed.seats) seatSet[s.seatIndex] = true;
 
-  const created = AuthorityOwner.create({
+  const authConfig: AuthorityConfig<TState, TIntent> = {
     module,
     seed: replay.seed,
     format,
@@ -171,26 +220,98 @@ export function buildReplayTimelineChunk<TState, TIntent>(
     ...(params.catalogAlreadyOverridden
       ? { catalogAlreadyOverridden: true }
       : {}),
+    ...(params.trustedPureModule ? { trustedPureModule: true } : {}),
     membership,
     maxLedgerRecords: Math.max(MAX_LEDGER_RECORDS, replay.actions.length + 16),
     replayMode: true,
-  });
-  if (!created.ok) return created;
+  };
 
-  const owner = created.value;
+  let resumeActionIndex = 0;
+  let owner: AuthorityOwner<TState, TIntent> | null = null;
+  const rawCheckpoint = params.checkpoint;
+  const internalCheckpoint =
+    rawCheckpoint && CHECKPOINT_STORE
+      ? CHECKPOINT_STORE.get(rawCheckpoint)
+      : undefined;
+  const catalogAlreadyOverridden = params.catalogAlreadyOverridden === true;
+  if (
+    internalCheckpoint &&
+    internalCheckpoint.replayId === replay.replayId &&
+    internalCheckpoint.packId === module.packId &&
+    internalCheckpoint.packVersion === module.packVersion &&
+    internalCheckpoint.formatId === format.formatId &&
+    internalCheckpoint.catalogAlreadyOverridden === catalogAlreadyOverridden &&
+    internalCheckpoint.completedActions >= 0 &&
+    internalCheckpoint.completedActions <= totalSteps &&
+    (startStep === 0
+      ? internalCheckpoint.completedActions === 0
+      : internalCheckpoint.completedActions <= startStep) &&
+    isDeepStrictEqual(internalCheckpoint.seed, replay.seed) &&
+    isDeepStrictEqual(internalCheckpoint.overrides, format.overrides) &&
+    actionsPrefixMatches(
+      internalCheckpoint.actionsPrefix,
+      replay.actions,
+      internalCheckpoint.completedActions,
+    )
+  ) {
+    const restored = AuthorityOwner.restoreFromCheckpoint(
+      authConfig,
+      internalCheckpoint.authority as AuthorityCheckpoint<TState>,
+    );
+    if (restored.ok) {
+      owner = restored.value;
+      resumeActionIndex = internalCheckpoint.completedActions;
+    }
+  }
+  if (!owner) {
+    const created = AuthorityOwner.create(authConfig);
+    if (!created.ok) return created;
+    owner = created.value;
+  }
+
   const startedAt = Date.now();
   let chunkTopology: BoardTopologySpec | undefined;
   const frames: ReplayFrame[] = [];
+  const skipProjClone = params.trustedPureModule === true;
 
-  function projectFrame() {
+  function makeCheckpoint(
+    completedActions: number,
+  ): ReplayCheckpoint | undefined {
+    if (!CHECKPOINT_STORE) return undefined;
+    const token: ReplayCheckpoint = {
+      replayId: replay.replayId,
+      completedActions,
+      revision: owner!.getRevision(),
+    };
+    CHECKPOINT_STORE.set(token, {
+      replayId: replay.replayId,
+      packId: module.packId,
+      packVersion: module.packVersion,
+      formatId: format.formatId,
+      seed: clone(replay.seed),
+      overrides: clone(format.overrides),
+      catalogAlreadyOverridden,
+      actionsPrefix: replay.actions.slice(0, completedActions),
+      completedActions,
+      authority: owner!.exportCheckpoint(),
+    });
+    return token;
+  }
+
+  function projectFrame(): {
+    projection: RecipientProjection;
+    seatTeamMap: Record<number, string | undefined>;
+  } {
     const canOmitTopology = omitFrameTopology && chunkTopology !== undefined;
-    const projection = owner.project(viewer, {
+    const projection = owner!.project(viewer, {
       skipLegalActions: !includeLegalActions,
       omitTopology: canOmitTopology,
+      skipClone: skipProjClone,
     });
+    const seatTeamMap = buildSeatTeamMap(projection);
     if (redactForViewer && projection.recentEvents.length > 0) {
       projection.recentEvents = projection.recentEvents.filter(
-        visibleTo(projection, viewer),
+        visibleTo(seatTeamMap, viewer),
       );
     }
     if (omitFrameTopology) {
@@ -199,7 +320,7 @@ export function buildReplayTimelineChunk<TState, TIntent>(
       }
       delete (projection as { topology?: BoardTopologySpec }).topology;
     }
-    return projection;
+    return { projection, seatTeamMap };
   }
 
   if (startStep === 0) {
@@ -207,7 +328,7 @@ export function buildReplayTimelineChunk<TState, TIntent>(
       stepIndex: 0,
       totalSteps,
       action: null,
-      projection: projectFrame(),
+      projection: projectFrame().projection,
     });
     if (totalSteps === 0) {
       if (!isDeepStrictEqual(owner.getGameOver(), replay.gameOver))
@@ -224,6 +345,7 @@ export function buildReplayTimelineChunk<TState, TIntent>(
       });
     }
     if (frames.length >= maxFrames || Date.now() - startedAt >= maxBuildMs) {
+      const checkpoint = makeCheckpoint(0);
       return ok({
         totalFrames,
         startStep,
@@ -232,12 +354,13 @@ export function buildReplayTimelineChunk<TState, TIntent>(
         ...(omitFrameTopology && chunkTopology
           ? { topology: chunkTopology }
           : {}),
+        ...(checkpoint ? { checkpoint } : {}),
         frames,
       });
     }
   }
 
-  for (let i = 0; i < totalSteps; i++) {
+  for (let i = resumeActionIndex; i < totalSteps; i++) {
     const act = replay.actions[i];
     if (!isPlainObject(act)) {
       return fail("REPLAY_DIVERGENCE", `Malformed action record at step ${i}`);
@@ -279,14 +402,14 @@ export function buildReplayTimelineChunk<TState, TIntent>(
 
     const stepIndex = i + 1;
     if (stepIndex >= startStep) {
-      const projection = projectFrame();
+      const { projection, seatTeamMap } = projectFrame();
       frames.push({
         stepIndex,
         totalSteps,
         action:
           params.redactForViewer === false
             ? clone(act)
-            : redact(act, projection, viewer),
+            : redact(act, seatTeamMap, viewer),
         projection,
       });
       const nextStartStep = stepIndex + 1;
@@ -305,6 +428,7 @@ export function buildReplayTimelineChunk<TState, TIntent>(
         });
       }
       if (frames.length >= maxFrames || Date.now() - startedAt >= maxBuildMs) {
+        const checkpoint = makeCheckpoint(i + 1);
         return ok({
           totalFrames,
           startStep,
@@ -313,6 +437,7 @@ export function buildReplayTimelineChunk<TState, TIntent>(
           ...(omitFrameTopology && chunkTopology
             ? { topology: chunkTopology }
             : {}),
+          ...(checkpoint ? { checkpoint } : {}),
           frames,
         });
       }
@@ -331,14 +456,29 @@ export function buildReplayTimelineChunk<TState, TIntent>(
   });
 }
 
+function buildSeatTeamMap(
+  projection: RecipientProjection,
+): Record<number, string | undefined> {
+  const map: Record<number, string | undefined> = Object.create(null);
+  for (const seat of projection.seats) {
+    map[seat.seatIndex] = seat.teamId;
+  }
+  for (const team of projection.teams ?? []) {
+    for (const s of team.seats) {
+      map[s] = team.teamId;
+    }
+  }
+  return map;
+}
+
 function redact(
   record: ReplayActionRecord,
-  projection: RecipientProjection,
+  seatTeamMap: Record<number, string | undefined>,
   viewer: SeatViewer,
 ): ReplayActionRecord {
   const viewerTeam =
-    viewer.kind === "seat" ? teamId(projection, viewer.seatIndex) : undefined;
-  const visible = visibleTo(projection, viewer, viewerTeam);
+    viewer.kind === "seat" ? seatTeamMap[viewer.seatIndex] : undefined;
+  const visible = visibleTo(seatTeamMap, viewer, viewerTeam);
   const events: MatchEvent[] = [];
   for (let i = 0; i < record.events.length; i++) {
     const ev = record.events[i]!;
@@ -348,7 +488,7 @@ function redact(
     viewer.kind === "seat" &&
     (viewer.seatIndex === record.seatIndex ||
       (viewerTeam !== undefined &&
-        viewerTeam === teamId(projection, record.seatIndex)));
+        viewerTeam === seatTeamMap[record.seatIndex]));
   let intent: Record<string, unknown> | undefined;
   if (record.intent) {
     if (canSeeIntent) {
@@ -369,15 +509,8 @@ function redact(
     timestampMs: record.timestampMs,
   };
 }
-function teamId(projection: RecipientProjection, index: number) {
-  for (const team of projection.teams ?? [])
-    if (team.seats.indexOf(index) >= 0) return team.teamId;
-  for (const seat of projection.seats)
-    if (seat.seatIndex === index) return seat.teamId;
-  return undefined;
-}
 function visibleTo(
-  projection: RecipientProjection,
+  seatTeamMap: Record<number, string | undefined>,
   viewer: SeatViewer,
   resolvedTeam?: string,
 ) {
@@ -385,7 +518,7 @@ function visibleTo(
     resolvedTeam !== undefined
       ? resolvedTeam
       : viewer.kind === "seat"
-        ? teamId(projection, viewer.seatIndex)
+        ? seatTeamMap[viewer.seatIndex]
         : undefined;
   return ({ visibility: v }: MatchEvent) => {
     if (!v || v.kind === "public") return true;

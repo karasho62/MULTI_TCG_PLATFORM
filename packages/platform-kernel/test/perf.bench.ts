@@ -1,0 +1,354 @@
+import assert from "node:assert/strict";
+import {
+  AuthorityOwner,
+  buildReplayTimelineChunk,
+  canonicalJson,
+  ok,
+  PLATFORM_PROTOCOL_VERSION,
+  type CardCatalog,
+  type FormatPolicy,
+  type GameModule,
+  type ReplayCheckpoint,
+  type ReplayRecord,
+} from "../src/index.js";
+import { runPerfSuite } from "./perf-harness.js";
+
+type BenchUnit = { id: string; hp: number; tags: string[] };
+type BenchState = { step: number; active: number; units: BenchUnit[] };
+type BenchIntent = { kind: "act"; tag: string };
+
+function makeBenchFixture(unitCount = 240) {
+  const topology = {
+    layoutMode: "ffa_ring" as const,
+    cardZones: [0, 1, 2, 3].map((i) => ({
+      zoneId: `board-${i}`,
+      label: { en: `Board ${i}` },
+      owner: "seat" as const,
+      visibility: "public" as const,
+      kind: "row" as const,
+      anchor: "front_row" as const,
+    })),
+  };
+
+  const module: GameModule<BenchState, BenchIntent> = {
+    packId: "kernel-bench",
+    packVersion: "1.0.0",
+    boardTopology: topology,
+    validateDeck: () => ok(true),
+    createInitialState: () =>
+      ok({
+        step: 0,
+        active: 0,
+        units: Array.from({ length: unitCount }, (_, i) => ({
+          id: `u-${i}`,
+          hp: 5,
+          tags: ["unit", `s${i % 4}`],
+        })),
+      }),
+    dispatch(state, seatIndex, intent) {
+      const nextStep = state.step + 1;
+      const units = state.units.slice();
+      const targetIdx = nextStep % units.length;
+      const target = units[targetIdx]!;
+      units[targetIdx] = { ...target, hp: target.hp + 1 };
+      return ok({
+        state: {
+          step: nextStep,
+          active: (seatIndex + 1) % 4,
+          units,
+        },
+        events: [
+          {
+            seq: 0,
+            kind: "step",
+            actorSeat: seatIndex,
+            payload: { step: nextStep, tag: intent.tag },
+            visibility: { kind: "public" },
+          },
+          {
+            seq: 0,
+            kind: "priv",
+            actorSeat: seatIndex,
+            payload: { secret: intent.tag },
+            visibility: { kind: "seat", seatIndex },
+          },
+        ],
+        gameOver: null,
+      });
+    },
+    projectForSeat(state, viewer) {
+      return {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: "bench-m",
+        packId: "kernel-bench",
+        packVersion: "1.0.0",
+        formatId: "bench-ffa",
+        revision: state.step,
+        turnNumber: state.step + 1,
+        phase: "main",
+        viewer,
+        seats: [0, 1, 2, 3].map((seatIndex) => ({
+          seatIndex,
+          playerId: `u${seatIndex}`,
+          eliminated: false,
+        })),
+        turn: {
+          activeSeats: [state.active],
+          turnDirection: "clockwise",
+          prioritySeats: [state.active],
+        },
+        topology,
+        zones: [0, 1, 2, 3].map((seatIndex) => {
+          const seatUnits = state.units.filter(
+            (_, idx) => idx % 4 === seatIndex,
+          );
+          return {
+            zoneId: `board-${seatIndex}`,
+            ownerScope: "seat",
+            ownerSeat: seatIndex,
+            visibility: "public",
+            count: seatUnits.length,
+            entities: seatUnits.map((u) => ({
+              ref: { entityId: u.id, generation: 0 },
+              entityKind: "card",
+              ownerSeat: seatIndex,
+              controllerSeat: seatIndex,
+              zoneId: `board-${seatIndex}`,
+              stats: { hp: u.hp },
+              counters: {},
+              badges: [],
+              attachments: [],
+            })),
+          };
+        }),
+        combat: null,
+        recentEvents: [],
+        legalActions: null,
+        gameOver: null,
+      };
+    },
+    queryLegalActions: (_s, seatIndex) => ({
+      seatIndex,
+      revision: 0,
+      actions: [],
+      prompt: null,
+      canConcede: true,
+    }),
+    extractClockFacts: (s) => ({
+      terminal: false,
+      turnNumber: s.step + 1,
+      turnOwnerSeats: [s.active],
+      decisionSeats: [],
+      turnClockRunning: true,
+      decisionClockRunning: false,
+    }),
+  };
+
+  const format: FormatPolicy = {
+    formatId: "bench-ffa",
+    name: { en: "Bench FFA" },
+    seatCount: 4,
+    turnSchedule: "alternating_seat",
+    roomKind: "single_table",
+    deckRules: { sections: [] },
+    banlist: {},
+  };
+  const catalog: CardCatalog = {
+    packId: "kernel-bench",
+    packVersion: "1.0.0",
+    cards: {},
+  };
+  const seed = {
+    matchId: "bench-m",
+    packId: "kernel-bench",
+    packVersion: "1.0.0",
+    formatId: "bench-ffa",
+    randomSeed: "bench-seed",
+    seats: [0, 1, 2, 3].map((seatIndex) => ({
+      seatIndex,
+      playerId: `u${seatIndex}`,
+      deck: { sections: {} },
+    })),
+  };
+  const membership = [0, 1, 2, 3].map((seatIndex) => ({
+    userId: `u${seatIndex}`,
+    seatIndex,
+  }));
+
+  return { module, format, catalog, seed, membership };
+}
+
+function buildReplay(steps: number): {
+  fixture: ReturnType<typeof makeBenchFixture>;
+  replay: ReplayRecord;
+  tailCheckpoint: ReplayCheckpoint | undefined;
+} {
+  const fixture = makeBenchFixture(240);
+  const created = AuthorityOwner.create({
+    ...fixture,
+    trustedPureModule: true,
+  });
+  assert.ok(created.ok);
+  const auth = created.value;
+  for (let i = 0; i < steps; i++) {
+    const seat = i % 4;
+    const res = auth.dispatch(`u${seat}`, {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: "bench-m",
+      requestId: `req-${i}`,
+      expectedRevision: i,
+      intent: { kind: "act", tag: `t-${i}` },
+    });
+    assert.equal(res.receipt.result, "accepted");
+  }
+  const replay: ReplayRecord = {
+    schema: "tcg-replay-1",
+    replayId: `rep-${steps}`,
+    packId: "kernel-bench",
+    packVersion: "1.0.0",
+    formatId: "bench-ffa",
+    recordedAtMs: 1000,
+    seed: fixture.seed,
+    actions: auth.getActionLog(),
+    gameOver: auth.getGameOver(),
+  };
+
+  let tailCheckpoint: ReplayCheckpoint | undefined;
+  if (steps >= 450) {
+    const pre = buildReplayTimelineChunk({
+      ...fixture,
+      replay,
+      viewer: { kind: "spectator" },
+      startStep: 0,
+      maxFrames: 450,
+      includeLegalActions: false,
+      omitFrameTopology: true,
+      trustedPureModule: true,
+    });
+    assert.ok(pre.ok);
+    tailCheckpoint = pre.value.checkpoint;
+  }
+  return { fixture, replay, tailCheckpoint };
+}
+
+const fixture40 = makeBenchFixture(40);
+const { fixture, replay, tailCheckpoint } = buildReplay(500);
+const envelopes = Array.from({ length: 5000 }, (_, i) => ({
+  protocolVersion: PLATFORM_PROTOCOL_VERSION,
+  matchId: "bench-m",
+  requestId: `req-${i}`,
+  expectedRevision: i,
+  actingSeat: i % 4,
+  intent: {
+    kind: "attack",
+    actionId: `act-${i}`,
+    sourceRef: { entityId: `u-${i}`, generation: 0 },
+    targetTeamId: "seat-1",
+  },
+}));
+
+await runPerfSuite("platform-kernel", [
+  {
+    id: "B1a",
+    name: "4P 300-step dispatch + project (4 seats + spectator)",
+    softWarnMs: 200,
+    hardFailMs: 450,
+    fn() {
+      const created = AuthorityOwner.create({
+        ...fixture40,
+        trustedPureModule: true,
+      });
+      if (!created.ok) throw new Error("AuthorityOwner.create failed");
+      const auth = created.value;
+      for (let i = 0; i < 300; i++) {
+        const seat = i % 4;
+        const out = auth.dispatch(`u${seat}`, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: "bench-m",
+          requestId: `b1a-${i}`,
+          expectedRevision: i,
+          intent: { kind: "act", tag: `t-${i}` },
+        });
+        if (out.receipt.result !== "accepted") {
+          throw new Error("dispatch rejected");
+        }
+        for (let v = 0; v < 4; v++) {
+          auth.project(
+            { kind: "seat", seatIndex: v },
+            { skipLegalActions: true, omitTopology: i > 0, skipClone: true },
+          );
+        }
+        auth.project(
+          { kind: "spectator" },
+          { skipLegalActions: true, omitTopology: i > 0, skipClone: true },
+        );
+      }
+    },
+  },
+  {
+    id: "B1b",
+    name: "500-step 4P 50x11 chunked replay with checkpoint resume",
+    softWarnMs: 140,
+    hardFailMs: 250,
+    fn() {
+      let cursor = 0;
+      let checkpoint: ReplayCheckpoint | undefined;
+      let frames = 0;
+      let chunks = 0;
+      while (true) {
+        const res = buildReplayTimelineChunk({
+          ...fixture,
+          replay,
+          viewer: { kind: "spectator" },
+          startStep: cursor,
+          maxFrames: 50,
+          includeLegalActions: false,
+          omitFrameTopology: true,
+          trustedPureModule: true,
+          ...(checkpoint ? { checkpoint } : {}),
+        });
+        if (!res.ok) throw new Error("chunk failed");
+        frames += res.value.frames.length;
+        chunks++;
+        if (!res.value.truncated) break;
+        cursor = res.value.nextStartStep;
+        checkpoint = res.value.checkpoint;
+      }
+      assert.equal(frames, 501);
+      assert.equal(chunks, 11);
+    },
+    check() {
+      const t0 = performance.now();
+      const tail = buildReplayTimelineChunk({
+        ...fixture,
+        replay,
+        viewer: { kind: "spectator" },
+        startStep: 450,
+        maxFrames: 51,
+        includeLegalActions: false,
+        omitFrameTopology: true,
+        trustedPureModule: true,
+        ...(tailCheckpoint ? { checkpoint: tailCheckpoint } : {}),
+      });
+      const tailMs = Math.round((performance.now() - t0) * 10) / 10;
+      assert.ok(tail.ok);
+      assert.equal(tail.value.frames.length, 51);
+      assert.equal(tail.value.truncated, false);
+      assert.ok(tailMs <= 40, `tail chunk took ${tailMs}ms (> 40ms)`);
+      return { tailMs };
+    },
+  },
+  {
+    id: "B1c",
+    name: "canonicalJson x5000 envelopes",
+    softWarnMs: 35,
+    hardFailMs: 75,
+    fn() {
+      let totalLen = 0;
+      for (let i = 0; i < envelopes.length; i++) {
+        totalLen += canonicalJson(envelopes[i]).length;
+      }
+      assert.ok(totalLen > 0);
+    },
+  },
+]);
