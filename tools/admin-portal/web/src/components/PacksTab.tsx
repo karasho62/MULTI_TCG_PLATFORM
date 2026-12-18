@@ -11,7 +11,23 @@ import type {
   PackSummary,
 } from "../../../server/studio-types.js";
 import { isAbortError, studioApi } from "../api.js";
-import { useI18n } from "../i18n.js";
+import { useI18n, type UiMessageKey } from "../i18n.js";
+
+const PACK_PAGE_SIZE = 25;
+const PRESET_PAGE_SIZE = 25;
+
+const ZONE_OWNER_KEY: Record<string, UiMessageKey> = {
+  seat: "packs.zone.owner_seat",
+  team: "packs.zone.owner_team",
+  shared: "packs.zone.owner_shared",
+};
+
+const ZONE_VIS_KEY: Record<string, UiMessageKey> = {
+  public: "packs.zone.vis_public",
+  team: "packs.zone.vis_team",
+  owner_only: "packs.zone.vis_owner_only",
+  hidden: "packs.zone.vis_hidden",
+};
 import { useJobStream } from "../useJobStream.js";
 import { ErrorBanner, type BannerState } from "./ErrorBanner.js";
 import { StreamConsoleHeader } from "./StreamConsoleHeader.js";
@@ -195,17 +211,41 @@ export function PacksTab({
     activePackId,
   );
   const [focusedPresetKey, setFocusedPresetKey] = useState<string | null>(null);
+  const [packPage, setPackPage] = useState(0);
+  const [presetPage, setPresetPage] = useState(0);
+  const [pendingSwitchConfirm, setPendingSwitchConfirm] = useState<{
+    kind: "format" | "preset";
+    nextId: string;
+    currentId: string;
+  } | null>(null);
   const packRowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
   const presetRowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
   const stageAllBtnRef = useRef<HTMLButtonElement | null>(null);
   const pendingUnmountFocusRef = useRef<string | null>(null);
 
+  const packTotalPages = Math.max(1, Math.ceil(packs.length / PACK_PAGE_SIZE));
+  const safePackPage = Math.min(packPage, packTotalPages - 1);
+  const pagedPacks = packs.slice(
+    safePackPage * PACK_PAGE_SIZE,
+    (safePackPage + 1) * PACK_PAGE_SIZE,
+  );
+  const presetValidations = detail?.presetValidations ?? [];
+  const presetTotalPages = Math.max(
+    1,
+    Math.ceil(presetValidations.length / PRESET_PAGE_SIZE),
+  );
+  const safePresetPage = Math.min(presetPage, presetTotalPages - 1);
+  const pagedPresets = presetValidations.slice(
+    safePresetPage * PRESET_PAGE_SIZE,
+    (safePresetPage + 1) * PRESET_PAGE_SIZE,
+  );
+
   useEffect(() => {
-    packRowRefs.current.length = packs.length;
+    packRowRefs.current.length = pagedPacks.length;
     const pendingPackId = pendingUnmountFocusRef.current;
     if (pendingPackId !== null) {
       pendingUnmountFocusRef.current = null;
-      const targetIdx = packs.findIndex((p) => p.packId === pendingPackId);
+      const targetIdx = pagedPacks.findIndex((p) => p.packId === pendingPackId);
       if (targetIdx >= 0) {
         setFocusedPackId(pendingPackId);
         packRowRefs.current[targetIdx]?.focus();
@@ -213,11 +253,11 @@ export function PacksTab({
         stageAllBtnRef.current?.focus();
       }
     }
-  }, [packs]);
+  }, [pagedPacks]);
 
   useEffect(() => {
-    presetRowRefs.current.length = detail?.presetValidations.length ?? 0;
-  }, [detail?.presetValidations.length]);
+    presetRowRefs.current.length = pagedPresets.length;
+  }, [pagedPresets.length]);
 
   const mountedRef = useRef(true);
   const loadAbortRef = useRef<AbortController | null>(null);
@@ -402,11 +442,24 @@ export function PacksTab({
       if (mountedRef.current) setCancelingJob(false);
     }
   }, [activeJob, cancelingJob]);
-  const handleSelectFormat = (formatId: string) => {
+  const applySelectFormat = (formatId: string) => {
     formatDirty.current = false;
     setSelectedFormatId(formatId);
     const found = detail?.manifest.formats.find((f) => f.formatId === formatId);
     setFormatJson(found ? JSON.stringify(found, null, 2) : "");
+  };
+
+  const handleSelectFormat = (formatId: string) => {
+    if (formatId !== selectedFormatId && formatDirty.current) {
+      setPendingSwitchConfirm({
+        kind: "format",
+        nextId: formatId,
+        currentId: selectedFormatId,
+      });
+      return;
+    }
+    setPendingSwitchConfirm(null);
+    applySelectFormat(formatId);
   };
 
   const handleApplyBanEntry = () => {
@@ -425,7 +478,8 @@ export function PacksTab({
       setFormatJson(JSON.stringify(parsed, null, 2));
       setBanCardId("");
     } catch (err) {
-      const msg = `Format JSON is invalid: ${err instanceof Error ? err.message : String(err)}`;
+      const rawErr = err instanceof Error ? err.message : String(err);
+      const msg = t("packs.format.invalid_json", { error: rawErr });
       setFieldErrors((prev) => ({ ...prev, formatJson: msg }));
       setMessage({
         kind: "error",
@@ -466,7 +520,7 @@ export function PacksTab({
       setFormatJson(JSON.stringify(edited, null, 2));
       setMessage({
         kind: "ok",
-        text: `Saved format '${edited.formatId}' to manifest.json and re-validated all presets.`,
+        text: t("packs.format.saved_banner", { formatId: edited.formatId }),
       });
       setStatusAnnouncement(
         t("packs.announced.saved_format", { formatId: edited.formatId }),
@@ -492,7 +546,7 @@ export function PacksTab({
     }
   };
 
-  const handleSelectPreset = (presetId: string) => {
+  const applySelectPreset = (presetId: string) => {
     presetDirty.current = false;
     setSelectedPresetId(presetId);
     setValidateResult(null);
@@ -502,6 +556,19 @@ export function PacksTab({
     });
     const found = detail?.manifest.presets.find((p) => p.id === presetId);
     setPresetJson(found ? JSON.stringify(found, null, 2) : "");
+  };
+
+  const handleSelectPreset = (presetId: string) => {
+    if (presetId !== selectedPresetId && presetDirty.current) {
+      setPendingSwitchConfirm({
+        kind: "preset",
+        nextId: presetId,
+        currentId: selectedPresetId,
+      });
+      return;
+    }
+    setPendingSwitchConfirm(null);
+    applySelectPreset(presetId);
   };
 
   const handleSavePreset = async () => {
@@ -631,7 +698,10 @@ export function PacksTab({
       setBoardJson(JSON.stringify(updated.board, null, 2));
       setMessage({
         kind: "ok",
-        text: `Saved board topology (${updated.board.cardZones.length} zones) to ${updated.manifest.boardFile}.`,
+        text: t("packs.board.saved_banner", {
+          count: updated.board.cardZones.length,
+          file: updated.manifest.boardFile,
+        }),
       });
       setStatusAnnouncement(t("packs.announced.saved_board"));
       onRefreshPacks();
@@ -780,7 +850,10 @@ export function PacksTab({
         </div>
 
         <div className="table-wrap">
-          <table aria-label={t("packs.table_aria")}>
+          <table
+            aria-label={t("packs.table_aria")}
+            aria-rowcount={packs.length}
+          >
             <thead>
               <tr>
                 <th scope="col">{t("packs.th.pack")}</th>
@@ -792,12 +865,13 @@ export function PacksTab({
               </tr>
             </thead>
             <tbody>
-              {packs.map((p, idx) => (
+              {pagedPacks.map((p, idx) => (
                 <tr
                   key={p.packId}
                   ref={(el) => {
                     packRowRefs.current[idx] = el;
                   }}
+                  aria-rowindex={safePackPage * PACK_PAGE_SIZE + idx + 1}
                   tabIndex={p.packId === effectiveFocusedPackId ? 0 : -1}
                   aria-selected={p.packId === activePackId}
                   className={`selectable ${p.packId === activePackId ? "selected" : ""}`}
@@ -815,17 +889,17 @@ export function PacksTab({
                     }
                     let nextIdx = -1;
                     if (e.key === "ArrowDown") {
-                      nextIdx = Math.min(packs.length - 1, idx + 1);
+                      nextIdx = Math.min(pagedPacks.length - 1, idx + 1);
                     } else if (e.key === "ArrowUp") {
                       nextIdx = Math.max(0, idx - 1);
                     } else if (e.key === "Home") {
                       nextIdx = 0;
                     } else if (e.key === "End") {
-                      nextIdx = packs.length - 1;
+                      nextIdx = pagedPacks.length - 1;
                     }
-                    if (nextIdx >= 0 && packs[nextIdx]) {
+                    if (nextIdx >= 0 && pagedPacks[nextIdx]) {
                       e.preventDefault();
-                      setFocusedPackId(packs[nextIdx]!.packId);
+                      setFocusedPackId(pagedPacks[nextIdx]!.packId);
                       const rowEl = packRowRefs.current[nextIdx];
                       rowEl?.focus();
                       rowEl?.scrollIntoView?.({ block: "nearest" });
@@ -1023,6 +1097,43 @@ export function PacksTab({
             </tbody>
           </table>
         </div>
+        {packTotalPages > 1 && (
+          <nav
+            className="row-between muted"
+            aria-label={t("packs.pagination.nav_aria")}
+            style={{ fontSize: 12 }}
+          >
+            <div className="row" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="sm"
+                aria-disabled={safePackPage === 0}
+                onClick={() => {
+                  if (safePackPage > 0) setPackPage(safePackPage - 1);
+                }}
+              >
+                {t("packs.pagination.prev")}
+              </button>
+              <button
+                type="button"
+                className="sm"
+                aria-disabled={safePackPage + 1 >= packTotalPages}
+                onClick={() => {
+                  if (safePackPage + 1 < packTotalPages)
+                    setPackPage(safePackPage + 1);
+                }}
+              >
+                {t("packs.pagination.next")}
+              </button>
+            </div>
+            <span className="pill mono">
+              {t("packs.pagination.page_status", {
+                page: safePackPage + 1,
+                total: packTotalPages,
+              })}
+            </span>
+          </nav>
+        )}
 
         {activeJob && (
           <PackJobConsole
@@ -1166,6 +1277,48 @@ export function PacksTab({
                   <h4 style={{ margin: 0, fontSize: 13 }}>
                     {t("packs.subtab.formats")}
                   </h4>
+                  {pendingSwitchConfirm?.kind === "format" && (
+                    <div
+                      className="banner warn row-between"
+                      role="alertdialog"
+                      aria-label={t("packs.dirty.format_confirm", {
+                        formatId: pendingSwitchConfirm.currentId,
+                      })}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          setPendingSwitchConfirm(null);
+                        }
+                      }}
+                    >
+                      <span>
+                        {t("packs.dirty.format_confirm", {
+                          formatId: pendingSwitchConfirm.currentId,
+                        })}
+                      </span>
+                      <div className="row" style={{ gap: 6 }}>
+                        <button
+                          type="button"
+                          className="sm"
+                          autoFocus
+                          onClick={() => setPendingSwitchConfirm(null)}
+                        >
+                          {t("packs.dirty.stay_btn")}
+                        </button>
+                        <button
+                          type="button"
+                          className="sm danger"
+                          onClick={() => {
+                            const nextId = pendingSwitchConfirm.nextId;
+                            setPendingSwitchConfirm(null);
+                            applySelectFormat(nextId);
+                          }}
+                        >
+                          {t("packs.dirty.discard_btn")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div className="row-between">
                     <div className="row">
                       <select
@@ -1194,6 +1347,13 @@ export function PacksTab({
                         value={banCardId}
                         onChange={(e) => setBanCardId(e.target.value)}
                         onKeyDown={(e) => {
+                          if (
+                            e.nativeEvent.isComposing ||
+                            e.keyCode === 229 ||
+                            e.key === "Process"
+                          ) {
+                            return;
+                          }
                           if (
                             e.key === "Enter" &&
                             banCardId.trim() &&
@@ -1282,8 +1442,53 @@ export function PacksTab({
                   <h4 style={{ margin: 0, fontSize: 13 }}>
                     {t("packs.subtab.presets")}
                   </h4>
+                  {pendingSwitchConfirm?.kind === "preset" && (
+                    <div
+                      className="banner warn row-between"
+                      role="alertdialog"
+                      aria-label={t("packs.dirty.preset_confirm", {
+                        presetId: pendingSwitchConfirm.currentId,
+                      })}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          setPendingSwitchConfirm(null);
+                        }
+                      }}
+                    >
+                      <span>
+                        {t("packs.dirty.preset_confirm", {
+                          presetId: pendingSwitchConfirm.currentId,
+                        })}
+                      </span>
+                      <div className="row" style={{ gap: 6 }}>
+                        <button
+                          type="button"
+                          className="sm"
+                          autoFocus
+                          onClick={() => setPendingSwitchConfirm(null)}
+                        >
+                          {t("packs.dirty.stay_btn")}
+                        </button>
+                        <button
+                          type="button"
+                          className="sm danger"
+                          onClick={() => {
+                            const nextId = pendingSwitchConfirm.nextId;
+                            setPendingSwitchConfirm(null);
+                            applySelectPreset(nextId);
+                          }}
+                        >
+                          {t("packs.dirty.discard_btn")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div className="table-wrap">
-                    <table aria-label={t("packs.subtab.presets")}>
+                    <table
+                      aria-label={t("packs.subtab.presets")}
+                      aria-rowcount={presetValidations.length}
+                    >
                       <thead>
                         <tr>
                           <th scope="col">{t("packs.presets.th_id")}</th>
@@ -1293,14 +1498,14 @@ export function PacksTab({
                         </tr>
                       </thead>
                       <tbody>
-                        {detail.presetValidations.length === 0 ? (
+                        {pagedPresets.length === 0 ? (
                           <tr>
                             <td colSpan={4} className="muted">
                               {t("packs.empty_presets")}
                             </td>
                           </tr>
                         ) : (
-                          detail.presetValidations.map((pv, idx) => {
+                          pagedPresets.map((pv, idx) => {
                             const rowKey = `${pv.presetId}:${pv.formatId}`;
                             return (
                               <tr
@@ -1308,6 +1513,9 @@ export function PacksTab({
                                 ref={(el) => {
                                   presetRowRefs.current[idx] = el;
                                 }}
+                                aria-rowindex={
+                                  safePresetPage * PRESET_PAGE_SIZE + idx + 1
+                                }
                                 tabIndex={
                                   rowKey === effectiveFocusedPresetKey ? 0 : -1
                                 }
@@ -1325,7 +1533,7 @@ export function PacksTab({
                                     handleSelectPreset(pv.presetId);
                                     return;
                                   }
-                                  const rows = detail.presetValidations;
+                                  const rows = pagedPresets;
                                   let nextIdx = -1;
                                   if (e.key === "ArrowDown") {
                                     nextIdx = Math.min(
@@ -1391,6 +1599,44 @@ export function PacksTab({
                       </tbody>
                     </table>
                   </div>
+                  {presetTotalPages > 1 && (
+                    <nav
+                      className="row-between muted"
+                      aria-label={t("packs.pagination.nav_aria")}
+                      style={{ fontSize: 12 }}
+                    >
+                      <div className="row" style={{ gap: 6 }}>
+                        <button
+                          type="button"
+                          className="sm"
+                          aria-disabled={safePresetPage === 0}
+                          onClick={() => {
+                            if (safePresetPage > 0)
+                              setPresetPage(safePresetPage - 1);
+                          }}
+                        >
+                          {t("packs.pagination.prev")}
+                        </button>
+                        <button
+                          type="button"
+                          className="sm"
+                          aria-disabled={safePresetPage + 1 >= presetTotalPages}
+                          onClick={() => {
+                            if (safePresetPage + 1 < presetTotalPages)
+                              setPresetPage(safePresetPage + 1);
+                          }}
+                        >
+                          {t("packs.pagination.next")}
+                        </button>
+                      </div>
+                      <span className="pill mono">
+                        {t("packs.pagination.page_status", {
+                          page: safePresetPage + 1,
+                          total: presetTotalPages,
+                        })}
+                      </span>
+                    </nav>
+                  )}
 
                   <div className="row-between">
                     <select
@@ -1546,35 +1792,54 @@ export function PacksTab({
                         </tr>
                       </thead>
                       <tbody>
-                        {detail.board.cardZones.map((z) => (
-                          <tr key={z.zoneId}>
-                            <td className="mono">{z.zoneId}</td>
-                            <td>
-                              <div>{z.label.en}</div>
-                              <div className="muted" style={{ fontSize: 11.5 }}>
-                                {[z.label.ja, z.label.zh]
-                                  .filter(Boolean)
-                                  .join(" / ")}
-                              </div>
-                            </td>
-                            <td>
-                              <span className="pill">{z.owner}</span>
-                            </td>
-                            <td>
-                              <span className="pill">{z.visibility}</span>
-                            </td>
-                            <td className="mono">{z.kind}</td>
-                            <td className="mono">{z.anchor}</td>
-                            <td>
-                              {z.maxSlots !== undefined
-                                ? t("packs.board.max_slots", {
-                                    count: z.maxSlots,
-                                  })
-                                : t("packs.board.unbounded")}
-                              {z.ordered ? t("packs.board.ordered") : ""}
+                        {detail.board.cardZones.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="muted">
+                              {t("packs.board.empty_zones")}
                             </td>
                           </tr>
-                        ))}
+                        ) : (
+                          detail.board.cardZones.map((z) => {
+                            const zoneLabelText = resolveLocalizedText(
+                              z.label,
+                              locale,
+                            );
+                            const zoneLang =
+                              locale === "en" || Boolean(z.label[locale])
+                                ? locale
+                                : "en";
+                            const ownerKey = ZONE_OWNER_KEY[z.owner];
+                            const visKey = ZONE_VIS_KEY[z.visibility];
+                            return (
+                              <tr key={z.zoneId}>
+                                <td className="mono">{z.zoneId}</td>
+                                <td>
+                                  <div lang={zoneLang}>{zoneLabelText}</div>
+                                </td>
+                                <td>
+                                  <span className="pill">
+                                    {ownerKey ? t(ownerKey) : z.owner}
+                                  </span>
+                                </td>
+                                <td>
+                                  <span className="pill">
+                                    {visKey ? t(visKey) : z.visibility}
+                                  </span>
+                                </td>
+                                <td className="mono">{z.kind}</td>
+                                <td className="mono">{z.anchor}</td>
+                                <td>
+                                  {z.maxSlots !== undefined
+                                    ? t("packs.board.max_slots", {
+                                        count: z.maxSlots,
+                                      })
+                                    : t("packs.board.unbounded")}
+                                  {z.ordered ? t("packs.board.ordered") : ""}
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
                       </tbody>
                     </table>
                   </div>

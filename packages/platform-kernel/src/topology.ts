@@ -231,8 +231,12 @@ export type LegalActionSet = {
   canConcede: boolean;
 };
 
+export const PROJECTION_SCHEMA = "tcg-projection-1" as const;
+
 export type RecipientProjection = {
   protocolVersion: string;
+  schema?: typeof PROJECTION_SCHEMA;
+  topologyOmitted?: boolean;
   matchId: string;
   packId: string;
   packVersion: string;

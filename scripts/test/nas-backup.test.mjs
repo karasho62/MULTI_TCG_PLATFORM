@@ -716,3 +716,33 @@ test("multi-pack .env.nas integrates validateNasEnv, deriveNakamaHttpUrlFromBind
   assert.equal(restored.verifyReport.backupHealth.ageHours, 6);
   assert.equal(restored.verifyReport.backupHealth.sha256Verified, true);
 });
+
+test("nas-backup supports --project/-p, lists verify in usage error, and emits tcg-ops-report-1 JSON envelopes", () => {
+  const parsed = parseBackupArgs([
+    "backup",
+    "--project",
+    "custom-nas",
+    "--json",
+  ]);
+  assert.equal(parsed.subcommand, "backup");
+  assert.equal(parsed.project, "custom-nas");
+  assert.equal(parsed.json, true);
+
+  const parsedShort = parseBackupArgs([
+    "restore",
+    "-p",
+    "short-nas",
+    "--file",
+    "a.dump",
+  ]);
+  assert.equal(parsedShort.project, "short-nas");
+
+  const missingSub = spawnSync(process.execPath, [BACKUP_SCRIPT, "--json"], {
+    encoding: "utf8",
+  });
+  assert.equal(missingSub.status, 2);
+  const errJson = JSON.parse(missingSub.stdout);
+  assert.equal(errJson.schema, "tcg-ops-report-1");
+  assert.equal(errJson.ok, false);
+  assert.match(errJson.error, /verify/);
+});

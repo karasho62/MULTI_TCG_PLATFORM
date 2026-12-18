@@ -8,9 +8,14 @@ import {
   nextTurnSeats,
   ok,
   orderedPriorityRing,
+  parseWireIntentEnvelope,
   PLATFORM_PROTOCOL_VERSION,
   redactReplayRecord,
+  sha256,
+  sha256FirstUint32,
+  validateDeckAgainstFormat,
   type CardCatalog,
+  type DeckSubmission,
   type FormatPolicy,
   type GameModule,
   type ReplayCheckpoint,
@@ -253,6 +258,73 @@ const envelopes = Array.from({ length: 5000 }, (_, i) => ({
     targetTeamId: "seat-1",
   },
 }));
+
+const b1hInputs = Array.from(
+  { length: 256 },
+  (_, i) => `wave13-sha-bench-${i}`,
+);
+const b1hCards: CardCatalog["cards"] = {};
+const b1hMain: string[] = [];
+for (let i = 0; i < 100; i++) {
+  const cardId = `B1H-${i}`;
+  b1hCards[cardId] = {
+    cardId,
+    setId: "S1",
+    name: { en: cardId },
+    cardType: "unit",
+    colors: ["red"],
+    cost: 1,
+    stats: { ap: 1, hp: 1 },
+    traits: [],
+    keywords: [],
+  };
+  b1hMain.push(cardId);
+}
+const b1hCatalog: CardCatalog = {
+  packId: "b1h-pack",
+  packVersion: "1.0.0",
+  cards: b1hCards,
+};
+const b1hFormat: FormatPolicy = {
+  formatId: "b1h-std",
+  name: { en: "B1h Standard" },
+  seatCount: 2,
+  turnSchedule: "alternating_seat",
+  roomKind: "single_table",
+  deckRules: {
+    sections: [
+      {
+        sectionId: "main",
+        label: { en: "Main" },
+        minCards: 100,
+        maxCards: 100,
+        maxCopiesPerCard: 4,
+        allowedCardTypes: ["unit"],
+      },
+    ],
+  },
+  banlist: {},
+};
+const b1hDeck: DeckSubmission = { sections: { main: b1hMain } };
+const b1hEnvelope = {
+  protocolVersion: PLATFORM_PROTOCOL_VERSION,
+  matchId: "m-b1h",
+  requestId: "req-b1h",
+  expectedRevision: 0,
+  actingSeat: 0,
+  intent: {
+    kind: "act",
+    tag: "t0",
+    nested: { arr: [1, 2, 3], flag: true },
+  },
+};
+
+let b1hShaCalls = 0;
+let b1hU32Calls = 0;
+let b1hEnvOk = 0;
+let b1hDeckOk = 0;
+let b1hLastHex = "";
+let b1hLastU32 = 0;
 
 await runPerfSuite("platform-kernel", [
   {
@@ -603,6 +675,49 @@ await runPerfSuite("platform-kernel", [
         );
         if (r.seed.randomSeed !== "[REDACTED]") throw new Error("not redacted");
       }
+    },
+  },
+  {
+    id: "B1h",
+    name: "SHA-256 scratch + FirstUint32 + pre-parsed envelope + 100-card deck validation",
+    softWarnMs: 80,
+    hardFailMs: 180,
+    fn() {
+      b1hShaCalls = 0;
+      b1hU32Calls = 0;
+      b1hEnvOk = 0;
+      b1hDeckOk = 0;
+      for (let i = 0; i < 5000; i++) {
+        b1hLastHex = sha256(b1hInputs[i & 255]!);
+        b1hShaCalls++;
+      }
+      for (let i = 0; i < 5000; i++) {
+        b1hLastU32 = sha256FirstUint32(b1hInputs[i & 255]!);
+        b1hU32Calls++;
+      }
+      for (let i = 0; i < 1000; i++) {
+        if (parseWireIntentEnvelope(b1hEnvelope).ok) b1hEnvOk++;
+      }
+      for (let i = 0; i < 200; i++) {
+        if (validateDeckAgainstFormat(b1hDeck, b1hFormat, b1hCatalog).ok) {
+          b1hDeckOk++;
+        }
+      }
+    },
+    check() {
+      assert.equal(b1hShaCalls, 5000);
+      assert.equal(b1hU32Calls, 5000);
+      assert.equal(b1hEnvOk, 1000);
+      assert.equal(b1hDeckOk, 200);
+      assert.equal(b1hLastHex.length, 64);
+      const lastInput = b1hInputs[4999 & 255]!;
+      assert.equal(b1hLastU32, parseInt(sha256(lastInput).slice(0, 8), 16));
+      return {
+        shaCalls: b1hShaCalls,
+        u32Calls: b1hU32Calls,
+        envOk: b1hEnvOk,
+        deckOk: b1hDeckOk,
+      };
     },
   },
 ]);

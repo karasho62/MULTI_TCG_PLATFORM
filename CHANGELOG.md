@@ -4,7 +4,12 @@ All notable changes to the Multi-TCG Platform Engine (`MULTI_TCG_PLATFORM`) are 
 
 The format follows Conventional Releases while keeping repository history 100% IP-free.
 
-## [Unreleased] — Wave 12
+## [Unreleased] — Wave 13
+
+- Telemetry & Prometheus observability (`metrics.prometheus_port: 9100` loopback-bound, `tcg_metrics`, Studio `GET /api/nakama/metrics`, `verify-deploy.mjs --check-metrics` / `--expect-pack-ids` / `--expect-studio-staged-packs` / failure-budget flags, and `nakama-smoke.mjs` checks for `tcg_metrics`, `tcg_ops_prune_rooms`, `tcg_ops_prune_replays`, and bidirectional `tcg_replay_list` outcome/time filters).
+- Ops CLI & container hardening: `schema: "tcg-ops-report-1"` structured `--json` error envelopes + `EACCES`/`HOST_UID` hints across `verify-deploy.mjs`, `nas-backup.mjs` (`--project`/`-p`), and `run-perf-bench.mjs` (`summary`, `effectiveSoftWarnMs`/`effectiveHardFailMs`, fail-closed `--filter`, `GITHUB_ACTIONS` annotations); read-only `studio` NAS container + parameterized `NAS_BACKUP_DIR`; `stage-packs.mjs` soft bundle-size warnings (`@tcg/sdk/es5-ast-guard`); `check-ip-hygiene.mjs` ADR/`docs/**`/`scripts/*.sh` guards; and `docs/adr/0007-telemetry-openapi-and-ops-hardening.md`.
+
+## [0.2.5] — Wave 12 (PR [#36](https://github.com/karasho62/MULTI_TCG_PLATFORM/pull/36))
 
 - **Infra, NAS Ops Automation, CI & Docs**: Extended root `package.json` Prettier globs to cover `packages/*/src/**/*.{ts,mts,mjs,d.mts}`, completed `.env.nas.example` (`COMPOSE_PROJECT_NAME`, `HOST_UID`/`HOST_GID`, `TCG_PACKS_SCAN_DIR`, `PACK_STAGER_FORCE_INSTALL`, TLS overlay vars, `NAKAMA_METRICS_PORT`), added writable-ownership preflight + loopback `127.0.0.1:9100` metrics port + `HOST_UID`/`HOST_GID` `verify-runner` alignment in `docker-compose.nas.yml`, hardened `scripts/nas-backup.sh` (`--project`/`COMPOSE_PROJECT_NAME`, live-service guard, `cron-backup` `flock` wrapper, Docker DNS `NAKAMA_HTTP_URL`/`STUDIO_URL` forwarding, shared `wait_verify_runner` retry helper in `restore` & `reload-nakama`) + stub-`docker` & multi-pack `.env.nas` integration tests in `scripts/test/nas-backup.test.mjs`, enabled `ci-diagnostics/` + per-service failure logs and `TLS_ENABLE_STUDIO=1` `/studio/` redirect/gzip/SSE-route + `verify-deploy.mjs` CI E2E in `.github/workflows/ci.yml`, and added `docs/ops/systemd-and-cron.md` with updated `README.md`/`CONTEXT.md`.
 

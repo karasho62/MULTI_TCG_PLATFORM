@@ -12,7 +12,11 @@ import {
   type DispatchContext,
   type GameModule,
 } from "./game-module.js";
-import type { MatchEvent, RecipientProjection } from "./topology.js";
+import {
+  PROJECTION_SCHEMA,
+  type MatchEvent,
+  type RecipientProjection,
+} from "./topology.js";
 import {
   applyFormatOverrides,
   fail,
@@ -122,8 +126,36 @@ export type AuthorityCheckpoint<TState = unknown> = {
   state: TState;
 };
 
-const STANDARD_PROJECTION_KEYS: Record<string, true> = {
+export function formatDiagnosticErrors(
+  errors: readonly { code: string; message: string }[],
+): string {
+  return errors.map((e) => `${e.code}: ${e.message}`).join("; ");
+}
+
+export function visibleTo(
+  seatTeamMap: Record<number, string | undefined>,
+  viewer: SeatViewer,
+  resolvedTeam?: string,
+) {
+  const team =
+    resolvedTeam !== undefined
+      ? resolvedTeam
+      : viewer.kind === "seat"
+        ? seatTeamMap[viewer.seatIndex]
+        : undefined;
+  return ({ visibility: v }: MatchEvent) => {
+    if (!v || v.kind === "public") return true;
+    if (viewer.kind !== "seat") return false;
+    return v.kind === "seat"
+      ? v.seatIndex === viewer.seatIndex
+      : v.kind === "team" && team !== undefined && v.teamId === team;
+  };
+}
+
+export const STANDARD_PROJECTION_KEYS: Record<string, true> = {
   protocolVersion: true,
+  schema: true,
+  topologyOmitted: true,
   matchId: true,
   packId: true,
   packVersion: true,
@@ -235,6 +267,8 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
   private readonly module: GameModule<TState, TIntent>;
   private readonly membership: SeatMembership[];
   private readonly seatSet: Record<number, true> = Object.create(null);
+  private readonly seatTeamMap: Record<number, string | undefined> =
+    Object.create(null);
   private readonly seatByUserId: Record<string, number> = Object.create(null);
   private readonly hotseatOwnerUserId: string | undefined;
   private readonly replayMode: boolean;
@@ -267,7 +301,17 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     this.effectiveCatalog = effectiveCatalog;
     this.seed = clone(config.seed);
     for (let i = 0; i < this.seed.seats.length; i++) {
-      this.seatSet[this.seed.seats[i]!.seatIndex] = true;
+      const s = this.seed.seats[i]!;
+      this.seatSet[s.seatIndex] = true;
+      if (s.teamId !== undefined) this.seatTeamMap[s.seatIndex] = s.teamId;
+    }
+    if (this.format.teams) {
+      for (let i = 0; i < this.format.teams.length; i++) {
+        const t = this.format.teams[i]!;
+        for (let j = 0; j < t.seats.length; j++) {
+          this.seatTeamMap[t.seats[j]!] = t.teamId;
+        }
+      }
     }
     this.module = config.module;
     this.membership = clone(config.membership);
@@ -461,11 +505,15 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       skipLegalActions?: boolean;
       omitTopology?: boolean;
       skipClone?: boolean;
+      redactForViewer?: boolean;
+      markTopologyOmitted?: boolean;
     },
   ): RecipientProjection {
     const skipLegalActions = opts?.skipLegalActions === true;
     const omitTopology = opts?.omitTopology === true;
     const skipClone = opts?.skipClone === true;
+    const redactForViewer = opts?.redactForViewer !== false;
+    const markTopologyOmitted = opts?.markTopologyOmitted === true;
     const ctx = this.ctx();
     if (skipLegalActions) ctx.skipLegalActions = true;
     const raw = this.module.projectForSeat(this.state, viewer, ctx);
@@ -474,8 +522,14 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       proj = copyProjectionOmitTopology(raw, skipClone);
     } else if (skipClone) {
       proj = { ...raw };
+      if ("topologyOmitted" in proj) {
+        delete (proj as Record<string, unknown>).topologyOmitted;
+      }
     } else {
       proj = clone(raw);
+      if ("topologyOmitted" in proj) {
+        delete (proj as Record<string, unknown>).topologyOmitted;
+      }
     }
     if (this.gameOver) {
       if (!proj.gameOver) proj.phase = "terminal";
@@ -492,7 +546,10 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
         }
         proj.turn = nextTurn;
       }
-    } else if (skipLegalActions) {
+    } else if (
+      skipLegalActions ||
+      (redactForViewer && viewer.kind === "spectator")
+    ) {
       proj.legalActions = null;
     } else if (proj.legalActions) {
       if (skipClone) {
@@ -508,7 +565,29 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
         proj.legalActions.revision = this.revision;
       }
     }
+    if (
+      redactForViewer &&
+      Array.isArray(proj.recentEvents) &&
+      proj.recentEvents.length > 0
+    ) {
+      const visible = visibleTo(this.seatTeamMap, viewer);
+      const rawEvents = proj.recentEvents;
+      let filtered: MatchEvent[] | null = null;
+      for (let i = 0; i < rawEvents.length; i++) {
+        const ev = rawEvents[i]!;
+        if (visible(ev)) {
+          if (filtered) filtered.push(ev);
+        } else if (!filtered) {
+          filtered = rawEvents.slice(0, i);
+        }
+      }
+      if (filtered) proj.recentEvents = filtered;
+    }
     proj.protocolVersion = PLATFORM_PROTOCOL_VERSION;
+    proj.schema = PROJECTION_SCHEMA;
+    if (omitTopology && markTopologyOmitted) {
+      proj.topologyOmitted = true;
+    }
     proj.matchId = this.matchId;
     proj.packId = this.packId;
     proj.packVersion = this.packVersion;
@@ -524,6 +603,8 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       skipLegalActions?: boolean;
       omitTopology?: boolean;
       skipClone?: boolean;
+      redactForViewer?: boolean;
+      markTopologyOmitted?: boolean;
     },
   ): RecipientProjection {
     if (
@@ -712,7 +793,7 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       if (!result.ok)
         return cacheRejection(
           "RULE_REJECTED",
-          result.errors.map((e) => `${e.code}: ${e.message}`).join("; "),
+          formatDiagnosticErrors(result.errors),
         );
 
       const revision = this.revision + 1;
@@ -824,10 +905,7 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
             this.ctx(nowMs),
           );
       if (!result.ok) {
-        return fail(
-          "RULE_REJECTED",
-          result.errors.map((e) => `${e.code}: ${e.message}`).join("; "),
-        );
+        return fail("RULE_REJECTED", formatDiagnosticErrors(result.errors));
       }
       const revision = this.revision + 1;
       const baseSeq = this.eventSeq;

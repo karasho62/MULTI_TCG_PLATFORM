@@ -261,4 +261,133 @@ describe("PacksTab accessibility, localization, and unmount recovery", () => {
       expect(screen.getByRole("row", { name: /demo-elements/ })).toHaveFocus();
     });
   });
+
+  it("guards dirty format switches with alertdialog, respects IME on banCardId, localizes board zones, and paginates >25 packs", async () => {
+    const user = userEvent.setup();
+    const pack = makePackSummary({ packId: "demo-elements" });
+    const detail = makePackDetail(pack);
+    detail.manifest.formats.push({
+      formatId: "blitz",
+      name: { en: "Blitz", ja: "ブリッツ", zh: "闪电战" },
+      seatCount: 2,
+      turnSchedule: "alternating_seat",
+      roomKind: "single_table",
+      banlist: {},
+      deckRules: {
+        sections: [
+          {
+            sectionId: "main",
+            label: { en: "Main Deck" },
+            minCards: 30,
+            maxCards: 30,
+            maxCopiesPerCard: 2,
+            allowedCardTypes: ["unit"],
+          },
+        ],
+      },
+    });
+    detail.board.cardZones = [
+      {
+        zoneId: "hand",
+        label: { en: "Hand", ja: "手札", zh: "手牌" },
+        owner: "seat",
+        visibility: "owner_only",
+        kind: "stack",
+        anchor: "hand",
+        ordered: false,
+      },
+    ];
+    vi.spyOn(studioApi, "getPackDetail").mockResolvedValue(detail);
+
+    const manyPacks = [
+      pack,
+      ...Array.from({ length: 29 }, (_, idx) =>
+        makePackSummary({
+          packId: `pack-${idx + 2}`,
+          name: { en: `Pack ${idx + 2}` },
+        }),
+      ),
+    ];
+
+    render(
+      <I18nProvider initialLocale="ja">
+        <PacksTab
+          packs={manyPacks}
+          activePackId="demo-elements"
+          onSelectPack={vi.fn()}
+          onRefreshPacks={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    const packsTable = await screen.findByRole("table", {
+      name: UI_STRINGS["packs.table_aria"].ja,
+    });
+    expect(packsTable).toHaveAttribute("aria-rowcount", "30");
+    expect(
+      screen.getByText(
+        UI_STRINGS["packs.pagination.page_status"].ja
+          .replace("{page}", "1")
+          .replace("{total}", "2"),
+      ),
+    ).toBeInTheDocument();
+
+    // Wait for detail load, trigger IME Enter on banCardId -> should not apply
+    const banInput = await screen.findByLabelText(
+      UI_STRINGS["packs.formats.ban_id_aria"].ja,
+    );
+    const formatArea = screen.getByLabelText(
+      UI_STRINGS["packs.formats.json_aria"].ja,
+    ) as HTMLTextAreaElement;
+    await waitFor(() => {
+      expect(formatArea.value).toContain('"formatId": "standard"');
+    });
+    const beforeBan = formatArea.value;
+    fireEvent.change(banInput, { target: { value: "CARD-999" } });
+    fireEvent.keyDown(banInput, { key: "Enter", keyCode: 229 });
+    expect(formatArea.value).toBe(beforeBan);
+
+    // Plain Enter dirties formatJson with banlist entry
+    fireEvent.keyDown(banInput, { key: "Enter" });
+    expect(formatArea.value).toContain("CARD-999");
+
+    // Switching format while dirty prompts alertdialog
+    const formatSelect = screen.getByLabelText(
+      UI_STRINGS["packs.formats.select_aria"].ja,
+    );
+    await user.selectOptions(formatSelect, "blitz");
+    const dirtyAlert = screen.getByRole("alertdialog");
+    expect(dirtyAlert).toHaveTextContent("standard");
+
+    // Stay keeps edited JSON
+    await user.click(
+      within(dirtyAlert).getByRole("button", {
+        name: UI_STRINGS["packs.dirty.stay_btn"].ja,
+      }),
+    );
+    expect(formatArea.value).toContain("CARD-999");
+
+    // Discard switches to blitz
+    await user.selectOptions(formatSelect, "blitz");
+    await user.click(
+      within(screen.getByRole("alertdialog")).getByRole("button", {
+        name: UI_STRINGS["packs.dirty.discard_btn"].ja,
+      }),
+    );
+    expect(formatArea.value).toContain('"formatId": "blitz"');
+
+    // Board subtab localizes zone label in ja and localized owner/visibility pills
+    await user.click(
+      screen.getByRole("tab", {
+        name: UI_STRINGS["packs.subtab_label.board"].ja.replace("{count}", "1"),
+      }),
+    );
+    expect(screen.getByText("手札")).toHaveAttribute("lang", "ja");
+    expect(
+      screen.getByText(UI_STRINGS["packs.zone.owner_seat"].ja),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(UI_STRINGS["packs.zone.vis_owner_only"].ja),
+    ).toBeInTheDocument();
+  });
 });

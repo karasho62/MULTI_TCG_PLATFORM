@@ -349,6 +349,58 @@ export function listUserDecksPage(
   return { decks: items, ...(nextCursor ? { cursor: nextCursor } : {}) };
 }
 
+function pruneUserDeckPackIfEmpty(
+  nk: nkruntime.Nakama,
+  userId: string,
+  packId: string,
+): void {
+  const partCol = packDeckCollection(packId);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if ((nk.storageList(userId, partCol, 1).objects?.length ?? 0) > 0) return;
+    const row = nk.storageRead([
+      { collection: DECK_PACKS_COLLECTION, key: DECK_PACKS_KEY, userId },
+    ])[0];
+    if (!row) return;
+    const existing = isPlainObject(row.value)
+      ? (row.value as { packIds?: unknown }).packIds
+      : undefined;
+    const packIds: string[] = Array.isArray(existing)
+      ? existing.filter((id): id is string => typeof id === "string" && !!id)
+      : [];
+    const nextPackIds = packIds.filter((id) => id !== packId);
+    if (nextPackIds.length === packIds.length) return;
+    try {
+      if (nextPackIds.length === 0) {
+        nk.storageDelete([
+          {
+            collection: DECK_PACKS_COLLECTION,
+            key: DECK_PACKS_KEY,
+            userId,
+            version: row.version,
+          },
+        ]);
+      } else {
+        nk.storageWrite([
+          {
+            collection: DECK_PACKS_COLLECTION,
+            key: DECK_PACKS_KEY,
+            userId,
+            value: { packIds: nextPackIds },
+            version: row.version,
+            permissionRead: 1,
+            permissionWrite: 0,
+          },
+        ]);
+      }
+      return;
+    } catch (error) {
+      if (attempt === 3 || !/version check failed/i.test(String(error))) {
+        throw error;
+      }
+    }
+  }
+}
+
 export function deleteUserDeck(
   nk: nkruntime.Nakama,
   userId: string,
@@ -396,6 +448,13 @@ export function deleteUserDeck(
     });
   }
   nk.storageDelete(deletes);
+  if (partRow) {
+    try {
+      pruneUserDeckPackIfEmpty(nk, userId, packId);
+    } catch {
+      /* Pack index pruning is best-effort after durable deck deletion. */
+    }
+  }
   return { deleted: true };
 }
 

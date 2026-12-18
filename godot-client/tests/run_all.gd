@@ -86,6 +86,7 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 	await _test_wave10_polish_and_resilience(assets)
 	await _test_wave11_ops_replay_and_a11y(assets)
 	await _test_wave12_series_batch_and_polish(assets)
+	await _test_wave13_a11y_scale_and_resilience(assets)
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -152,6 +153,29 @@ func _test_i18n() -> void:
 						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
 			fn = d.get_next()
 		d.list_dir_end()
+	for w13_key in [
+		"lobby.tooltip_pack", "lobby.tooltip_format", "lobby.tooltip_room_code",
+		"lobby.tooltip_spectate_match", "lobby.tooltip_series_code",
+		"lobby.tooltip_series_board_count", "lobby.tooltip_series_team",
+		"lobby.tooltip_series_board_idx", "lobby.reconnecting_attempt_fmt",
+		"lobby.disconnected_exhausted", "cosmetics.sfx_volume_tooltip",
+		"cosmetics.sfx_muted_suffix", "cosmetics.reset_defaults",
+		"deck.tooltip_search", "deck.tooltip_color", "deck.tooltip_type",
+		"deck.tooltip_section", "deck.tooltip_prev", "deck.tooltip_next",
+		"deck.tooltip_format", "deck.tooltip_name", "deck.tooltip_save",
+		"deck.tooltip_clear", "deck.tooltip_delete", "deck.tooltip_export",
+		"deck.tooltip_import", "deck.tooltip_test_bot", "deck.tooltip_test_hotseat",
+		"deck.tooltip_saved_list", "deck.tooltip_copy_json", "deck.tooltip_paste_json",
+		"replay.tooltip_search", "replay.tooltip_pack_filter", "replay.tooltip_outcome_filter",
+		"replay.tooltip_viewer", "replay.tooltip_delete", "replay.tooltip_step_back",
+		"replay.tooltip_play", "replay.tooltip_step_fwd", "replay.tooltip_scrubber",
+		"table.tooltip_end_phase", "table.tooltip_pass", "table.tooltip_concede",
+		"table.tooltip_rematch", "table.tooltip_square_cards", "table.tooltip_mute_sfx",
+		"table.tooltip_hotseat_seat_fmt", "table.tooltip_prompt_submit",
+		"table.tooltip_prompt_cancel", "table.state_selected",
+		"table.state_actionable", "table.state_attack", "table.active_turn_prefix",
+	]:
+		_assert(TcgI18n.UI_STRINGS.has(w13_key), "Wave 13 key present in UI_STRINGS: %s" % w13_key)
 	var i18n := TcgI18n.new()
 	_assert(i18n.current_locale == "en", "Default locale must be English (en)")
 	_assert(i18n.tr_key("nav.deck_lab") == "Deck Lab", "EN nav.deck_lab text")
@@ -5227,3 +5251,276 @@ func _test_wave12_series_batch_and_polish(_assets: PackAssetLoader) -> void:
 	for path in [w12_settings, w12_profile]:
 		if FileAccess.file_exists(path):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+func _test_wave13_a11y_scale_and_resilience(assets: PackAssetLoader) -> void:
+	_assert_wave13_cosmetics_and_theme()
+	var w13_settings := "user://w13-settings-%d.cfg" % Time.get_ticks_usec()
+	var w13_profile := "user://w13-profile-%d.cfg" % Time.get_ticks_usec()
+	var vp := SubViewport.new()
+	vp.size = Vector2i(1280, 760)
+	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	root.add_child(vp)
+
+	var shell := AppShell.new()
+	shell.settings_path_override = w13_settings
+	shell.profile_path_override = w13_profile
+	vp.add_child(shell)
+	await process_frame
+
+	await _assert_wave13_tabletop_and_audio(assets, shell, vp)
+	await _assert_wave13_scenes_a11y_and_focus(assets, shell, vp)
+
+	TcgThemeFactory.ui_scale = 1.0
+	TcgThemeFactory.high_contrast = false
+	vp.remove_child(shell); shell.queue_free()
+	vp.queue_free()
+	await process_frame
+	for path in [w13_settings, w13_profile]:
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+func _assert_wave13_cosmetics_and_theme() -> void:
+	var c_path := "user://w13-cos-%d.cfg" % Time.get_ticks_usec()
+	var cos := CosmeticsManager.new()
+	cos.settings_path = c_path
+	var emit_count := [0]
+	cos.cosmetics_changed.connect(func() -> void: emit_count[0] += 1)
+	cos.set_sfx_volume(-10)
+	_assert(cos.sfx_volume_pct == 0, "CosmeticsManager.set_sfx_volume clamps negative to 0")
+	cos.set_sfx_volume(250)
+	_assert(cos.sfx_volume_pct == 100 and emit_count[0] == 2, "CosmeticsManager.set_sfx_volume clamps >100 to 100 with single emit per change")
+	cos.set_custom_asset_root("  user://custom-w13  ")
+	_assert(cos.custom_asset_root == "user://custom-w13" and emit_count[0] == 3, "CosmeticsManager.set_custom_asset_root trims and emits once")
+	cos.set_ui_scale(1.3)
+	cos.set_high_contrast(true)
+	cos.set_sfx_muted(true)
+	cos.reset_defaults()
+	_assert(cos.sfx_volume_pct == 100 and is_equal_approx(cos.ui_scale, 1.0)
+		and not cos.high_contrast_mode and not cos.sfx_muted
+		and cos.custom_asset_root == "user://asset-packs",
+		"CosmeticsManager.reset_defaults restores canonical default values")
+	if FileAccess.file_exists(c_path):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(c_path))
+
+	TcgThemeFactory.ui_scale = 0.85
+	_assert(TcgThemeFactory.scaled_font(8) == 10, "TcgThemeFactory.scaled_font enforces 10px minimum floor")
+	TcgThemeFactory.ui_scale = 1.3
+	_assert(TcgThemeFactory.scaled_font(12) == 16, "TcgThemeFactory.scaled_font scales 12px at 1.3x to 16px")
+	TcgThemeFactory.ui_scale = 1.5
+	_assert(TcgThemeFactory.scaled_font(30) == 32, "TcgThemeFactory.scaled_font caps font size at 32px ceiling")
+	TcgThemeFactory.ui_scale = 1.0
+	TcgThemeFactory.high_contrast = false
+	var lum_border_lo := TcgThemeFactory.color_luminance(TcgThemeFactory.border_subtle())
+	var lum_muted_lo := TcgThemeFactory.color_luminance(TcgThemeFactory.text_muted())
+	TcgThemeFactory.high_contrast = true
+	_assert(TcgThemeFactory.color_luminance(TcgThemeFactory.border_subtle()) > lum_border_lo
+		and TcgThemeFactory.color_luminance(TcgThemeFactory.text_muted()) > lum_muted_lo
+		and TcgThemeFactory.contrast_text_for_bg(TcgThemeFactory.border_subtle()) == Color("#0f1726"),
+		"TcgThemeFactory high_contrast increases border/muted luminance and computes contrast text")
+	TcgThemeFactory.high_contrast = false
+
+func _assert_wave13_tabletop_and_audio(assets: PackAssetLoader, shell: AppShell, vp: SubViewport) -> void:
+	var cos := shell.cosmetics
+	var i18n := shell.i18n
+	shell._switch_page("tabletop")
+	var tbl := shell.tabletop_scene
+	var fx := tbl._fx_bus
+	_assert(AnimationAudioBus.compute_tone_volume_db(0) <= -50.0
+		and is_equal_approx(AnimationAudioBus.compute_tone_volume_db(0), AnimationAudioBus.compute_tone_volume_db(1))
+		and AnimationAudioBus.compute_tone_volume_db(50) > AnimationAudioBus.compute_tone_volume_db(1)
+		and is_equal_approx(AnimationAudioBus.compute_tone_volume_db(100), -14.0),
+		"AnimationAudioBus.compute_tone_volume_db follows monotonic 1..100% dB curve")
+	cos.set_ui_scale(1.3)
+	_assert(fx._banner_label.get_theme_font_size("font_size") == TcgThemeFactory.scaled_font(22),
+		"AnimationAudioBus banner label font size tracks cosmetics ui_scale")
+
+	cos.set_ui_scale(0.85)
+	var cv := CardView.new()
+	vp.add_child(cv)
+	cv.setup(
+		"sample",
+		{
+			"ref": {"entityId": "c1"}, "cardId": "UNIT-1", "entityKind": "unit", "orientation": "active",
+			"badges": [{"id": "link", "label": "Link", "tone": "link"}],
+			"stats": {"ap": 4, "hp": 3}, "counters": {}, "attachments": [],
+		},
+		i18n, assets, cos, true, true, [{"actionKind": "attack"}], false, false, true,
+	)
+	_assert(cv._title_label.text.begins_with("★ ")
+		and "[Selected]" in cv.tooltip_text and "[Targetable]" in cv.tooltip_text
+		and cv._badges_box.get_child_count() > 0
+		and (cv._badges_box.get_child(0) as Label).text.begins_with("🔗 ")
+		and (cv._badges_box.get_child(0) as Label).get_theme_font_size("font_size") >= 10,
+		"CardView renders color-blind glyphs, target tooltips, and >=10px badge fonts")
+	vp.remove_child(cv); cv.queue_free()
+
+	cos.set_ui_scale(1.0)
+	var sess := _session()
+	sess.auth_token = "tok"
+	tbl.bind_services(sess, i18n, assets, cos)
+	vp.size = Vector2i(800, 600)
+	var ffa_proj := {
+		"packId": "sample", "revision": 1,
+		"viewer": {"kind": "seat", "seatIndex": 0, "teamId": "t0"},
+		"turn": {"activeSeatIndex": 1, "turnNumber": 1, "phase": "main", "direction": "cw"},
+		"teams": [
+			{"teamId": "t0", "seats": [0]}, {"teamId": "t1", "seats": [1]},
+			{"teamId": "t2", "seats": [2]}, {"teamId": "t3", "seats": [3]},
+		],
+		"seats": [
+			{"seatIndex": 0, "teamId": "t0"}, {"seatIndex": 1, "teamId": "t1"},
+			{"seatIndex": 2, "teamId": "t2"}, {"seatIndex": 3, "teamId": "t3"},
+		],
+		"zones": [], "legalActions": {"actions": []},
+	}
+	tbl.apply_projection(ffa_proj)
+	await process_frame
+	_assert(tbl._surface.get_combined_minimum_size().x <= 800.0,
+		"CardTableSurface 4P FFA layout fits within 800px width without overflow")
+	var active_prefix := i18n.tr_key("table.active_turn_prefix")
+	var found_active_hdr := false
+	for ctrl in tbl._surface._surface_focus_controls:
+		if ctrl is Label and active_prefix in (ctrl as Label).text and "T1" in (ctrl as Label).text:
+			found_active_hdr = true
+			break
+	_assert(found_active_hdr, "CardTableSurface prefixes active turn team header with active_turn_prefix")
+
+	var insp := tbl._inspector
+	for btn_name in ["_end_btn", "_pass_btn", "_concede_btn", "_rematch_btn", "_square_toggle", "_mute_toggle"]:
+		var ctrl := insp.get(btn_name) as Control
+		_assert(ctrl != null and ctrl.tooltip_text.strip_edges() != "",
+			"InspectorPanel.%s carries localized tooltip_text" % btn_name)
+	cos.set_high_contrast(true)
+	var insp_sb := insp.get_theme_stylebox("panel") as StyleBoxFlat
+	_assert(insp_sb != null and insp_sb.border_color == TcgThemeFactory.border_subtle(),
+		"InspectorPanel updates panel stylebox live on high_contrast toggle")
+	_assert(insp._art_box.custom_minimum_size.y <= 92.0 and insp._act_scroll.custom_minimum_size.y <= 56.0,
+		"InspectorPanel compacts vertical sub-panel minimums on <=800px split height")
+	_assert(tbl._prompt_overlay._submit_btn.tooltip_text != "" and tbl._prompt_overlay._cancel_btn.tooltip_text != "",
+		"PromptOverlay submit and cancel buttons carry localized tooltips")
+
+	var ws_errs := []
+	sess.ws_error.connect(func(c: int, m: String) -> void: ws_errs.append([c, m]))
+	sess._reconnect_attempts = 1
+	tbl._on_socket_disconnected()
+	_assert(tbl._wait_banner.visible and "↻" in tbl._wait_label.text,
+		"TabletopScene._on_socket_disconnected shows reconnecting glyph while retries remain")
+	sess._reconnect_attempts = sess.max_reconnect_attempts
+	sess._schedule_reconnect()
+	sess._schedule_reconnect()
+	_assert(ws_errs.size() == 1 and ws_errs[0][0] == ERR_CANT_CONNECT and tbl._wait_banner.visible and "⚠" in tbl._wait_label.text,
+		"TcgSession._schedule_reconnect emits ws_error once on exhaustion and TabletopScene shows ⚠")
+	vp.size = Vector2i(1280, 760)
+	sess.queue_free()
+
+func _assert_wave13_scenes_a11y_and_focus(assets: PackAssetLoader, shell: AppShell, vp: SubViewport) -> void:
+	var cos := shell.cosmetics
+	var i18n := shell.i18n
+	cos.set_high_contrast(false)
+	cos.set_ui_scale(1.0)
+	i18n.set_locale("en")
+	shell._refresh_locale()
+
+	# 1. CosmeticsScene slider ticks, muted label, scale & reset
+	shell._switch_page("cosmetics")
+	var cs := shell.cosmetics_scene
+	_assert(cs._volume_slider.tick_count == 5 and cs._volume_slider.tooltip_text.strip_edges() != "",
+		"CosmeticsScene._volume_slider exposes 5 ticks and localized tooltip_text")
+	cs._mute_check.toggled.emit(true)
+	_assert("Muted" in cs._volume_lbl.text, "CosmeticsScene._volume_lbl appends muted suffix when muted")
+	cs._ui_scale_opt.select(3)
+	cs._ui_scale_opt.item_selected.emit(3)
+	_assert(is_equal_approx(cos.ui_scale, 1.3), "CosmeticsScene selects 1.3x ui_scale")
+	cs._reset_btn.pressed.emit()
+	_assert(is_equal_approx(cos.ui_scale, 1.0) and not cos.sfx_muted and not cos.high_contrast_mode,
+		"CosmeticsScene reset_defaults button restores default preferences")
+
+	# 2. LobbyScene JA/ZH scaling, distinct tooltips & status prefixes
+	shell._switch_page("lobby")
+	var lobby := shell.lobby_scene
+	var lsess := _session()
+	lsess.auth_token = "tok"
+	lobby.bind_services(lsess, i18n, assets, cos)
+	i18n.set_locale("ja")
+	cos.set_ui_scale(1.3)
+	lobby.refresh_locale()
+	await process_frame
+	for lbtn in [lobby._toggle_key_btn, lobby._join_btn, lobby._copy_room_btn, lobby._spec_btn, lobby._inspect_series_btn, lobby._copy_series_btn]:
+		_assert(lbtn.custom_minimum_size.x >= 90.0 and lbtn.size.x >= lbtn.custom_minimum_size.x,
+			"LobbyScene scaled button width holds under ja @ 1.3x: %s" % lbtn.text)
+	_assert(lobby._pack_opt.tooltip_text != lobby._format_opt.tooltip_text
+		and lobby._room_code_edit.tooltip_text != "" and lobby._series_board_count_opt.tooltip_text != "",
+		"LobbyScene pack/format/room/series controls carry distinct localized tooltips")
+	lobby._status_state = "connected"; lobby._status_arg = "p1"; lobby._update_status_label()
+	_assert(lobby._status_label.text.begins_with("✓ "), "LobbyScene prefixes connected status with ✓")
+	lsess._reconnect_attempts = 0
+	lobby._status_state = "reconnecting"; lobby._update_status_label()
+	_assert(lobby._status_label.text.begins_with("↻ "), "LobbyScene prefixes reconnecting status with ↻")
+	lsess.ws_error.emit(ERR_CANT_CONNECT, "Reconnect attempts exhausted")
+	_assert(lobby._status_label.text.begins_with("⚠ "), "LobbyScene prefixes exhausted status with ⚠")
+	lsess.queue_free()
+
+	# 3. DeckLabScene live high_contrast, tooltips & focus recovery
+	i18n.set_locale("en")
+	cos.set_ui_scale(1.0)
+	shell._switch_page("deck_lab")
+	var dl := shell.deck_lab_scene
+	var dsess := _session()
+	dsess.auth_token = "tok"
+	dl.bind_services(dsess, i18n, assets, cos)
+	dl.load_pack("sample")
+	cos.set_high_contrast(true)
+	var dl_sb := dl._deck_panel.get_theme_stylebox("panel") as StyleBoxFlat
+	_assert(dl_sb != null and dl_sb.border_color == TcgThemeFactory.border_subtle(),
+		"DeckLabScene updates _deck_panel stylebox live on cosmetics_changed")
+	_assert(dl._search_edit.tooltip_text != "" and dl._color_opt.tooltip_text != ""
+		and dl._type_opt.tooltip_text != "" and dl._saved_list.tooltip_text != ""
+		and dl._json_copy_btn.tooltip_text != "" and dl._localized_buttons["save"].tooltip_text != "",
+		"DeckLabScene controls carry localized tooltips")
+	dl.add_card_to_deck("UNIT-1", "main")
+	await process_frame
+	var first_minus: Button = null
+	for ch in dl._deck_list_box.get_children():
+		if ch is HBoxContainer:
+			for b in ch.get_children():
+				if b is Button and (b as Button).text == "-":
+					first_minus = b as Button
+					break
+	_assert(first_minus != null, "DeckLabScene renders minus button for added deck card")
+	if first_minus != null:
+		first_minus.grab_focus()
+		first_minus.pressed.emit()
+		await process_frame
+		var post_owner := vp.gui_get_focus_owner()
+		_assert(post_owner != null and is_instance_valid(post_owner) and post_owner.is_visible_in_tree(),
+			"DeckLabScene recovers focus cleanly after last card copy removed via minus_btn")
+	cos.set_high_contrast(false)
+	dsess.queue_free()
+
+	# 4. ReplayPlayerScene JA 1.3x sizing, wrapping, tooltips & hidden retry neighbor guard
+	shell._switch_page("replays")
+	var rp := shell.replay_scene
+	i18n.set_locale("ja")
+	cos.set_ui_scale(1.3)
+	rp.refresh_locale()
+	await process_frame
+	_assert(rp._left_panel.custom_minimum_size.x >= 300.0 and rp._play_btn.custom_minimum_size.x >= 110.0,
+		"ReplayPlayerScene widens left_panel and _play_btn under ja @ 1.3x")
+	_assert(rp._action_label.clip_text and rp._action_label.autowrap_mode == TextServer.AUTOWRAP_WORD_SMART and rp._action_label.max_lines_visible >= 2,
+		"ReplayPlayerScene._action_label wraps cleanly up to 2 lines with overflow clip")
+	rp._action_state = "deleted"; rp._action_arg = "r1"; rp._refresh_action_label()
+	_assert(rp._action_icon_lbl.visible and rp._action_icon_lbl.text == "✓", "ReplayPlayerScene deleted status displays ✓ icon")
+	rp._action_state = "error"; rp._action_arg = "ERR"; rp._refresh_action_label()
+	_assert(rp._action_icon_lbl.visible and rp._action_icon_lbl.text == "⚠"
+		and rp._action_label.text == (i18n.tr_key("replay.error_fmt") % "ERR"),
+		"ReplayPlayerScene error status displays ⚠ icon while preserving text contract")
+	_assert(rp._replay_search_edit.tooltip_text != "" and rp._pack_filter_opt.tooltip_text != ""
+		and rp._outcome_filter_opt.tooltip_text != "" and rp._scrubber.tooltip_text != "",
+		"ReplayPlayerScene filter and scrubber controls carry localized tooltips")
+	rp._retry_chunk_btn.visible = false
+	rp._sync_retry_chunk_neighbors()
+	_assert(rp._refresh_btn.focus_neighbor_bottom == rp._refresh_btn.get_path_to(rp._replay_search_edit)
+		and rp._retry_chunk_btn.focus_neighbor_top == NodePath(""),
+		"ReplayPlayerScene skips hidden _retry_chunk_btn in keyboard focus_neighbor chain")
+	i18n.set_locale("en")
+	cos.set_ui_scale(1.0)

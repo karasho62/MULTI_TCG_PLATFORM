@@ -6,10 +6,18 @@ import { spawnSync } from "node:child_process";
 import * as acorn from "acorn";
 import {
   buildGamePack,
+  DEFAULT_CLIENT_PACK_WARN_BYTES,
+  DEFAULT_RULES_BUNDLE_WARN_BYTES,
+  extractAstSnippet,
+  normalizePackManifest,
+  PACK_CATALOG_SCHEMA,
   validateEs5RuntimeStdlib,
 } from "../src/pack-builder.js";
 import {
+  DEFAULT_CLIENT_PACK_WARN_BYTES as GUARD_CLIENT_WARN,
+  DEFAULT_RULES_BUNDLE_WARN_BYTES as GUARD_RULES_WARN,
   ES5_PARSE_OPTIONS,
+  extractAstSnippet as extractAstSnippetFromGuard,
   parseAndValidateEs5,
   validateEs5RuntimeStdlib as validateEs5FromGuard,
 } from "@tcg/sdk/es5-ast-guard";
@@ -3295,5 +3303,360 @@ test("Wave 12: ContinuousLayer prototype-key merge safety, [] vs null cancel abo
 
   for (const seed of [101, 202, 303, 404]) {
     assert.deepEqual(runStackSeed(seed), runStackSeed(seed));
+  }
+});
+
+test("Wave 13: es5-ast-guard snippet diagnostics sanitize multiline code and isolate options", () => {
+  assert.equal(DEFAULT_RULES_BUNDLE_WARN_BYTES, 512 * 1024);
+  assert.equal(DEFAULT_CLIENT_PACK_WARN_BYTES, 8 * 1024 * 1024);
+  assert.equal(GUARD_RULES_WARN, DEFAULT_RULES_BUNDLE_WARN_BYTES);
+  assert.equal(GUARD_CLIENT_WARN, DEFAULT_CLIENT_PACK_WARN_BYTES);
+  assert.equal(extractAstSnippetFromGuard, extractAstSnippet);
+
+  const multiline =
+    "function run() {\n\tvar x = 1;\r\n  return new Set([x]);\n}";
+  const idx = multiline.indexOf("new Set");
+  const snip = extractAstSnippet(multiline, { start: idx, end: idx + 7 }, 16);
+  assert.ok(snip !== null && !/[\r\n\t]/.test(snip));
+  assert.ok(snip.includes(">>>new Set<<<"));
+
+  // Radius clamping (8..120) & null edge guards
+  const longSrc = "a".repeat(200) + "target" + "b".repeat(200);
+  const tIdx = longSrc.indexOf("target");
+  const minSnip = extractAstSnippet(
+    longSrc,
+    { start: tIdx, end: tIdx + 6 },
+    1,
+  )!;
+  assert.equal(minSnip, `...${"a".repeat(8)}>>>target<<<${"b".repeat(8)}...`);
+  const maxSnip = extractAstSnippet(
+    longSrc,
+    { start: tIdx, end: tIdx + 6 },
+    500,
+  )!;
+  assert.equal(
+    maxSnip,
+    `...${"a".repeat(120)}>>>target<<<${"b".repeat(120)}...`,
+  );
+  assert.equal(extractAstSnippet("", { start: 0, end: 1 }), null);
+  assert.equal(extractAstSnippet("abc", { start: 2, end: 2 }), null);
+  assert.equal(extractAstSnippet(undefined, { start: 0, end: 1 }), null);
+
+  // parseAndValidateEs5 never mutates caller options (even unfrozen)
+  const callerOpts: { label: string; source?: string } = { label: "w13-es5" };
+  assert.throws(
+    () => parseAndValidateEs5(multiline, acorn.parse, callerOpts),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /; near ".*>>>Set<<<.*"/);
+      assert.doesNotMatch(err.message, /[\r\n\t]/);
+      return true;
+    },
+  );
+  assert.equal("source" in callerOpts, false);
+
+  const frozenOpts = Object.freeze({ label: "frozen-es5" });
+  assert.throws(
+    () => parseAndValidateEs5(multiline, acorn.parse, frozenOpts),
+    /frozen-es5.*>>>Set<<</,
+  );
+});
+
+test("Wave 13: continuation cross-realm Error/op error checks, terminal if_truthy fast path, and scheduler indexed fallback", () => {
+  const vmErr = vm.runInNewContext("new Error('cross-realm boom')") as Error;
+  const vmContErr = vm.runInNewContext(
+    "var e = new Error('vm cont'); e.name = 'ContinuationError'; e.code = 'OP_EXECUTION_FAILED'; e;",
+  );
+  assert.equal(isContinuationError(vmContErr), true);
+
+  const opFrame: EffectStep[] = [fx.op("fail_op")];
+  const stackErr = createContinuationStack();
+  pushContinuationFrame(stackErr, {
+    frameId: "f-err",
+    sourceRef: { entityId: "u1", generation: 0 },
+    controllerSeat: 0,
+    cardId: "C1",
+    abilityId: "ab",
+    steps: opFrame,
+  });
+  assert.throws(
+    () =>
+      advanceContinuationStack(
+        stackErr,
+        {
+          state: {},
+          allocatePromptId: () => "p1",
+          executeOp: () => {
+            throw vmErr;
+          },
+        },
+        10,
+      ),
+    (err: unknown) =>
+      isContinuationError(err) &&
+      err.code === "OP_EXECUTION_FAILED" &&
+      err.message.includes("cross-realm boom"),
+  );
+
+  // Terminal vs non-terminal if_truthy parity
+  const runWhen = (tail: boolean) => {
+    const ops: string[] = [];
+    const st = createContinuationStack();
+    const steps: EffectStep[] = tail
+      ? [
+          fx.op("set_flag"),
+          fx.when("flag", [fx.op("branch_op")], [fx.op("else_op")]),
+          fx.op("tail_op"),
+        ]
+      : [
+          fx.op("set_flag"),
+          fx.when("flag", [fx.op("branch_op")], [fx.op("else_op")]),
+        ];
+    pushContinuationFrame(st, {
+      frameId: "f-when",
+      sourceRef: { entityId: "u1", generation: 0 },
+      controllerSeat: 0,
+      cardId: "C1",
+      abilityId: "ab",
+      steps,
+    });
+    const out = advanceContinuationStack(
+      st,
+      {
+        state: {},
+        allocatePromptId: () => "p2",
+        executeOp: (_s, op, _p, f) => {
+          ops.push(op);
+          if (op === "set_flag") f.bindings.flag = true;
+          return true;
+        },
+      },
+      20,
+    );
+    assert.equal(out.done, true);
+    return ops;
+  };
+  assert.deepEqual(runWhen(false), ["set_flag", "branch_op"]);
+  assert.deepEqual(runWhen(true), ["set_flag", "branch_op", "tail_op"]);
+
+  // Scheduler fallback when activeSeat is eliminated or missing
+  const q = createTriggerQueue(["ordinary"]);
+  enqueueTriggerBatch(q, "b1", [
+    {
+      dedupKey: "k0",
+      tier: "ordinary",
+      controllerSeat: 1,
+      sourceRef: { entityId: "u1", generation: 0 },
+      cardId: "C1",
+      abilityId: "ab",
+    },
+    {
+      dedupKey: "k1",
+      tier: "ordinary",
+      controllerSeat: 2,
+      sourceRef: { entityId: "u2", generation: 0 },
+      cardId: "C2",
+      abilityId: "ab",
+    },
+  ]);
+  const picked = settleTriggerQueue(
+    q,
+    [
+      { seatIndex: 0, playerId: "p0", eliminated: true },
+      { seatIndex: 1, playerId: "p1", eliminated: false },
+      { seatIndex: 2, playerId: "p2", eliminated: false },
+    ],
+    0,
+  );
+  assert.equal(picked?.controllerSeat, 1);
+  completeRunningTrigger(q);
+  const next = settleTriggerQueue(
+    q,
+    [
+      { seatIndex: 0, playerId: "p0", eliminated: true },
+      { seatIndex: 1, playerId: "p1", eliminated: true },
+      { seatIndex: 2, playerId: "p2", eliminated: false },
+    ],
+    99,
+  );
+  assert.equal(next?.controllerSeat, 2);
+});
+
+test("Wave 13: pack-builder normalizePackManifest, catalog schema parity, and build-time preset validation", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-w13-pack-"));
+  try {
+    const rawManifest = {
+      schema: "tcg-pack-manifest-1",
+      packId: "w13-pack",
+      packVersion: "1.2.3",
+      engineCompat: {
+        protocolVersion: "tcg-platform-v1",
+        minSdkVersion: "1.0.0",
+      },
+      name: { en: "W13 Pack" },
+      formats: [
+        {
+          formatId: "std",
+          name: { en: "Std" },
+          seatCount: 2,
+          turnSchedule: "alternating_seat",
+          roomKind: "single_table",
+          deckRules: {
+            sections: [
+              {
+                sectionId: "main",
+                label: { en: "Main" },
+                minCards: 1,
+                maxCards: 4,
+                maxCopiesPerCard: 2,
+                allowedCardTypes: ["unit"],
+              },
+            ],
+          },
+          banlist: {},
+        },
+      ],
+      presets: [
+        {
+          id: "legal",
+          name: { en: "Legal" },
+          formatIds: ["std"],
+          deck: { sections: { main: ["W13-01"] } },
+        },
+      ],
+      boardFile: "board.json",
+      cardFiles: ["cards.json"],
+      rulesEntry: "rules.ts",
+    };
+    const norm = normalizePackManifest(rawManifest);
+    assert.deepEqual(norm.locales, ["en"]);
+    assert.equal(norm.defaultLocale, "en");
+    assert.equal(norm.assetNamespace, "w13-pack");
+    assert.equal("locales" in rawManifest, false);
+
+    assert.throws(
+      () =>
+        normalizePackManifest({
+          ...rawManifest,
+          engineCompat: { minSdkVersion: "99.0.0" },
+        }),
+      /host protocol=.*sdk=/,
+    );
+
+    const packDir = path.join(root, "pack");
+    const outDir = path.join(root, "dist");
+    fs.mkdirSync(packDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(packDir, "board.json"),
+      JSON.stringify({
+        layoutMode: "1v1",
+        cardZones: [
+          {
+            zoneId: "hand",
+            label: { en: "Hand" },
+            owner: "seat",
+            visibility: "owner_only",
+            kind: "fan",
+            anchor: "hand",
+          },
+        ],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(packDir, "cards.json"),
+      JSON.stringify([
+        {
+          cardId: "W13-01",
+          setId: "W13",
+          cardType: "unit",
+          name: { en: "Alpha" },
+          colors: ["red"],
+          cost: 1,
+          stats: { ap: 1, hp: 1 },
+        },
+      ]),
+    );
+    const rulesSrc = (
+      extra = "",
+    ) => `import { validateDeckAgainstFormat } from "@tcg/platform-kernel";
+export default {
+  packId: "w13-pack",
+  packVersion: "1.2.3",
+  ${extra}
+  validateDeck(deck, fmt, cat) { return validateDeckAgainstFormat(deck, fmt, cat); },
+  createInitialState() { return { ok: true, value: {} }; },
+  dispatch(s) { return { ok: true, value: { state: s, events: [], gameOver: null } }; },
+  projectForSeat() { return {}; },
+  queryLegalActions() { return null; },
+  extractClockFacts() { return { terminal: false, turnNumber: 1, turnOwnerSeats: [0], decisionSeats: [], turnClockRunning: true, decisionClockRunning: false }; }
+};`;
+    fs.writeFileSync(path.join(packDir, "rules.ts"), rulesSrc());
+    fs.writeFileSync(
+      path.join(packDir, "manifest.json"),
+      JSON.stringify(rawManifest),
+    );
+    const warnings: string[] = [];
+    const built = await buildGamePack({
+      packDir,
+      outDir,
+      onWarn: (m) => warnings.push(m),
+    });
+    assert.equal(built.packId, "w13-pack");
+    assert.equal(warnings.length, 0);
+    const emittedCatalog = JSON.parse(
+      fs.readFileSync(path.join(outDir, "catalog.json"), "utf8"),
+    ) as { schema?: string };
+    assert.equal(emittedCatalog.schema, PACK_CATALOG_SCHEMA);
+
+    // Preset deck failing format rules fails build before emitting dist
+    fs.writeFileSync(
+      path.join(packDir, "manifest.json"),
+      JSON.stringify({
+        ...rawManifest,
+        presets: [
+          {
+            id: "illegal-copies",
+            name: { en: "Bad" },
+            formatIds: ["std"],
+            deck: { sections: { main: ["W13-01", "W13-01", "W13-01"] } },
+          },
+        ],
+      }),
+    );
+    await assert.rejects(
+      buildGamePack({ packDir, outDir }),
+      /Preset 'illegal-copies' failed validateDeck for format 'std'/,
+    );
+
+    // Invalid concede & packVersion mismatch fail exports check
+    fs.writeFileSync(
+      path.join(packDir, "manifest.json"),
+      JSON.stringify(rawManifest),
+    );
+    fs.writeFileSync(path.join(packDir, "rules.ts"), rulesSrc("concede: 42,"));
+    await assert.rejects(
+      buildGamePack({ packDir, outDir }),
+      /Invalid GameModule concede handler/,
+    );
+    fs.writeFileSync(
+      path.join(packDir, "rules.ts"),
+      `import { validateDeckAgainstFormat } from "@tcg/platform-kernel";
+export default {
+  packId: "w13-pack",
+  packVersion: "0.0.1",
+  validateDeck(deck, fmt, cat) { return validateDeckAgainstFormat(deck, fmt, cat); },
+  createInitialState() { return { ok: true, value: {} }; },
+  dispatch(s) { return { ok: true, value: { state: s, events: [], gameOver: null } }; },
+  projectForSeat() { return {}; },
+  queryLegalActions() { return null; },
+  extractClockFacts() { return { terminal: false, turnNumber: 1, turnOwnerSeats: [0], decisionSeats: [], turnClockRunning: true, decisionClockRunning: false }; }
+};`,
+    );
+    await assert.rejects(
+      buildGamePack({ packDir, outDir }),
+      /GameModule packVersion mismatch/,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

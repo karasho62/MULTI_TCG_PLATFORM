@@ -62,6 +62,8 @@ var _concede_btn: Button
 var _rematch_btn: Button
 var _square_toggle: CheckButton
 var _mute_toggle: CheckButton
+var _art_box: PanelContainer
+var _act_scroll: ScrollContainer
 var _restore_enlarge_focus := false
 
 func _init() -> void:
@@ -73,6 +75,7 @@ func _init() -> void:
 	)
 	_build_ui()
 	_update_controls()
+	resized.connect(_update_compact_heights)
 
 func _build_ui() -> void:
 	var scroll := ScrollContainer.new()
@@ -94,14 +97,14 @@ func _build_ui() -> void:
 	hud_v.add_theme_constant_override("separation", 4)
 	_phase_label = Label.new()
 	_phase_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_phase_label.add_theme_font_size_override("font_size", 13)
+	_phase_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(13))
 	_phase_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
 	_phase_label.text = "WAITING FOR MATCH"
 	hud_v.add_child(_phase_label)
 
 	_clock_label = Label.new()
 	_clock_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_clock_label.add_theme_font_size_override("font_size", 11)
+	_clock_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 	_clock_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 	_clock_label.text = "Clocks: --"
 	hud_v.add_child(_clock_label)
@@ -127,7 +130,7 @@ func _build_ui() -> void:
 	_insp_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_insp_title.clip_text = true
 	_insp_title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	_insp_title.add_theme_font_size_override("font_size", 11)
+	_insp_title.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 	_insp_title.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
 	heading.add_child(_insp_title)
 	_art_status = Label.new()
@@ -135,14 +138,14 @@ func _build_ui() -> void:
 	_art_status.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_art_status.custom_minimum_size = Vector2(90, 0)
 	_art_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	_art_status.add_theme_font_size_override("font_size", 11)
+	_art_status.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 	_art_status.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 	heading.add_child(_art_status)
 	vbox.add_child(heading)
 
-	var art_box := PanelContainer.new()
-	art_box.custom_minimum_size = Vector2(0, 128)
-	art_box.add_theme_stylebox_override(
+	_art_box = PanelContainer.new()
+	_art_box.custom_minimum_size = Vector2(0, 128)
+	_art_box.add_theme_stylebox_override(
 		"panel",
 		TcgThemeFactory.make_panel_style(Color("#0a101c"), TcgThemeFactory.BORDER_SUBTLE, 6, 1, 4),
 	)
@@ -151,14 +154,14 @@ func _build_ui() -> void:
 	_art_preview.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	_art_preview.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_art_preview.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	art_box.add_child(_art_preview)
+	_art_box.add_child(_art_preview)
 	_enlarge.flat = true
 	_enlarge.visible = false
 	_enlarge.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	_enlarge.add_theme_stylebox_override("focus", TcgThemeFactory.make_transparent_focus_style())
 	_enlarge.pressed.connect(_enlarge_art)
-	art_box.add_child(_enlarge)
-	vbox.add_child(art_box)
+	_art_box.add_child(_enlarge)
+	vbox.add_child(_art_box)
 	_large_art.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	_large_art.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	TcgThemeFactory.style_dialog(_art_dialog)
@@ -176,14 +179,14 @@ func _build_ui() -> void:
 
 	_card_name = Label.new()
 	_card_name.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_card_name.add_theme_font_size_override("font_size", 15)
+	_card_name.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(15))
 	_card_name.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
 	_card_name.text = "Hover any card to inspect"
 	vbox.add_child(_card_name)
 
 	_card_meta_line = Label.new()
 	_card_meta_line.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_card_meta_line.add_theme_font_size_override("font_size", 11)
+	_card_meta_line.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 	_card_meta_line.add_theme_color_override("font_color", Color("#93c5fd"))
 	vbox.add_child(_card_meta_line)
 
@@ -193,20 +196,20 @@ func _build_ui() -> void:
 	_card_text.bbcode_enabled = true
 	_card_text.focus_mode = Control.FOCUS_ALL
 	_card_text.add_theme_stylebox_override("focus", TcgThemeFactory.make_transparent_focus_style())
-	_card_text.add_theme_font_size_override("normal_font_size", 12)
+	_card_text.add_theme_font_size_override("normal_font_size", TcgThemeFactory.scaled_font(12))
 	vbox.add_child(_card_text)
 
 	# Legal Quick Actions list (supports 1-click plays/activations without hunting menus)
-	var act_scroll := ScrollContainer.new()
-	act_scroll.custom_minimum_size = Vector2(0, 80)
-	act_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	act_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	act_scroll.follow_focus = true
+	_act_scroll = ScrollContainer.new()
+	_act_scroll.custom_minimum_size = Vector2(0, 80)
+	_act_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_act_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_act_scroll.follow_focus = true
 	_quick_actions_box = VBoxContainer.new()
 	_quick_actions_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_quick_actions_box.add_theme_constant_override("separation", 4)
-	act_scroll.add_child(_quick_actions_box)
-	vbox.add_child(act_scroll)
+	_act_scroll.add_child(_quick_actions_box)
+	vbox.add_child(_act_scroll)
 
 	# Display & Audio Toggles
 	_square_toggle = CheckButton.new()
@@ -273,7 +276,7 @@ func _build_ui() -> void:
 	# Match Log
 	_log_title = Label.new()
 	_log_title.text = "Match Log"
-	_log_title.add_theme_font_size_override("font_size", 11)
+	_log_title.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 	_log_title.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
 	vbox.add_child(_log_title)
 
@@ -282,7 +285,7 @@ func _build_ui() -> void:
 	_log_box.scroll_following = true
 	_log_box.focus_mode = Control.FOCUS_ALL
 	_log_box.add_theme_stylebox_override("focus", TcgThemeFactory.make_transparent_focus_style())
-	_log_box.add_theme_font_size_override("normal_font_size", 11)
+	_log_box.add_theme_font_size_override("normal_font_size", TcgThemeFactory.scaled_font(11))
 	vbox.add_child(_log_box)
 
 func configure(i18n: TcgI18n, assets: PackAssetLoader, cosmetics: CosmeticsManager) -> void:
@@ -296,11 +299,69 @@ func configure(i18n: TcgI18n, assets: PackAssetLoader, cosmetics: CosmeticsManag
 	_on_cosmetics_changed()
 	refresh_locale()
 
+func _apply_theme_from_cosmetics() -> void:
+	if _cosmetics != null:
+		TcgThemeFactory.apply_cosmetics(_cosmetics)
+	add_theme_stylebox_override(
+		"panel",
+		TcgThemeFactory.make_panel_style(TcgThemeFactory.panel_bg(), TcgThemeFactory.border_subtle(), 8, 1, 10),
+	)
+	if _hud != null:
+		_hud.add_theme_stylebox_override(
+			"panel",
+			TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL_ELEVATED, TcgThemeFactory.BORDER_ACCENT, 6, 1, 8),
+		)
+	if _art_box != null:
+		_art_box.add_theme_stylebox_override(
+			"panel",
+			TcgThemeFactory.make_panel_style(Color("#0a101c"), TcgThemeFactory.border_subtle(), 6, 1, 4),
+		)
+	if _phase_label != null:
+		_phase_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(13))
+	if _clock_label != null:
+		_clock_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+		_clock_label.add_theme_color_override("font_color", TcgThemeFactory.text_muted())
+	if _insp_title != null:
+		_insp_title.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+	if _art_status != null:
+		_art_status.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+		_art_status.add_theme_color_override("font_color", TcgThemeFactory.text_muted())
+	if _card_name != null:
+		_card_name.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(15))
+	if _card_meta_line != null:
+		_card_meta_line.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+	if _card_text != null:
+		_card_text.add_theme_font_size_override("normal_font_size", TcgThemeFactory.scaled_font(12))
+	if _log_title != null:
+		_log_title.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+	if _log_box != null:
+		_log_box.add_theme_font_size_override("normal_font_size", TcgThemeFactory.scaled_font(11))
+	TcgThemeFactory.style_check(_square_toggle)
+	if _mute_toggle != null:
+		TcgThemeFactory.style_check(_mute_toggle)
+	TcgThemeFactory.style_button(_end_btn, true)
+	TcgThemeFactory.style_button(_pass_btn, false)
+	TcgThemeFactory.style_button(_concede_btn, false)
+	TcgThemeFactory.style_button(_rematch_btn, true)
+	_update_compact_heights()
+
+func _update_compact_heights() -> void:
+	var compact := size.y > 0.0 and size.y <= 800.0
+	if _art_box != null:
+		_art_box.custom_minimum_size.y = 92.0 if compact else 128.0
+	if _act_scroll != null:
+		_act_scroll.custom_minimum_size.y = 56.0 if compact else 80.0
+	if _log_box != null:
+		_log_box.custom_minimum_size.y = 50.0 if compact else 68.0
+	if _card_text != null:
+		_card_text.custom_minimum_size.y = (108.0 if compact else 145.0) if _read_only else (44.0 if compact else 60.0)
+
 func _on_cosmetics_changed() -> void:
 	if _cosmetics != null:
 		_square_toggle.set_pressed_no_signal(_cosmetics.square_cards_mode)
 		if _mute_toggle != null:
 			_mute_toggle.set_pressed_no_signal(_cosmetics.sfx_muted)
+	_apply_theme_from_cosmetics()
 
 func _tr(key: String, fallback: String) -> String:
 	return _i18n.tr_key(key) if _i18n != null else fallback
@@ -312,12 +373,18 @@ func refresh_locale() -> void:
 	_insp_title.text = _i18n.tr_key("table.inspector")
 	_enlarge.tooltip_text = _i18n.tr_key("art.enlarge")
 	_rematch_btn.text = _i18n.tr_key("table.rematch")
+	_rematch_btn.tooltip_text = _i18n.tr_key("table.tooltip_rematch")
 	_end_btn.text = _i18n.tr_key("table.end_phase")
+	_end_btn.tooltip_text = _i18n.tr_key("table.tooltip_end_phase")
 	_pass_btn.text = _i18n.tr_key("table.pass")
+	_pass_btn.tooltip_text = _i18n.tr_key("table.tooltip_pass")
 	_concede_btn.text = _i18n.tr_key("table.concede")
+	_concede_btn.tooltip_text = _i18n.tr_key("table.tooltip_concede")
 	_square_toggle.text = _i18n.tr_key("table.square_cards")
+	_square_toggle.tooltip_text = _i18n.tr_key("table.tooltip_square_cards")
 	if _mute_toggle != null:
 		_mute_toggle.text = _i18n.tr_key("table.mute_sfx")
+		_mute_toggle.tooltip_text = _i18n.tr_key("table.tooltip_mute_sfx")
 	_log_title.text = _i18n.tr_key("table.action_log")
 	if _last_projection.is_empty():
 		_phase_label.text = _i18n.tr_key("table.waiting_match")
@@ -343,7 +410,7 @@ func set_read_only(enabled: bool) -> void:
 		_mute_toggle.visible = not enabled
 	_art_preview.get_parent().size_flags_vertical = Control.SIZE_EXPAND_FILL if enabled else Control.SIZE_FILL
 	_card_text.size_flags_vertical = Control.SIZE_FILL
-	_card_text.custom_minimum_size.y = 145 if enabled else 60
+	_update_compact_heights()
 	_update_controls()
 
 func _notification(what: int) -> void:
@@ -572,6 +639,7 @@ func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: 
 				btn.pressed.connect(func() -> void: spectator_seat_selected.emit(idx))
 			else:
 				btn.text = "P%d" % (idx + 1)
+				btn.tooltip_text = _tr("table.tooltip_hotseat_seat_fmt", "Switch hotseat view to Seat %d") % (idx + 1)
 				TcgThemeFactory.style_button(btn, idx == hotseat_seat)
 				btn.pressed.connect(func() -> void: hotseat_seat_selected.emit(idx))
 			_hotseat_box.add_child(btn)

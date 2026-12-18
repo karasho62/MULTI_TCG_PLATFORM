@@ -131,7 +131,7 @@ func _build_layout() -> void:
 	_center_strip.alignment = BoxContainer.ALIGNMENT_CENTER
 	_center_strip.add_theme_constant_override("separation", 12)
 	_direction_badge = Label.new()
-	_direction_badge.add_theme_font_size_override("font_size", 12)
+	_direction_badge.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(12))
 	_direction_badge.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
 	_center_strip.add_child(_direction_badge)
 	_root.add_child(_scroll_row(_center_strip))
@@ -157,7 +157,7 @@ func _build_layout() -> void:
 	var mate_v := VBoxContainer.new()
 	var mate_title := Label.new()
 	mate_title.name = "MateTitle"
-	mate_title.add_theme_font_size_override("font_size", 11)
+	mate_title.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 	mate_title.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LINK)
 	mate_v.add_child(mate_title)
 	_teammate_hand_row = HBoxContainer.new()
@@ -695,15 +695,30 @@ func _build_team_header(
 	var show_shields := specs.is_empty() or not shield_zone.is_empty() or specs.any(func(z): return z is Dictionary and z.get("anchor") == "shields")
 	var show_base := specs.is_empty() or not base_zone.is_empty() or specs.any(func(z): return z is Dictionary and z.get("anchor") == "base")
 
+	var turn := TcgUtils.as_dict(projection.get("turn"))
+	var active_seat := TcgUtils.as_int(turn.get("activeSeatIndex"), -1)
+	var is_active_turn := false
+	for s_idx in t_seats:
+		if TcgUtils.as_int(s_idx, -1) == active_seat:
+			is_active_turn = true
+			break
+
 	var name_lbl := Label.new()
-	name_lbl.text = "%s (%s)" % [t_id.to_upper(), ", ".join(seat_tags)]
+	var turn_prefix := (_i18n.tr_key("table.active_turn_prefix") if _i18n != null else "▶ ") if is_active_turn else ""
+	name_lbl.text = "%s%s (%s)" % [turn_prefix, t_id.to_upper(), ", ".join(seat_tags)]
 	if show_shields:
 		name_lbl.text += "  |  " + ((_i18n.tr_key("table.shields_count") if _i18n != null else "🛡 Shields: %d") % sh_count)
 	if show_base:
 		name_lbl.text += "  |  🏰 " + str(base_info["hp_text"])
+	if can_target and not all_eliminated:
+		name_lbl.text += "  ⚔"
 	if all_eliminated:
 		name_lbl.text += "  " + (_i18n.tr_key("table.eliminated_tag") if _i18n != null else "[ELIMINATED]")
-	name_lbl.add_theme_font_size_override("font_size", 12)
+	name_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	name_lbl.clip_text = true
+	name_lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	name_lbl.tooltip_text = name_lbl.text
+	name_lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(12))
 	name_lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
 	name_lbl.focus_mode = Control.FOCUS_ALL
 	name_lbl.focus_entered.connect(func() -> void:
@@ -795,7 +810,7 @@ func _build_seat_trays(projection: Dictionary, team_seats: Array, field_specs: D
 		parts.append((_i18n.tr_key("table.deck_count") if _i18n != null else "📚 Deck:%d") % TcgUtils.as_int(deck_z.get("count", 0)))
 		parts.append((_i18n.tr_key("table.trash_count") if _i18n != null else "🗑 Trash:%d") % TcgUtils.as_int(trash_z.get("count", 0)))
 		tray_lbl.text = " · ".join(parts)
-		tray_lbl.add_theme_font_size_override("font_size", 11)
+		tray_lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 		tray_lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 		tray_lbl.focus_mode = Control.FOCUS_ALL
 		tray_lbl.focus_entered.connect(func() -> void:
@@ -827,6 +842,7 @@ func _build_team_side_panel(
 
 	var panel := PanelContainer.new()
 	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	panel.clip_contents = true
 	var border_col: Color = TcgThemeFactory.GLOW_ATTACK if can_target else mat["border"]
 	panel.add_theme_stylebox_override(
 		"panel",
@@ -870,7 +886,7 @@ func _build_field_row_group(
 		heading.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		heading.max_lines_visible = 3
 		heading.tooltip_text = row.label
-		heading.add_theme_font_size_override("font_size", 12)
+		heading.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(12))
 		heading.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
 		group.add_child(heading)
 	var strip := HBoxContainer.new()
@@ -1114,7 +1130,7 @@ func begin_action_target_selection(act: Dictionary) -> void:
 	var act_label := _i18n.resolve_text(act.get("label", act.get("intentKind", "Action"))) if _i18n else TcgUtils.as_string(act.get("intentKind", "Action"))
 	var hint := Label.new()
 	hint.text = (_i18n.tr_key("table.select_target_for") if _i18n != null else "Select target for: %s") % act_label
-	hint.add_theme_font_size_override("font_size", 12)
+	hint.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(12))
 	hint.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
 	_action_bar.add_child(hint)
 
@@ -1220,7 +1236,7 @@ func _on_card_dropped_on_entity(drag_payload: Dictionary, target_entity: Diction
 			_add_action_button(label, _submit_target.bind(act, "targetRef", target_ref))
 		var hint := Label.new()
 		hint.text = _i18n.tr_key("table.choose_action") if _i18n != null and _i18n.tr_key("table.choose_action") != "table.choose_action" else "Choose action:"
-		hint.add_theme_font_size_override("font_size", 11)
+		hint.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 		hint.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 		_action_bar.add_child(hint)
 		_add_cancel()

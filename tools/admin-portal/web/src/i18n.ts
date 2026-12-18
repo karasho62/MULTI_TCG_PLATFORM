@@ -158,6 +158,11 @@ const UI_STRINGS = {
     ja: "外部パックディレクトリパス",
     zh: "外部卡包目录路径",
   },
+  "app.mount_modal.path_placeholder": {
+    en: "../external-packs/my-pack",
+    ja: "../external-packs/my-pack",
+    zh: "../external-packs/my-pack",
+  },
   "app.mount_modal.submit": {
     en: "Mount Pack",
     ja: "パックをマウント",
@@ -293,7 +298,6 @@ const UI_STRINGS = {
     ja: "クリップボードを利用できません。画面から直接コピーしてください。",
     zh: "剪贴板不可用，请直接从视图中复制。",
   },
-  "common.save": { en: "Save", ja: "保存", zh: "保存" },
   "common.close": { en: "Close", ja: "閉じる", zh: "关闭" },
   "common.cancel": { en: "Cancel", ja: "キャンセル", zh: "取消" },
   "common.retry": { en: "Retry", ja: "再試行", zh: "重试" },
@@ -501,6 +505,11 @@ const UI_STRINGS = {
     ja: "実行中ジョブを中止",
     zh: "取消运行中的任务",
   },
+  "doctor.job_cwd": {
+    en: "cwd: {cwd}",
+    ja: "作業ディレクトリ: {cwd}",
+    zh: "工作目录: {cwd}",
+  },
   "doctor.matrix_title": {
     en: "Pack Contract Compatibility Matrix ({count})",
     ja: "パック契約互換性マトリクス ({count})",
@@ -644,6 +653,21 @@ const UI_STRINGS = {
     en: "LLM Circuit: Ready",
     ja: "LLM 回線: 正常",
     zh: "LLM 熔断器: 正常",
+  },
+  "doctor.runtime.llm_failures": {
+    en: "LLM Errs: {timeouts} timeout · {invalidJson} JSON · {upstream} upstream",
+    ja: "LLM エラー: タイムアウト {timeouts} · 不正JSON {invalidJson} · 上流 {upstream}",
+    zh: "LLM 错误: 超时 {timeouts} · JSON无效 {invalidJson} · 上游 {upstream}",
+  },
+  "doctor.staging.orphan": {
+    en: "orphan",
+    ja: "孤立",
+    zh: "孤立",
+  },
+  "doctor.staging.sha_diff": {
+    en: "dist {distSha} != staged {stagedSha}",
+    ja: "dist {distSha} != ステージ済 {stagedSha}",
+    zh: "dist {distSha} != 已暂存 {stagedSha}",
   },
   "doctor.aria.run_task": {
     en: "Run {task} for {packId}",
@@ -1002,6 +1026,106 @@ const UI_STRINGS = {
     zh: "无限制",
   },
   "packs.board.ordered": { en: " · ordered", ja: " · 順序あり", zh: " · 有序" },
+  "packs.board.empty_zones": {
+    en: "No board zones defined.",
+    ja: "ボードゾーンが定義されていません。",
+    zh: "未定义棋盘区域。",
+  },
+  "packs.dirty.format_confirm": {
+    en: "Unsaved changes in format {formatId}. Discard them and switch format, or stay?",
+    ja: "フォーマット {formatId} に未保存の変更があります。破棄して切り替えますか？",
+    zh: "赛制 {formatId} 有未保存的修改。是否放弃修改并切换，或留在当前赛制？",
+  },
+  "packs.dirty.preset_confirm": {
+    en: "Unsaved changes in preset {presetId}. Discard them and switch preset, or stay?",
+    ja: "プリセット {presetId} に未保存の変更があります。破棄して切り替えますか？",
+    zh: "预设卡组 {presetId} 有未保存的修改。是否放弃修改并切换，或留在当前预设？",
+  },
+  "packs.dirty.stay_btn": {
+    en: "Stay",
+    ja: "留まる",
+    zh: "留下",
+  },
+  "packs.dirty.discard_btn": {
+    en: "Discard & Switch",
+    ja: "破棄して切替",
+    zh: "放弃并切换",
+  },
+  "packs.format.saved_banner": {
+    en: "Saved format '{formatId}' to manifest.json and re-validated all presets.",
+    ja: "フォーマット '{formatId}' を manifest.json に保存し、全プリセットを再検証しました。",
+    zh: "已将赛制 '{formatId}' 保存到 manifest.json 并重新校验全部预设。",
+  },
+  "packs.format.invalid_json": {
+    en: "Format JSON is invalid: {error}",
+    ja: "フォーマット JSON が不正です: {error}",
+    zh: "赛制 JSON 无效: {error}",
+  },
+  "packs.board.saved_banner": {
+    en: "Saved board topology ({count} zones) to {file}.",
+    ja: "盤面トポロジー ({count} ゾーン) を {file} に保存しました。",
+    zh: "已将棋盘拓扑 ({count} 个区域) 保存到 {file}。",
+  },
+  "packs.zone.owner_seat": {
+    en: "seat",
+    ja: "座席",
+    zh: "席位",
+  },
+  "packs.zone.owner_team": {
+    en: "team",
+    ja: "チーム",
+    zh: "队伍",
+  },
+  "packs.zone.owner_shared": {
+    en: "shared",
+    ja: "共有",
+    zh: "共享",
+  },
+  "packs.zone.vis_public": {
+    en: "public",
+    ja: "公開",
+    zh: "公开",
+  },
+  "packs.zone.vis_team": {
+    en: "team",
+    ja: "チーム",
+    zh: "队伍",
+  },
+  "packs.zone.vis_owner_only": {
+    en: "owner_only",
+    ja: "所有者のみ",
+    zh: "仅所有者",
+  },
+  "packs.zone.vis_hidden": {
+    en: "hidden",
+    ja: "非公開",
+    zh: "隐藏",
+  },
+  "packs.pagination.nav_aria": {
+    en: "Table pagination",
+    ja: "テーブルページ移動",
+    zh: "表格分页",
+  },
+  "packs.pagination.prev": {
+    en: "Prev Page",
+    ja: "前のページ",
+    zh: "上一页",
+  },
+  "packs.pagination.next": {
+    en: "Next Page",
+    ja: "次のページ",
+    zh: "下一页",
+  },
+  "packs.pagination.page_status": {
+    en: "Page {page} / {total}",
+    ja: "{page} / {total} ページ",
+    zh: "第 {page} / {total} 页",
+  },
+  "nakama.room_code_label": {
+    en: "Room Code:",
+    ja: "ルームコード:",
+    zh: "房间代码:",
+  },
   "packs.board.json_label": {
     en: "Edit Board Topology JSON ({file})",
     ja: "盤面トポロジー JSON を編集 ({file})",
@@ -1527,6 +1651,66 @@ const UI_STRINGS = {
     ja: "{deleted} 件のリプレイを削除しました（{missing} 件は既に存在しません）。",
     zh: "已删除 {deleted} 条录像（{missing} 条已不存在）。",
   },
+  "nakama.metrics.checkpoints_io": {
+    en: "Checkpoint H/M/E: {hits}/{misses}/{evictions}",
+    ja: "チェックポイント H/M/E: {hits}/{misses}/{evictions}",
+    zh: "检查点 命中/未中/淘汰: {hits}/{misses}/{evictions}",
+  },
+  "nakama.metrics.pack_reloads": {
+    en: "Hot Reloads: {reloads} (fail {failures})",
+    ja: "ホットリロード: {reloads} (失敗 {failures})",
+    zh: "热重载: {reloads} (失败 {failures})",
+  },
+  "nakama.metrics.loop_avg": {
+    en: "Loop Avg: {avgMs} ms ({count} ticks)",
+    ja: "ループ平均: {avgMs} ms ({count} 回)",
+    zh: "循环均值: {avgMs} ms ({count} 次)",
+  },
+  "nakama.metrics.abandons_watchdogs": {
+    en: "Abandons: {abandons} · Watchdogs: {watchdogs}",
+    ja: "放置終了: {abandons} · ウォッチドッグ: {watchdogs}",
+    zh: "空房关闭: {abandons} · 看门狗终止: {watchdogs}",
+  },
+  "nakama.metrics.ops_pruned": {
+    en: "Pruned: {rooms} rooms / {series} series",
+    ja: "整理済: ルーム {rooms} / シリーズ {series}",
+    zh: "已清理: 房间 {rooms} / 系列赛 {series}",
+  },
+  "nakama.ops.prune_rooms_btn": {
+    en: "Prune Stale Rooms",
+    ja: "期限切れルームを整理",
+    zh: "清理过期房间",
+  },
+  "nakama.ops.prune_rooms_confirm": {
+    en: "Prune up to 100 finished/abandoned rooms and series now?",
+    ja: "終了・放置されたルームとシリーズを最大100件整理しますか？",
+    zh: "立即清理最多 100 个已结束或废弃的房间与系列赛？",
+  },
+  "nakama.ops.prune_rooms_done": {
+    en: "Pruned {rooms} room(s) and {series} series (scanned {scanned}).",
+    ja: "{rooms} 件のルームと {series} 件のシリーズを整理しました（走査 {scanned} 件）。",
+    zh: "已清理 {rooms} 个房间与 {series} 个系列赛（扫描 {scanned} 项）。",
+  },
+  "nakama.ops.prune_replays_btn": {
+    en: "Prune Orphan Replays",
+    ja: "孤立リプレイを整理",
+    zh: "清理孤立录像",
+  },
+  "nakama.ops.prune_replays_confirm": {
+    en: "Prune up to 100 orphaned/expired replay records now?",
+    ja: "孤立・期限切れのリプレイ記録を最大100件整理しますか？",
+    zh: "立即清理最多 100 条孤立或过期录像记录？",
+  },
+  "nakama.ops.prune_replays_done": {
+    en: "Pruned {deleted} replay(s) (scanned {scanned}).",
+    ja: "{deleted} 件のリプレイを整理しました（走査 {scanned} 件）。",
+    zh: "已清理 {deleted} 条录像（扫描 {scanned} 项）。",
+  },
+  "nakama.replays.page_nav_aria": {
+    en: "Replay table pagination",
+    ja: "リプレイテーブルページ移動",
+    zh: "录像表格分页",
+  },
   "studio.attention_filters": {
     en: "Quick Attention Filters",
     ja: "クイック注目フィルタ",
@@ -1861,6 +2045,71 @@ const UI_STRINGS = {
     en: "{size} / page",
     ja: "{size}件 / ページ",
     zh: "{size} 张 / 页",
+  },
+  "studio.catalog.tooltip.no_targets": {
+    en: "No target cards available",
+    ja: "対象カードがありません",
+    zh: "没有可用的目标卡牌",
+  },
+  "studio.catalog.tooltip.trust_compile": {
+    en: "Trust pack scripts to run hooks.compile",
+    ja: "hooks.compile を実行するにはパックスクリプトを信頼してください",
+    zh: "请先信任卡包脚本以运行 hooks.compile",
+  },
+  "studio.catalog.tooltip.uses_compile_hook": {
+    en: "Uses hooks.compile ({command})",
+    ja: "hooks.compile ({command}) を使用",
+    zh: "使用 hooks.compile ({command})",
+  },
+  "studio.catalog.tooltip.uses_builtin_compiler": {
+    en: "Uses built-in deterministic compiler scaffold",
+    ja: "組み込みの決定論的コンパイラスキャフォールドを使用",
+    zh: "使用内置确定性编译器模板",
+  },
+  "studio.catalog.tooltip.llm_ready": {
+    en: "Using {provider}/{model}",
+    ja: "使用中: {provider}/{model}",
+    zh: "当前模型: {provider}/{model}",
+  },
+  "studio.catalog.tooltip.llm_missing_key": {
+    en: "Configure LLM API key in Settings",
+    ja: "設定で LLM API キーを構成してください",
+    zh: "请在设置中配置 LLM API 密钥",
+  },
+  "studio.import_modal.invalid_json_fallback": {
+    en: "Invalid JSON",
+    ja: "不正な JSON です",
+    zh: "无效的 JSON",
+  },
+  "studio.reviewer.loading_placeholder": {
+    en: "Loading card reviewer...",
+    ja: "カードレビュー画面を読み込み中...",
+    zh: "正在加载卡牌审核视图...",
+  },
+  "studio.reviewer.empty_placeholder": {
+    en: "Select a card from the list to inspect artwork, localization, and hybrid rules.",
+    ja: "左の一覧からカードを選択してアート・多言語テキスト・ハイブリッドルールを確認してください。",
+    zh: "请从左侧列表选择一张卡牌以查看卡图、多语言文本与混合规则。",
+  },
+  "studio.reviewer.tooltip.run_test_untrusted": {
+    en: "Trust pack scripts to run card tests",
+    ja: "カードテストを実行するにはパックスクリプトを信頼してください",
+    zh: "请先信任卡包脚本以运行单卡测试",
+  },
+  "studio.reviewer.tooltip.run_test": {
+    en: "Run targeted tests for this card",
+    ja: "このカードの個別テストを実行",
+    zh: "运行此卡牌的定向测试",
+  },
+  "studio.select_pack_prompt": {
+    en: "Select or mount a pack from the top bar to open Card Studio.",
+    ja: "上部バーからパックを選択またはマウントしてカードスタジオを開いてください。",
+    zh: "请从顶部栏选择或挂载卡包以打开卡牌工坊。",
+  },
+  "studio.draft.no_changes": {
+    en: "No draft changes to save.",
+    ja: "保存する下書きの変更がありません。",
+    zh: "没有需要保存的草稿修改。",
   },
   "studio.row.select_aria": {
     en: "Select {cardId}",
@@ -2507,6 +2756,11 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     ja: "指定されたフォーマットIDが見つかりません。",
     zh: "未找到指定的赛制 ID。",
   },
+  FORBIDDEN: {
+    en: "Operation is not permitted for the current credentials.",
+    ja: "現在の認証情報ではこの操作は許可されていません。",
+    zh: "当前凭据无权执行此操作。",
+  },
   HOOK_OPTION_UNSUPPORTED: {
     en: "Requested hook option is not enabled in studio.config.json.",
     ja: "指定されたフックオプションは studio.config.json で有効化されていません。",
@@ -2572,6 +2826,11 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     ja: "コンパイルフックの出力JSONが不正です。",
     zh: "编译钩子返回了无效的 JSON 输出。",
   },
+  INVALID_CURSOR: {
+    en: "Pagination cursor token is invalid.",
+    ja: "ページネーションカーソルが無効です。",
+    zh: "分页游标令牌无效。",
+  },
   INVALID_FILENAME: {
     en: "Provided filename contains disallowed characters or paths.",
     ja: "ファイル名に許可されていない文字またはパスが含まれています。",
@@ -2592,10 +2851,25 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     ja: "JSONオブジェクト形式のペイロードが必要です。",
     zh: "需要 JSON 对象格式载荷。",
   },
+  INVALID_LIMIT: {
+    en: "Requested page limit or count is out of allowed bounds.",
+    ja: "指定された上限または件数が許容範囲外です。",
+    zh: "请求的页大小或数量超出允许范围。",
+  },
   INVALID_MANIFEST: {
     en: "Pack manifest JSON failed validation.",
     ja: "パックマニフェストJSONの検証に失敗しました。",
     zh: "卡包清单 JSON 校验失败。",
+  },
+  INVALID_MAX_AGE_MS: {
+    en: "Maximum age timestamp threshold must be a non-negative integer.",
+    ja: "最大保持期間 (ms) は 0 以上の整数である必要があります。",
+    zh: "最大保留时长 (ms) 必须为非负整数。",
+  },
+  INVALID_MAX_RESPONSE_BYTES: {
+    en: "Requested response byte cap is outside allowed bounds.",
+    ja: "レスポンスバイト上限が許容範囲外です。",
+    zh: "请求的响应字节上限超出允许范围。",
   },
   INVALID_OUTCOME: {
     en: "Replay outcome filter must be win, loss, or draw.",
@@ -2816,6 +3090,11 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     en: "Referenced compiler proposal index no longer exists.",
     ja: "指定されたコンパイラ提案は存在しません。",
     zh: "指定的编译建议索引不存在。",
+  },
+  RATE_LIMITED: {
+    en: "Too many requests in a short window. Retry shortly.",
+    ja: "短時間にリクエストが集中しました。少し待ってから再試行してください。",
+    zh: "短时间内请求过于频繁，请稍后重试。",
   },
   READ_ONLY_PACK: {
     en: "This pack is mounted read-only and cannot be modified.",

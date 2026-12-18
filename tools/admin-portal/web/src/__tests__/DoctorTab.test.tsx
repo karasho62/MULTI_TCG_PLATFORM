@@ -256,21 +256,30 @@ describe("DoctorTab Wave 10 telemetry, guards, errorRetry & stream focus", () =>
   });
 
   it("renders DoctorReport.runtime.llmStats counters, circuit status, and localized PackMatrixRow labels", async () => {
-    vi.spyOn(studioApi, "getDoctor").mockResolvedValue(
-      makeDoctorReport({
-        runtime: makeRuntime({
-          mode: "workspace",
-          hasNpm: true,
-          hasPackageJson: true,
-          llmStats: {
-            llmRequests: 12,
-            llmRetries: 2,
-            llmRateLimited: 1,
-            llmCircuitOpen: 1,
-          },
-        }),
+    const report = makeDoctorReport({
+      runtime: makeRuntime({
+        mode: "workspace",
+        hasNpm: true,
+        hasPackageJson: true,
+        llmStats: {
+          llmRequests: 12,
+          llmRetries: 2,
+          llmRateLimited: 1,
+          llmCircuitOpen: 1,
+          llmTimeouts: 1,
+          llmInvalidJson: 2,
+          llmUpstreamErrors: 0,
+        },
       }),
-    );
+    });
+    report.packs[0] = {
+      ...report.packs[0]!,
+      stagingStatus: "stale",
+      orphan: true,
+      distContentSha256: "aaaa1111bbbb",
+      stagedContentSha256: "cccc2222dddd",
+    };
+    vi.spyOn(studioApi, "getDoctor").mockResolvedValue(report);
     vi.spyOn(studioApi, "listJobs").mockResolvedValue({ jobs: [] });
 
     render(
@@ -284,6 +293,11 @@ describe("DoctorTab Wave 10 telemetry, guards, errorRetry & stream focus", () =>
     );
     expect(strip).toHaveTextContent("LLM: リクエスト 12 · リトライ 2 · 429 1");
     expect(strip).toHaveTextContent("LLM 遮断中 (1)");
+    expect(strip).toHaveTextContent("タイムアウト 1 · 不正JSON 2 · 上流 0");
+    expect(
+      screen.getByText(UI_STRINGS["doctor.staging.orphan"].ja),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/aaaa1111 != .*cccc2222/)).toBeInTheDocument();
     expect(
       screen.getByRole("button", {
         name: "demo-elements の typecheck を実行",

@@ -10,6 +10,7 @@ import { SDK_API_VERSION } from "@tcg/sdk";
 
 export type NakamaRpcErrorCode =
   | "UNAUTHENTICATED"
+  | "FORBIDDEN"
   | "INTERNAL_ERROR"
   | "VERSION_CONFLICT"
   | "INVALID_JSON"
@@ -30,6 +31,7 @@ export type NakamaRpcErrorCode =
   | "INVALID_SERIES_CURSOR"
   | "INVALID_FINISHED_TTL_MS"
   | "INVALID_ABANDONED_TTL_MS"
+  | "INVALID_MAX_AGE_MS"
   | "INVALID_MAX_DELETES"
   | "INVALID_MAX_SCAN_PAGES"
   | "INVALID_ROOM_MODE"
@@ -55,8 +57,10 @@ export type NakamaRpcErrorCode =
   | "INVALID_START_STEP"
   | "INVALID_MAX_FRAMES"
   | "INVALID_MAX_BUILD_MS"
+  | "INVALID_MAX_RESPONSE_BYTES"
   | "INVALID_INCLUDE_LEGAL_ACTIONS"
   | "INVALID_COMPACT_TOPOLOGY"
+  | "INVALID_DELTA_ENCODE"
   | "INVALID_SEAT_USERS"
   | "INVALID_FORMAT_KIND"
   | "INVALID_PACK_PATH"
@@ -135,8 +139,11 @@ import {
   getRedactedMatchReplay,
   getReplayCheckpointCacheStats,
   listUserReplaysPage,
+  MAX_OPS_PRUNE_REPLAY_DELETES,
   MAX_REPLAY_BATCH_DELETE,
+  MAX_REPLAY_FRAME_RESPONSE_BYTES,
   MAX_REPLAY_FRAMES_PER_CHUNK,
+  pruneOrphanAndExpiredReplays,
   type ReplayOutcome,
 } from "./replay-service.js";
 import {
@@ -315,7 +322,7 @@ function rpcErr(
     return JSON.stringify({ ok: false, error: VERSION_CONFLICT_CODE });
   const code = message.split(":")[0]!;
   if (
-    /^(?:(?:INVALID|ROOM|SERIES|REPLAY)_[A-Z0-9_]+|UNAUTHENTICATED|PACK_NOT_FOUND|PACK_VERSION_MISMATCH|INCOMPATIBLE_PACK|FORMAT_NOT_FOUND|DECK_NOT_FOUND|DECK_LIMIT_REACHED|PRESET_NOT_FOUND|SEAT_UNAVAILABLE|ALREADY_SEATED|BOARD_ALREADY_LAUNCHED|NOT_ROOM_MEMBER|NOT_SERIES_MEMBER|MATCH_STILL_ACTIVE|REMATCH_IN_PROGRESS|MATCH_INIT_FAILED|VERSION_CONFLICT|INPUT_LIMIT|MODULE_INTERNAL_ERROR)$/.test(
+    /^(?:(?:INVALID|ROOM|SERIES|REPLAY)_[A-Z0-9_]+|UNAUTHENTICATED|FORBIDDEN|PACK_NOT_FOUND|PACK_VERSION_MISMATCH|INCOMPATIBLE_PACK|FORMAT_NOT_FOUND|DECK_NOT_FOUND|DECK_LIMIT_REACHED|PRESET_NOT_FOUND|SEAT_UNAVAILABLE|ALREADY_SEATED|BOARD_ALREADY_LAUNCHED|NOT_ROOM_MEMBER|NOT_SERIES_MEMBER|MATCH_STILL_ACTIVE|REMATCH_IN_PROGRESS|MATCH_INIT_FAILED|VERSION_CONFLICT|INPUT_LIMIT|MODULE_INTERNAL_ERROR)$/.test(
       code,
     )
   )
@@ -348,6 +355,8 @@ function publicRpc(
   };
 }
 
+const MAX_PACK_METRIC_LABELS = 64;
+
 function collectHealthSnapshot(
   nk: nkruntime.Nakama,
   logger?: nkruntime.Logger,
@@ -357,6 +366,19 @@ function collectHealthSnapshot(
   const cpStats = getReplayCheckpointCacheStats();
   const matchMetrics = getMatchRuntimeMetrics();
   const roomMetrics = getRoomServiceMetrics();
+  const packsMap: Record<
+    string,
+    { loaded: boolean; loadCount: number; contentSha256?: string }
+  > = Object.create(null);
+  for (const pid of Object.keys(packStats.packs)) {
+    packsMap[pid] = packStats.packs[pid]!;
+  }
+  for (let i = 0; i < report.packs.length; i++) {
+    const pid = report.packs[i]!.packId;
+    if (!packsMap[pid]) {
+      packsMap[pid] = { loaded: false, loadCount: 0 };
+    }
+  }
   return {
     service: "multi-tcg-platform",
     protocolVersion: PLATFORM_PROTOCOL_VERSION,
@@ -370,22 +392,34 @@ function collectHealthSnapshot(
       packCacheEvictions: packStats.evictions,
       checkpointCacheCount: cpStats.count,
       checkpointCacheMax: cpStats.max,
+      checkpointCacheHits: cpStats.hits,
+      checkpointCacheMisses: cpStats.misses,
+      checkpointCacheEvictions: cpStats.evictions,
     },
     metrics: {
       activeMatches: matchMetrics.activeMatches,
       syncRateLimited: matchMetrics.syncRateLimited,
       matchesInitialized: matchMetrics.matchesInitialized,
       matchesCompleted: matchMetrics.matchesCompleted,
+      matchLoopCount: matchMetrics.matchLoopCount,
+      matchLoopTotalMs: matchMetrics.matchLoopTotalMs,
       matchLoopMaxMs: matchMetrics.matchLoopMaxMs,
+      matchLoopDurationBuckets: matchMetrics.matchLoopDurationBuckets,
       waitingTimeoutForfeits: matchMetrics.waitingTimeoutForfeits,
+      emptyAbandonedCloses: matchMetrics.emptyAbandonedCloses,
+      watchdogTerminations: matchMetrics.watchdogTerminations,
       replaySaveFailures: matchMetrics.replaySaveFailures,
       seriesReportFailures: matchMetrics.seriesReportFailures,
       casRetries: roomMetrics.casRetries,
       staleLaunchRecoveries: roomMetrics.staleLaunchRecoveries,
       seriesRestartRecoveries: roomMetrics.seriesRestartRecoveries,
+      opsRoomsPruned: roomMetrics.opsRoomsPruned,
+      opsSeriesPruned: roomMetrics.opsSeriesPruned,
       packCacheHits: packStats.hits,
       packCacheMisses: packStats.misses,
-      packs: packStats.packs,
+      packHotReloads: packStats.hotReloads,
+      packReloadFailures: packStats.reloadFailures,
+      packs: packsMap,
     },
   };
 }
@@ -405,6 +439,7 @@ export function formatPrometheusMetrics(
   const snap = collectHealthSnapshot(nk, logger);
   const m = snap.metrics;
   const c = snap.caches;
+  const hist = m.matchLoopDurationBuckets;
   const lines: string[] = [
     "# TYPE tcg_active_matches gauge",
     `tcg_active_matches ${m.activeMatches}`,
@@ -418,6 +453,10 @@ export function formatPrometheusMetrics(
     `tcg_sync_rate_limited_total ${m.syncRateLimited}`,
     "# TYPE tcg_waiting_timeout_forfeits_total counter",
     `tcg_waiting_timeout_forfeits_total ${m.waitingTimeoutForfeits}`,
+    "# TYPE tcg_empty_abandoned_closes_total counter",
+    `tcg_empty_abandoned_closes_total ${m.emptyAbandonedCloses}`,
+    "# TYPE tcg_watchdog_terminations_total counter",
+    `tcg_watchdog_terminations_total ${m.watchdogTerminations}`,
     "# TYPE tcg_replay_save_failures_total counter",
     `tcg_replay_save_failures_total ${m.replaySaveFailures}`,
     "# TYPE tcg_series_report_failures_total counter",
@@ -428,6 +467,10 @@ export function formatPrometheusMetrics(
     `tcg_stale_launch_recoveries_total ${m.staleLaunchRecoveries}`,
     "# TYPE tcg_series_restart_recoveries_total counter",
     `tcg_series_restart_recoveries_total ${m.seriesRestartRecoveries}`,
+    "# TYPE tcg_ops_rooms_pruned_total counter",
+    `tcg_ops_rooms_pruned_total ${m.opsRoomsPruned}`,
+    "# TYPE tcg_ops_series_pruned_total counter",
+    `tcg_ops_series_pruned_total ${m.opsSeriesPruned}`,
     "# TYPE tcg_pack_cache_entries gauge",
     `tcg_pack_cache_entries ${c.packCacheCount}`,
     "# TYPE tcg_pack_cache_max gauge",
@@ -438,31 +481,69 @@ export function formatPrometheusMetrics(
     `tcg_pack_cache_misses_total ${m.packCacheMisses}`,
     "# TYPE tcg_pack_cache_evictions_total counter",
     `tcg_pack_cache_evictions_total ${c.packCacheEvictions}`,
+    "# TYPE tcg_pack_hot_reloads_total counter",
+    `tcg_pack_hot_reloads_total ${m.packHotReloads}`,
+    "# TYPE tcg_pack_reload_failures_total counter",
+    `tcg_pack_reload_failures_total ${m.packReloadFailures}`,
     "# TYPE tcg_checkpoint_cache_entries gauge",
     `tcg_checkpoint_cache_entries ${c.checkpointCacheCount}`,
     "# TYPE tcg_checkpoint_cache_max gauge",
     `tcg_checkpoint_cache_max ${c.checkpointCacheMax}`,
+    "# TYPE tcg_checkpoint_cache_hits_total counter",
+    `tcg_checkpoint_cache_hits_total ${c.checkpointCacheHits}`,
+    "# TYPE tcg_checkpoint_cache_misses_total counter",
+    `tcg_checkpoint_cache_misses_total ${c.checkpointCacheMisses}`,
+    "# TYPE tcg_checkpoint_cache_evictions_total counter",
+    `tcg_checkpoint_cache_evictions_total ${c.checkpointCacheEvictions}`,
     "# TYPE tcg_installed_packs gauge",
     `tcg_installed_packs ${snap.packCount}`,
     "# TYPE tcg_skipped_packs gauge",
     `tcg_skipped_packs ${snap.skippedPackCount}`,
+    "# TYPE tcg_match_loop_duration_seconds histogram",
   ];
+  for (let i = 0; i < hist.boundsSec.length; i++) {
+    lines.push(
+      `tcg_match_loop_duration_seconds_bucket{le="${hist.boundsSec[i]}"} ${hist.cumulativeCounts[i] ?? 0}`,
+    );
+  }
+  lines.push(
+    `tcg_match_loop_duration_seconds_bucket{le="+Inf"} ${hist.count}`,
+    `tcg_match_loop_duration_seconds_sum ${hist.sumSec}`,
+    `tcg_match_loop_duration_seconds_count ${hist.count}`,
+  );
   const packIds = Object.keys(m.packs).sort();
   if (packIds.length > 0) {
+    const directIds = packIds.slice(0, MAX_PACK_METRIC_LABELS);
+    const overflowIds = packIds.slice(MAX_PACK_METRIC_LABELS);
+    let otherLoaded = 0;
+    let otherLoadCount = 0;
+    for (let i = 0; i < overflowIds.length; i++) {
+      const info = m.packs[overflowIds[i]!]!;
+      if (info.loaded) otherLoaded++;
+      otherLoadCount += info.loadCount;
+    }
     lines.push("# TYPE tcg_pack_loaded gauge");
-    for (let i = 0; i < packIds.length; i++) {
-      const pid = packIds[i]!;
+    for (let i = 0; i < directIds.length; i++) {
+      const pid = directIds[i]!;
       const info = m.packs[pid]!;
       lines.push(
         `tcg_pack_loaded{pack_id="${escapePromLabelValue(pid)}"} ${info.loaded ? 1 : 0}`,
       );
     }
+    if (overflowIds.length > 0) {
+      lines.push(`tcg_pack_loaded{pack_id="__other__"} ${otherLoaded}`);
+    }
     lines.push("# TYPE tcg_pack_load_count_total counter");
-    for (let i = 0; i < packIds.length; i++) {
-      const pid = packIds[i]!;
+    for (let i = 0; i < directIds.length; i++) {
+      const pid = directIds[i]!;
       const info = m.packs[pid]!;
       lines.push(
         `tcg_pack_load_count_total{pack_id="${escapePromLabelValue(pid)}"} ${info.loadCount}`,
+      );
+    }
+    if (overflowIds.length > 0) {
+      lines.push(
+        `tcg_pack_load_count_total{pack_id="__other__"} ${otherLoadCount}`,
       );
     }
   }
@@ -505,6 +586,30 @@ export const rpcOpsPruneRooms: nkruntime.RpcFunction = publicRpc(
     );
   },
   "tcg_ops_prune_rooms",
+);
+
+export const rpcOpsPruneReplays: nkruntime.RpcFunction = publicRpc(
+  (nk, payload) => {
+    const body = parseJsonPayload(payload);
+    const maxAgeMs = optionalInteger(body, "maxAgeMs", 0);
+    const maxDeletes = optionalInteger(
+      body,
+      "maxDeletes",
+      1,
+      MAX_OPS_PRUNE_REPLAY_DELETES,
+    );
+    const maxScanPages = optionalInteger(body, "maxScanPages", 1, 20);
+    const cursor = optionalString(body, "cursor", 512);
+    return rpcOk(
+      pruneOrphanAndExpiredReplays(nk, Date.now(), {
+        ...(maxAgeMs !== undefined ? { maxAgeMs } : {}),
+        ...(maxDeletes !== undefined ? { maxDeletes } : {}),
+        ...(maxScanPages !== undefined ? { maxScanPages } : {}),
+        ...(cursor ? { cursor } : {}),
+      }),
+    );
+  },
+  "tcg_ops_prune_replays",
 );
 
 export const rpcListPacks: nkruntime.RpcFunction = publicRpc(
@@ -752,7 +857,14 @@ export const rpcReplayFrames = authenticated((nk, userId, body) => {
     startStep = optionalInteger(body, "startStep", 0),
     maxFrames = optionalInteger(body, "maxFrames", 1),
     includeLegalActions = optionalBoolean(body, "includeLegalActions"),
-    compactTopology = optionalBoolean(body, "compactTopology");
+    compactTopology = optionalBoolean(body, "compactTopology"),
+    deltaEncode = optionalBoolean(body, "deltaEncode"),
+    maxResponseBytes = optionalInteger(
+      body,
+      "maxResponseBytes",
+      1024,
+      MAX_REPLAY_FRAME_RESPONSE_BYTES,
+    );
   if (maxFrames !== undefined && maxFrames > MAX_REPLAY_FRAMES_PER_CHUNK)
     invalid("maxFrames");
   return buildMatchReplayFrames(nk, userId, replayId, viewer, {
@@ -760,6 +872,8 @@ export const rpcReplayFrames = authenticated((nk, userId, body) => {
     ...(maxFrames !== undefined ? { maxFrames } : {}),
     ...(includeLegalActions !== undefined ? { includeLegalActions } : {}),
     ...(compactTopology !== undefined ? { compactTopology } : {}),
+    ...(deltaEncode !== undefined ? { deltaEncode } : {}),
+    ...(maxResponseBytes !== undefined ? { maxResponseBytes } : {}),
   });
 }, "tcg_replay_frames");
 

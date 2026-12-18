@@ -1,0 +1,277 @@
+import crypto from "node:crypto";
+
+type OpenApiMethod = "get" | "post" | "put" | "delete";
+
+// [method, path, tag, summary, responseSchema?, requestSchema?]
+export type OpenApiRouteTuple = readonly [
+  OpenApiMethod,
+  string,
+  string,
+  string,
+  (string | undefined)?,
+  (string | undefined)?,
+];
+
+export const OPENAPI_ROUTE_SPECS: readonly OpenApiRouteTuple[] = [
+  ["get", "/api/health", "Meta", "Health"],
+  ["get", "/api/openapi.json", "Meta", "OpenAPI spec"],
+  ["get", "/api/settings", "Settings", "Read settings", "PublicStudioSettings"],
+  [
+    "put",
+    "/api/settings",
+    "Settings",
+    "Update settings",
+    "PublicStudioSettings",
+    "Obj",
+  ],
+  ["get", "/api/doctor", "Doctor", "Diagnostics", "DoctorReport"],
+  ["post", "/api/doctor/run", "Doctor", "Run job", "JobRecord", "DoctorRun"],
+  ["get", "/api/jobs", "Jobs", "List jobs"],
+  ["get", "/api/jobs/{jobId}", "Jobs", "Get job", "JobRecord"],
+  ["post", "/api/jobs/{jobId}/cancel", "Jobs", "Cancel job", "JobRecord"],
+  ["get", "/api/jobs/{jobId}/stream", "Jobs", "SSE job log"],
+  ["get", "/api/packs", "Packs", "List packs"],
+  [
+    "post",
+    "/api/packs/mount",
+    "Packs",
+    "Mount pack",
+    "PackDetail",
+    "MountPath",
+  ],
+  [
+    "post",
+    "/api/packs/unmount",
+    "Packs",
+    "Unmount pack",
+    undefined,
+    "MountPath",
+  ],
+  ["get", "/api/packs/{packId}", "Packs", "Pack detail", "PackDetail"],
+  [
+    "put",
+    "/api/packs/{packId}/manifest",
+    "Packs",
+    "Update manifest",
+    "PackDetail",
+  ],
+  ["put", "/api/packs/{packId}/board", "Packs", "Update board", "PackDetail"],
+  ["post", "/api/packs/{packId}/validate-deck", "Packs", "Validate deck"],
+  ["get", "/api/packs/{packId}/cards", "Packs", "List cards"],
+  ["put", "/api/packs/{packId}/cards/{cardId}", "Packs", "Update card"],
+  ["get", "/api/packs/{packId}/art/{cardId}", "Packs", "Card art"],
+  ["get", "/api/packs/{packId}/inbox", "Authoring", "List inbox"],
+  ["post", "/api/packs/{packId}/inbox/upload", "Authoring", "Upload inbox"],
+  [
+    "post",
+    "/api/packs/{packId}/hooks/fetch",
+    "Authoring",
+    "Fetch hook",
+    "JobRecord",
+  ],
+  [
+    "post",
+    "/api/packs/{packId}/hooks/art-extract",
+    "Authoring",
+    "Art hook",
+    "JobRecord",
+  ],
+  ["get", "/api/packs/{packId}/drafts", "Authoring", "List drafts"],
+  ["put", "/api/packs/{packId}/drafts/{cardId}", "Authoring", "Upsert draft"],
+  [
+    "post",
+    "/api/packs/{packId}/drafts/batch-verify",
+    "Authoring",
+    "Batch verify",
+    undefined,
+    "CardIds",
+  ],
+  ["post", "/api/packs/{packId}/authoring/compile", "Authoring", "Compile"],
+  ["post", "/api/packs/{packId}/authoring/emit", "Authoring", "Emit code"],
+  [
+    "post",
+    "/api/packs/{packId}/authoring/llm-generate",
+    "Authoring",
+    "LLM generate",
+    undefined,
+    "LlmGenerate",
+  ],
+  [
+    "get",
+    "/api/packs/{packId}/authoring/agent-batches",
+    "Authoring",
+    "List batches",
+  ],
+  [
+    "post",
+    "/api/packs/{packId}/authoring/agent-batch/export",
+    "Authoring",
+    "Export batch",
+  ],
+  [
+    "post",
+    "/api/packs/{packId}/authoring/agent-batch/import",
+    "Authoring",
+    "Import batch",
+  ],
+  ["post", "/api/packs/{packId}/authoring/test-card", "Authoring", "Test card"],
+  ["post", "/api/packs/{packId}/trust", "Authoring", "Set trust"],
+  ["get", "/api/packs/{packId}/audit", "Authoring", "Audit pack"],
+  ["post", "/api/packs/{packId}/audit", "Authoring", "Custom audit"],
+  ["get", "/api/nakama/status", "Nakama", "Status", "NakamaStatusReport"],
+  ["get", "/api/nakama/metrics", "Nakama", "Metrics"],
+  ["get", "/api/nakama/packs/{packId}", "Nakama", "Client pack"],
+  ["post", "/api/nakama/rooms/create", "Nakama", "Create room"],
+  ["get", "/api/nakama/rooms/{code}", "Nakama", "Room status"],
+  ["get", "/api/nakama/series/{code}", "Nakama", "Series status"],
+  ["post", "/api/nakama/series/{code}/recover", "Nakama", "Recover series"],
+  ["get", "/api/nakama/replays", "Nakama", "List replays"],
+  ["post", "/api/nakama/replays/batch-delete", "Nakama", "Batch delete"],
+  ["get", "/api/nakama/replays/{replayId}", "Nakama", "Get replay"],
+  ["delete", "/api/nakama/replays/{replayId}", "Nakama", "Delete replay"],
+  [
+    "post",
+    "/api/nakama/ops/prune-rooms",
+    "Nakama",
+    "Prune rooms",
+    undefined,
+    "PruneRooms",
+  ],
+  [
+    "post",
+    "/api/nakama/ops/prune-replays",
+    "Nakama",
+    "Prune replays",
+    undefined,
+    "PruneReplays",
+  ],
+];
+
+let cachedSpec: Record<string, unknown> | undefined;
+let cachedEtag: string | undefined;
+const ref = (n: string) => ({ $ref: `#/components/schemas/${n}` });
+const obj = (properties: Record<string, unknown>, required?: string[]) => ({
+  type: "object",
+  ...(required ? { required } : {}),
+  properties,
+});
+
+export function getOpenApiSpec(): Record<string, unknown> {
+  if (cachedSpec) return cachedSpec;
+  const err = {
+    description: "Error",
+    content: { "application/json": { schema: ref("ApiErrorBody") } },
+  };
+  const paths: Record<string, Record<string, unknown>> = {};
+  for (const [m, p, tag, summary, respRef, reqRef] of OPENAPI_ROUTE_SPECS) {
+    const params = Array.from(p.matchAll(/\{(\w+)\}/g), (g) => ({
+      name: g[1]!,
+      in: "path",
+      required: true,
+      schema: { type: "string" },
+    }));
+    const ok =
+      m === "post" &&
+      (p === "/api/packs/mount" ||
+        p.endsWith("/upload") ||
+        p.endsWith("/export") ||
+        p.endsWith("/create"))
+        ? "201"
+        : m === "post" && (p === "/api/doctor/run" || p.includes("/hooks/"))
+          ? "202"
+          : "200";
+    (paths[p] ??= {})[m] = {
+      tags: [tag],
+      summary,
+      ...(params.length ? { parameters: params } : {}),
+      ...(reqRef
+        ? {
+            requestBody: {
+              required: true,
+              content: { "application/json": { schema: ref(reqRef) } },
+            },
+          }
+        : {}),
+      responses: {
+        [ok]: {
+          description: "OK",
+          ...(respRef
+            ? { content: { "application/json": { schema: ref(respRef) } } }
+            : {}),
+        },
+        default: err,
+      },
+    };
+  }
+  const str = { type: "string" };
+  const int0 = { type: "integer", minimum: 0 };
+  cachedSpec = {
+    openapi: "3.1.0",
+    info: { title: "Multi-TCG Pack Studio API", version: "1.0.0" },
+    servers: [{ url: "/" }],
+    paths,
+    components: {
+      schemas: {
+        Obj: { type: "object" },
+        PublicStudioSettings: { type: "object" },
+        DoctorReport: { type: "object" },
+        PackDetail: { type: "object" },
+        NakamaStatusReport: { type: "object" },
+        ApiErrorBody: obj(
+          {
+            error: obj(
+              { code: str, message: str, details: { type: "array" } },
+              ["code", "message"],
+            ),
+          },
+          ["error"],
+        ),
+        JobRecord: obj(
+          {
+            jobId: str,
+            task: str,
+            status: str,
+            exitCode: { type: ["integer", "null"] },
+          },
+          ["jobId", "task", "status"],
+        ),
+        MountPath: obj({ path: str }, ["path"]),
+        CardIds: obj({ cardIds: { type: "array", items: str } }, ["cardIds"]),
+        DoctorRun: obj({ task: str, packId: str }, ["task"]),
+        LlmGenerate: obj(
+          {
+            cardIds: { type: "array", minItems: 1, maxItems: 50, items: str },
+            dryRun: { type: "boolean" },
+            instructions: str,
+          },
+          ["cardIds"],
+        ),
+        PruneRooms: obj({
+          finishedTtlMs: int0,
+          abandonedTtlMs: int0,
+          maxDeletes: { type: "integer", minimum: 1, maximum: 100 },
+          roomCursor: str,
+          seriesCursor: str,
+        }),
+        PruneReplays: obj({
+          maxAgeMs: int0,
+          maxDeletes: { type: "integer", minimum: 1, maximum: 100 },
+          cursor: str,
+        }),
+      },
+    },
+  };
+  return cachedSpec;
+}
+
+export function getOpenApiEtag(): string {
+  if (!cachedEtag) {
+    const hash = crypto
+      .createHash("sha256")
+      .update(JSON.stringify(getOpenApiSpec()))
+      .digest("hex")
+      .slice(0, 16);
+    cachedEtag = `W/"openapi-${hash}"`;
+  }
+  return cachedEtag;
+}

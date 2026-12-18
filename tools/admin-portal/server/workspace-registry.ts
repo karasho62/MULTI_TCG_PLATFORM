@@ -364,6 +364,12 @@ export class WorkspaceRegistry {
   readonly platformRoot: string;
   readonly externalPacksRoot: string | null;
   readonly settingsFile: string;
+  private lastSettingsRecoveryWarning: string | null = null;
+  private lastDuplicatePackWarnings: Array<{
+    packId: string;
+    activeDir: string;
+    shadowedDir: string;
+  }> = [];
   readonly portalRoot: string;
 
   constructor(options?: WorkspaceRegistryOptions) {
@@ -386,19 +392,63 @@ export class WorkspaceRegistry {
     );
   }
 
+  getSettingsRecoveryWarning(): string | null {
+    return this.lastSettingsRecoveryWarning;
+  }
+
+  getDuplicatePackShadowingWarnings(): ReadonlyArray<{
+    packId: string;
+    activeDir: string;
+    shadowedDir: string;
+  }> {
+    return this.lastDuplicatePackWarnings.slice();
+  }
+
+  private quarantineCorruptSettingsFile(rawBytes: Buffer): void {
+    const dir = path.dirname(this.settingsFile);
+    const base = path.basename(this.settingsFile);
+    const backupName = `${base}.corrupt.${Date.now()}.bak`;
+    const backupPath = path.join(dir, backupName);
+    try {
+      atomicWriteFileSync(backupPath, rawBytes, { mode: 0o600 });
+      const prefix = `${base}.corrupt.`;
+      const existing = fs
+        .readdirSync(dir)
+        .filter((name) => name.startsWith(prefix) && name.endsWith(".bak"))
+        .sort();
+      while (existing.length > 3) {
+        const oldest = existing.shift()!;
+        fs.rmSync(path.join(dir, oldest), { force: true });
+      }
+      this.lastSettingsRecoveryWarning = `Quarantined malformed settings file to ${backupName}`;
+    } catch {
+      this.lastSettingsRecoveryWarning = `Settings file ${base} is corrupt and could not be backed up`;
+    }
+  }
+
   private readPersistedSettings(): PersistedStudioSettings {
     if (!fs.existsSync(this.settingsFile)) {
       return {};
     }
+    let rawText = "";
     try {
-      const parsed = JSON.parse(
-        fs.readFileSync(this.settingsFile, "utf8"),
-      ) as unknown;
+      const rawBuf = fs.readFileSync(this.settingsFile);
+      rawText = rawBuf.toString("utf8");
+      if (rawText.trim() === "") {
+        return {};
+      }
+      const parsed = JSON.parse(rawText) as unknown;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         return parsed as PersistedStudioSettings;
       }
+      this.quarantineCorruptSettingsFile(rawBuf);
       return {};
     } catch {
+      try {
+        this.quarantineCorruptSettingsFile(fs.readFileSync(this.settingsFile));
+      } catch {
+        this.lastSettingsRecoveryWarning = `Settings file ${path.basename(this.settingsFile)} is unreadable`;
+      }
       return {};
     }
   }
@@ -839,10 +889,22 @@ export class WorkspaceRegistry {
     return false;
   }
 
+  resolveMountTargetDir(rawPath: string): string | null {
+    if (typeof rawPath !== "string" || rawPath.includes("\0")) return null;
+    const expanded = expandHomeDir(rawPath);
+    if (!expanded) return null;
+    return path.resolve(this.platformRoot, expanded);
+  }
+
   listDiscoveredPacks(): DiscoveredPack[] {
     const discovered: DiscoveredPack[] = [];
-    const seenPackIds = new Set<string>();
+    const seenPackIds = new Map<string, string>();
     const seenDirs = new Set<string>();
+    const duplicateWarnings: Array<{
+      packId: string;
+      activeDir: string;
+      shadowedDir: string;
+    }> = [];
 
     const tryRegister = (dirPath: string, source: PackSourceKind): void => {
       const resolved = normalizeMountPath(this.platformRoot, dirPath);
@@ -850,9 +912,18 @@ export class WorkspaceRegistry {
       const manifestPath = path.join(resolved, "manifest.json");
       if (!fs.existsSync(manifestPath)) return;
       const packId = readManifestPackId(manifestPath);
-      if (!packId || seenPackIds.has(packId)) return;
+      if (!packId) return;
+      const activeDir = seenPackIds.get(packId);
+      if (activeDir !== undefined) {
+        duplicateWarnings.push({
+          packId,
+          activeDir,
+          shadowedDir: resolved,
+        });
+        return;
+      }
       seenDirs.add(resolved);
-      seenPackIds.add(packId);
+      seenPackIds.set(packId, resolved);
       discovered.push({
         packId,
         packDir: resolved,
@@ -899,6 +970,7 @@ export class WorkspaceRegistry {
       tryRegister(mountedPath, "mounted");
     }
 
+    this.lastDuplicatePackWarnings = duplicateWarnings;
     return discovered;
   }
 

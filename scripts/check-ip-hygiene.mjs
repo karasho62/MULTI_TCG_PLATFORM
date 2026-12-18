@@ -56,6 +56,10 @@ function isPrivateIpGuardTarget(rel) {
   const base = path.basename(rel);
   return (
     rel.endsWith(".md") ||
+    rel.startsWith("docs/") ||
+    (rel.startsWith("scripts/") &&
+      !rel.startsWith("scripts/test/") &&
+      rel.endsWith(".sh")) ||
     /^docker-compose[^/]*\.ya?ml$/i.test(base) ||
     /^\.env(?:\.[^/]+)?\.example$/i.test(base) ||
     rel === "tools/admin-portal/Dockerfile" ||
@@ -201,11 +205,33 @@ function pathExistsCaseExact(root, targetRel) {
   return fs.existsSync(current);
 }
 
+function stripFencedCodeBlocks(markdown) {
+  const lines = String(markdown).split(/\r?\n/);
+  const kept = [];
+  let fenceChar = "";
+  let fenceLen = 0;
+  for (const line of lines) {
+    if (!fenceChar) {
+      const open = line.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+      if (open && !(open[1][0] === "`" && open[2].includes("`"))) {
+        fenceChar = open[1][0];
+        fenceLen = open[1].length;
+        continue;
+      }
+      kept.push(line);
+    } else {
+      const close = line.match(/^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+    }
+  }
+  return kept.join("\n");
+}
+
 function stripMarkdownCode(markdown) {
-  const withoutFences = markdown.replace(
-    /^(```|~~~)[^\n]*\n[\s\S]*?^\1[ \t]*$/gm,
-    "",
-  );
+  const withoutFences = stripFencedCodeBlocks(markdown);
   return withoutFences.replace(/`[^`\n]*`/g, "");
 }
 
@@ -222,10 +248,7 @@ function slugifyHeading(rawHeading) {
 }
 
 function collectMarkdownHeadingSlugs(markdown) {
-  const withoutFences = markdown.replace(
-    /^(```|~~~)[^\n]*\n[\s\S]*?^\1[ \t]*$/gm,
-    "",
-  );
+  const withoutFences = stripFencedCodeBlocks(markdown);
   const slugs = new Set(["top"]);
   const counts = new Map();
   for (const line of withoutFences.split(/\r?\n/)) {
@@ -260,6 +283,17 @@ function extractMarkdownLinks(stripped) {
   return links;
 }
 
+function normalizeMarkdownHref(rawHref) {
+  const trimmed = rawHref.trim();
+  if (trimmed.startsWith("<")) {
+    const closeIdx = trimmed.indexOf(">");
+    if (closeIdx > 1) {
+      return trimmed.slice(1, closeIdx).trim();
+    }
+  }
+  return trimmed.split(/\s+/)[0] || "";
+}
+
 function extractUrls(text) {
   const urls = [];
   for (const match of text.matchAll(/https?:\/\/[^\s)"'`<>\\]+/g)) {
@@ -283,7 +317,10 @@ function isAllowedInternalComposeUrl(rawUrl) {
   }
   if (host === "nakama") {
     return (
-      parsed.port === "7349" || parsed.port === "7350" || parsed.port === "7351"
+      parsed.port === "7349" ||
+      parsed.port === "7350" ||
+      parsed.port === "7351" ||
+      parsed.port === "9100"
     );
   }
   if (host === "studio") {
@@ -716,7 +753,7 @@ export function runHygieneCheck(options = {}) {
       const stripped = stripMarkdownCode(text);
       const mdDir = path.dirname(rel);
       for (const rawHref of extractMarkdownLinks(stripped)) {
-        const withoutTitle = rawHref.split(/\s+/)[0] || "";
+        const withoutTitle = normalizeMarkdownHref(rawHref);
         const hashIdx = withoutTitle.indexOf("#");
         const targetWithQuery =
           hashIdx >= 0 ? withoutTitle.slice(0, hashIdx) : withoutTitle;
@@ -769,6 +806,67 @@ export function runHygieneCheck(options = {}) {
             });
           }
         }
+      }
+    }
+  }
+
+  if (checkLinks && files.includes("README.md")) {
+    const readmeRaw = fs.readFileSync(path.join(root, "README.md"), "utf8");
+    const readmeLinks = new Set(
+      extractMarkdownLinks(stripMarkdownCode(readmeRaw)).map((href) =>
+        normalizeMarkdownHref(href).split("#")[0].replace(/^\.\//, ""),
+      ),
+    );
+    const adrNumbers = new Map();
+    for (const rel of files) {
+      if (rel.startsWith("docs/adr/") && rel.endsWith(".md")) {
+        const base = path.basename(rel);
+        const m = /^(\d{4})-[a-z0-9-]+\.md$/.exec(base);
+        if (!m) {
+          violations.push({
+            check: "adr-hygiene",
+            file: rel,
+            detail: `ADR filename must match NNNN-slug.md: ${base}`,
+          });
+        } else {
+          const num = Number.parseInt(m[1], 10);
+          if (adrNumbers.has(num)) {
+            violations.push({
+              check: "adr-hygiene",
+              file: rel,
+              detail: `Duplicate ADR number ${m[1]} (already used by ${adrNumbers.get(num)})`,
+            });
+          } else {
+            adrNumbers.set(num, rel);
+          }
+        }
+        if (!readmeLinks.has(rel)) {
+          violations.push({
+            check: "adr-hygiene",
+            file: rel,
+            detail: `ADR file is not linked from README.md: ${rel}`,
+          });
+        }
+      } else if (rel.startsWith("docs/ops/") && rel.endsWith(".md")) {
+        if (!readmeLinks.has(rel)) {
+          violations.push({
+            check: "adr-hygiene",
+            file: rel,
+            detail: `Ops documentation file is not linked from README.md: ${rel}`,
+          });
+        }
+      }
+    }
+    const sortedNums = Array.from(adrNumbers.keys()).sort((a, b) => a - b);
+    for (let i = 0; i < sortedNums.length; i++) {
+      const expected = i + 1;
+      if (sortedNums[i] !== expected) {
+        violations.push({
+          check: "adr-hygiene",
+          file: adrNumbers.get(sortedNums[i]) || "docs/adr/",
+          detail: `ADR numbering gap: expected ${String(expected).padStart(4, "0")}, found ${String(sortedNums[i]).padStart(4, "0")}`,
+        });
+        break;
       }
     }
   }

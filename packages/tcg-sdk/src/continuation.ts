@@ -206,14 +206,23 @@ export function createContinuationError(
   return err as unknown as ContinuationError;
 }
 
+function isErrorInstance(value: unknown): value is Error {
+  if (value instanceof Error) return true;
+  if (typeof value !== "object" || value === null) return false;
+  return (
+    Object.prototype.toString.call(value) === "[object Error]" &&
+    typeof (value as { message?: unknown }).message === "string"
+  );
+}
+
 /**
- * Narrows unknown thrown values to `ContinuationError`.
+ * Narrows unknown thrown values to `ContinuationError` (safe across VM realms).
  */
 export function isContinuationError(
   value: unknown,
 ): value is ContinuationError {
   return (
-    value instanceof Error &&
+    isErrorInstance(value) &&
     value.name === "ContinuationError" &&
     typeof (value as { code?: unknown }).code === "string"
   );
@@ -378,13 +387,20 @@ function advanceFrameInternal<TState>(
       const branch = truthy ? next.thenSteps : (next.elseSteps ?? []);
       if (branch.length > 0) {
         const tailLen = frame.remaining.length - cursor;
-        const nextRemaining: EffectStep[] = new Array(branch.length + tailLen);
-        for (let i = 0; i < branch.length; i++) nextRemaining[i] = branch[i]!;
-        for (let i = 0; i < tailLen; i++) {
-          nextRemaining[branch.length + i] = frame.remaining[cursor + i]!;
+        if (tailLen === 0) {
+          frame.remaining = branch;
+          cursor = 0;
+        } else {
+          const nextRemaining: EffectStep[] = new Array(
+            branch.length + tailLen,
+          );
+          for (let i = 0; i < branch.length; i++) nextRemaining[i] = branch[i]!;
+          for (let i = 0; i < tailLen; i++) {
+            nextRemaining[branch.length + i] = frame.remaining[cursor + i]!;
+          }
+          frame.remaining = nextRemaining;
+          cursor = 0;
         }
-        frame.remaining = nextRemaining;
-        cursor = 0;
       }
       continue;
     }
@@ -398,7 +414,7 @@ function advanceFrameInternal<TState>(
         if (isContinuationError(err)) throw err;
         throw createContinuationError(
           "OP_EXECUTION_FAILED",
-          `Continuation op '${next.op}' failed: ${err instanceof Error ? err.message : String(err)}`,
+          `Continuation op '${next.op}' failed: ${isErrorInstance(err) ? err.message : String(err)}`,
           {
             frameId: frame.frameId,
             cardId: frame.cardId,

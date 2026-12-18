@@ -973,4 +973,55 @@ describe("deck versions and paging", () => {
       "Owner A",
     );
   });
+
+  it("deleteUserDeck prunes empty tcg_deck_packs entries cleanly via CAS", () => {
+    const h = createMockNakama();
+    const { ember } = getPresetDecks(h);
+
+    saveUserDeck(h.nk, "u-prune", {
+      deckId: "d1",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "D1",
+      deck: ember,
+    });
+    saveUserDeck(h.nk, "u-prune", {
+      deckId: "d2",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "D2",
+      deck: ember,
+    });
+
+    assert.equal(
+      h.nk.storageRead([
+        { collection: "tcg_deck_packs", key: "packs", userId: "u-prune" },
+      ]).length,
+      1,
+    );
+
+    assert.deepEqual(deleteUserDeck(h.nk, "u-prune", "demo-elements", "d1"), {
+      deleted: true,
+    });
+    // Still has d2, so tcg_deck_packs keeps demo-elements
+    assert.deepEqual(
+      (
+        h.nk.storageRead([
+          { collection: "tcg_deck_packs", key: "packs", userId: "u-prune" },
+        ])[0]?.value as { packIds?: string[] }
+      )?.packIds,
+      ["demo-elements"],
+    );
+
+    assert.deepEqual(deleteUserDeck(h.nk, "u-prune", "demo-elements", "d2"), {
+      deleted: true,
+    });
+    // Now empty -> tcg_deck_packs row deleted completely
+    assert.equal(
+      h.nk.storageRead([
+        { collection: "tcg_deck_packs", key: "packs", userId: "u-prune" },
+      ]).length,
+      0,
+    );
+  });
 });

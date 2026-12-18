@@ -39,6 +39,26 @@ import type {
 import type { WorkspaceRegistry } from "./workspace-registry.js";
 
 const NAKAMA_BUNDLE_BUDGET_BYTES = 1_572_864; // 1.5 MB
+const TOOLCHAIN_PROBE_TTL_MS = 60_000;
+const MAX_FILE_SHA256_CACHE = 64;
+
+const fileSha256Cache = new Map<string, { sig: string; sha256: string }>();
+
+type NpmProbeResult = { exitCode: number; stdout: string; stderr: string };
+const npmProbeCache = new Map<
+  string,
+  { checkedAtMs: number; value: NpmProbeResult }
+>();
+const godotProbeCache = new Map<
+  string,
+  { checkedAtMs: number; value: GodotProbeResult }
+>();
+
+export function clearDoctorToolchainCacheForTests(): void {
+  npmProbeCache.clear();
+  godotProbeCache.clear();
+  fileSha256Cache.clear();
+}
 
 function isSupportedGodotVersion(versionText: string): boolean {
   const version = /^(\d+)\.(\d+)/.exec(versionText);
@@ -147,6 +167,40 @@ async function probeGodotBinary(cwd: string): Promise<GodotProbeResult> {
   return { kind: "missing" };
 }
 
+async function probeNpmVersionCached(cwd: string): Promise<NpmProbeResult> {
+  const key = process.env.PATH ?? "";
+  const now = Date.now();
+  const cached = npmProbeCache.get(key);
+  if (cached && now - cached.checkedAtMs < TOOLCHAIN_PROBE_TTL_MS) {
+    return cached.value;
+  }
+  const res = await runSubprocess("npm", ["--version"], {
+    cwd,
+    timeoutMs: 5000,
+  });
+  const value: NpmProbeResult = {
+    exitCode: res.exitCode,
+    stdout: res.stdout,
+    stderr: res.stderr,
+  };
+  npmProbeCache.clear();
+  npmProbeCache.set(key, { checkedAtMs: now, value });
+  return value;
+}
+
+async function probeGodotBinaryCached(cwd: string): Promise<GodotProbeResult> {
+  const key = `${process.env.GODOT_BIN ?? ""}\0${process.env.PATH ?? ""}\0${os.homedir()}`;
+  const now = Date.now();
+  const cached = godotProbeCache.get(key);
+  if (cached && now - cached.checkedAtMs < TOOLCHAIN_PROBE_TTL_MS) {
+    return cached.value;
+  }
+  const value = await probeGodotBinary(cwd);
+  godotProbeCache.clear();
+  godotProbeCache.set(key, { checkedAtMs: now, value });
+  return value;
+}
+
 type StagedPackEntry = DoctorReport["stagedPacks"][number];
 
 type StagedIndexCache =
@@ -245,6 +299,28 @@ export function getHealthStagedCount(platformRoot: string): number {
   return staged.exists && staged.ok ? staged.packs.length : 0;
 }
 
+function cachedFileSha256(filePath: string, stat: fs.Stats): string {
+  const key = path.resolve(filePath);
+  const sig = `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
+  const cached = fileSha256Cache.get(key);
+  if (cached && cached.sig === sig) {
+    fileSha256Cache.delete(key);
+    fileSha256Cache.set(key, cached);
+    return cached.sha256;
+  }
+  const sha256 = crypto
+    .createHash("sha256")
+    .update(fs.readFileSync(filePath))
+    .digest("hex");
+  fileSha256Cache.delete(key);
+  fileSha256Cache.set(key, { sig, sha256 });
+  if (fileSha256Cache.size > MAX_FILE_SHA256_CACHE) {
+    const oldest = fileSha256Cache.keys().next().value;
+    if (oldest !== undefined) fileSha256Cache.delete(oldest);
+  }
+  return sha256;
+}
+
 function fileDigestsMatch(pathA: string, pathB: string): boolean {
   try {
     const statA = fs.statSync(pathA);
@@ -252,15 +328,7 @@ function fileDigestsMatch(pathA: string, pathB: string): boolean {
     if (!statA.isFile() || !statB.isFile() || statA.size !== statB.size) {
       return false;
     }
-    const shaA = crypto
-      .createHash("sha256")
-      .update(fs.readFileSync(pathA))
-      .digest("hex");
-    const shaB = crypto
-      .createHash("sha256")
-      .update(fs.readFileSync(pathB))
-      .digest("hex");
-    return shaA === shaB;
+    return cachedFileSha256(pathA, statA) === cachedFileSha256(pathB, statB);
   } catch {
     return false;
   }
@@ -277,7 +345,12 @@ function inspectPackStaging(
   stagingStatus: StagingFreshness;
   stagedVersion?: string;
   stagingDetails?: string;
+  distContentSha256?: string;
+  stagedContentSha256?: string;
 } {
+  const distSha = hasDist
+    ? (getDistStageSha256(packDir) ?? getDistContentSha256(packDir))
+    : null;
   try {
     if (!VALID_PACK_ID_RE.test(packId)) throw new Error("Invalid packId");
     const root = resolveInsideDir(platformRoot, ".local-packs");
@@ -287,11 +360,15 @@ function inspectPackStaging(
     if (!fs.existsSync(stagedManifestPath)) {
       return {
         stagingStatus: "unstaged",
+        ...(distSha ? { distContentSha256: distSha } : {}),
         stagingDetails: hasDist
           ? "Built dist/ is not staged in .local-packs/; run stage:packs"
           : "Not staged in .local-packs/ (run pack:build then stage:packs)",
       };
     }
+
+    const stagedSha =
+      getDirectoryStageSha256(dir) ?? getDirectoryContentSha256(dir);
 
     if (!fs.statSync(stagedRulesPath, { throwIfNoEntry: false })?.isFile())
       throw new Error("Missing staged rules.es5.js in .local-packs/");
@@ -318,6 +395,8 @@ function inspectPackStaging(
     } catch {
       return {
         stagingStatus: "stale",
+        ...(distSha ? { distContentSha256: distSha } : {}),
+        ...(stagedSha ? { stagedContentSha256: stagedSha } : {}),
         stagingDetails: "Staged manifest.json is unreadable",
       };
     }
@@ -326,10 +405,14 @@ function inspectPackStaging(
       return {
         stagingStatus: "stale",
         stagedVersion,
+        ...(distSha ? { distContentSha256: distSha } : {}),
+        ...(stagedSha ? { stagedContentSha256: stagedSha } : {}),
         stagingDetails: `Staged v${stagedVersion} differs from source v${manifestVersion}`,
       };
     }
 
+    let resolvedDistSha = distSha;
+    let resolvedStagedSha = stagedSha;
     if (hasDist) {
       let matches = false;
       if (stagedMeta.contentSha256) {
@@ -342,14 +425,20 @@ function inspectPackStaging(
           stagedStageSha === stagedMeta.contentSha256
         ) {
           matches = true;
+          resolvedDistSha = distStageSha;
+          resolvedStagedSha = stagedStageSha;
         } else {
-          const distSha256 = getDistContentSha256(packDir);
-          const stagedSha256 = getDirectoryContentSha256(dir);
+          const distContentSha = getDistContentSha256(packDir);
+          const stagedContentSha = getDirectoryContentSha256(dir);
           matches =
-            distSha256 !== null &&
-            stagedSha256 !== null &&
-            distSha256 === stagedMeta.contentSha256 &&
-            stagedSha256 === stagedMeta.contentSha256;
+            distContentSha !== null &&
+            stagedContentSha !== null &&
+            distContentSha === stagedMeta.contentSha256 &&
+            stagedContentSha === stagedMeta.contentSha256;
+          if (matches) {
+            resolvedDistSha = distContentSha;
+            resolvedStagedSha = stagedContentSha;
+          }
         }
       } else {
         matches = ["manifest.json", "rules.es5.js"].every((name) =>
@@ -363,6 +452,10 @@ function inspectPackStaging(
         return {
           stagingStatus: "stale",
           ...(stagedVersion ? { stagedVersion } : {}),
+          ...(resolvedDistSha ? { distContentSha256: resolvedDistSha } : {}),
+          ...(resolvedStagedSha
+            ? { stagedContentSha256: resolvedStagedSha }
+            : {}),
           stagingDetails:
             "Built dist/ differs from .local-packs/; re-run stage:packs",
         };
@@ -371,10 +464,13 @@ function inspectPackStaging(
     return {
       stagingStatus: "fresh",
       ...(stagedVersion ? { stagedVersion } : {}),
+      ...(resolvedDistSha ? { distContentSha256: resolvedDistSha } : {}),
+      ...(resolvedStagedSha ? { stagedContentSha256: resolvedStagedSha } : {}),
     };
   } catch (err) {
     return {
       stagingStatus: "stale",
+      ...(distSha ? { distContentSha256: distSha } : {}),
       stagingDetails: err instanceof Error ? err.message : String(err),
     };
   }
@@ -416,13 +512,8 @@ export async function runDoctorReport(
     process.env.STUDIO_CONTAINER === "true";
 
   // 2-4. Run npm, docker, and godot environment probes in parallel
-  const npmCheckPromise: Promise<DoctorCheckItem> = runSubprocess(
-    "npm",
-    ["--version"],
-    {
-      cwd: registry.platformRoot,
-      timeoutMs: 5000,
-    },
+  const npmCheckPromise: Promise<DoctorCheckItem> = probeNpmVersionCached(
+    registry.platformRoot,
   ).then((npmRes) => ({
     id: "npm",
     label: "npm CLI",
@@ -444,6 +535,16 @@ export async function runDoctorReport(
   }));
 
   const dockerCheckPromise: Promise<DoctorCheckItem> = (async () => {
+    if (isContainer && !fs.existsSync("/var/run/docker.sock")) {
+      return {
+        id: "docker",
+        label: "Docker & Nakama Stack",
+        status: "ok",
+        value: "Skipped (container mode)",
+        details:
+          "Docker runs on the host outside the Pack Studio container; inspect live Nakama via Nakama Ops.",
+      };
+    }
     const dockerVer = await runSubprocess("docker", ["--version"], {
       cwd: registry.platformRoot,
       timeoutMs: 5000,
@@ -518,7 +619,7 @@ export async function runDoctorReport(
   })();
 
   const godotCheckPromise: Promise<DoctorCheckItem> = (async () => {
-    const probe = await probeGodotBinary(registry.platformRoot);
+    const probe = await probeGodotBinaryCached(registry.platformRoot);
     if (probe.kind === "ok") {
       return {
         id: "godot",
@@ -655,6 +756,12 @@ export async function runDoctorReport(
         ...(staging.stagingDetails !== undefined
           ? { stagingDetails: staging.stagingDetails }
           : {}),
+        ...(staging.distContentSha256 !== undefined
+          ? { distContentSha256: staging.distContentSha256 }
+          : {}),
+        ...(staging.stagedContentSha256 !== undefined
+          ? { stagedContentSha256: staging.stagedContentSha256 }
+          : {}),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -682,9 +789,11 @@ export async function runDoctorReport(
     }
   }
 
-  // 8. Staged .local-packs/index.json + staleness summary
+  // 8. Staged .local-packs/index.json + staleness/orphan summary
   let stagedPacks: DoctorReport["stagedPacks"] = [];
   const staleStagedPacks = packs.filter((p) => p.stagingStatus === "stale");
+  const packById = new Map(packs.map((p) => [p.packId, p]));
+  const localPacksRoot = path.join(registry.platformRoot, ".local-packs");
 
   if (!stagedIndex.exists) {
     checks.push({
@@ -703,21 +812,126 @@ export async function runDoctorReport(
       details: stagedIndex.error,
     });
   } else {
-    stagedPacks = stagedIndex.packs;
+    const seenStagedIds = new Set<string>();
+    stagedPacks = stagedIndex.packs.map((sp) => {
+      seenStagedIds.add(sp.packId);
+      const sourcePack = packById.get(sp.packId);
+      let stagedContentSha256 = sourcePack?.stagedContentSha256;
+      if (
+        stagedContentSha256 === undefined &&
+        VALID_PACK_ID_RE.test(sp.packId)
+      ) {
+        const dir = resolveInsideDir(localPacksRoot, sp.packId);
+        if (fs.existsSync(path.join(dir, "manifest.json"))) {
+          stagedContentSha256 =
+            getDirectoryStageSha256(dir) ??
+            getDirectoryContentSha256(dir) ??
+            undefined;
+        }
+      }
+      return {
+        ...sp,
+        ...(sourcePack?.distContentSha256 !== undefined
+          ? { distContentSha256: sourcePack.distContentSha256 }
+          : {}),
+        ...(stagedContentSha256 !== undefined ? { stagedContentSha256 } : {}),
+        ...(sourcePack ? {} : { orphan: true }),
+      };
+    });
+    if (fs.existsSync(localPacksRoot)) {
+      try {
+        for (const entry of fs.readdirSync(localPacksRoot, {
+          withFileTypes: true,
+        })) {
+          if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+          if (!VALID_PACK_ID_RE.test(entry.name)) continue;
+          if (seenStagedIds.has(entry.name)) continue;
+          const dir = resolveInsideDir(localPacksRoot, entry.name);
+          const stagedManifestPath = resolveInsideDir(dir, "manifest.json");
+          if (
+            !fs.existsSync(stagedManifestPath) &&
+            !fs.existsSync(resolveInsideDir(dir, "rules.es5.js"))
+          ) {
+            continue;
+          }
+          let stagedVersion = "unknown";
+          try {
+            const m = JSON.parse(
+              fs.readFileSync(stagedManifestPath, "utf8"),
+            ) as Partial<PackManifest>;
+            if (typeof m.packVersion === "string" && m.packVersion) {
+              stagedVersion = m.packVersion;
+            }
+          } catch {
+            // Leave stagedVersion as "unknown"
+          }
+          const stagedContentSha256 =
+            getDirectoryStageSha256(dir) ??
+            getDirectoryContentSha256(dir) ??
+            undefined;
+          const sourcePack = packById.get(entry.name);
+          stagedPacks.push({
+            packId: entry.name,
+            packVersion: stagedVersion,
+            manifestPath: `packs/${entry.name}/manifest.json`,
+            rulesPath: `packs/${entry.name}/rules.es5.js`,
+            ...(sourcePack?.distContentSha256 !== undefined
+              ? { distContentSha256: sourcePack.distContentSha256 }
+              : {}),
+            ...(stagedContentSha256 !== undefined
+              ? { stagedContentSha256 }
+              : {}),
+            orphan: true,
+          });
+        }
+      } catch {
+        // Ignore directory listing failures
+      }
+    }
     const hasStale = staleStagedPacks.length > 0;
+    const orphanCount = stagedPacks.filter((p) => p.orphan).length;
     const summaryNames =
       stagedPacks.map((p) => `${p.packId}@${p.packVersion}`).join(", ") ||
       "Empty index.json";
     checks.push({
       id: "staged-packs",
       label: "Staged Nakama Packs",
-      status: stagedPacks.length === 0 || hasStale ? "warn" : "ok",
+      status:
+        stagedPacks.length === 0 || hasStale || orphanCount > 0 ? "warn" : "ok",
       value: hasStale
         ? `${stagedPacks.length} staged (${staleStagedPacks.length} stale)`
-        : `${stagedPacks.length} pack(s) staged`,
+        : orphanCount > 0
+          ? `${stagedPacks.length} staged (${orphanCount} orphan)`
+          : `${stagedPacks.length} pack(s) staged`,
       details: hasStale
         ? `Stale: ${staleStagedPacks.map((p) => p.packId).join(", ")} — re-run stage:packs. Current: ${summaryNames}`
         : summaryNames,
+    });
+  }
+
+  const recoveryWarning = registry.getSettingsRecoveryWarning();
+  if (recoveryWarning) {
+    checks.push({
+      id: "settings-recovery",
+      label: "Local Settings Recovery",
+      status: "warn",
+      value: "Quarantined",
+      details: recoveryWarning,
+    });
+  }
+  const dupPackWarnings = registry.getDuplicatePackShadowingWarnings();
+  if (dupPackWarnings.length > 0) {
+    checks.push({
+      id: "duplicate-packs",
+      label: "Duplicate Pack IDs",
+      status: "warn",
+      value: `${dupPackWarnings.length} shadowed`,
+      details: dupPackWarnings
+        .map(
+          (w) =>
+            `${w.packId} (active: ${w.activeDir}, shadowed: ${w.shadowedDir})`,
+        )
+        .join("; "),
     });
   }
 

@@ -358,8 +358,8 @@ export const CardReviewerPane = memo(function CardReviewerPane({
       <div className="panel stack">
         <div className="muted" role="status" aria-live="polite">
           {loading && !hasAnyCards
-            ? "Loading card reviewer..."
-            : "Select a card from the list to inspect artwork, localization, and hybrid rules."}
+            ? t("studio.reviewer.loading_placeholder")
+            : t("studio.reviewer.empty_placeholder")}
         </div>
       </div>
     );
@@ -532,8 +532,8 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             aria-disabled={busy || !trusted}
             title={
               !trusted
-                ? "Trust pack scripts to run card tests"
-                : "Run targeted tests for this card"
+                ? t("studio.reviewer.tooltip.run_test_untrusted")
+                : t("studio.reviewer.tooltip.run_test")
             }
             onClick={() => {
               if (!busy && trusted) onRunCardTest();
@@ -837,10 +837,12 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                 !writable
                   ? t("packs.readonly_hint")
                   : compileHook && !trusted
-                    ? "Trust pack scripts to run hooks.compile"
+                    ? t("studio.catalog.tooltip.trust_compile")
                     : compileHook
-                      ? `Uses hooks.compile (${compileHook.command})`
-                      : "Compile this card with deterministic fallback"
+                      ? t("studio.catalog.tooltip.uses_compile_hook", {
+                          command: compileHook.command,
+                        })
+                      : t("studio.catalog.tooltip.uses_builtin_compiler")
               }
               onClick={() => {
                 if (writable && !busy && (!compileHook || trusted)) {

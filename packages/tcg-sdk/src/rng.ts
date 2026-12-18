@@ -1,4 +1,4 @@
-import { sha256 } from "@tcg/platform-kernel";
+import { sha256FirstUint32 } from "@tcg/platform-kernel";
 
 const MAX_BOUND = 0x100000000;
 const MAX_SAFE_INT = 9007199254740991;
@@ -67,8 +67,7 @@ function nextBoundedUintUnchecked(
   let counter = counterStart;
   for (;;) {
     if (counter >= MAX_SAFE_INT) throw new RangeError("RNG counter exhausted");
-    const hex = sha256(preimagePrefix + String(counter++) + "]");
-    const val = parseInt(hex.slice(0, 8), 16);
+    const val = sha256FirstUint32(preimagePrefix + String(counter++) + "]");
     if (val < ceiling) return { value: val % bound, nextCounter: counter };
   }
 }

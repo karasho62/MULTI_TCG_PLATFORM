@@ -440,3 +440,170 @@ test("runVerifyDeploy preserves --env-file NAKAMA_SERVER_KEY when process env pr
     "Basic " + Buffer.from("file-env-secret-key:").toString("base64"),
   );
 });
+
+test("verify-deploy enforces --expect-pack-ids, failure budgets, --check-metrics, --expect-studio-staged-packs, and tcg-ops-report-1 JSON envelopes", async (t) => {
+  const parsed = parseVerifyArgs([
+    "--health-only",
+    "--expect-pack-ids",
+    "demo-elements,pack-b",
+    "--max-replay-save-failures",
+    "1",
+    "--max-series-report-failures",
+    "2",
+    "--expect-studio-staged-packs",
+    "3",
+    "--check-metrics",
+    "--json",
+  ]);
+  assert.deepEqual(parsed.expectPackIds, ["demo-elements", "pack-b"]);
+  assert.equal(parsed.maxReplaySaveFailures, 1);
+  assert.equal(parsed.maxSeriesReportFailures, 2);
+  assert.equal(parsed.expectStudioStagedPacks, 3);
+  assert.equal(parsed.checkMetrics, true);
+
+  const nakamaSrv = await startHttpServer((req, res) => {
+    if (req.url?.startsWith("/v2/account/authenticate/device")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ token: "smoke-token" }));
+      return;
+    }
+    if (req.url === "/v2/rpc/tcg_health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          payload: JSON.stringify({
+            ok: true,
+            value: {
+              packCount: 1,
+              skippedPackCount: 0,
+              packs: ["demo-elements"],
+              metrics: {
+                replaySaveFailures: 2,
+                seriesReportFailures: 0,
+              },
+            },
+          }),
+        }),
+      );
+      return;
+    }
+    if (req.url === "/v2/rpc/tcg_metrics") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          payload: "# TYPE tcg_active_matches gauge\ntcg_active_matches 0\n",
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  t.after(() => nakamaSrv.close());
+
+  const studioSrv = await startHttpServer((req, res) => {
+    if (req.url === "/") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<html><body>Pack Studio</body></html>");
+      return;
+    }
+    if (req.url?.startsWith("/api/health")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          service: "multi-tcg-pack-studio",
+          nakamaOnline: true,
+          packCount: 1,
+          stagedPacksCount: 2,
+        }),
+      );
+      return;
+    }
+    if (req.url === "/api/nakama/status") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          online: true,
+          packs: [{ packId: "demo-elements" }],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/api/nakama/metrics") {
+      res.writeHead(200, { "content-type": "text/plain; version=0.0.4" });
+      res.end("# TYPE tcg_active_matches gauge\ntcg_active_matches 0\n");
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  t.after(() => studioSrv.close());
+
+  const okStudio = await verifyStudioEndpoint(studioSrv.url, 2000, {
+    checkMetrics: true,
+    expectStudioStagedPacks: 2,
+  });
+  assert.equal(okStudio.metricsChecked, true);
+  assert.equal(okStudio.stagedPacksCount, 2);
+
+  await assert.rejects(
+    () =>
+      verifyStudioEndpoint(studioSrv.url, 2000, {
+        expectStudioStagedPacks: 3,
+      }),
+    /stagedPacksCount=2.*expected >= 3/,
+  );
+
+  await assert.rejects(
+    () =>
+      runVerifyDeploy({
+        root: REPO_ROOT,
+        healthOnly: true,
+        skipStudio: true,
+        expectPackIds: ["missing-pack"],
+        env: { NAKAMA_HTTP_URL: nakamaSrv.url },
+      }),
+    /missing expected pack\(s\): missing-pack/,
+  );
+
+  await assert.rejects(
+    () =>
+      runVerifyDeploy({
+        root: REPO_ROOT,
+        healthOnly: true,
+        skipStudio: true,
+        maxReplaySaveFailures: 1,
+        env: { NAKAMA_HTTP_URL: nakamaSrv.url },
+      }),
+    /replaySaveFailures=2 exceeded max 1/,
+  );
+
+  const okReport = await runVerifyDeploy({
+    root: REPO_ROOT,
+    healthOnly: true,
+    expectPackIds: ["demo-elements"],
+    maxReplaySaveFailures: 2,
+    maxSeriesReportFailures: 0,
+    expectStudioStagedPacks: 2,
+    checkMetrics: true,
+    env: {
+      NAKAMA_HTTP_URL: nakamaSrv.url,
+      STUDIO_URL: studioSrv.url,
+    },
+  });
+  assert.equal(okReport.schema, "tcg-ops-report-1");
+  assert.equal(okReport.ok, true);
+  assert.equal(okReport.studio.metricsChecked, true);
+
+  const cliErr = spawnSync(
+    process.execPath,
+    [VERIFY_SCRIPT, "--unknown-flag", "--json"],
+    { encoding: "utf8" },
+  );
+  assert.equal(cliErr.status, 2);
+  const errEnv = JSON.parse(cliErr.stdout);
+  assert.equal(errEnv.schema, "tcg-ops-report-1");
+  assert.equal(errEnv.ok, false);
+  assert.equal(errEnv.code, "VERIFY_DEPLOY_CLI_ERROR");
+});

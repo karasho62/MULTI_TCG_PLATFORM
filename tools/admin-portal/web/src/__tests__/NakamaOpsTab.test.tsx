@@ -548,4 +548,181 @@ describe("NakamaOpsTab", () => {
     ).not.toBeInTheDocument();
     expect(screen.getByText("0 / 25 selected")).toBeInTheDocument();
   }, 15_000);
+
+  it("renders Wave 13 telemetry pills, supports prune-rooms/prune-replays alertdialogs, and keyboard ArrowUp/Home/End/Escape + last-row delete focus", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(studioApi, "getNakamaStatus").mockResolvedValue(
+      makeOnlineStatus({
+        caches: {
+          packCacheCount: 2,
+          packCacheMax: 16,
+          packCacheEvictions: 1,
+          checkpointCacheCount: 3,
+          checkpointCacheMax: 64,
+          checkpointCacheHits: 19,
+          checkpointCacheMisses: 4,
+          checkpointCacheEvictions: 2,
+        },
+        metrics: {
+          activeMatches: 1,
+          syncRateLimited: 0,
+          matchesInitialized: 5,
+          matchesCompleted: 4,
+          matchLoopMaxMs: 6.2,
+          matchLoopCount: 20,
+          matchLoopTotalMs: 25,
+          waitingTimeoutForfeits: 0,
+          replaySaveFailures: 0,
+          seriesReportFailures: 0,
+          casRetries: 0,
+          staleLaunchRecoveries: 0,
+          seriesRestartRecoveries: 0,
+          emptyAbandonedCloses: 3,
+          watchdogTerminations: 1,
+          opsRoomsPruned: 7,
+          opsSeriesPruned: 2,
+          packCacheHits: 12,
+          packCacheMisses: 1,
+          packHotReloads: 4,
+          packReloadFailures: 1,
+          packs: {
+            "demo-elements": {
+              loaded: true,
+              loadCount: 2,
+              contentSha256: "deadbeefcafebabe",
+            },
+          },
+        },
+      }),
+    );
+    vi.spyOn(studioApi, "listNakamaReplays").mockResolvedValue({
+      replays: [
+        {
+          replayId: "rep-a",
+          packId: "demo-elements",
+          formatId: "standard",
+          actionCount: 4,
+        },
+        {
+          replayId: "rep-b",
+          packId: "demo-elements",
+          formatId: "standard",
+          actionCount: 6,
+        },
+      ],
+    });
+    vi.spyOn(studioApi, "getNakamaReplay").mockResolvedValue({
+      replayId: "rep-a",
+      actions: [],
+    });
+    vi.spyOn(studioApi, "deleteNakamaReplay").mockResolvedValue({
+      deleted: true,
+      replayId: "rep-b",
+    });
+    const pruneRoomsSpy = vi
+      .spyOn(studioApi, "pruneNakamaRooms")
+      .mockResolvedValue({ deletedRooms: 4, deletedSeries: 1, scanned: 9 });
+    const pruneReplaysSpy = vi
+      .spyOn(studioApi, "pruneNakamaReplays")
+      .mockResolvedValue({ deletedReplays: 3, scanned: 12 });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <NakamaOpsTab onStatusUpdated={vi.fn()} />
+      </I18nProvider>,
+    );
+
+    const metricsRegion = await screen.findByRole("region", {
+      name: UI_STRINGS["nakama.metrics.strip_aria"].en,
+    });
+    expect(metricsRegion).toHaveTextContent("Loop Avg: 1.25 ms (20 ticks)");
+    expect(metricsRegion).toHaveTextContent("Hot Reloads: 4 (fail 1)");
+    expect(metricsRegion).toHaveTextContent("Abandons: 3 · Watchdogs: 1");
+    expect(metricsRegion).toHaveTextContent("Pruned: 7 rooms / 2 series");
+    expect(metricsRegion).toHaveTextContent("Checkpoint H/M/E: 19/4/2");
+    expect(
+      screen.getByRole("button", { name: "Inspect demo-elements" }),
+    ).toHaveTextContent("deadbeef");
+
+    // Prune Stale Rooms & Prune Orphan Replays alertdialogs
+    const pruneRoomsBtn = screen.getByRole("button", {
+      name: UI_STRINGS["nakama.ops.prune_rooms_btn"].en,
+    });
+    await user.click(pruneRoomsBtn);
+    const roomsDialog = screen.getByRole("alertdialog");
+    fireEvent.keyDown(roomsDialog, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(pruneRoomsBtn).toHaveFocus();
+
+    await user.click(pruneRoomsBtn);
+    await user.click(
+      within(screen.getByRole("alertdialog")).getByRole("button", {
+        name: UI_STRINGS["nakama.ops.prune_rooms_btn"].en,
+      }),
+    );
+    await waitFor(() => {
+      expect(pruneRoomsSpy).toHaveBeenCalledWith(
+        { maxDeletes: 100 },
+        expect.any(AbortSignal),
+      );
+    });
+
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["nakama.ops.prune_replays_btn"].en,
+      }),
+    );
+    await user.click(
+      within(screen.getByRole("alertdialog")).getByRole("button", {
+        name: UI_STRINGS["nakama.ops.prune_replays_btn"].en,
+      }),
+    );
+    await waitFor(() => {
+      expect(pruneReplaysSpy).toHaveBeenCalledWith(
+        { maxDeletes: 100 },
+        expect.any(AbortSignal),
+      );
+    });
+
+    // Keyboard End -> ArrowUp -> Home -> Enter inspect on replay rows
+    const rowA = screen.getByRole("row", { name: /rep-a/ });
+    const rowB = screen.getByRole("row", { name: /rep-b/ });
+    rowA.focus();
+    fireEvent.keyDown(rowA, { key: "End" });
+    expect(rowB).toHaveFocus();
+    fireEvent.keyDown(rowB, { key: "ArrowUp" });
+    expect(rowA).toHaveFocus();
+    fireEvent.keyDown(rowA, { key: "Enter" });
+    await screen.findByText(/"replayId": "rep-a"/);
+
+    // Escape on single-row delete alertdialog returns focus to trigger; deleting last replay focuses Reload
+    const delA = screen.getByRole("button", { name: "Delete replay rep-a" });
+    await user.click(delA);
+    fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" });
+    expect(delA).toHaveFocus();
+
+    await user.click(
+      screen.getByRole("button", { name: "Delete replay rep-a" }),
+    );
+    await user.click(
+      within(screen.getByRole("alertdialog")).getByRole("button", {
+        name: UI_STRINGS["nakama.replays.delete_confirm_btn"].en,
+      }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Delete replay rep-b" }),
+    );
+    await user.click(
+      within(screen.getByRole("alertdialog")).getByRole("button", {
+        name: UI_STRINGS["nakama.replays.delete_confirm_btn"].en,
+      }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", {
+          name: UI_STRINGS["nakama.replays.reload"].en,
+        }),
+      ).toHaveFocus();
+    });
+  }, 15_000);
 });

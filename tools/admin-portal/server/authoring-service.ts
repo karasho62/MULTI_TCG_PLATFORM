@@ -8,6 +8,7 @@ import {
   packMutex,
   packLockKey,
   atomicWriteFileSync,
+  buildIsolatedHookEnv,
   isDirWritable,
   isPlainObject,
   isStringArray,
@@ -32,6 +33,7 @@ import {
   loadPackCardLazyEntries,
   readPackBoard,
   readPackManifest,
+  registerPackEvictionListener,
   validateAllPresets,
 } from "./pack-service.js";
 import type {
@@ -58,6 +60,7 @@ import type {
   LlmTokenUsage,
   PackAuditReport,
   ReviewStatus,
+  StudioErrorCode,
 } from "./studio-types.js";
 import type { WorkspaceRegistry } from "./workspace-registry.js";
 
@@ -288,6 +291,7 @@ type CachedAuthoringStore = {
   mtimeMs: number;
   ctimeMs: number;
   size: number;
+  approxBytes?: number;
   store: AuthoringStore;
   draftCount?: number;
   buckets?: DraftBucketCache[];
@@ -296,7 +300,68 @@ type CachedAuthoringStore = {
 };
 
 const MAX_AUTHORING_STORE_CACHE = 32;
+const MAX_AUTHORING_STORE_BYTES = 128 * 1024 * 1024;
 const authoringStoreCache = new Map<string, CachedAuthoringStore>();
+
+function estimateAuthoringCacheBytes(
+  fileSize: number,
+  buckets?: DraftBucketCache[],
+): number {
+  let total = Math.max(256, fileSize * 2);
+  if (buckets) {
+    for (const bucket of buckets) {
+      total += bucket.json.length * 2;
+    }
+  }
+  return total;
+}
+
+function putAuthoringStoreCacheEntry(
+  filePath: string,
+  entry: CachedAuthoringStore,
+): void {
+  entry.approxBytes = estimateAuthoringCacheBytes(entry.size, entry.buckets);
+  authoringStoreCache.delete(filePath);
+  authoringStoreCache.set(filePath, entry);
+  let totalBytes = 0;
+  for (const cached of authoringStoreCache.values()) {
+    totalBytes +=
+      cached.approxBytes ??
+      estimateAuthoringCacheBytes(cached.size, cached.buckets);
+  }
+  while (
+    authoringStoreCache.size > MAX_AUTHORING_STORE_CACHE ||
+    (authoringStoreCache.size > 1 && totalBytes > MAX_AUTHORING_STORE_BYTES)
+  ) {
+    const oldest = authoringStoreCache.entries().next();
+    if (oldest.done) break;
+    const [oldKey, oldVal] = oldest.value;
+    authoringStoreCache.delete(oldKey);
+    totalBytes -=
+      oldVal.approxBytes ??
+      estimateAuthoringCacheBytes(oldVal.size, oldVal.buckets);
+  }
+}
+
+registerPackEvictionListener((packDir) => {
+  if (!packDir) {
+    authoringStoreCache.clear();
+    return;
+  }
+  const key = packLockKey(packDir);
+  const prefix = key.endsWith(path.sep) ? key : `${key}${path.sep}`;
+  for (const fileKey of Array.from(authoringStoreCache.keys())) {
+    const normalized = packLockKey(fileKey);
+    if (normalized === key || normalized.startsWith(prefix)) {
+      authoringStoreCache.delete(fileKey);
+    }
+  }
+});
+
+function buildHookSecretEnvKeys(registry?: WorkspaceRegistry): string[] {
+  const apiKeyEnv = registry?.getSettings().llm.apiKeyEnv?.trim();
+  return apiKeyEnv ? [apiKeyEnv] : [];
+}
 
 export function getAuthoringCacheStats(): { authoringStores: number } {
   return { authoringStores: authoringStoreCache.size };
@@ -432,8 +497,7 @@ function loadAuthoringStoreInternal(
         : new Date().toISOString(),
     drafts: raw.drafts ?? {},
   };
-  authoringStoreCache.delete(filePath);
-  authoringStoreCache.set(filePath, {
+  putAuthoringStoreCacheEntry(filePath, {
     dev: stat.dev,
     ino: stat.ino,
     mtimeMs: stat.mtimeMs,
@@ -441,10 +505,6 @@ function loadAuthoringStoreInternal(
     size: stat.size,
     store: loaded,
   });
-  if (authoringStoreCache.size > MAX_AUTHORING_STORE_CACHE) {
-    const oldestKey = authoringStoreCache.keys().next().value;
-    if (oldestKey !== undefined) authoringStoreCache.delete(oldestKey);
-  }
   return readOnly
     ? loaded
     : {
@@ -555,8 +615,7 @@ function persistAuthoringStore(
   });
   try {
     const st = fs.statSync(filePath);
-    authoringStoreCache.delete(filePath);
-    authoringStoreCache.set(filePath, {
+    putAuthoringStoreCacheEntry(filePath, {
       dev: st.dev,
       ino: st.ino,
       mtimeMs: st.mtimeMs,
@@ -571,10 +630,6 @@ function persistAuthoringStore(
       draftCount,
       ...(nextBuckets ? { buckets: nextBuckets } : {}),
     });
-    if (authoringStoreCache.size > MAX_AUTHORING_STORE_CACHE) {
-      const oldestKey = authoringStoreCache.keys().next().value;
-      if (oldestKey !== undefined) authoringStoreCache.delete(oldestKey);
-    }
   } catch {
     authoringStoreCache.delete(filePath);
   }
@@ -671,8 +726,7 @@ function persistBatchDraftUpdates(
       cached.mtimeMs = st.mtimeMs;
       cached.ctimeMs = st.ctimeMs;
       cached.size = st.size;
-      authoringStoreCache.delete(filePath);
-      authoringStoreCache.set(filePath, cached);
+      putAuthoringStoreCacheEntry(filePath, cached);
     } catch {
       authoringStoreCache.delete(filePath);
     }
@@ -1411,6 +1465,7 @@ export function runFetchHook(
     executable: parsed.executable,
     args: parsed.args,
     cwd: pack.packDir,
+    env: buildIsolatedHookEnv(undefined, buildHookSecretEnvKeys(registry)),
   });
 }
 
@@ -1464,6 +1519,7 @@ export function runArtExtractHook(
     executable: parsed.executable,
     args: parsed.args,
     cwd: pack.packDir,
+    env: buildIsolatedHookEnv(undefined, buildHookSecretEnvKeys(registry)),
   });
 }
 
@@ -1576,6 +1632,8 @@ export async function compilePackCards(
         const proc = await runSubprocess(parsed.executable, parsed.args, {
           cwd: pack.packDir,
           timeoutMs: 120_000,
+          stripStudioSecrets: true,
+          extraSecretEnvKeys: buildHookSecretEnvKeys(registry),
         });
 
         const command = [parsed.executable, ...parsed.args].join(" ");
@@ -1945,10 +2003,16 @@ export async function generatePackCardsWithLlm(
   let inputTokensSum = 0;
   let outputTokensSum = 0;
   let totalTokensSum = 0;
+  let cachedInputTokensSum = 0;
+  let cacheWriteTokensSum = 0;
   let hasInputTokens = false;
   let hasOutputTokens = false;
   let hasTotalTokens = false;
+  let hasCachedInputTokens = false;
+  let hasCacheWriteTokens = false;
   const resolvedModelSet = new Set<string>();
+  const allowPartialFailure = uniqueCardIds.length > 1;
+  let firstCircuitOpenError: StudioError | undefined;
 
   const outcomes = await runBoundedPool(
     uniqueCardIds,
@@ -1963,16 +2027,43 @@ export async function generatePackCardsWithLlm(
         };
       }
 
-      const generated = await generateCardRulesWithLlm({
-        config: settings.llm,
-        manifest,
-        board,
-        card: rec.card,
-        ...(input.instructions !== undefined
-          ? { instructions: input.instructions }
-          : {}),
-        ...(input.signal !== undefined ? { signal: input.signal } : {}),
-      });
+      let generated: Awaited<ReturnType<typeof generateCardRulesWithLlm>>;
+      try {
+        generated = await generateCardRulesWithLlm({
+          config: settings.llm,
+          manifest,
+          board,
+          card: rec.card,
+          ...(input.instructions !== undefined
+            ? { instructions: input.instructions }
+            : {}),
+          ...(input.signal !== undefined ? { signal: input.signal } : {}),
+        });
+      } catch (err) {
+        if (!allowPartialFailure || input.signal?.aborted) {
+          throw err;
+        }
+        if (err instanceof StudioError) {
+          if (err.code === "LLM_ABORTED" || err.code === "LLM_NOT_CONFIGURED") {
+            throw err;
+          }
+          if (err.code === "LLM_CIRCUIT_OPEN" && !firstCircuitOpenError) {
+            firstCircuitOpenError = err;
+          }
+        }
+        const errorCode: StudioErrorCode =
+          err instanceof StudioError ? err.code : "INTERNAL_ERROR";
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        return {
+          cardId,
+          action: "error",
+          errorCode,
+          error: sanitizeErrorText(
+            rawMsg,
+            settings.llm.apiKey ? [settings.llm.apiKey] : [],
+          ),
+        };
+      }
       if (generated.retryStats) {
         totalAttempts += generated.retryStats.attempts;
         totalRetriedRequests += generated.retryStats.retriedRequests;
@@ -1990,6 +2081,14 @@ export async function generatePackCardsWithLlm(
         if (generated.tokenUsage.totalTokens !== undefined) {
           totalTokensSum += generated.tokenUsage.totalTokens;
           hasTotalTokens = true;
+        }
+        if (generated.tokenUsage.cachedInputTokens !== undefined) {
+          cachedInputTokensSum += generated.tokenUsage.cachedInputTokens;
+          hasCachedInputTokens = true;
+        }
+        if (generated.tokenUsage.cacheWriteTokens !== undefined) {
+          cacheWriteTokensSum += generated.tokenUsage.cacheWriteTokens;
+          hasCacheWriteTokens = true;
         }
       }
       if (generated.resolvedModel) {
@@ -2019,6 +2118,16 @@ export async function generatePackCardsWithLlm(
     },
     input.signal,
   );
+
+  if (
+    firstCircuitOpenError &&
+    outcomes.length > 0 &&
+    outcomes.every(
+      (o) => o.action === "error" && o.errorCode === "LLM_CIRCUIT_OPEN",
+    )
+  ) {
+    throw firstCircuitOpenError;
+  }
 
   if (!dryRun)
     await packMutex.withLock(packLockKey(pack.packDir), () => {
@@ -2066,11 +2175,21 @@ export async function generatePackCardsWithLlm(
     });
 
   const tokenUsage: LlmTokenUsage | undefined =
-    hasInputTokens || hasOutputTokens || hasTotalTokens
+    hasInputTokens ||
+    hasOutputTokens ||
+    hasTotalTokens ||
+    hasCachedInputTokens ||
+    hasCacheWriteTokens
       ? {
           ...(hasInputTokens ? { inputTokens: inputTokensSum } : {}),
           ...(hasOutputTokens ? { outputTokens: outputTokensSum } : {}),
           ...(hasTotalTokens ? { totalTokens: totalTokensSum } : {}),
+          ...(hasCachedInputTokens
+            ? { cachedInputTokens: cachedInputTokensSum }
+            : {}),
+          ...(hasCacheWriteTokens
+            ? { cacheWriteTokens: cacheWriteTokensSum }
+            : {}),
         }
       : undefined;
 
@@ -2806,6 +2925,7 @@ export async function runTargetedCardTest(
   pack: DiscoveredPack,
   registry: WorkspaceRegistry,
   cardId: string,
+  options?: { signal?: AbortSignal },
 ): Promise<CardTestResult> {
   if (!validId(cardId) || cardId.includes("..")) {
     throw new StudioError(400, "INVALID_CARD_ID", "Invalid cardId format");
@@ -2841,6 +2961,9 @@ export async function runTargetedCardTest(
   const proc = await runSubprocess(executable, args, {
     cwd: pack.packDir,
     timeoutMs: 60_000,
+    stripStudioSecrets: true,
+    extraSecretEnvKeys: buildHookSecretEnvKeys(registry),
+    ...(options?.signal ? { signal: options.signal } : {}),
   });
 
   const stderr =
@@ -2913,6 +3036,7 @@ export async function runPackAudit(
   options: {
     executeCustomCommand?: boolean;
     registry?: WorkspaceRegistry;
+    signal?: AbortSignal;
   } = {},
 ): Promise<PackAuditReport> {
   const manifest = readPackManifest(pack);
@@ -2977,6 +3101,9 @@ export async function runPackAudit(
     const proc = await runSubprocess(parsed.executable, parsed.args, {
       cwd: pack.packDir,
       timeoutMs: 60_000,
+      stripStudioSecrets: true,
+      extraSecretEnvKeys: buildHookSecretEnvKeys(options.registry),
+      ...(options.signal ? { signal: options.signal } : {}),
     });
     source = "custom_command";
     customAudit = {

@@ -184,6 +184,7 @@ jobs:
           COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
           POSTGRES_PASSWORD: ci-synthetic-db-password
           NAKAMA_SERVER_KEY: ci-synthetic-server-key
+          NAKAMA_HTTP_KEY: ci-synthetic-http-key
           NAKAMA_HTTP_PORT: "0"
           NAKAMA_CONSOLE_PORT: "0"
           NAKAMA_GRPC_PORT: "0"
@@ -195,6 +196,11 @@ jobs:
           NAKAMA_URL="http://${NAKAMA_ADDR}"
           echo "NAKAMA_HTTP_URL=${NAKAMA_URL}" >> "$GITHUB_ENV"
           NAKAMA_HTTP_URL="$NAKAMA_URL" NAKAMA_SERVER_KEY="$NAKAMA_SERVER_KEY" npm run test:nakama-smoke
+          curl -fsS "${NAKAMA_URL}/v2/rpc/tcg_metrics?http_key=${NAKAMA_HTTP_KEY}&unwrap" -o /tmp/ci-nakama-metrics.txt
+          grep -Fq "# TYPE tcg_active_matches gauge" /tmp/ci-nakama-metrics.txt
+          grep -Fq "# TYPE tcg_match_loop_duration_seconds histogram" /tmp/ci-nakama-metrics.txt
+          ! grep -Fq "ci-synthetic-" /tmp/ci-nakama-metrics.txt
+          rm -f /tmp/ci-nakama-metrics.txt
       - name: Run Godot live E2E suite
         env:
           COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
@@ -221,9 +227,15 @@ jobs:
         run: |
           docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio build studio
           docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio up -d --no-deps --wait --wait-timeout 60 studio
-          STUDIO_URL="http://127.0.0.1:${STUDIO_PORT}" node scripts/verify-deploy.mjs --skip-nakama-smoke --json
+          STUDIO_URL="http://127.0.0.1:${STUDIO_PORT}" node scripts/verify-deploy.mjs --skip-nakama-smoke --check-metrics --json
+          curl -fsS -D /tmp/ci-studio-metrics.hdr -o /tmp/ci-studio-metrics.txt "http://127.0.0.1:${STUDIO_PORT}/api/nakama/metrics"
+          grep -Fiq "content-type: text/plain; version=0.0.4" /tmp/ci-studio-metrics.hdr
+          grep -Fq "# TYPE tcg_active_matches gauge" /tmp/ci-studio-metrics.txt
+          ! grep -Fq "ci-synthetic-" /tmp/ci-studio-metrics.txt
+          rm -f /tmp/ci-studio-metrics.hdr /tmp/ci-studio-metrics.txt
+          curl -fsS "http://127.0.0.1:${STUDIO_PORT}/api/doctor" | grep -Eq '"id":"staged-packs"[^}]*"status":"ok"'
           node scripts/verify-deploy.mjs --health-only --expect-packs 1 --expect-zero-skipped --json
-          docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile ops run --rm -e NAKAMA_SERVER_KEY="${NAKAMA_SERVER_KEY}" -e STUDIO_URL=http://studio:4173 verify-runner --health-only --expect-packs 1 --expect-zero-skipped --json
+          docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile ops run --rm -e NAKAMA_SERVER_KEY="${NAKAMA_SERVER_KEY}" -e STUDIO_URL=http://studio:4173 verify-runner --health-only --expect-packs 1 --expect-zero-skipped --check-metrics --json
       - name: Exercise TLS proxy and NAS backup/restore smoke
         env:
           COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
@@ -252,7 +264,12 @@ jobs:
           grep -Eq "^HTTP/[0-9.]+ 301" /tmp/ci-studio-redirect.txt
           grep -Fiq "location: /studio/" /tmp/ci-studio-redirect.txt
           rm -f /tmp/ci-studio-redirect.txt
-          NODE_EXTRA_CA_CERTS=/tmp/ci-tls/cert.pem STUDIO_URL="https://127.0.0.1:${NAKAMA_HTTPS_PORT}/studio" node scripts/verify-deploy.mjs --skip-nakama-smoke --json
+          NODE_EXTRA_CA_CERTS=/tmp/ci-tls/cert.pem STUDIO_URL="https://127.0.0.1:${NAKAMA_HTTPS_PORT}/studio" node scripts/verify-deploy.mjs --skip-nakama-smoke --check-metrics --json
+          curl -fsS --cacert /tmp/ci-tls/cert.pem -D /tmp/ci-tls-metrics.hdr -o /tmp/ci-tls-metrics.txt "https://127.0.0.1:${NAKAMA_HTTPS_PORT}/studio/api/nakama/metrics"
+          grep -Fiq "content-type: text/plain; version=0.0.4" /tmp/ci-tls-metrics.hdr
+          grep -Fq "# TYPE tcg_active_matches gauge" /tmp/ci-tls-metrics.txt
+          ! grep -Fq "ci-synthetic-" /tmp/ci-tls-metrics.txt
+          rm -f /tmp/ci-tls-metrics.hdr /tmp/ci-tls-metrics.txt
           curl -fsS --cacert /tmp/ci-tls/cert.pem -H "Accept-Encoding: gzip" -D /tmp/ci-studio-cards.hdr -o /dev/null "https://127.0.0.1:${NAKAMA_HTTPS_PORT}/studio/api/packs/demo-elements/cards"
           grep -Fiq "content-encoding: gzip" /tmp/ci-studio-cards.hdr
           rm -f /tmp/ci-studio-cards.hdr

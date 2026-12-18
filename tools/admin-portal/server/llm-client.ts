@@ -38,6 +38,9 @@ const circuitBreakers = new Map<string, CircuitBreakerEntry>();
 let llmRequestsTotal = 0;
 let llmRetriesTotal = 0;
 let llmRateLimitedTotal = 0;
+let llmTimeoutsTotal = 0;
+let llmInvalidJsonTotal = 0;
+let llmUpstreamErrorsTotal = 0;
 
 export function getLlmRuntimeStats(): StudioLlmStats {
   const now = Date.now();
@@ -50,11 +53,24 @@ export function getLlmRuntimeStats(): StudioLlmStats {
     llmRetries: llmRetriesTotal,
     llmRateLimited: llmRateLimitedTotal,
     llmCircuitOpen,
+    llmTimeouts: llmTimeoutsTotal,
+    llmInvalidJson: llmInvalidJsonTotal,
+    llmUpstreamErrors: llmUpstreamErrorsTotal,
   };
 }
 
 export function resetLlmCircuitBreakersForTests(): void {
   circuitBreakers.clear();
+}
+
+export function resetLlmRuntimeStatsForTests(): void {
+  circuitBreakers.clear();
+  llmRequestsTotal = 0;
+  llmRetriesTotal = 0;
+  llmRateLimitedTotal = 0;
+  llmTimeoutsTotal = 0;
+  llmInvalidJsonTotal = 0;
+  llmUpstreamErrorsTotal = 0;
 }
 
 export type LlmRuleGenerationOutput = {
@@ -77,19 +93,21 @@ export type LlmGenerateRequest = {
   signal?: AbortSignal;
 };
 
+const STATIC_SYSTEM_PROMPT = [
+  "You are an expert trading card game rules authoring assistant.",
+  "Convert a card's printed metadata and text into a structured hybrid rule definition.",
+  "Respond ONLY with valid JSON matching this exact schema (no prose outside JSON):",
+  "{",
+  '  "engineMode": "declarative" | "script" | "hybrid",',
+  '  "declarativeSpec": { ... } | null,',
+  '  "scriptSnippet": "optional TypeScript handler snippet when declarativeSpec cannot fully express the card",',
+  '  "unparsedClauses": ["list of ambiguous or unsupported clauses"],',
+  '  "notes": "short implementation or edge-case notes"',
+  "}",
+].join("\n");
+
 function buildSystemPrompt(): string {
-  return [
-    "You are an expert trading card game rules authoring assistant.",
-    "Convert a card's printed metadata and text into a structured hybrid rule definition.",
-    "Respond ONLY with valid JSON matching this exact schema (no prose outside JSON):",
-    "{",
-    '  "engineMode": "declarative" | "script" | "hybrid",',
-    '  "declarativeSpec": { ... } | null,',
-    '  "scriptSnippet": "optional TypeScript handler snippet when declarativeSpec cannot fully express the card",',
-    '  "unparsedClauses": ["list of ambiguous or unsupported clauses"],',
-    '  "notes": "short implementation or edge-case notes"',
-    "}",
-  ].join("\n");
+  return STATIC_SYSTEM_PROMPT;
 }
 
 function buildUserPrompt(req: LlmGenerateRequest): string {
@@ -243,6 +261,8 @@ function buildTokenUsage(
   inputRaw: unknown,
   outputRaw: unknown,
   totalRaw?: unknown,
+  cachedInputRaw?: unknown,
+  cacheWriteRaw?: unknown,
 ): LlmTokenUsage | undefined {
   const inputTokens = toNonNegInt(inputRaw);
   const outputTokens = toNonNegInt(outputRaw);
@@ -251,10 +271,14 @@ function buildTokenUsage(
       ? inputTokens + outputTokens
       : undefined;
   const totalTokens = toNonNegInt(totalRaw) ?? totalFromParts;
+  const cachedInputTokens = toNonNegInt(cachedInputRaw);
+  const cacheWriteTokens = toNonNegInt(cacheWriteRaw);
   if (
     inputTokens === undefined &&
     outputTokens === undefined &&
-    totalTokens === undefined
+    totalTokens === undefined &&
+    cachedInputTokens === undefined &&
+    cacheWriteTokens === undefined
   ) {
     return undefined;
   }
@@ -262,10 +286,22 @@ function buildTokenUsage(
     ...(inputTokens !== undefined ? { inputTokens } : {}),
     ...(outputTokens !== undefined ? { outputTokens } : {}),
     ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
   };
 }
 
 function touchCircuitEntry(key: string): CircuitBreakerEntry {
+  const now = Date.now();
+  for (const [k, existing] of circuitBreakers) {
+    if (
+      k !== key &&
+      ((existing.openUntilMs > 0 && existing.openUntilMs <= now) ||
+        (existing.consecutiveFailures === 0 && existing.openUntilMs === 0))
+    ) {
+      circuitBreakers.delete(k);
+    }
+  }
   let entry = circuitBreakers.get(key);
   if (!entry) {
     entry = { consecutiveFailures: 0, openUntilMs: 0 };
@@ -546,6 +582,7 @@ export async function generateCardRulesWithLlm(
           prompt_tokens?: unknown;
           completion_tokens?: unknown;
           total_tokens?: unknown;
+          prompt_tokens_details?: { cached_tokens?: unknown };
         };
         choices?: Array<{ message?: { content?: string } }>;
       };
@@ -561,6 +598,7 @@ export async function generateCardRulesWithLlm(
         payload.usage?.prompt_tokens,
         payload.usage?.completion_tokens,
         payload.usage?.total_tokens,
+        payload.usage?.prompt_tokens_details?.cached_tokens,
       );
       const resolvedModel =
         typeof payload.model === "string" && payload.model.trim() !== ""
@@ -608,6 +646,7 @@ export async function generateCardRulesWithLlm(
           promptTokenCount?: unknown;
           candidatesTokenCount?: unknown;
           totalTokenCount?: unknown;
+          cachedContentTokenCount?: unknown;
         };
         candidates?: Array<{
           content?: { parts?: Array<{ text?: string }> };
@@ -625,6 +664,7 @@ export async function generateCardRulesWithLlm(
         payload.usageMetadata?.promptTokenCount,
         payload.usageMetadata?.candidatesTokenCount,
         payload.usageMetadata?.totalTokenCount,
+        payload.usageMetadata?.cachedContentTokenCount,
       );
       const resolvedModel =
         typeof payload.modelVersion === "string" &&
@@ -677,7 +717,12 @@ export async function generateCardRulesWithLlm(
     }
     const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {
       model?: unknown;
-      usage?: { input_tokens?: unknown; output_tokens?: unknown };
+      usage?: {
+        input_tokens?: unknown;
+        output_tokens?: unknown;
+        cache_read_input_tokens?: unknown;
+        cache_creation_input_tokens?: unknown;
+      };
       content?: Array<{ type?: string; text?: string }>;
     };
     const textBlock = payload.content?.find((b) => b.type === "text")?.text;
@@ -691,6 +736,9 @@ export async function generateCardRulesWithLlm(
     const tokenUsage = buildTokenUsage(
       payload.usage?.input_tokens,
       payload.usage?.output_tokens,
+      undefined,
+      payload.usage?.cache_read_input_tokens,
+      payload.usage?.cache_creation_input_tokens,
     );
     const resolvedModel =
       typeof payload.model === "string" && payload.model.trim() !== ""
@@ -704,6 +752,19 @@ export async function generateCardRulesWithLlm(
       ...(resolvedModel ? { resolvedModel } : {}),
     };
   } catch (err) {
+    if (err instanceof StudioError) {
+      if (err.code === "LLM_TIMEOUT") {
+        llmTimeoutsTotal++;
+      } else if (err.code === "LLM_INVALID_JSON") {
+        llmInvalidJsonTotal++;
+      } else if (
+        err.code === "LLM_UPSTREAM_ERROR" ||
+        err.code === "LLM_EMPTY_RESPONSE" ||
+        err.code === "LLM_NETWORK_ERROR"
+      ) {
+        llmUpstreamErrorsTotal++;
+      }
+    }
     recordCircuitFailure(circuitKey, err);
     throw err;
   }

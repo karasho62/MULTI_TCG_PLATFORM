@@ -150,6 +150,7 @@ export function runBenchRunner(options = {}) {
   const results = [];
   let hasFail = false;
   let hasWarn = false;
+  let matchedCases = 0;
 
   for (const suite of selected) {
     const entryAbs = path.join(root, suite.entry);
@@ -194,6 +195,10 @@ export function runBenchRunner(options = {}) {
       const medianMs = c?.medianMs ?? c?.p50Ms ?? 0;
       const softWarnMs = c?.softWarnMs ?? c?.softBudgetMs ?? 0;
       const hardFailMs = c?.hardFailMs ?? c?.hardBudgetMs ?? 0;
+      const effectiveSoftWarnMs = c?.effectiveSoftWarnMs ?? softWarnMs;
+      const effectiveHardFailMs =
+        c?.effectiveHardFailMs ??
+        (hardFailMs > 0 ? Number((hardFailMs * multiplier).toFixed(3)) : 0);
       const peakHeapDeltaKB =
         c?.peakHeapDeltaKB ??
         (typeof c?.rssDeltaMb === "number"
@@ -206,22 +211,29 @@ export function runBenchRunner(options = {}) {
           medianMs,
           softWarnMs,
           hardFailMs,
+          effectiveSoftWarnMs,
+          effectiveHardFailMs,
           peakHeapDeltaKB,
         };
       }
       const failed =
-        c?.ok === false || (hardFailMs > 0 && medianMs > hardFailMs);
-      const warned = !failed && softWarnMs > 0 && medianMs > softWarnMs;
+        c?.ok === false ||
+        (effectiveHardFailMs > 0 && medianMs > effectiveHardFailMs);
+      const warned =
+        !failed && effectiveSoftWarnMs > 0 && medianMs > effectiveSoftWarnMs;
       return {
         ...c,
         id: c?.id || c?.name,
         medianMs,
         softWarnMs,
         hardFailMs,
+        effectiveSoftWarnMs,
+        effectiveHardFailMs,
         peakHeapDeltaKB,
         status: failed ? "fail" : warned ? "warn" : "pass",
       };
     });
+    matchedCases += cases.length;
     const suiteWarn = cases.some((c) => c.status === "warn");
     const suiteFail =
       proc.error ||
@@ -243,11 +255,70 @@ export function runBenchRunner(options = {}) {
     });
   }
 
+  if (options.filter && matchedCases === 0) {
+    throw new Error(
+      `Benchmark filter "${options.filter}" matched 0 cases across selected suite(s)`,
+    );
+  }
+
+  const failures = [];
+  let passedCases = 0;
+  let warnedCases = 0;
+  let failedCases = 0;
+  let passedSuites = 0;
+  let warnedSuites = 0;
+  let skippedSuites = 0;
+  let failedSuites = 0;
+  for (const s of results) {
+    if (s.status === "skipped") skippedSuites++;
+    else if (s.status === "fail") {
+      failedSuites++;
+      if (s.error || s.stderr) {
+        failures.push({
+          suite: s.suite,
+          id: null,
+          reason: s.error || s.stderr,
+        });
+      }
+    } else if (s.status === "warn") warnedSuites++;
+    else passedSuites++;
+
+    for (const c of s.cases || []) {
+      if (c.status === "fail") {
+        failedCases++;
+        failures.push({
+          suite: s.suite,
+          id: c.id || c.name || "unknown",
+          reason: `median=${c.medianMs}ms > hard=${c.effectiveHardFailMs}ms`,
+          medianMs: c.medianMs,
+          effectiveHardFailMs: c.effectiveHardFailMs,
+        });
+      } else if (c.status === "warn") {
+        warnedCases++;
+      } else {
+        passedCases++;
+      }
+    }
+  }
+
   const ok = !hasFail && (!options.strict || !hasWarn);
   return {
+    schema: "tcg-ops-report-1",
     ok,
     strict: options.strict === true,
     multiplier,
+    summary: {
+      totalSuites: results.length,
+      passedSuites,
+      warnedSuites,
+      skippedSuites,
+      failedSuites,
+      totalCases: passedCases + warnedCases + failedCases,
+      passedCases,
+      warnedCases,
+      failedCases,
+      failures,
+    },
     suites: results,
   };
 }
@@ -256,12 +327,29 @@ const isMain =
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
+function emitBenchJsonError(jsonEnabled, code, err) {
+  const message = String(err?.message || err);
+  console.error(`${code}: ${message}`);
+  if (jsonEnabled) {
+    console.log(
+      JSON.stringify({
+        schema: "tcg-ops-report-1",
+        ok: false,
+        code,
+        error: message,
+      }),
+    );
+  }
+}
+
 if (isMain) {
+  const rawArgv = process.argv.slice(2);
+  const wantJson = rawArgv.includes("--json");
   let opts;
   try {
-    opts = parseBenchArgs(process.argv.slice(2));
+    opts = parseBenchArgs(rawArgv);
   } catch (err) {
-    console.error(`BENCH_CLI_ERROR: ${err?.message || err}`);
+    emitBenchJsonError(wantJson, "BENCH_CLI_ERROR", err);
     process.exit(2);
   }
 
@@ -274,7 +362,20 @@ if (isMain) {
   }
 
   if (opts.skip) {
-    const skipped = { ok: true, skipped: true, suites: [] };
+    let multiplier = 1;
+    try {
+      multiplier = resolveBudgetMultiplier(process.env);
+    } catch {
+      multiplier = 1;
+    }
+    const skipped = {
+      schema: "tcg-ops-report-1",
+      ok: true,
+      skipped: true,
+      strict: opts.strict === true,
+      multiplier,
+      suites: [],
+    };
     if (opts.json) console.log(JSON.stringify(skipped));
     else console.log("⏭ Skipping performance benchmarks (SKIP_PERF_BENCH=1)");
     process.exit(0);
@@ -283,6 +384,17 @@ if (isMain) {
   try {
     const report = runBenchRunner(opts);
     if (opts.json) {
+      if (process.env.GITHUB_ACTIONS === "true") {
+        for (const s of report.suites) {
+          for (const c of s.cases) {
+            const line = `${c.id || c.name}: median=${c.medianMs}ms (soft<=${c.effectiveSoftWarnMs}ms, hard<=${c.effectiveHardFailMs}ms, heap=${c.peakHeapDeltaKB}KB) -> ${c.status}`;
+            if (c.status === "warn")
+              console.error(`::warning::${s.suite} ${line}`);
+            if (c.status === "fail")
+              console.error(`::error::${s.suite} ${line}`);
+          }
+        }
+      }
       console.log(JSON.stringify(report, null, 2));
     } else {
       for (const s of report.suites) {
@@ -295,7 +407,7 @@ if (isMain) {
           console.error(`  error: ${s.error || s.stderr}`);
         }
         for (const c of s.cases) {
-          const line = `  ${c.id || c.name}: median=${c.medianMs}ms (soft<=${c.softWarnMs}ms, hard<=${c.hardFailMs}ms, heap=${c.peakHeapDeltaKB}KB) -> ${c.status}`;
+          const line = `  ${c.id || c.name}: median=${c.medianMs}ms (soft<=${c.effectiveSoftWarnMs}ms, hard<=${c.effectiveHardFailMs}ms, heap=${c.peakHeapDeltaKB}KB) -> ${c.status}`;
           console.log(line);
           if (process.env.GITHUB_ACTIONS === "true") {
             if (c.status === "warn")
@@ -307,7 +419,7 @@ if (isMain) {
     }
     if (!report.ok) process.exitCode = 1;
   } catch (err) {
-    console.error(`BENCH_RUNNER_ERROR: ${err?.message || err}`);
+    emitBenchJsonError(opts.json, "BENCH_RUNNER_ERROR", err);
     process.exitCode = 1;
   }
 }

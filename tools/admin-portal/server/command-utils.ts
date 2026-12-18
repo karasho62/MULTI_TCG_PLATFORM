@@ -3,9 +3,48 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import type { JobRecord, StudioErrorCode } from "./studio-types.js";
+import type {
+  JobRecord,
+  StudioErrorCode,
+  StudioJobSseEvent,
+  TerminalJobStatus,
+} from "./studio-types.js";
 
 const FORBIDDEN_SHELL_PATTERNS = [/[;&|`$<>]/, /\r|\n|\0/];
+
+export const STUDIO_SECRET_ENV_KEYS = [
+  "NAKAMA_SERVER_KEY",
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "STUDIO_LLM_API_KEY",
+] as const;
+
+export function buildIsolatedHookEnv(
+  extraEnv?: NodeJS.ProcessEnv,
+  extraSecretKeys: ReadonlyArray<string> = [],
+): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of STUDIO_SECRET_ENV_KEYS) {
+    delete clean[key];
+  }
+  for (const key of extraSecretKeys) {
+    const trimmed = key.trim();
+    if (trimmed) delete clean[trimmed];
+  }
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (v === undefined) delete clean[k];
+      else clean[k] = v;
+    }
+  }
+  return clean;
+}
+
+export function formatSseFrame(ev: StudioJobSseEvent): string {
+  const prefix = ev.id !== undefined ? `id: ${ev.id}\n` : "";
+  return `${prefix}event: ${ev.event}\ndata: ${JSON.stringify(ev.data)}\n\n`;
+}
 
 export class StudioError extends Error {
   readonly statusCode: number;
@@ -19,8 +58,9 @@ export class StudioError extends Error {
     message: string,
     details?: Array<{ field?: string; message: string; code?: string }>,
     headers?: Record<string, string>,
+    cause?: unknown,
   ) {
-    super(message);
+    super(message, cause !== undefined ? { cause } : undefined);
     this.name = "StudioError";
     this.statusCode = statusCode;
     this.code = code;
@@ -312,6 +352,9 @@ export async function readBoundedResponseText(res: Response, maxBytes: number) {
         504,
         "UPSTREAM_TIMEOUT",
         "Upstream response timed out",
+        undefined,
+        undefined,
+        err,
       );
     }
     if (err instanceof Error && err.name === "AbortError") {
@@ -319,12 +362,18 @@ export async function readBoundedResponseText(res: Response, maxBytes: number) {
         408,
         "REQUEST_ABORTED",
         "Upstream request was aborted",
+        undefined,
+        undefined,
+        err,
       );
     }
     throw new StudioError(
       502,
       "UPSTREAM_READ_FAILED",
       "Unable to read upstream response",
+      undefined,
+      undefined,
+      err,
     );
   } finally {
     reader.releaseLock();
@@ -335,12 +384,22 @@ export function parseUpstreamJson(
   text: string,
   code: StudioErrorCode,
 ): unknown {
+  let parseErr: unknown;
   try {
     const value: unknown = JSON.parse(text);
     if (value && typeof value === "object" && !Array.isArray(value))
       return value;
-  } catch {}
-  throw new StudioError(502, code, "Expected a JSON object from upstream");
+  } catch (err) {
+    parseErr = err;
+  }
+  throw new StudioError(
+    502,
+    code,
+    "Expected a JSON object from upstream",
+    undefined,
+    undefined,
+    parseErr,
+  );
 }
 
 /**
@@ -476,15 +535,38 @@ function signalChild(child: ChildProcess, signal: NodeJS.Signals) {
   }
 }
 
+function trimIncompleteTrailingUtf8(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let i = buf.length - 1;
+  let cont = 0;
+  while (i >= 0 && cont < 3 && (buf[i]! & 0xc0) === 0x80) {
+    i--;
+    cont++;
+  }
+  if (i < 0) return buf;
+  const lead = buf[i]!;
+  if (lead < 0x80) return buf;
+  const expectedLen =
+    lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+  const actualLen = buf.length - i;
+  return actualLen < expectedLen ? buf.subarray(0, i) : buf;
+}
+
 function capture(limit: number) {
   const chunks: Buffer[] = [];
   let remaining = limit;
   return {
     append(chunk: Buffer) {
       if (remaining < 0) return;
-      chunks.push(chunk.subarray(0, remaining));
+      if (chunk.length > remaining) {
+        const sliced = trimIncompleteTrailingUtf8(chunk.subarray(0, remaining));
+        chunks.push(sliced);
+        chunks.push(Buffer.from("\n[output truncated]"));
+        remaining = -1;
+        return;
+      }
+      chunks.push(chunk);
       remaining -= chunk.length;
-      if (remaining < 0) chunks.push(Buffer.from("\n[output truncated]"));
     },
     toString() {
       return Buffer.concat(chunks).toString("utf8");
@@ -506,6 +588,8 @@ export function runSubprocess(
   options: {
     cwd: string;
     env?: NodeJS.ProcessEnv;
+    stripStudioSecrets?: boolean;
+    extraSecretEnvKeys?: ReadonlyArray<string>;
     timeoutMs?: number;
     maxOutputBytes?: number;
     signal?: AbortSignal;
@@ -522,9 +606,14 @@ export function runSubprocess(
     });
   }
   return new Promise((resolve) => {
+    const childEnv = options.stripStudioSecrets
+      ? buildIsolatedHookEnv(options.env, options.extraSecretEnvKeys)
+      : options.env
+        ? { ...process.env, ...options.env }
+        : process.env;
     const child = spawn(executable, args, {
       cwd: options.cwd,
-      env: options.env ? { ...process.env, ...options.env } : process.env,
+      env: childEnv,
       shell: false,
       detached,
       stdio: ["ignore", "pipe", "pipe"],
@@ -592,11 +681,13 @@ export function runSubprocess(
 
 export type JobEvent =
   | { type: "chunk"; chunk: string; offset: number }
-  | { type: "done"; status: JobRecord["status"]; exitCode: number };
+  | { type: "done"; status: TerminalJobStatus; exitCode: number };
 
 type JobListener = (event: JobEvent) => void;
 
 const MAX_JOB_HISTORY = 40;
+const MIN_RETAINED_FINISHED_JOBS = 10;
+const DEFAULT_FINISHED_JOB_RETENTION_MS = 60 * 60 * 1000;
 const MAX_CONCURRENT_JOBS = 4;
 const HEAD_KEEP_CHARS = 32_768;
 const TAIL_KEEP_CHARS = 218_000;
@@ -619,7 +710,47 @@ export class JobManager {
     this.closed = true;
     for (const stop of this.stops.values()) stop("shutdown");
   }
-  private trimHistory() {
+  reapStaleJobs(
+    nowMs = Date.now(),
+    retentionMs = DEFAULT_FINISHED_JOB_RETENTION_MS,
+  ): number {
+    let reaped = 0;
+    for (const [id, child] of Array.from(this.children.entries())) {
+      const pid = child.pid;
+      if (pid === undefined || child.exitCode !== null) continue;
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "ESRCH") {
+          this.stops.get(id)?.("orphan_reaped");
+          reaped++;
+        }
+      }
+    }
+    this.trimHistory(nowMs, retentionMs);
+    return reaped;
+  }
+  private trimHistory(
+    nowMs = Date.now(),
+    retentionMs = DEFAULT_FINISHED_JOB_RETENTION_MS,
+  ) {
+    let finishedCount = 0;
+    for (const id of this.order) {
+      if (this.jobs.get(id)?.status !== "running") finishedCount++;
+    }
+    while (finishedCount > MIN_RETAINED_FINISHED_JOBS) {
+      const expiredIdx = this.order.findIndex((id) => {
+        const rec = this.jobs.get(id);
+        if (!rec || rec.status === "running" || !rec.finishedAt) return false;
+        const finishedMs = Date.parse(rec.finishedAt);
+        return Number.isFinite(finishedMs) && nowMs - finishedMs > retentionMs;
+      });
+      if (expiredIdx < 0) break;
+      const id = this.order.splice(expiredIdx, 1)[0]!;
+      this.jobs.delete(id);
+      this.listeners.delete(id);
+      finishedCount--;
+    }
     while (this.order.length > MAX_JOB_HISTORY) {
       const index = this.order.findIndex(
         (id) => this.jobs.get(id)?.status !== "running",
@@ -675,6 +806,7 @@ export class JobManager {
   }): JobRecord {
     if (this.closed)
       throw new StudioError(503, "SHUTDOWN", "Job manager closed");
+    this.reapStaleJobs();
     if (this.children.size >= MAX_CONCURRENT_JOBS) {
       throw new StudioError(
         429,
@@ -748,7 +880,7 @@ export class JobManager {
     const stderrDecoder = new StringDecoder("utf8");
     let timer: NodeJS.Timeout | undefined;
     const settle = (
-      status: JobRecord["status"],
+      status: TerminalJobStatus,
       exitCode: number,
       tailMsg?: string,
     ): void => {
@@ -787,13 +919,22 @@ export class JobManager {
     const stop = (reason: string) => {
       const active = this.children.get(jobId);
       if (!active) return;
-      signalChild(active, "SIGKILL");
+      signalChild(active, "SIGTERM");
+      const killEscalation = setTimeout(() => {
+        if (active.exitCode === null) {
+          signalChild(active, "SIGKILL");
+        }
+      }, 2000);
+      killEscalation.unref();
+      active.once("close", () => clearTimeout(killEscalation));
       settle("failed", reason === "timeout" ? 124 : 1, "\n[" + reason + "]\n");
     };
     this.stops.set(jobId, stop);
     const timeout = params.timeoutMs ?? 600000;
-    if (Number.isFinite(timeout) && timeout > 0)
+    if (Number.isFinite(timeout) && timeout > 0) {
       timer = setTimeout(() => stop("timeout"), timeout);
+      timer.unref();
+    }
     child.stdout.on("data", (buf: Buffer) => append(stdoutDecoder.write(buf)));
     child.stderr.on("data", (buf: Buffer) => append(stderrDecoder.write(buf)));
 

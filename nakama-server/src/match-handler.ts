@@ -38,15 +38,38 @@ export const DEFAULT_WAITING_TIMEOUT_MS = 120_000;
 export const DEFAULT_EMPTY_ABANDON_TIMEOUT_MS = 300_000;
 export const DEFAULT_CLOSING_EMPTY_TICKS = 300;
 export const DEFAULT_CLOSING_MAX_TICKS = 600;
+export const DEFAULT_MAX_MATCH_LIFETIME_MS = 4 * 3600_000;
+export const MIN_CLOCK_BUDGET_MS = 10_000;
+export const MAX_CLOCK_BUDGET_MS = 600_000;
+export const MAX_TURN_ACTION_BONUS_MS = 60_000;
 export const PENDING_JOIN_TTL_MS = 30_000;
 export const MAX_FINALIZE_RETRIES = 3;
 export const MAX_SERIES_REPORT_RETRIES = 10;
 export const DEFAULT_MAX_SPECTATORS = 32;
 export const MAX_PENDING_JOIN_ROLES = 64;
 export const MAX_SYNC_PER_SEC = 5;
+export const MATCH_LOOP_HISTOGRAM_BOUNDS_SEC = [
+  0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1,
+] as const;
 
 function positive(value: unknown, fallback: number) {
   return isFiniteNumber(value) ? Math.max(1, Math.floor(value)) : fallback;
+}
+
+function clampClockBudget(value: unknown, fallback: number): number {
+  if (!isFiniteNumber(value)) return fallback;
+  return Math.min(
+    MAX_CLOCK_BUDGET_MS,
+    Math.max(MIN_CLOCK_BUDGET_MS, Math.floor(value)),
+  );
+}
+
+function clampTurnActionBonusMs(value: unknown, turnBudgetMs: number): number {
+  if (!isFiniteNumber(value)) return 0;
+  return Math.min(
+    turnBudgetMs,
+    Math.min(MAX_TURN_ACTION_BONUS_MS, Math.max(0, Math.floor(value))),
+  );
 }
 
 type InitSeatParam = {
@@ -99,10 +122,15 @@ type MatchRuntimeClosure = {
     { role: "seat" | "spectator"; expiresAtMs: number; cacheTopology?: boolean }
   >;
   createdAtMs: number;
+  lastProgressMs: number;
   emptySinceMs: number | null;
   waitingTimeoutMs: number;
   emptyAbandonTimeoutMs: number;
+  maxMatchLifetimeMs: number;
+  turnActionBonusMs: number;
   closingMaxTicks: number;
+  cachedTopologyRef?: unknown;
+  cachedTopologyJson?: string;
   replaySaved: boolean;
   replaySaveFailed: boolean;
   replaySaveAttempts: number;
@@ -124,30 +152,58 @@ const closures = Object.create(null) as Record<string, MatchRuntimeClosure>;
 let syncRateLimitedCount = 0;
 let matchesInitializedCount = 0;
 let matchesCompletedCount = 0;
+let matchLoopCount = 0;
+let matchLoopTotalMs = 0;
+let matchLoopSumSec = 0;
 let matchLoopMaxMs = 0;
 let waitingTimeoutForfeitsCount = 0;
+let emptyAbandonedClosesCount = 0;
+let watchdogTerminationsCount = 0;
 let replaySaveFailuresCount = 0;
 let seriesReportFailuresCount = 0;
+const matchLoopBucketCounts: number[] = MATCH_LOOP_HISTOGRAM_BOUNDS_SEC.map(
+  () => 0,
+);
 
 export function getMatchRuntimeMetrics(): {
   activeMatches: number;
   syncRateLimited: number;
   matchesInitialized: number;
   matchesCompleted: number;
+  matchLoopCount: number;
+  matchLoopTotalMs: number;
   matchLoopMaxMs: number;
   waitingTimeoutForfeits: number;
+  emptyAbandonedCloses: number;
+  watchdogTerminations: number;
   replaySaveFailures: number;
   seriesReportFailures: number;
+  matchLoopDurationBuckets: {
+    boundsSec: readonly number[];
+    cumulativeCounts: readonly number[];
+    count: number;
+    sumSec: number;
+  };
 } {
   return {
     activeMatches: Object.keys(closures).length,
     syncRateLimited: syncRateLimitedCount,
     matchesInitialized: matchesInitializedCount,
     matchesCompleted: matchesCompletedCount,
+    matchLoopCount,
+    matchLoopTotalMs,
     matchLoopMaxMs,
     waitingTimeoutForfeits: waitingTimeoutForfeitsCount,
+    emptyAbandonedCloses: emptyAbandonedClosesCount,
+    watchdogTerminations: watchdogTerminationsCount,
     replaySaveFailures: replaySaveFailuresCount,
     seriesReportFailures: seriesReportFailuresCount,
+    matchLoopDurationBuckets: {
+      boundsSec: [...MATCH_LOOP_HISTOGRAM_BOUNDS_SEC],
+      cumulativeCounts: matchLoopBucketCounts.slice(),
+      count: matchLoopCount,
+      sumSec: matchLoopSumSec,
+    },
   };
 }
 
@@ -155,10 +211,18 @@ export function resetMatchRuntimeMetricsForTests(): void {
   syncRateLimitedCount = 0;
   matchesInitializedCount = 0;
   matchesCompletedCount = 0;
+  matchLoopCount = 0;
+  matchLoopTotalMs = 0;
+  matchLoopSumSec = 0;
   matchLoopMaxMs = 0;
   waitingTimeoutForfeitsCount = 0;
+  emptyAbandonedClosesCount = 0;
+  watchdogTerminationsCount = 0;
   replaySaveFailuresCount = 0;
   seriesReportFailuresCount = 0;
+  for (let i = 0; i < matchLoopBucketCounts.length; i++) {
+    matchLoopBucketCounts[i] = 0;
+  }
 }
 
 function matchIdOf(ctx: nkruntime.Context): string {
@@ -216,6 +280,25 @@ function resolveViewerForPresence(
     : { kind: "spectator" as const };
 }
 
+function serializeProjection(
+  closure: MatchRuntimeClosure,
+  proj: ReturnType<AuthorityOwner<unknown, unknown>["project"]>,
+): string {
+  if (proj.topology === undefined) {
+    return JSON.stringify(proj);
+  }
+  if (closure.cachedTopologyRef !== proj.topology) {
+    closure.cachedTopologyRef = proj.topology;
+    closure.cachedTopologyJson = JSON.stringify(proj.topology);
+  }
+  const baseJson = JSON.stringify({ ...proj, topology: undefined });
+  if (baseJson.length >= 2 && baseJson[baseJson.length - 1] === "}") {
+    const prefix = baseJson === "{}" ? "{" : `${baseJson.slice(0, -1)},`;
+    return `${prefix}"topology":${closure.cachedTopologyJson}}`;
+  }
+  return JSON.stringify(proj);
+}
+
 function sendProjectionTo(
   closure: MatchRuntimeClosure,
   dispatcher: nkruntime.MatchDispatcher,
@@ -241,7 +324,7 @@ function sendProjectionTo(
     );
     dispatcher.broadcastMessage(
       OP_PROJECTION,
-      JSON.stringify(proj),
+      serializeProjection(closure, proj),
       [p],
       null,
       true,
@@ -304,7 +387,7 @@ function broadcastProjections(
                 ? { skipClone: true, omitTopology: true }
                 : { skipClone: true },
             );
-            json = JSON.stringify(proj);
+            json = serializeProjection(closure, proj);
             seatJsonCache[cacheKey] = json;
           }
           dispatcher.broadcastMessage(OP_PROJECTION, json, [p], null, true);
@@ -331,7 +414,7 @@ function broadcastProjections(
             ? { skipClone: true, omitTopology: true }
             : { skipClone: true },
         );
-        json = JSON.stringify(proj);
+        json = serializeProjection(closure, proj);
         if (shouldOmit) spectatorOmitJson = json;
         else spectatorFullJson = json;
       }
@@ -440,24 +523,16 @@ function flushPendingSeriesReport(
   }
 }
 
-function finalizeMatchIfTerminal(
+function trySavePendingMatchReplay(
   closure: MatchRuntimeClosure,
   nk: nkruntime.Nakama,
-  dispatcher: nkruntime.MatchDispatcher,
-  nowMs: number,
   logger: nkruntime.Logger,
-): void {
+): string | null {
   const gameOver = closure.authority.getGameOver();
-  if (!gameOver) return;
-  if (!closure.completionRecorded) {
-    closure.completionRecorded = true;
-    matchesCompletedCount++;
-  }
-  if (closure.clocks.getPhase() !== "closing")
-    closure.clocks.setPhase("closing", nowMs);
-  closure.terminalAtMs ??= nowMs;
+  if (!gameOver) return null;
+  closure.terminalAtMs ??= Date.now();
   const replayId =
-    (closure.replayId ??= `rep-${closure.matchId.split(".")[0]}-${nowMs}`);
+    (closure.replayId ??= `rep-${closure.matchId.split(".")[0]}-${closure.terminalAtMs}`);
   if (
     !closure.replaySaved &&
     !closure.replaySaveFailed &&
@@ -480,7 +555,6 @@ function finalizeMatchIfTerminal(
         .getAllMembers()
         .map((m) => m.userId);
       saveMatchReplay(nk, replay, participants, { requireTerminal: true });
-
       closure.replaySaved = true;
     } catch (error) {
       replaySaveFailuresCount++;
@@ -495,6 +569,26 @@ function finalizeMatchIfTerminal(
         closure.replaySaveAttempts >= MAX_FINALIZE_RETRIES;
     }
   }
+  return replayId;
+}
+
+function finalizeMatchIfTerminal(
+  closure: MatchRuntimeClosure,
+  nk: nkruntime.Nakama,
+  dispatcher: nkruntime.MatchDispatcher,
+  nowMs: number,
+  logger: nkruntime.Logger,
+): void {
+  const gameOver = closure.authority.getGameOver();
+  if (!gameOver) return;
+  if (!closure.completionRecorded) {
+    closure.completionRecorded = true;
+    matchesCompletedCount++;
+  }
+  if (closure.clocks.getPhase() !== "closing")
+    closure.clocks.setPhase("closing", nowMs);
+  closure.terminalAtMs ??= nowMs;
+  const replayId = trySavePendingMatchReplay(closure, nk, logger);
   if (
     closure.seriesCode &&
     closure.boardIndex >= 0 &&
@@ -617,9 +711,18 @@ export const matchInit: nkruntime.MatchInitFunction = (
   }
 
   const nowMs = Date.now();
+  const turnBudgetMs = clampClockBudget(safeParams.turnBudgetMs, 120_000);
   const clocks = new LifecycleClockManager(
     seatParams.map((s) => s.seatIndex),
     nowMs,
+    {
+      turnBudgetMs,
+      decisionBudgetMs: clampClockBudget(safeParams.decisionBudgetMs, 120_000),
+      reconnectBudgetMs: clampClockBudget(
+        safeParams.reconnectBudgetMs,
+        120_000,
+      ),
+    },
   );
   const botSeats = seatParams.filter((s) => s.isBot).map((s) => s.seatIndex);
   for (const bSeat of botSeats) clocks.markConnected(bSeat, nowMs);
@@ -646,6 +749,7 @@ export const matchInit: nkruntime.MatchInitFunction = (
     authorizedSpectatorUserIds,
     pendingJoinRoles: Object.create(null),
     createdAtMs: nowMs,
+    lastProgressMs: nowMs,
     emptySinceMs: nowMs,
     waitingTimeoutMs: positive(
       safeParams.waitingTimeoutMs,
@@ -654,6 +758,14 @@ export const matchInit: nkruntime.MatchInitFunction = (
     emptyAbandonTimeoutMs: positive(
       safeParams.emptyAbandonTimeoutMs,
       DEFAULT_EMPTY_ABANDON_TIMEOUT_MS,
+    ),
+    maxMatchLifetimeMs: positive(
+      safeParams.maxMatchLifetimeMs,
+      DEFAULT_MAX_MATCH_LIFETIME_MS,
+    ),
+    turnActionBonusMs: clampTurnActionBonusMs(
+      safeParams.turnActionBonusMs,
+      turnBudgetMs,
     ),
     closingMaxTicks: positive(
       safeParams.closingMaxTicks,
@@ -855,8 +967,9 @@ export const matchJoin: nkruntime.MatchJoinFunction = (
       closure.clocks.markConnected(seat, nowMs);
     }
   }
-  if (seatJoined || closure.roomMode === "multiplayer") {
+  if (seatJoined) {
     closure.emptySinceMs = null;
+    closure.lastProgressMs = nowMs;
   }
   if (seatJoined) {
     const prevPhase = closure.clocks.getPhase();
@@ -927,11 +1040,7 @@ export const matchLeave: nkruntime.MatchLeaveFunction = (
   const hasNonSpectator = Object.keys(closure.presences).some(
     (sid) => !closure.spectatorSessionIds[sid],
   );
-  if (
-    !Object.keys(closure.presences).length ||
-    ((closure.roomMode === "hotseat" || closure.roomMode === "bot") &&
-      !hasNonSpectator)
-  ) {
+  if (!Object.keys(closure.presences).length || !hasNonSpectator) {
     closure.emptySinceMs ??= nowMs;
   }
   if (seatLeft) broadcastProjections(closure, dispatcher, nowMs, logger);
@@ -1140,8 +1249,17 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
       loopStartMs,
     );
   } finally {
-    const elapsed = Date.now() - loopStartMs;
+    const elapsed = Math.max(0, Date.now() - loopStartMs);
+    const elapsedSec = elapsed / 1000;
+    matchLoopCount++;
+    matchLoopTotalMs += elapsed;
+    matchLoopSumSec += elapsedSec;
     if (elapsed > matchLoopMaxMs) matchLoopMaxMs = elapsed;
+    for (let i = 0; i < MATCH_LOOP_HISTOGRAM_BOUNDS_SEC.length; i++) {
+      if (elapsedSec <= MATCH_LOOP_HISTOGRAM_BOUNDS_SEC[i]!) {
+        matchLoopBucketCounts[i] = (matchLoopBucketCounts[i] ?? 0) + 1;
+      }
+    }
   }
 };
 
@@ -1169,12 +1287,36 @@ function runMatchLoopBody(
     stateChanged = true;
   }
   if (
-    (closure.roomMode === "hotseat" || closure.roomMode === "bot") &&
+    !closure.authority.getGameOver() &&
+    nowMs - closure.createdAtMs >= closure.maxMatchLifetimeMs
+  ) {
+    watchdogTerminationsCount++;
+    logStructured(logger, "warn", "match_watchdog_terminated", {
+      matchId: closure.matchId,
+      maxMatchLifetimeMs: closure.maxMatchLifetimeMs,
+    });
+    const seats = closure.authority.seed.seats.map((s) => s.seatIndex);
+    closure.authority.forceTerminal(
+      {
+        reason: "watchdog_max_lifetime",
+        winningSeats: [],
+        losingSeats: seats,
+      },
+      nowMs,
+    );
+    finalizeMatchIfTerminal(closure, nk, dispatcher, nowMs, logger);
+    return closeMatch(closure, dispatcher, nk, logger);
+  }
+  if (
     !closure.authority.getGameOver() &&
     closure.emptySinceMs !== null &&
-    nowMs - closure.emptySinceMs >= closure.emptyAbandonTimeoutMs
-  )
-    return closeMatch(closure, dispatcher);
+    nowMs - closure.emptySinceMs >= closure.emptyAbandonTimeoutMs &&
+    (closure.roomMode !== "multiplayer" ||
+      nowMs - closure.lastProgressMs >= closure.emptyAbandonTimeoutMs)
+  ) {
+    emptyAbandonedClosesCount++;
+    return closeMatch(closure, dispatcher, nk, logger);
+  }
   for (const msg of messages) {
     if (msg.opCode !== OP_SYNC && msg.opCode !== OP_INTENT) continue;
     const sender = msg.sender;
@@ -1302,6 +1444,8 @@ function runMatchLoopBody(
       reject("INVALID_JSON", "Invalid UTF-8 payload");
       continue;
     }
+    const prevTurn = closure.authority.getClockFacts().turnNumber;
+    const actorSeat = closure.authority.getSeatForUser(sender.userId);
     let out;
     try {
       out = closure.authority.dispatch(sender.userId, raw, nowMs);
@@ -1319,7 +1463,19 @@ function runMatchLoopBody(
     );
     if (out.changed) {
       stateChanged = true;
+      closure.lastProgressMs = nowMs;
       syncClocks(closure, nowMs, logger);
+      if (closure.turnActionBonusMs > 0 && actorSeat !== null) {
+        const nextFacts = closure.authority.getClockFacts();
+        if (
+          !nextFacts.terminal &&
+          nextFacts.turnNumber === prevTurn &&
+          nextFacts.turnClockRunning &&
+          nextFacts.turnOwnerSeats.indexOf(actorSeat) >= 0
+        ) {
+          closure.clocks.extendTurnBudget(actorSeat, closure.turnActionBonusMs);
+        }
+      }
       closure.botCooldownTicks = 4;
       closure.botConsecutiveRejects = 0;
     }
@@ -1345,10 +1501,13 @@ function runMatchLoopBody(
           let botRejected = false;
           for (const botSeat of closure.botSeats) {
             if (closure.eliminatedSeats[botSeat]) continue;
-            const proj = closure.authority.project({
-              kind: "seat",
-              seatIndex: botSeat,
-            });
+            const proj = closure.authority.project(
+              {
+                kind: "seat",
+                seatIndex: botSeat,
+              },
+              { skipClone: true },
+            );
             if (!proj.legalActions) continue;
             if (
               !proj.legalActions.prompt &&
@@ -1379,6 +1538,7 @@ function runMatchLoopBody(
             );
             if (out.changed) {
               stateChanged = true;
+              closure.lastProgressMs = nowMs;
               syncClocks(closure, nowMs, logger);
               closure.botCooldownTicks = 4;
               closure.botConsecutiveRejects = 0;
@@ -1469,7 +1629,17 @@ export const matchTerminate: nkruntime.MatchTerminateFunction = (
 ) => {
   if (ctx.matchId) {
     const closure = closures[ctx.matchId];
-    if (closure) flushPendingSeriesReport(closure, nk, logger);
+    if (closure) {
+      if (closure.authority.getGameOver()) {
+        if (!closure.completionRecorded) {
+          closure.completionRecorded = true;
+          matchesCompletedCount++;
+        }
+        closure.terminalAtMs ??= Date.now();
+        trySavePendingMatchReplay(closure, nk, logger);
+      }
+      flushPendingSeriesReport(closure, nk, logger);
+    }
     delete closures[ctx.matchId];
   }
   return { state };

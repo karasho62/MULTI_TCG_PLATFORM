@@ -11,8 +11,11 @@ import type {
   NakamaConnectionConfig,
   NakamaHealthCaches,
   NakamaHealthMetrics,
+  NakamaLoopLatencyHistogram,
   NakamaPackLoadMetrics,
   NakamaPackSummary,
+  NakamaPruneReplaysOptions,
+  NakamaPruneReplaysResult,
   NakamaPruneRoomsOptions,
   NakamaPruneRoomsResult,
   NakamaReplayListFilters,
@@ -33,6 +36,7 @@ const REPLAY_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const FORMAT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const MAX_REPLAY_BATCH_DELETE = 25;
 const MAX_PRUNE_ROOMS_DELETES = 100;
+const MAX_PRUNE_REPLAY_SCAN_PAGES = 20;
 const MAX_CURSOR_LEN = 512;
 const NAKAMA_METRICS_CACHE_TTL_MS = 2_000;
 const MAX_NAKAMA_METRICS_CACHE = 16;
@@ -43,6 +47,11 @@ const VALID_REPLAY_OUTCOMES = new Set<NakamaReplayOutcome>([
 ]);
 
 const NAKAMA_RPC_ERROR_STATUS: Partial<Record<StudioErrorCode, number>> = {
+  FORBIDDEN: 403,
+  INVALID_CURSOR: 400,
+  INVALID_LIMIT: 400,
+  INVALID_MAX_AGE_MS: 400,
+  INVALID_MAX_RESPONSE_BYTES: 400,
   INVALID_REPLAY_ID: 400,
   INVALID_REPLAY_IDS: 400,
   INVALID_SERIES_CODE: 400,
@@ -92,6 +101,32 @@ function toOptionalNumber(val: unknown): number | undefined {
   return typeof val === "number" && Number.isFinite(val) ? val : undefined;
 }
 
+function normalizeLoopHistogram(
+  raw: unknown,
+): NakamaLoopLatencyHistogram | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const count = toOptionalNumber(raw.count);
+  const sumSec = toOptionalNumber(raw.sumSec);
+  if (
+    count === undefined ||
+    sumSec === undefined ||
+    !Array.isArray(raw.boundsSec) ||
+    !Array.isArray(raw.cumulativeCounts) ||
+    !raw.boundsSec.every((v) => typeof v === "number" && Number.isFinite(v)) ||
+    !raw.cumulativeCounts.every(
+      (v) => typeof v === "number" && Number.isFinite(v),
+    )
+  ) {
+    return undefined;
+  }
+  return {
+    boundsSec: raw.boundsSec.slice(),
+    cumulativeCounts: raw.cumulativeCounts.slice(),
+    count,
+    sumSec,
+  };
+}
+
 function normalizeNakamaCaches(raw: unknown): NakamaHealthCaches | undefined {
   if (!isPlainObject(raw)) return undefined;
   const packCacheCount = toOptionalNumber(raw.packCacheCount);
@@ -108,12 +143,22 @@ function normalizeNakamaCaches(raw: unknown): NakamaHealthCaches | undefined {
   ) {
     return undefined;
   }
+  const checkpointCacheHits = toOptionalNumber(raw.checkpointCacheHits);
+  const checkpointCacheMisses = toOptionalNumber(raw.checkpointCacheMisses);
+  const checkpointCacheEvictions = toOptionalNumber(
+    raw.checkpointCacheEvictions,
+  );
   return {
     packCacheCount,
     packCacheMax,
     packCacheEvictions,
     checkpointCacheCount,
     checkpointCacheMax,
+    ...(checkpointCacheHits !== undefined ? { checkpointCacheHits } : {}),
+    ...(checkpointCacheMisses !== undefined ? { checkpointCacheMisses } : {}),
+    ...(checkpointCacheEvictions !== undefined
+      ? { checkpointCacheEvictions }
+      : {}),
   };
 }
 
@@ -140,6 +185,23 @@ function normalizeNakamaMetrics(raw: unknown): NakamaHealthMetrics | undefined {
     if (num === undefined) return undefined;
     parsedNumbers[key] = num;
   }
+  const optionalMetrics: Record<string, number> = {};
+  for (const optKey of [
+    "matchLoopCount",
+    "matchLoopTotalMs",
+    "emptyAbandonedCloses",
+    "watchdogTerminations",
+    "opsRoomsPruned",
+    "opsSeriesPruned",
+    "packHotReloads",
+    "packReloadFailures",
+  ] as const) {
+    const val = toOptionalNumber(raw[optKey]);
+    if (val !== undefined) optionalMetrics[optKey] = val;
+  }
+  const matchLoopDurationBuckets = normalizeLoopHistogram(
+    raw.matchLoopDurationBuckets,
+  );
   const packs: Record<string, NakamaPackLoadMetrics> = Object.create(null);
   if (isPlainObject(raw.packs)) {
     for (const [packId, entry] of Object.entries(raw.packs)) {
@@ -152,6 +214,10 @@ function normalizeNakamaMetrics(raw: unknown): NakamaHealthMetrics | undefined {
         packs[packId] = {
           loaded: entry.loaded,
           loadCount: entry.loadCount,
+          ...(typeof entry.contentSha256 === "string" &&
+          entry.contentSha256.trim() !== ""
+            ? { contentSha256: entry.contentSha256.trim() }
+            : {}),
         };
       }
     }
@@ -162,6 +228,10 @@ function normalizeNakamaMetrics(raw: unknown): NakamaHealthMetrics | undefined {
     matchesInitialized: parsedNumbers.matchesInitialized!,
     matchesCompleted: parsedNumbers.matchesCompleted!,
     matchLoopMaxMs: parsedNumbers.matchLoopMaxMs!,
+    ...optionalMetrics,
+    ...(matchLoopDurationBuckets !== undefined
+      ? { matchLoopDurationBuckets }
+      : {}),
     waitingTimeoutForfeits: parsedNumbers.waitingTimeoutForfeits!,
     replaySaveFailures: parsedNumbers.replaySaveFailures!,
     seriesReportFailures: parsedNumbers.seriesReportFailures!,
@@ -194,24 +264,55 @@ async function fetchNakamaText(
   url: string,
   init: RequestInit,
   secrets: ReadonlyArray<string | undefined> = [],
+  callerSignal?: AbortSignal,
 ): Promise<{ res: Response; text: string }> {
+  if (callerSignal?.aborted) {
+    throw new StudioError(
+      408,
+      "REQUEST_ABORTED",
+      "Nakama request was aborted",
+      undefined,
+      undefined,
+      callerSignal.reason,
+    );
+  }
+  const timeoutSignal = AbortSignal.timeout(NAKAMA_TIMEOUT_MS);
+  const combinedSignal = callerSignal
+    ? AbortSignal.any([timeoutSignal, callerSignal])
+    : timeoutSignal;
   try {
     const res = await fetch(url, {
       ...init,
-      signal: AbortSignal.timeout(NAKAMA_TIMEOUT_MS),
+      signal: combinedSignal,
     });
     const text = await readBoundedResponseText(res, 8 * 1024 * 1024);
     return { res, text };
   } catch (err) {
     if (err instanceof StudioError) {
-      if (err.code === "UPSTREAM_TIMEOUT" || err.code === "REQUEST_ABORTED") {
+      if (err.code === "REQUEST_ABORTED") {
+        throw err;
+      }
+      if (err.code === "UPSTREAM_TIMEOUT") {
         throw new StudioError(
           504,
           "NAKAMA_TIMEOUT",
           `Nakama request timed out after ${NAKAMA_TIMEOUT_MS}ms`,
+          undefined,
+          undefined,
+          err,
         );
       }
       throw err;
+    }
+    if (callerSignal?.aborted) {
+      throw new StudioError(
+        408,
+        "REQUEST_ABORTED",
+        "Nakama request was aborted",
+        undefined,
+        undefined,
+        err,
+      );
     }
     if (
       err instanceof Error &&
@@ -221,6 +322,9 @@ async function fetchNakamaText(
         504,
         "NAKAMA_TIMEOUT",
         `Nakama request timed out after ${NAKAMA_TIMEOUT_MS}ms`,
+        undefined,
+        undefined,
+        err,
       );
     }
     const rawMsg = err instanceof Error ? err.message : String(err);
@@ -228,6 +332,9 @@ async function fetchNakamaText(
       502,
       "NAKAMA_UNREACHABLE",
       `Unable to reach Nakama: ${sanitizeErrorText(rawMsg, secrets)}`,
+      undefined,
+      undefined,
+      err,
     );
   }
 }
@@ -318,6 +425,7 @@ export async function callNakamaRpc<T>(
   rpcId: string,
   body: Record<string, unknown> = {},
   allowRetry = true,
+  signal?: AbortSignal,
 ): Promise<T> {
   const httpUrl = validateHttpUrl(cfg.httpUrl, "nakama.httpUrl");
   const token = await authenticateStudioDevice(cfg, false);
@@ -332,11 +440,12 @@ export async function callNakamaRpc<T>(
       body: JSON.stringify(JSON.stringify(body)),
     },
     [cfg.serverKey, token],
+    signal,
   );
 
   if (res.status === 401 && allowRetry) {
     await authenticateStudioDevice(cfg, true, token);
-    return callNakamaRpc<T>(cfg, rpcId, body, false);
+    return callNakamaRpc<T>(cfg, rpcId, body, false, signal);
   }
 
   if (!res.ok) {
@@ -889,6 +998,7 @@ function validateOptionalCursor(
 export async function pruneNakamaRooms(
   registry: WorkspaceRegistry,
   options: NakamaPruneRoomsOptions = {},
+  signal?: AbortSignal,
 ): Promise<NakamaPruneRoomsResult> {
   if (!isPlainObject(options)) {
     throw new StudioError(
@@ -951,6 +1061,8 @@ export async function pruneNakamaRooms(
     cfg,
     "tcg_ops_prune_rooms",
     payload,
+    false,
+    signal,
   );
   clearNakamaReadCache();
   return {
@@ -962,6 +1074,91 @@ export async function pruneNakamaRooms(
       : {}),
     ...(typeof result?.seriesCursor === "string" && result.seriesCursor !== ""
       ? { seriesCursor: result.seriesCursor }
+      : {}),
+  };
+}
+
+export async function pruneNakamaReplays(
+  registry: WorkspaceRegistry,
+  options: NakamaPruneReplaysOptions = {},
+  signal?: AbortSignal,
+): Promise<NakamaPruneReplaysResult> {
+  if (!isPlainObject(options)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "prune-replays payload must be a JSON object",
+    );
+  }
+  const payload: Record<string, string | number> = {};
+  if (options.maxAgeMs !== undefined) {
+    if (!Number.isSafeInteger(options.maxAgeMs) || options.maxAgeMs < 0) {
+      throw new StudioError(
+        400,
+        "INVALID_MAX_AGE_MS",
+        "maxAgeMs must be a non-negative safe integer",
+      );
+    }
+    payload.maxAgeMs = options.maxAgeMs;
+  }
+  if (options.maxDeletes !== undefined) {
+    if (
+      !Number.isSafeInteger(options.maxDeletes) ||
+      options.maxDeletes < 1 ||
+      options.maxDeletes > MAX_PRUNE_ROOMS_DELETES
+    ) {
+      throw new StudioError(
+        400,
+        "INVALID_LIMIT",
+        `maxDeletes must be an integer between 1 and ${MAX_PRUNE_ROOMS_DELETES}`,
+      );
+    }
+    payload.maxDeletes = options.maxDeletes;
+  }
+  if (options.maxScanPages !== undefined) {
+    if (
+      !Number.isSafeInteger(options.maxScanPages) ||
+      options.maxScanPages < 1 ||
+      options.maxScanPages > MAX_PRUNE_REPLAY_SCAN_PAGES
+    ) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `maxScanPages must be an integer between 1 and ${MAX_PRUNE_REPLAY_SCAN_PAGES}`,
+      );
+    }
+    payload.maxScanPages = options.maxScanPages;
+  }
+  const cursor = validateOptionalCursor(options.cursor, "cursor");
+  if (cursor !== undefined) payload.cursor = cursor;
+
+  const cfg = registry.getSettings().nakama;
+  const result = await callNakamaRpc<Record<string, unknown>>(
+    cfg,
+    "tcg_ops_prune_replays",
+    payload,
+    true,
+    signal,
+  );
+  clearNakamaReadCache();
+  const orphanDeletes =
+    toOptionalNumber(result?.orphanDeletes) ??
+    toOptionalNumber(result?.deletedOrphans);
+  const expiredDeletes =
+    toOptionalNumber(result?.expiredDeletes) ??
+    toOptionalNumber(result?.deletedExpired);
+  const deletedReplays =
+    toOptionalNumber(result?.deletedReplays) ??
+    (orphanDeletes !== undefined || expiredDeletes !== undefined
+      ? (orphanDeletes ?? 0) + (expiredDeletes ?? 0)
+      : 0);
+  return {
+    deletedReplays,
+    ...(orphanDeletes !== undefined ? { orphanDeletes } : {}),
+    ...(expiredDeletes !== undefined ? { expiredDeletes } : {}),
+    scanned: toOptionalNumber(result?.scanned) ?? 0,
+    ...(typeof result?.cursor === "string" && result.cursor !== ""
+      ? { cursor: result.cursor }
       : {}),
   };
 }

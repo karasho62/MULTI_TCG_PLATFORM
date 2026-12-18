@@ -15,8 +15,14 @@ import type {
   EmitPackCodeResult,
   InboxScanResult,
   JobRecord,
+  JobSseChunkData,
+  JobSseDoneData,
+  JobSseShutdownData,
+  JobSseSnapshotData,
   LlmGenerateResult,
   NakamaBatchDeleteResult,
+  NakamaPruneReplaysOptions,
+  NakamaPruneReplaysResult,
   NakamaPruneRoomsOptions,
   NakamaPruneRoomsResult,
   NakamaReplayListFilters,
@@ -27,6 +33,7 @@ import type {
   PackTrustInfo,
   PublicStudioSettings,
   ReviewStatus,
+  StudioJobSseEvent,
 } from "../../server/studio-types.js";
 
 export type ApiErrorDetail = NonNullable<
@@ -844,6 +851,16 @@ export const studioApi = {
       ...(signal ? { signal } : {}),
     });
   },
+  pruneNakamaReplays(
+    options: NakamaPruneReplaysOptions = {},
+    signal?: AbortSignal,
+  ): Promise<NakamaPruneReplaysResult> {
+    return requestJson("/api/nakama/ops/prune-replays", {
+      method: "POST",
+      body: JSON.stringify(options),
+      ...(signal ? { signal } : {}),
+    });
+  },
 };
 
 export const SSE_RECONNECT_BACKOFF_MS = [500, 1500, 3000, 5000] as const;
@@ -862,7 +879,11 @@ export function subscribeToJobStream(
       resumed?: boolean;
     }) => void;
     onChunk: (chunk: string, offset?: number) => void;
-    onDone: (data: { status: JobRecord["status"]; exitCode: number }) => void;
+    onDone: (data: {
+      status: JobRecord["status"];
+      exitCode: number;
+      reason?: string;
+    }) => void;
   },
   initialOffset = 0,
   baseUrl?: string,
@@ -936,13 +957,14 @@ export function subscribeToJobStream(
     es.addEventListener("snapshot", (ev) => {
       if (closed || finished || activeEs !== es) return;
       try {
-        const data: unknown = JSON.parse((ev as MessageEvent<string>).data);
+        const parsed: unknown = JSON.parse((ev as MessageEvent<string>).data);
         if (
-          isObj(data) &&
-          typeof data.jobId === "string" &&
-          typeof data.status === "string" &&
-          typeof data.output === "string"
+          isObj(parsed) &&
+          typeof parsed.jobId === "string" &&
+          typeof parsed.status === "string" &&
+          typeof parsed.output === "string"
         ) {
+          const data = parsed as unknown as JobSseSnapshotData;
           pendingChunks.length = 0;
           const snapOffset =
             typeof data.offset === "number" ? data.offset : undefined;
@@ -954,7 +976,7 @@ export function subscribeToJobStream(
           reconnectAttempts = 0;
           callbacks.onSnapshot({
             jobId: data.jobId,
-            status: data.status as JobRecord["status"],
+            status: data.status,
             exitCode: typeof data.exitCode === "number" ? data.exitCode : null,
             output: data.output,
             ...(snapOffset !== undefined ? { offset: snapOffset } : {}),
@@ -969,8 +991,9 @@ export function subscribeToJobStream(
     es.addEventListener("chunk", (ev) => {
       if (closed || finished || activeEs !== es) return;
       try {
-        const data: unknown = JSON.parse((ev as MessageEvent<string>).data);
-        if (isObj(data) && typeof data.chunk === "string") {
+        const parsed: unknown = JSON.parse((ev as MessageEvent<string>).data);
+        if (isObj(parsed) && typeof parsed.chunk === "string") {
+          const data = parsed as unknown as JobSseChunkData;
           receivedChars =
             typeof data.offset === "number"
               ? Math.max(receivedChars, data.offset)
@@ -987,16 +1010,46 @@ export function subscribeToJobStream(
     es.addEventListener("done", (ev) => {
       if (closed || finished || activeEs !== es) return;
       try {
-        const data: unknown = JSON.parse((ev as MessageEvent<string>).data);
-        if (isObj(data) && typeof data.status === "string") {
+        const parsed: unknown = JSON.parse((ev as MessageEvent<string>).data);
+        if (isObj(parsed) && typeof parsed.status === "string") {
+          const data = parsed as unknown as JobSseDoneData & {
+            event?: StudioJobSseEvent["event"];
+          };
           flushPendingChunks();
           finished = true;
           callbacks.onDone({
-            status: data.status as JobRecord["status"],
+            status: data.status,
             exitCode: typeof data.exitCode === "number" ? data.exitCode : -1,
+            ...(typeof data.reason === "string" ? { reason: data.reason } : {}),
           });
           es.close();
         }
+      } catch {
+        /* ignore malformed SSE frame */
+      }
+    });
+
+    es.addEventListener("shutdown", (ev) => {
+      if (closed || finished || activeEs !== es) return;
+      try {
+        const parsed: unknown = JSON.parse((ev as MessageEvent<string>).data);
+        const data = isObj(parsed)
+          ? (parsed as unknown as JobSseShutdownData)
+          : { reason: "Server shutting down." };
+        flushPendingChunks();
+        finished = true;
+        es.close();
+        callbacks.onError?.(
+          new StudioApiError({
+            status: 503,
+            code: "SHUTDOWN",
+            message:
+              typeof data.reason === "string" && data.reason
+                ? data.reason
+                : "Server shutting down.",
+            retryable: false,
+          }),
+        );
       } catch {
         /* ignore malformed SSE frame */
       }

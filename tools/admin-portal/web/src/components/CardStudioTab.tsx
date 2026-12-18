@@ -1273,7 +1273,7 @@ export function CardStudioTab({
     const targetCardId = activeCardView.card.cardId;
     await perform(async (targetPackId) => {
       if (!draftDirtyFields.size && !locksDirty && !ackSourceChange) {
-        setBanner({ kind: "warn", text: "No draft changes to save." });
+        setBanner({ kind: "warn", text: t("studio.draft.no_changes") });
         return;
       }
       const payload: Record<string, unknown> = {
@@ -1919,11 +1919,7 @@ export function CardStudioTab({
   }, []);
 
   if (!packId) {
-    return (
-      <div className="panel">
-        Select or mount a pack from the top bar to open Card Studio.
-      </div>
-    );
+    return <div className="panel">{t("studio.select_pack_prompt")}</div>;
   }
 
   const trusted = detail?.summary.trust.trusted ?? false;

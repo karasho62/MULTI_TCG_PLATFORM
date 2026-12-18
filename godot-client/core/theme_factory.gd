@@ -39,11 +39,13 @@ static func panel_bg() -> Color:
 	return Color("#080d16") if high_contrast else BG_PANEL
 
 static func scaled_font(base_size: int) -> int:
-	return maxi(10, int(round(float(base_size) * clampf(ui_scale, 0.85, 2.0))))
+	return clampi(int(round(float(base_size) * clampf(ui_scale, 0.85, 1.5))), 10, 32)
+
+static func color_luminance(c: Color) -> float:
+	return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
 
 static func contrast_text_for_bg(bg: Color) -> Color:
-	var luminance := 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b
-	return Color("#0f1726") if luminance > 0.45 else Color.WHITE
+	return Color("#0f1726") if color_luminance(bg) > 0.45 else Color.WHITE
 
 const FACTION_COLORS: Dictionary = {
 	"blue": Color("#1d4ed8"),

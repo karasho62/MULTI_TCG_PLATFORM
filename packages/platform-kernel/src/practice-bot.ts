@@ -1,4 +1,4 @@
-import { sha256 } from "./facilities.js";
+import { sha256FirstUint32 } from "./facilities.js";
 import { hasOwn, isPlainObject, isSafeNonNegativeInt } from "./json.js";
 import { isEntityRef, type EntityRef } from "./types.js";
 import type {
@@ -24,7 +24,7 @@ export interface PracticeBotPolicy {
 
 function deterministicPick<T>(items: readonly T[], seed: string): T | null {
   if (!items.length) return null;
-  const hash = parseInt(sha256(seed).slice(0, 8), 16);
+  const hash = sha256FirstUint32(seed);
   return items[hash % items.length]!;
 }
 

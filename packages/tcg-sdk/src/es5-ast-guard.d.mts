@@ -1,12 +1,35 @@
 import type * as acorn from "acorn";
 
 /**
+ * Default soft warning threshold for compiled Goja `rules.es5.js` bundles (512 KiB).
+ */
+export const DEFAULT_RULES_BUNDLE_WARN_BYTES: number;
+
+/**
+ * Default soft warning threshold for compiled `client-pack.json` artifacts (8 MiB).
+ */
+export const DEFAULT_CLIENT_PACK_WARN_BYTES: number;
+
+/**
  * Configuration options for ES5 Goja runtime stdlib AST validation.
  */
 export type ValidateEs5RuntimeStdlibOptions = {
   /** Human-readable bundle label prefixed to thrown validation errors. */
   readonly label?: string;
+  /** Optional bundle source text used to attach single-line error snippets. */
+  readonly source?: string;
+  /** Context character radius around violating spans (default `36`, clamped `8..120`). */
+  readonly snippetRadius?: number;
 };
+
+/**
+ * Extracts a single-line source diagnostic snippet highlighting `[node.start, node.end]`.
+ */
+export function extractAstSnippet(
+  source: string | undefined,
+  node: { readonly start?: number; readonly end?: number } | null | undefined,
+  snippetRadius?: number,
+): string | null;
 
 /**
  * Shared Acorn parser options matching Nakama Goja strict ES5 scripts.

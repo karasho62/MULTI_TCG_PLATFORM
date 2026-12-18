@@ -296,4 +296,82 @@ describe("ErrorBanner", () => {
     );
     expect(onRetry).toHaveBeenCalledTimes(3);
   });
+
+  it("excludes FORBIDDEN and SERIES_ALREADY_STARTED from trust/conflict CTAs and handles RATE_LIMITED cooldown", () => {
+    const onTrustPackFn = vi.fn();
+    const onReloadDraftsFn = vi.fn();
+    const onOpenSettingsFn = vi.fn();
+    const onRetryFn = vi.fn();
+    render(
+      <I18nProvider initialLocale="en">
+        <div className="stack">
+          <ErrorBanner
+            banner={{
+              kind: "error",
+              text: "forbidden",
+              error: new StudioApiError({
+                status: 403,
+                code: "FORBIDDEN",
+                message: "forbidden",
+              }),
+            }}
+            onDismiss={vi.fn()}
+            onTrustPack={onTrustPackFn}
+          />
+          <ErrorBanner
+            banner={{
+              kind: "error",
+              text: "series already started",
+              error: new StudioApiError({
+                status: 409,
+                code: "SERIES_ALREADY_STARTED",
+                message: "series already started",
+              }),
+            }}
+            onDismiss={vi.fn()}
+            onReloadDrafts={onReloadDraftsFn}
+          />
+          <ErrorBanner
+            banner={{
+              kind: "error",
+              text: "too many requests",
+              error: new StudioApiError({
+                status: 429,
+                code: "RATE_LIMITED",
+                message: "too many requests",
+              }),
+            }}
+            onDismiss={vi.fn()}
+            onOpenSettings={onOpenSettingsFn}
+            onRetry={onRetryFn}
+          />
+        </div>
+      </I18nProvider>,
+    );
+
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts[0]).toHaveTextContent("[FORBIDDEN]");
+    expect(
+      within(alerts[0]!).queryByRole("button", {
+        name: UI_STRINGS["err.cta.trust_pack"].en,
+      }),
+    ).not.toBeInTheDocument();
+    expect(alerts[1]).toHaveTextContent("[SERIES_ALREADY_STARTED]");
+    expect(
+      within(alerts[1]!).queryByRole("button", {
+        name: UI_STRINGS["err.cta.reload_drafts"].en,
+      }),
+    ).not.toBeInTheDocument();
+    expect(alerts[2]).toHaveTextContent("[RATE_LIMITED]");
+    expect(
+      within(alerts[2]!).queryByRole("button", {
+        name: UI_STRINGS["err.cta.open_settings"].en,
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(alerts[2]!).getByRole("button", {
+        name: UI_STRINGS["common.retry"].en,
+      }),
+    ).toBeInTheDocument();
+  });
 });

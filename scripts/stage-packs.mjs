@@ -8,7 +8,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseAndValidateEs5 } from "@tcg/sdk/es5-ast-guard";
+import {
+  DEFAULT_CLIENT_PACK_WARN_BYTES,
+  DEFAULT_RULES_BUNDLE_WARN_BYTES,
+  parseAndValidateEs5,
+} from "@tcg/sdk/es5-ast-guard";
 
 const DEFAULT_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -211,6 +215,61 @@ function walkDir(dir) {
       throw new Error(`Dotfile not allowed in pack: ${full}`);
     if (entry.isDirectory()) walkDir(full);
   }
+}
+
+export function parseBundleSizeThresholds(options = {}, env = process.env) {
+  const resolveThreshold = (optVal, envName, fallback) => {
+    if (optVal !== undefined && optVal !== null) {
+      if (!Number.isFinite(optVal) || optVal <= 0) {
+        throw new Error(`Invalid bundle size warning threshold: ${optVal}`);
+      }
+      return Math.floor(optVal);
+    }
+    const rawEnv = env?.[envName];
+    if (rawEnv !== undefined && String(rawEnv).trim() !== "") {
+      const parsed = Number(String(rawEnv).trim());
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw new Error(
+          `Invalid ${envName} "${rawEnv}": expected positive integer bytes`,
+        );
+      }
+      return Math.floor(parsed);
+    }
+    return fallback;
+  };
+  return {
+    rulesWarnBytes: resolveThreshold(
+      options.rulesWarnBytes,
+      "TCG_RULES_BUNDLE_WARN_BYTES",
+      DEFAULT_RULES_BUNDLE_WARN_BYTES,
+    ),
+    clientPackWarnBytes: resolveThreshold(
+      options.clientPackWarnBytes,
+      "TCG_CLIENT_PACK_WARN_BYTES",
+      DEFAULT_CLIENT_PACK_WARN_BYTES,
+    ),
+  };
+}
+
+export function checkPackBundleSizes(src, packId, thresholds = {}) {
+  const rulesWarnBytes =
+    thresholds.rulesWarnBytes ?? DEFAULT_RULES_BUNDLE_WARN_BYTES;
+  const clientPackWarnBytes =
+    thresholds.clientPackWarnBytes ?? DEFAULT_CLIENT_PACK_WARN_BYTES;
+  const rulesBytes = fs.statSync(path.join(src, "rules.es5.js")).size;
+  const clientPackBytes = fs.statSync(path.join(src, "client-pack.json")).size;
+  const warnings = [];
+  if (rulesBytes > rulesWarnBytes) {
+    warnings.push(
+      `Pack "${packId}" rules.es5.js (${rulesBytes} bytes) exceeds soft warning threshold (${rulesWarnBytes} bytes)`,
+    );
+  }
+  if (clientPackBytes > clientPackWarnBytes) {
+    warnings.push(
+      `Pack "${packId}" client-pack.json (${clientPackBytes} bytes) exceeds soft warning threshold (${clientPackWarnBytes} bytes)`,
+    );
+  }
+  return { rulesBytes, clientPackBytes, warnings };
 }
 
 function copyRequiredPackFiles(src, dst) {
@@ -477,6 +536,8 @@ export function stagePacks(options = {}) {
   assertNoSymlinkInside(root, outDir);
   const outReal = resolveNearestRealPath(outDir);
   const seenDigestsById = new Map();
+  const thresholds = parseBundleSizeThresholds(options);
+  const warnings = [];
   const packs = [];
   for (const { src, fromScanDir } of sources) {
     if (!fs.lstatSync(src, { throwIfNoEntry: false }))
@@ -509,7 +570,17 @@ export function stagePacks(options = {}) {
       throw new Error(`Unsafe pack destination: ${dst}`);
     const compat = checkEngineCompat(engineCompat);
     if (!compat.ok) throw new Error(`${src}: ${compat.errors.join("; ")}`);
-    packs.push({ src, dst, packId, packVersion, contentSha256 });
+    const sizeCheck = checkPackBundleSizes(src, packId, thresholds);
+    warnings.push(...sizeCheck.warnings);
+    packs.push({
+      src,
+      dst,
+      packId,
+      packVersion,
+      contentSha256,
+      rulesBytes: sizeCheck.rulesBytes,
+      clientPackBytes: sizeCheck.clientPackBytes,
+    });
   }
 
   // Preserve the bind-mounted directory inode and publish the index last.
@@ -546,8 +617,11 @@ export function stagePacks(options = {}) {
     packs: packs.map((p) => ({
       packId: p.packId,
       packVersion: p.packVersion,
+      rulesBytes: p.rulesBytes,
+      clientPackBytes: p.clientPackBytes,
     })),
     index,
+    warnings,
   };
 }
 
@@ -577,6 +651,9 @@ if (isMain) {
       scanDirs: opts.scanDirs.length > 0 ? opts.scanDirs : undefined,
     });
     const relOut = path.relative(DEFAULT_ROOT, result.outDir) || result.outDir;
+    for (const warning of result.warnings ?? []) {
+      console.warn(`WARN: ${warning}`);
+    }
     console.log(
       `Staged ${result.packs.length} pack(s) into ${relOut}/: ${result.packs.map((p) => p.packId).join(", ")}`,
     );

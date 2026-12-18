@@ -10,12 +10,15 @@ import esbuild from "esbuild";
 import ts from "typescript";
 import * as acorn from "acorn";
 import {
+  applyFormatOverrides,
+  PACK_CATALOG_SCHEMA,
   PACK_MANIFEST_SCHEMA,
   PLATFORM_PROTOCOL_VERSION,
   type BoardTopologySpec,
   type CardCatalog,
   type CardMetadata,
   type FormatPolicy,
+  type LocaleCode,
   type PackManifest,
 } from "@tcg/platform-kernel";
 import {
@@ -24,9 +27,17 @@ import {
   checkEngineCompat,
   SDK_API_VERSION,
 } from "./index.js";
-import { parseAndValidateEs5 } from "./es5-ast-guard.mjs";
+import {
+  DEFAULT_CLIENT_PACK_WARN_BYTES,
+  DEFAULT_RULES_BUNDLE_WARN_BYTES,
+  parseAndValidateEs5,
+} from "./es5-ast-guard.mjs";
+export { PACK_CATALOG_SCHEMA } from "@tcg/platform-kernel";
 export {
+  DEFAULT_CLIENT_PACK_WARN_BYTES,
+  DEFAULT_RULES_BUNDLE_WARN_BYTES,
   ES5_PARSE_OPTIONS,
+  extractAstSnippet,
   parseAndValidateEs5,
   validateEs5RuntimeStdlib,
   type Es5ParseFunction,
@@ -36,6 +47,7 @@ export {
 export type BuildPackOptions = {
   packDir: string;
   outDir: string;
+  onWarn?: (message: string) => void;
 };
 
 export type BuiltPackSummary = {
@@ -204,7 +216,11 @@ function parseJsonFile(fullPath: string, label: string): unknown {
 }
 
 // Like the host, the builder executes trusted pack code.
-function checkExports(code: string, packId: string) {
+function checkExports(
+  code: string,
+  packId: string,
+  packVersion: string,
+): Record<string, (...args: unknown[]) => unknown> {
   const mod: { exports: Record<string, unknown> } = { exports: {} };
   new Function("exports", "module", "sdk", code)(
     mod.exports,
@@ -213,6 +229,11 @@ function checkExports(code: string, packId: string) {
   );
   const game = (mod.exports?.default ?? mod.exports) as Record<string, unknown>;
   if (game?.packId !== packId) throw new Error("GameModule packId mismatch");
+  if (game.packVersion !== undefined && game.packVersion !== packVersion) {
+    throw new Error(
+      `GameModule packVersion mismatch (expected '${packVersion}', got '${String(game.packVersion)}')`,
+    );
+  }
   for (const method of [
     "validateDeck",
     "createInitialState",
@@ -224,6 +245,106 @@ function checkExports(code: string, packId: string) {
     if (typeof game[method] !== "function")
       throw new Error(`Missing GameModule method: ${method}`);
   }
+  if (game.concede !== undefined && typeof game.concede !== "function") {
+    throw new Error("Invalid GameModule concede handler");
+  }
+  return game as Record<string, (...args: unknown[]) => unknown>;
+}
+
+/**
+ * Validates raw pack manifest JSON and fills additive default fields (`locales`,
+ * `defaultLocale`, `presets`, `assetNamespace`) without mutating the input object.
+ */
+export function normalizePackManifest(
+  manifestRaw: unknown,
+  manifestLabel = "manifest.json",
+): PackManifest {
+  if (
+    !isPlainObject(manifestRaw) ||
+    manifestRaw.schema !== PACK_MANIFEST_SCHEMA
+  ) {
+    throw new Error(`Invalid pack manifest schema in ${manifestLabel}`);
+  }
+  const raw = manifestRaw as unknown as Partial<PackManifest>;
+  if (typeof raw.packId !== "string" || !SAFE_IDENT_RE.test(raw.packId))
+    throw new Error("Invalid packId");
+  if (typeof raw.packVersion !== "string" || !isValidSemver(raw.packVersion))
+    throw new Error("Invalid packVersion");
+  if (raw.name !== undefined) {
+    validateLocalizedText(raw.name, "manifest.name");
+  }
+  if (raw.description !== undefined) {
+    validateLocalizedText(raw.description, "manifest.description", true);
+  }
+  let locales: LocaleCode[] = ["en"];
+  if (raw.locales !== undefined) {
+    if (!Array.isArray(raw.locales) || raw.locales.length === 0) {
+      throw new Error("Invalid locales in manifest");
+    }
+    const seenLocales: Record<string, boolean> = Object.create(null);
+    for (const loc of raw.locales) {
+      if (typeof loc !== "string" || VALID_LOCALES.indexOf(loc) < 0) {
+        throw new Error(`Invalid locale '${String(loc)}' in manifest.locales`);
+      }
+      if (seenLocales[loc]) {
+        throw new Error(`Duplicate locale '${loc}' in manifest.locales`);
+      }
+      seenLocales[loc] = true;
+    }
+    locales = raw.locales.slice() as LocaleCode[];
+  }
+  let defaultLocale: LocaleCode = locales[0]!;
+  if (raw.defaultLocale !== undefined) {
+    if (
+      typeof raw.defaultLocale !== "string" ||
+      VALID_LOCALES.indexOf(raw.defaultLocale) < 0
+    ) {
+      throw new Error(
+        `Invalid defaultLocale '${String(raw.defaultLocale)}' in manifest`,
+      );
+    }
+    if (
+      Array.isArray(raw.locales) &&
+      raw.locales.indexOf(raw.defaultLocale) < 0
+    ) {
+      throw new Error(
+        `defaultLocale '${raw.defaultLocale}' must be included in manifest.locales`,
+      );
+    }
+    defaultLocale = raw.defaultLocale as LocaleCode;
+  }
+  let assetNamespace = raw.packId;
+  if (raw.assetNamespace !== undefined) {
+    if (
+      typeof raw.assetNamespace !== "string" ||
+      !SAFE_IDENT_RE.test(raw.assetNamespace)
+    ) {
+      throw new Error("Invalid assetNamespace in manifest");
+    }
+    assetNamespace = raw.assetNamespace;
+  }
+  if (!Array.isArray(raw.formats) || !raw.formats.length)
+    throw new Error("Missing formats");
+  if (!Array.isArray(raw.cardFiles) || !raw.cardFiles.length)
+    throw new Error("Missing cardFiles");
+  for (const relCardFile of raw.cardFiles) {
+    if (!nonempty(relCardFile)) throw new Error("Invalid cardFiles entry");
+  }
+  if (!nonempty(raw.boardFile)) throw new Error("Missing boardFile");
+  if (!nonempty(raw.rulesEntry)) throw new Error("Missing rulesEntry");
+  const compat = checkEngineCompat(raw.engineCompat);
+  if (!compat.ok) {
+    throw new Error(
+      `Incompatible pack ${raw.packId} (host protocol=${PLATFORM_PROTOCOL_VERSION}, sdk=${SDK_API_VERSION}): ${compat.errors.join(" ")}`,
+    );
+  }
+  return {
+    ...(raw as PackManifest),
+    locales,
+    defaultLocale,
+    presets: raw.presets !== undefined ? raw.presets : [],
+    assetNamespace,
+  };
 }
 
 export async function buildGamePack(
@@ -241,82 +362,7 @@ export async function buildGamePack(
     packFile(packDir, "manifest.json"),
     "manifest.json",
   );
-  if (
-    !isPlainObject(manifestRaw) ||
-    manifestRaw.schema !== PACK_MANIFEST_SCHEMA
-  ) {
-    throw new Error(`Invalid pack manifest schema in ${manifestPath}`);
-  }
-  const manifest = manifestRaw as unknown as PackManifest;
-  if (
-    typeof manifest.packId !== "string" ||
-    !SAFE_IDENT_RE.test(manifest.packId)
-  )
-    throw new Error("Invalid packId");
-  if (!isValidSemver(manifest.packVersion))
-    throw new Error("Invalid packVersion");
-  if (manifest.name !== undefined) {
-    validateLocalizedText(manifest.name, "manifest.name");
-  }
-  if (manifest.description !== undefined) {
-    validateLocalizedText(manifest.description, "manifest.description", true);
-  }
-  if (manifest.locales !== undefined) {
-    if (!Array.isArray(manifest.locales) || manifest.locales.length === 0) {
-      throw new Error("Invalid locales in manifest");
-    }
-    const seenLocales: Record<string, boolean> = Object.create(null);
-    for (const loc of manifest.locales) {
-      if (typeof loc !== "string" || VALID_LOCALES.indexOf(loc) < 0) {
-        throw new Error(`Invalid locale '${String(loc)}' in manifest.locales`);
-      }
-      if (seenLocales[loc]) {
-        throw new Error(`Duplicate locale '${loc}' in manifest.locales`);
-      }
-      seenLocales[loc] = true;
-    }
-  }
-  if (manifest.defaultLocale !== undefined) {
-    if (
-      typeof manifest.defaultLocale !== "string" ||
-      VALID_LOCALES.indexOf(manifest.defaultLocale) < 0
-    ) {
-      throw new Error(
-        `Invalid defaultLocale '${String(manifest.defaultLocale)}' in manifest`,
-      );
-    }
-    if (
-      Array.isArray(manifest.locales) &&
-      manifest.locales.indexOf(manifest.defaultLocale) < 0
-    ) {
-      throw new Error(
-        `defaultLocale '${manifest.defaultLocale}' must be included in manifest.locales`,
-      );
-    }
-  }
-  if (manifest.assetNamespace !== undefined) {
-    if (
-      typeof manifest.assetNamespace !== "string" ||
-      !SAFE_IDENT_RE.test(manifest.assetNamespace)
-    ) {
-      throw new Error("Invalid assetNamespace in manifest");
-    }
-  }
-  if (!Array.isArray(manifest.formats) || !manifest.formats.length)
-    throw new Error("Missing formats");
-  if (!Array.isArray(manifest.cardFiles) || !manifest.cardFiles.length)
-    throw new Error("Missing cardFiles");
-  for (const relCardFile of manifest.cardFiles) {
-    if (!nonempty(relCardFile)) throw new Error("Invalid cardFiles entry");
-  }
-  if (!nonempty(manifest.boardFile)) throw new Error("Missing boardFile");
-  if (!nonempty(manifest.rulesEntry)) throw new Error("Missing rulesEntry");
-  const compat = checkEngineCompat(manifest.engineCompat);
-  if (!compat.ok) {
-    throw new Error(
-      `Incompatible pack ${manifest.packId}: ${compat.errors.join(" ")}`,
-    );
-  }
+  const manifest = normalizePackManifest(manifestRaw, manifestPath);
 
   const boardPath = packFile(packDir, manifest.boardFile);
   const boardRaw = parseJsonFile(boardPath, manifest.boardFile);
@@ -512,6 +558,7 @@ export async function buildGamePack(
   }
 
   const seenFormatIds: Record<string, boolean> = Object.create(null);
+  const formatsById: Record<string, FormatPolicy> = Object.create(null);
   let hasKnownFormatIds = false;
   for (let i = 0; i < manifest.formats.length; i++) {
     const fmt = manifest.formats[i];
@@ -822,10 +869,17 @@ export async function buildGamePack(
   }
 
   const catalog: CardCatalog = {
+    schema: PACK_CATALOG_SCHEMA,
     packId: manifest.packId,
     packVersion: manifest.packVersion,
     cards: mergedCards,
   };
+  for (let i = 0; i < manifest.formats.length; i++) {
+    const fmt = manifest.formats[i];
+    if (fmt && typeof fmt.formatId === "string") {
+      formatsById[fmt.formatId] = fmt;
+    }
+  }
 
   // Bundle pack TS rules -> ES5 CommonJS export (imports @tcg/platform-kernel & @tcg/sdk from injected `sdk` arg!)
   const entryPath = packFile(packDir, manifest.rulesEntry);
@@ -905,7 +959,42 @@ export async function buildGamePack(
   // Verify strict ES5 syntax parseability and stdlib safety for Nakama Goja
   parseAndValidateEs5(finalRules, acorn.parse);
 
-  checkExports(finalRules, manifest.packId);
+  const compiledGame = checkExports(
+    finalRules,
+    manifest.packId,
+    manifest.packVersion,
+  );
+  if (Array.isArray(manifest.presets)) {
+    for (let i = 0; i < manifest.presets.length; i++) {
+      const preset = manifest.presets[i]!;
+      if (!preset.deck || !Array.isArray(preset.formatIds)) continue;
+      for (let j = 0; j < preset.formatIds.length; j++) {
+        const fid = preset.formatIds[j]!;
+        const fmt = formatsById[fid];
+        if (!fmt) continue;
+        const patched = applyFormatOverrides(catalog, fmt.overrides);
+        const res = compiledGame.validateDeck!(preset.deck, fmt, patched);
+        if (res !== undefined && (!isPlainObject(res) || res.ok !== true)) {
+          const rawErrs =
+            isPlainObject(res) && Array.isArray(res.errors)
+              ? (res.errors as unknown[])
+              : null;
+          const errs = rawErrs
+            ? rawErrs
+                .map((e: unknown) =>
+                  isPlainObject(e)
+                    ? `${String(e.code ?? "ERROR")}: ${String(e.message ?? "")}`
+                    : String(e),
+                )
+                .join("; ")
+            : "deck rejected";
+          throw new Error(
+            `Preset '${preset.id}' failed validateDeck for format '${fid}': ${errs}`,
+          );
+        }
+      }
+    }
+  }
   // Resolve existing symlink aliases & ancestor symlinks before replacing output.
   validateOutputPath(rawPackDir, packDir, outDir);
   const existingOutStat = fs.lstatSync(outDir, { throwIfNoEntry: false });
@@ -954,13 +1043,27 @@ export async function buildGamePack(
   const clientPackJson = JSON.stringify(clientPack) + "\n";
   writeOutFile("client-pack.json", clientPackJson);
 
+  const rulesBytes = Buffer.byteLength(finalRules, "utf8");
+  const clientPackBytes = Buffer.byteLength(clientPackJson, "utf8");
+  const warn = opts.onWarn ?? console.warn;
+  if (rulesBytes > DEFAULT_RULES_BUNDLE_WARN_BYTES) {
+    warn(
+      `[pack-builder] ${manifest.packId} rules.es5.js is ${rulesBytes} bytes (soft budget ${DEFAULT_RULES_BUNDLE_WARN_BYTES})`,
+    );
+  }
+  if (clientPackBytes > DEFAULT_CLIENT_PACK_WARN_BYTES) {
+    warn(
+      `[pack-builder] ${manifest.packId} client-pack.json is ${clientPackBytes} bytes (soft budget ${DEFAULT_CLIENT_PACK_WARN_BYTES})`,
+    );
+  }
+
   return {
     packId: manifest.packId,
     packVersion: manifest.packVersion,
     protocolVersion: PLATFORM_PROTOCOL_VERSION,
     sdkApiVersion: SDK_API_VERSION,
     cardCount: Object.keys(mergedCards).length,
-    rulesBytes: Buffer.byteLength(finalRules, "utf8"),
-    clientPackBytes: Buffer.byteLength(clientPackJson, "utf8"),
+    rulesBytes,
+    clientPackBytes,
   };
 }

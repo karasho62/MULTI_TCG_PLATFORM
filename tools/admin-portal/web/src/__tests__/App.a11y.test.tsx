@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -454,22 +456,28 @@ describe("App accessibility, landmarks, modals, and locale switching", () => {
       within(dialog).getByText(
         UI_STRINGS["app.settings_modal.nakama_env_hint"].en,
       ),
-    ).toBeInTheDocument();
-    expect(
-      within(dialog).getByLabelText(
-        UI_STRINGS["app.settings_modal.nakama_url"].en,
-      ),
-    ).toBeDisabled();
+    ).toHaveAttribute("id", "settings-nakama-env-hint");
+    const nakamaUrlInput = within(dialog).getByLabelText(
+      UI_STRINGS["app.settings_modal.nakama_url"].en,
+    );
+    expect(nakamaUrlInput).toBeDisabled();
+    expect(nakamaUrlInput).toHaveAttribute(
+      "aria-describedby",
+      "settings-nakama-env-hint",
+    );
     expect(
       within(dialog).getByLabelText(
         UI_STRINGS["app.settings_modal.nakama_console"].en,
       ),
     ).not.toBeDisabled();
-    expect(
-      within(dialog).getByLabelText(
-        UI_STRINGS["app.settings_modal.nakama_key"].en,
-      ),
-    ).toBeDisabled();
+    const nakamaKeyInput = within(dialog).getByLabelText(
+      UI_STRINGS["app.settings_modal.nakama_key"].en,
+    );
+    expect(nakamaKeyInput).toBeDisabled();
+    expect(nakamaKeyInput).toHaveAttribute(
+      "aria-describedby",
+      "settings-nakama-env-hint",
+    );
 
     // Theme switch updates dataset.theme and localStorage
     const themeSelect = within(dialog).getByLabelText(
@@ -481,7 +489,7 @@ describe("App accessibility, landmarks, modals, and locale switching", () => {
       "high-contrast",
     );
 
-    // Saving omits env-locked Nakama fields
+    // Saving omits env-locked Nakama fields and announces saved status
     await user.click(
       within(dialog).getByRole("button", {
         name: UI_STRINGS["app.settings_modal.save"].en,
@@ -494,5 +502,43 @@ describe("App accessibility, landmarks, modals, and locale switching", () => {
     expect(patchArg.nakama).toEqual({
       consoleUrl: "http://127.0.0.1:7351",
     });
+    expect(
+      screen
+        .getAllByRole("status")
+        .some((el) =>
+          el.textContent?.includes(UI_STRINGS["app.settings_modal.saved"].en),
+        ),
+    ).toBe(true);
+
+    await user.keyboard("{Escape}");
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["app.mount_button"].en,
+      }),
+    );
+    const mountDialog = await screen.findByRole("dialog");
+    expect(
+      within(mountDialog).getByLabelText(
+        UI_STRINGS["app.mount_modal.path_label"].en,
+      ),
+    ).toHaveAttribute(
+      "placeholder",
+      UI_STRINGS["app.mount_modal.path_placeholder"].en,
+    );
+  });
+
+  it("enforces high-contrast, prefers-contrast, and forced-colors focus parity in styles.css", () => {
+    const css = readFileSync(
+      path.resolve(import.meta.dirname, "../styles.css"),
+      "utf8",
+    );
+    expect(css).toContain("@media (prefers-contrast: more)");
+    expect(css).toContain(':root:not([data-theme="default"]) .pill.error');
+    expect(css).toContain(
+      ':root:not([data-theme="default"]) button.danger:disabled',
+    );
+    expect(css).toContain("@media (prefers-reduced-transparency: reduce)");
+    expect(css).toContain(".dropzone:focus-within");
+    expect(css).toContain("outline: 2px solid Highlight");
   });
 });

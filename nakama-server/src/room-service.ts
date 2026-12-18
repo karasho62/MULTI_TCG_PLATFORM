@@ -86,16 +86,22 @@ export const MAX_OPS_PRUNE_DELETES = 100;
 let casRetryCount = 0;
 let staleLaunchRecoveries = 0;
 let seriesRestartRecoveries = 0;
+let opsRoomsPruned = 0;
+let opsSeriesPruned = 0;
 
 export function getRoomServiceMetrics(): {
   casRetries: number;
   staleLaunchRecoveries: number;
   seriesRestartRecoveries: number;
+  opsRoomsPruned: number;
+  opsSeriesPruned: number;
 } {
   return {
     casRetries: casRetryCount,
     staleLaunchRecoveries,
     seriesRestartRecoveries,
+    opsRoomsPruned,
+    opsSeriesPruned,
   };
 }
 
@@ -103,6 +109,8 @@ export function resetRoomServiceMetricsForTests(): void {
   casRetryCount = 0;
   staleLaunchRecoveries = 0;
   seriesRestartRecoveries = 0;
+  opsRoomsPruned = 0;
+  opsSeriesPruned = 0;
 }
 
 function isVersionConflictError(err: unknown) {
@@ -1463,6 +1471,8 @@ export function pruneStaleRoomsAndSeries(
   }
 
   const deletedSeries = deleteCollectedCasSafe(nk, seriesDeletes);
+  opsRoomsPruned += deletedRooms;
+  opsSeriesPruned += deletedSeries;
   return {
     deletedRooms,
     deletedSeries,

@@ -389,6 +389,7 @@ export function App() {
         kind: "ok",
         text: t("app.settings_modal.saved"),
       });
+      setShellAnnouncement(t("app.settings_modal.saved"));
       void loadWorkspace();
     } catch (err) {
       if (!mountedRef.current) return;
@@ -706,7 +707,7 @@ export function App() {
                   id="mount-pack-path"
                   type="text"
                   readOnly={mounting}
-                  placeholder="../external-packs/my-pack"
+                  placeholder={t("app.mount_modal.path_placeholder")}
                   value={mountPath}
                   onChange={(e) => setMountPath(e.target.value)}
                 />
@@ -840,6 +841,7 @@ export function App() {
                 settings?.nakama.fromEnv?.consoleUrl ||
                 settings?.nakama.fromEnv?.serverKey) && (
                 <div
+                  id="settings-nakama-env-hint"
                   className="banner info"
                   role="status"
                   style={{ fontSize: 12 }}
@@ -857,6 +859,11 @@ export function App() {
                     id="settings-nakama-url"
                     type="text"
                     disabled={Boolean(settings?.nakama.fromEnv?.httpUrl)}
+                    aria-describedby={
+                      settings?.nakama.fromEnv?.httpUrl
+                        ? "settings-nakama-env-hint"
+                        : undefined
+                    }
                     value={nakamaUrl}
                     onChange={(e) => setNakamaUrl(e.target.value)}
                   />
@@ -869,6 +876,11 @@ export function App() {
                     id="settings-nakama-console"
                     type="text"
                     disabled={Boolean(settings?.nakama.fromEnv?.consoleUrl)}
+                    aria-describedby={
+                      settings?.nakama.fromEnv?.consoleUrl
+                        ? "settings-nakama-env-hint"
+                        : undefined
+                    }
                     value={nakamaConsoleUrl}
                     onChange={(e) => setNakamaConsoleUrl(e.target.value)}
                   />
@@ -891,6 +903,11 @@ export function App() {
                     clearServerKey ||
                     Boolean(settings?.nakama.fromEnv?.serverKey)
                   }
+                  aria-describedby={
+                    settings?.nakama.fromEnv?.serverKey
+                      ? "settings-nakama-env-hint"
+                      : undefined
+                  }
                   value={nakamaServerKey}
                   onChange={(e) => setNakamaServerKey(e.target.value)}
                 />
@@ -899,6 +916,11 @@ export function App() {
                     id="settings-nakama-clear"
                     type="checkbox"
                     disabled={Boolean(settings?.nakama.fromEnv?.serverKey)}
+                    aria-describedby={
+                      settings?.nakama.fromEnv?.serverKey
+                        ? "settings-nakama-env-hint"
+                        : undefined
+                    }
                     checked={clearServerKey}
                     onChange={(e) => setClearServerKey(e.target.checked)}
                   />

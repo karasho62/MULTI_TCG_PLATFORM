@@ -36,18 +36,22 @@ export function ErrorBanner({
 
   const isConflict =
     info !== null &&
-    (info.status === 409 ||
-      info.code === "REVISION_CONFLICT" ||
-      info.code === "STALE_DIGEST");
+    (info.code === "REVISION_CONFLICT" ||
+      info.code === "STALE_DIGEST" ||
+      (info.status === 409 && info.code !== "SERIES_ALREADY_STARTED"));
   const isUntrusted =
     info !== null &&
     (info.code === "PACK_NOT_TRUSTED" ||
       (info.status === 403 &&
         info.code !== "READ_ONLY_PACK" &&
-        info.code !== "CSRF_ORIGIN_REJECTED"));
+        info.code !== "CSRF_ORIGIN_REJECTED" &&
+        info.code !== "FORBIDDEN"));
   const isLlmConfig = info !== null && info.code === "LLM_NOT_CONFIGURED";
   const isRateLimited =
-    info !== null && (info.code === "LLM_RATE_LIMITED" || info.status === 429);
+    info !== null &&
+    (info.code === "LLM_RATE_LIMITED" ||
+      info.code === "RATE_LIMITED" ||
+      info.status === 429);
   const isCircuitOpen = info !== null && info.code === "LLM_CIRCUIT_OPEN";
   const isTransientLlmCooldown = isRateLimited || isCircuitOpen;
   const isServiceSettingsError =

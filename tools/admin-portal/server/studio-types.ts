@@ -253,6 +253,7 @@ export type LlmCardGenerationOutcome = {
   proposal?: AuthoringProposal;
   engineMode?: "declarative" | "script" | "hybrid";
   unparsedClauses?: string[];
+  errorCode?: StudioErrorCode;
   error?: string;
 };
 
@@ -266,6 +267,8 @@ export type LlmTokenUsage = {
   inputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
+  cachedInputTokens?: number;
+  cacheWriteTokens?: number;
 };
 
 export type LlmGenerateResult = {
@@ -407,6 +410,9 @@ export type DoctorPackCheck = {
   stagingStatus: StagingFreshness;
   stagedVersion?: string;
   stagingDetails?: string;
+  distContentSha256?: string;
+  stagedContentSha256?: string;
+  orphan?: boolean;
   writable?: boolean;
 };
 
@@ -423,6 +429,9 @@ export type StudioLlmStats = {
   llmRetries: number;
   llmRateLimited: number;
   llmCircuitOpen: number;
+  llmTimeouts?: number;
+  llmInvalidJson?: number;
+  llmUpstreamErrors?: number;
 };
 
 export type StudioRuntimeInfo = {
@@ -457,11 +466,45 @@ export type DoctorReport = {
     manifestPath: string;
     rulesPath: string;
     contentSha256?: string;
+    distContentSha256?: string;
+    stagedContentSha256?: string;
+    orphan?: boolean;
   }>;
   packs: DoctorPackCheck[];
 };
 
 export type JobStatus = "running" | "succeeded" | "failed";
+export type TerminalJobStatus = Exclude<JobStatus, "running">;
+
+export type JobSseSnapshotData = {
+  jobId: string;
+  status: JobStatus;
+  exitCode: number | null;
+  output: string;
+  offset: number;
+  resumed: boolean;
+};
+
+export type JobSseChunkData = {
+  chunk: string;
+  offset: number;
+};
+
+export type JobSseDoneData = {
+  status: TerminalJobStatus;
+  exitCode: number;
+  reason?: string;
+};
+
+export type JobSseShutdownData = {
+  reason: string;
+};
+
+export type StudioJobSseEvent =
+  | { id?: number; event: "snapshot"; data: JobSseSnapshotData }
+  | { id?: number; event: "chunk"; data: JobSseChunkData }
+  | { id?: number; event: "done"; data: JobSseDoneData }
+  | { id?: number; event: "shutdown"; data: JobSseShutdownData };
 
 export type JobRecord = {
   jobId: string;
@@ -504,11 +547,22 @@ export type NakamaHealthCaches = {
   packCacheEvictions: number;
   checkpointCacheCount: number;
   checkpointCacheMax: number;
+  checkpointCacheHits?: number;
+  checkpointCacheMisses?: number;
+  checkpointCacheEvictions?: number;
 };
 
 export type NakamaPackLoadMetrics = {
   loaded: boolean;
   loadCount: number;
+  contentSha256?: string;
+};
+
+export type NakamaLoopLatencyHistogram = {
+  boundsSec: readonly number[];
+  cumulativeCounts: readonly number[];
+  count: number;
+  sumSec: number;
 };
 
 export type NakamaHealthMetrics = {
@@ -517,14 +571,23 @@ export type NakamaHealthMetrics = {
   matchesInitialized: number;
   matchesCompleted: number;
   matchLoopMaxMs: number;
+  matchLoopCount?: number;
+  matchLoopTotalMs?: number;
+  matchLoopDurationBuckets?: NakamaLoopLatencyHistogram;
   waitingTimeoutForfeits: number;
   replaySaveFailures: number;
   seriesReportFailures: number;
   casRetries: number;
   staleLaunchRecoveries: number;
   seriesRestartRecoveries: number;
+  emptyAbandonedCloses?: number;
+  watchdogTerminations?: number;
+  opsRoomsPruned?: number;
+  opsSeriesPruned?: number;
   packCacheHits: number;
   packCacheMisses: number;
+  packHotReloads?: number;
+  packReloadFailures?: number;
   packs: Record<string, NakamaPackLoadMetrics>;
 };
 
@@ -559,6 +622,21 @@ export type NakamaPruneRoomsResult = {
   seriesCursor?: string;
 };
 
+export type NakamaPruneReplaysOptions = {
+  maxAgeMs?: number;
+  maxDeletes?: number;
+  maxScanPages?: number;
+  cursor?: string;
+};
+
+export type NakamaPruneReplaysResult = {
+  deletedReplays: number;
+  orphanDeletes?: number;
+  expiredDeletes?: number;
+  scanned: number;
+  cursor?: string;
+};
+
 export type NakamaStatusReport = {
   online: boolean;
   httpUrl: string;
@@ -588,6 +666,7 @@ export type StudioErrorCode =
   | "DUPLICATE_PRESET"
   | "DUPLICATE_ZONE_ID"
   | "EMPTY_BATCH"
+  | "FORBIDDEN"
   | "FORMAT_NOT_FOUND"
   | "HOOK_OPTION_UNSUPPORTED"
   | "HOOK_UNCONFIGURED"
@@ -601,11 +680,15 @@ export type StudioErrorCode =
   | "INVALID_CARD_ID"
   | "INVALID_COMMAND"
   | "INVALID_COMPILER_OUTPUT"
+  | "INVALID_CURSOR"
   | "INVALID_FILENAME"
   | "INVALID_HOST"
   | "INVALID_JSON"
   | "INVALID_JSON_OBJECT"
+  | "INVALID_LIMIT"
   | "INVALID_MANIFEST"
+  | "INVALID_MAX_AGE_MS"
+  | "INVALID_MAX_RESPONSE_BYTES"
   | "INVALID_OUTCOME"
   | "INVALID_PACK_ID"
   | "INVALID_PACK_PATH"
@@ -648,6 +731,7 @@ export type StudioErrorCode =
   | "PATH_TRAVERSAL"
   | "PAYLOAD_TOO_LARGE"
   | "PROPOSAL_NOT_FOUND"
+  | "RATE_LIMITED"
   | "READ_ONLY_PACK"
   | "REPLAY_NOT_FOUND"
   | "REQUEST_ABORTED"
