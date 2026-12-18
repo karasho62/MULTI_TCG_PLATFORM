@@ -155,6 +155,43 @@ export function completeRunningTrigger(queue: TriggerQueueState): void {
   if (popped) pruneTerminalItems(queue);
 }
 
+/**
+ * Cancels a waiting or running trigger by id, updating active frames and
+ * clearing any stale pendingOrder tie-break prompt.
+ */
+export function cancelTrigger(
+  queue: TriggerQueueState,
+  triggerId: string,
+): boolean {
+  const item = lookup(queue, triggerId);
+  if (!item || item.status === "resolved" || item.status === "cancelled") {
+    return false;
+  }
+  item.status = "cancelled";
+  if (
+    queue.pendingOrder &&
+    queue.pendingOrder.triggerIds.indexOf(triggerId) >= 0
+  ) {
+    queue.pendingOrder = null;
+  }
+  for (let i = 0; i < queue.frames.length; i++) {
+    const f = queue.frames[i]!;
+    if (f.runningId === triggerId) f.runningId = null;
+    if (f.waitingIds.indexOf(triggerId) >= 0) {
+      f.waitingIds = f.waitingIds.filter((id) => id !== triggerId);
+    }
+  }
+  let popped = false;
+  while (queue.frames.length > 0) {
+    const f = queue.frames[queue.frames.length - 1]!;
+    if (f.runningId !== null || f.waitingIds.length > 0) break;
+    queue.frames.pop();
+    popped = true;
+  }
+  if (popped) pruneTerminalItems(queue);
+  return true;
+}
+
 export function settleTriggerQueue(
   queue: TriggerQueueState,
   seats: readonly SeatStatus[],
@@ -174,7 +211,12 @@ export function settleTriggerQueue(
       continue;
     }
     if (top.runningId) {
-      return byId[top.runningId] ?? null;
+      const running = byId[top.runningId];
+      if (running && running.status === "running") {
+        return running;
+      }
+      // Recover cleanly if the running item disappeared or was cancelled/resolved externally.
+      top.runningId = null;
     }
     const waiting: TriggerItem[] = [];
     for (let i = 0; i < top.waitingIds.length; i++) {
@@ -200,7 +242,18 @@ export function settleTriggerQueue(
     const tierGroup = waiting.filter((w) => w.tier === selectedTier);
 
     // Pick earliest seat in priority ring starting from activeSeat
-    const ring = orderedPriorityRing(seats, activeSeat, direction, true);
+    let ring = orderedPriorityRing(seats, activeSeat, direction, true);
+    if (ring.length === 0) {
+      const firstAlive = seats.find((s) => !s.eliminated);
+      if (firstAlive) {
+        ring = orderedPriorityRing(
+          seats,
+          firstAlive.seatIndex,
+          direction,
+          true,
+        );
+      }
+    }
     let chosenSeat: number | undefined;
     for (let i = 0; i < ring.length; i++) {
       const s = ring[i]!;

@@ -8,10 +8,14 @@ import assert from "node:assert/strict";
 import type { EntityRef, PromptCandidateMeta } from "@tcg/platform-kernel";
 import {
   advanceContinuation,
+  cancelTrigger,
+  collectGrantedKeywords,
   currentPrioritySeat,
   validateResourcePayment,
   nextBoundedUint,
   isValidSemver,
+  mergeContinuousContributions,
+  nextRngUint,
   type EffectStep,
   type ContinuationFrame,
   buildInterleavedTeamStack,
@@ -20,6 +24,7 @@ import {
   compareSemver,
   completeRunningTrigger,
   createContinuationFrame,
+  createRngState,
   createRuntimeSdk,
   createTriggerQueue,
   enqueueTriggerBatch,
@@ -28,14 +33,22 @@ import {
   pruneModifiersByTurn,
   recordPriorityAction,
   recordPriorityPass,
+  removeModifierById,
+  removeModifiersBySource,
   removePrioritySeat,
   resumeContinuation,
   rollDiceDeterministic,
+  rollDiceWithRng,
   SDK_API_VERSION,
   settleTriggerQueue,
   shuffleDeterministic,
+  shuffleWithRng,
+  sortContinuousLayers,
   suggestResourcePayment,
   sumStatModifiers,
+  upsertModifier,
+  type ContinuousLayerEntry,
+  type KeywordGrant,
   type StatModifier,
 } from "../src/index.js";
 
@@ -1495,4 +1508,451 @@ test("StackKit edge cases: CCW ring, unknown start/remove seats, and wraparound 
     closed: true,
     nextSeat: null,
   });
+});
+
+test("ContinuousLayer handles layer sorting, idempotent upsert/removal, and non-finite guards", () => {
+  const layers: (ContinuousLayerEntry & { label: string })[] = [
+    { id: "b", layer: 7, timestamp: 2, order: 1, label: "7-t2" },
+    { id: "a", layer: 7, timestamp: 2, order: 1, label: "7-t2-a" },
+    { id: "c", layer: 4, timestamp: 10, label: "4-t10" },
+    { id: "d", layer: 7, timestamp: 1, order: 2, label: "7-t1" },
+  ];
+  assert.deepEqual(
+    sortContinuousLayers(layers).map((l) => l.id),
+    ["c", "d", "a", "b"],
+  );
+  // Original array was not mutated
+  assert.equal(layers[0]!.id, "b");
+
+  const srcA: EntityRef = { entityId: "aura-a", generation: 1 };
+  const srcB: EntityRef = { entityId: "aura-b", generation: 1 };
+  const tgt: EntityRef = { entityId: "u-1", generation: 1 };
+  let mods: StatModifier[] = [];
+  const mod1: StatModifier = {
+    id: "m1",
+    targetRef: tgt,
+    stat: "ap",
+    delta: 2,
+    sourceRef: srcA,
+    abilityId: "aura",
+    expiry: { kind: "while_source_exists", sourceRef: srcA },
+  };
+  mods = upsertModifier(mods, mod1);
+  // Re-applying same id replaces in place without duplicating
+  mods = upsertModifier(mods, { ...mod1, delta: 3 });
+  assert.equal(mods.length, 1);
+  assert.equal(sumStatModifiers(mods, tgt, "ap"), 3);
+
+  // Non-finite delta is ignored safely
+  mods = upsertModifier(mods, {
+    ...mod1,
+    id: "m-bad",
+    delta: Number.NaN,
+    sourceRef: srcB,
+  });
+  assert.equal(sumStatModifiers(mods, tgt, "ap"), 3);
+
+  // NaN endingTurnNumber must not wipe turn-scoped modifiers
+  mods = upsertModifier(mods, {
+    ...mod1,
+    id: "m-turn",
+    delta: 1,
+    expiry: { kind: "turn", turnNumber: 2 },
+  });
+  assert.equal(pruneModifiersByTurn(mods, Number.NaN).length, 3);
+  assert.equal(pruneModifiersByTurn(mods, 2).length, 2);
+
+  // Idempotent removals by id and sourceRef (generation-aware)
+  assert.equal(removeModifierById(mods, "missing").length, 3);
+  assert.equal(removeModifierById(mods, "m-bad").length, 2);
+  assert.equal(
+    removeModifiersBySource(mods, { entityId: "aura-a", generation: 0 }).length,
+    3,
+  );
+  assert.equal(removeModifiersBySource(mods, srcA).length, 1);
+
+  // Duplicate KeywordGrant ids are deduplicated, and contributions merge cleanly
+  const grants: KeywordGrant[] = [
+    {
+      id: "g1",
+      targetRef: tgt,
+      keyword: "Guard",
+      sourceRef: srcA,
+      abilityId: "a1",
+      expiry: { kind: "permanent" },
+    },
+    {
+      id: "g1",
+      targetRef: tgt,
+      keyword: "Guard",
+      sourceRef: srcA,
+      abilityId: "a1",
+      expiry: { kind: "permanent" },
+    },
+    {
+      id: "g2",
+      targetRef: tgt,
+      keyword: "Repair",
+      value: 1,
+      sourceRef: srcB,
+      abilityId: "a2",
+      expiry: { kind: "permanent" },
+    },
+  ];
+  assert.deepEqual(collectGrantedKeywords(grants, tgt), [
+    { keyword: "Guard" },
+    { keyword: "Repair", value: 1 },
+  ]);
+
+  const merged = mergeContinuousContributions([
+    {
+      statDeltas: { ap: 2, hp: Number.POSITIVE_INFINITY },
+      keywords: [{ keyword: "Guard" }, { keyword: "Repair", value: 1 }],
+      costDelta: -1,
+    },
+    {
+      statDeltas: { ap: 1, hp: 3 },
+      keywords: [{ keyword: "Guard" }, { keyword: "Repair", value: 2 }],
+      costDelta: Number.NaN,
+    },
+  ]);
+  assert.deepEqual(merged, {
+    statDeltas: { ap: 3, hp: 3 },
+    keywords: [
+      { keyword: "Guard" },
+      { keyword: "Repair", value: 1 },
+      { keyword: "Repair", value: 2 },
+    ],
+    costDelta: -1,
+  });
+});
+
+test("RNG validates seed/domain strings and supports JSON-serializable deterministic state restore", () => {
+  for (const bad of [undefined, null, 123, {}]) {
+    assert.throws(
+      () => shuffleDeterministic([], bad as unknown as string, "d"),
+      TypeError,
+    );
+    assert.throws(
+      () => rollDiceDeterministic(6, 0, "seed", bad as unknown as string),
+      TypeError,
+    );
+    assert.throws(
+      () => createRngState(bad as unknown as string, "d"),
+      TypeError,
+    );
+  }
+
+  // Empty strings are valid strings and deterministic
+  const emptySeedState = createRngState("", "");
+  assert.equal(emptySeedState.counter, 0);
+
+  // Mid-stream save/restore via JSON produces identical remaining sequence
+  const s0 = createRngState("restore-seed", "match-1");
+  const d1 = rollDiceWithRng(6, 3, s0);
+  const savedJson = JSON.stringify(d1.state);
+  const restored = JSON.parse(savedJson) as ReturnType<typeof createRngState>;
+  const shufFromRestored = shuffleWithRng([1, 2, 3, 4, 5, 6], restored);
+  const shufFromDirect = shuffleWithRng([1, 2, 3, 4, 5, 6], d1.state);
+  assert.deepEqual(shufFromRestored, shufFromDirect);
+
+  const d2 = rollDiceWithRng(12, 4, shufFromRestored.state);
+  const combinedFromStart = [
+    ...d1.value,
+    ...rollDiceWithRng(
+      12,
+      4,
+      shuffleWithRng([1, 2, 3, 4, 5, 6], d1.state).state,
+    ).value,
+  ];
+  assert.deepEqual([...d1.value, ...d2.value], combinedFromStart);
+
+  // Restored counter at MAX_SAFE_INTEGER allows bound=1 fast path and throws on bound>1
+  const exhausted = createRngState("s", "d", Number.MAX_SAFE_INTEGER);
+  assert.equal(nextRngUint(exhausted, 1).value, 0);
+  assert.throws(() => nextRngUint(exhausted, 2), /counter exhausted/);
+});
+
+test("TriggerScheduler recovers from stale runningId, unknown activeSeat, and cancelTrigger", () => {
+  const q = createTriggerQueue(["burst", "ordinary"]);
+  const batch = enqueueTriggerBatch(q, "b1", [
+    {
+      dedupKey: "k1",
+      tier: "ordinary",
+      controllerSeat: 0,
+      sourceRef: { entityId: "u1", generation: 1 },
+      cardId: "C1",
+      abilityId: "a1",
+    },
+    {
+      dedupKey: "k2",
+      tier: "ordinary",
+      controllerSeat: 2,
+      sourceRef: { entityId: "u2", generation: 1 },
+      cardId: "C2",
+      abilityId: "a2",
+    },
+  ]);
+
+  // Unknown activeSeat (e.g. removed from seats array) falls back to alive seat instead of cancelling all
+  const activeOnly = [
+    { seatIndex: 0, playerId: "p0", eliminated: false },
+    { seatIndex: 2, playerId: "p2", eliminated: false },
+  ];
+  const first = settleTriggerQueue(q, activeOnly, 99);
+  assert.equal(first?.id, batch[0]!.id);
+
+  // Externally cancelled running trigger does not wedge settleTriggerQueue
+  first!.status = "cancelled";
+  const second = settleTriggerQueue(q, activeOnly, 99);
+  assert.equal(second?.id, batch[1]!.id);
+
+  // cancelTrigger clears running/waiting items and pops empty frames
+  assert.equal(cancelTrigger(q, batch[1]!.id), true);
+  assert.equal(cancelTrigger(q, batch[1]!.id), false);
+  assert.equal(q.frames.length, 0);
+  assert.equal(q.items.length, 0);
+
+  // cancelTrigger clears pendingOrder if one of the tied triggers is cancelled
+  const tieQ = createTriggerQueue(["ordinary"]);
+  const tieBatch = enqueueTriggerBatch(tieQ, "tie", [
+    {
+      dedupKey: "t1",
+      tier: "ordinary",
+      controllerSeat: 0,
+      sourceRef: { entityId: "u1", generation: 1 },
+      cardId: "C1",
+      abilityId: "a1",
+    },
+    {
+      dedupKey: "t2",
+      tier: "ordinary",
+      controllerSeat: 0,
+      sourceRef: { entityId: "u2", generation: 1 },
+      cardId: "C2",
+      abilityId: "a2",
+    },
+  ]);
+  assert.equal(settleTriggerQueue(tieQ, activeOnly, 0), null);
+  assert.ok(tieQ.pendingOrder !== null);
+  assert.equal(cancelTrigger(tieQ, tieBatch[0]!.id), true);
+  assert.equal(tieQ.pendingOrder, null);
+  assert.equal(settleTriggerQueue(tieQ, activeOnly, 0)?.id, tieBatch[1]!.id);
+});
+
+test("ResourceShieldKit suggestResourcePayment deduplicates duplicate pool refs", () => {
+  const r1: EntityRef = { entityId: "r-dup", generation: 0 };
+  const r2: EntityRef = { entityId: "r-ok", generation: 0 };
+  const pool = [
+    { ref: r1, active: true, consumable: false },
+    { ref: { ...r1 }, active: true, consumable: false },
+    { ref: r2, active: true, consumable: false },
+  ];
+  assert.equal(suggestResourcePayment(pool, 3), null);
+  const pay2 = suggestResourcePayment(pool, 2);
+  assert.ok(pay2 !== null);
+  assert.equal(validateResourcePayment(pool, pay2, 2), true);
+});
+
+test("Pack builder validates i18n, board topology, formats, overrides, and preset diagnostics", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-diag-"));
+  try {
+    const packDir = path.join(root, "pack");
+    const outDir = path.join(packDir, "dist");
+    fs.mkdirSync(packDir);
+    const write = (file: string, data: unknown) =>
+      fs.writeFileSync(path.join(packDir, file), JSON.stringify(data));
+    const baseManifest = {
+      schema: "tcg-pack-manifest-1",
+      packId: "diag-pack",
+      packVersion: "1.0.0",
+      engineCompat: {
+        protocolVersion: createRuntimeSdk().protocolVersion,
+        minSdkVersion: "1.0.0",
+      },
+      name: { en: "Diagnostic Pack", ja: "診断パック", zh: "诊断包" },
+      locales: ["en", "ja", "zh"],
+      defaultLocale: "en",
+      formats: [
+        {
+          formatId: "std",
+          name: { en: "Standard" },
+          seatCount: 2,
+          minSeats: 2,
+          turnSchedule: "alternating_seat",
+          roomKind: "single_table",
+          deckRules: {
+            sections: [
+              {
+                sectionId: "main",
+                label: { en: "Main" },
+                minCards: 1,
+                maxCards: 10,
+                maxCopiesPerCard: 4,
+                allowedCardTypes: ["unit"],
+              },
+            ],
+          },
+          banlist: {},
+        },
+      ],
+      presets: [
+        {
+          id: "p1",
+          name: { en: "Starter" },
+          colors: ["red"],
+          formatIds: ["std"],
+          deck: { sections: { main: ["TST-01"] } },
+        },
+      ],
+      boardFile: "board.json",
+      cardFiles: ["cards.json"],
+      rulesEntry: "rules.ts",
+    };
+    const baseBoard = {
+      layoutMode: "1v1",
+      cardZones: [
+        {
+          zoneId: "hand",
+          label: { en: "Hand", ja: "手札", zh: "手牌" },
+          owner: "seat",
+          visibility: "owner_only",
+          kind: "fan",
+          anchor: "hand",
+        },
+      ],
+    };
+    const baseCard = {
+      cardId: "TST-01",
+      setId: "TST",
+      cardType: "unit",
+      name: { en: "Test Unit", ja: "テスト", zh: "测试" },
+      colors: ["red"],
+      cost: 1,
+      stats: { ap: 2, hp: 2 },
+    };
+    fs.writeFileSync(
+      path.join(packDir, "rules.ts"),
+      `export default { packId:"diag-pack", validateDeck(){}, createInitialState(){}, dispatch(){}, projectForSeat(){}, queryLegalActions(){}, extractClockFacts(){} };`,
+    );
+    const reset = () => {
+      write("manifest.json", baseManifest);
+      write("board.json", baseBoard);
+      write("cards.json", [baseCard]);
+    };
+    const buildWithManifest = (overrides: Record<string, unknown>) => {
+      reset();
+      write("manifest.json", { ...baseManifest, ...overrides });
+      return buildGamePack({ packDir, outDir });
+    };
+
+    reset();
+    assert.equal(
+      (await buildGamePack({ packDir, outDir })).packId,
+      "diag-pack",
+    );
+
+    // Manifest i18n & locale checks
+    await assert.rejects(
+      buildWithManifest({ name: { en: "" } }),
+      /manifest\.name\.en/,
+    );
+    await assert.rejects(
+      buildWithManifest({ locales: ["fr"] }),
+      /Invalid locale/,
+    );
+    await assert.rejects(
+      buildWithManifest({ locales: ["en"], defaultLocale: "ja" }),
+      /must be included in manifest\.locales/,
+    );
+    await assert.rejects(
+      buildWithManifest({ assetNamespace: "../bad" }),
+      /Invalid assetNamespace/,
+    );
+
+    // Format schema checks
+    await assert.rejects(
+      buildWithManifest({ formats: [["bad"]] }),
+      /Invalid format entry at index 0/,
+    );
+    await assert.rejects(
+      buildWithManifest({
+        formats: [{ ...baseManifest.formats[0], seatCount: 2, minSeats: 3 }],
+      }),
+      /Invalid minSeats/,
+    );
+    await assert.rejects(
+      buildWithManifest({
+        formats: [{ ...baseManifest.formats[0], turnSchedule: "bad_schedule" }],
+      }),
+      /Invalid turnSchedule/,
+    );
+    await assert.rejects(
+      buildWithManifest({
+        formats: [
+          {
+            ...baseManifest.formats[0],
+            seatCount: 2,
+            teams: [{ teamId: "a", seats: [0], leaderSeat: 1 }],
+          },
+        ],
+      }),
+      /Invalid leaderSeat/,
+    );
+    await assert.rejects(
+      buildWithManifest({
+        formats: [
+          {
+            ...baseManifest.formats[0],
+            overrides: { "TST-01": { cost: -2 } },
+          },
+        ],
+      }),
+      /Invalid override cost/,
+    );
+    await assert.rejects(
+      buildWithManifest({
+        presets: [{ ...baseManifest.presets[0], formatIds: "std" }],
+      }),
+      /Invalid formatIds/,
+    );
+
+    // Board topology checks
+    reset();
+    write("board.json", { ...baseBoard, layoutMode: "pyramid" });
+    await assert.rejects(
+      buildGamePack({ packDir, outDir }),
+      /Invalid board\.layoutMode/,
+    );
+    write("board.json", {
+      ...baseBoard,
+      cardZones: [{ ...baseBoard.cardZones[0], visibility: "secret" }],
+    });
+    await assert.rejects(
+      buildGamePack({ packDir, outDir }),
+      /Invalid visibility/,
+    );
+    write("board.json", {
+      ...baseBoard,
+      tracks: [
+        { trackId: "vp", label: { en: "VP" }, min: 10, max: 1, looping: false },
+      ],
+    });
+    await assert.rejects(
+      buildGamePack({ packDir, outDir }),
+      /Invalid min\/max bounds/,
+    );
+
+    // Card metadata & i18n checks
+    reset();
+    write("cards.json", [{ ...baseCard, name: { en: "Ok", ja: 42 } }]);
+    await assert.rejects(buildGamePack({ packDir, outDir }), /name\.ja/);
+    write("cards.json", [{ ...baseCard, stats: { ap: Number.NaN } }]);
+    await assert.rejects(
+      buildGamePack({ packDir, outDir }),
+      /Invalid stat 'ap'/,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

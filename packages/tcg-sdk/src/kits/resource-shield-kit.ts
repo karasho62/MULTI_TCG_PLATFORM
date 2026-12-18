@@ -34,9 +34,13 @@ export function suggestResourcePayment(
   if (resources.length < cost) return null;
   const normal: EntityRef[] = [];
   const consumable: EntityRef[] = [];
+  const seen: Record<string, boolean> = Object.create(null);
   for (let i = 0; i < resources.length; i++) {
     const r = resources[i]!;
-    if (!r.active) continue;
+    if (!r.active || !isEntityRef(r.ref)) continue;
+    const key = `${r.ref.entityId}@${r.ref.generation}`;
+    if (seen[key]) continue;
+    seen[key] = true;
     if (r.consumable) consumable.push(r.ref);
     else normal.push(r.ref);
   }

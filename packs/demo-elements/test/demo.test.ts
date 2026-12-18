@@ -1184,3 +1184,203 @@ test("ResourceShieldKit integration: safe shield counts and mixed normal/consuma
   assert.equal(extraNormalAfter?.active, false);
   assert.equal(consumableAfter?.active, true);
 });
+
+test("bot-first opening prompts and multi-bot turns execute cleanly before human first prompt (FFA and 2v2)", () => {
+  // 1) 4P FFA: Bot Seat 0 owns opening choose_direction prompt and chooses CCW so Bots 3 and 2 also act before Human Seat 1
+  const ffaFormat = manifest.formats.find((f) => f.formatId === "demo-ffa")!;
+  const ffaSeed = {
+    matchId: "bot-first-ffa",
+    packId: manifest.packId,
+    packVersion: manifest.packVersion,
+    formatId: ffaFormat.formatId,
+    randomSeed: "bot-first-ffa-seed",
+    seats: [
+      { seatIndex: 0, playerId: "bot-0", deck: manifest.presets[0]!.deck },
+      { seatIndex: 1, playerId: "human-1", deck: manifest.presets[1]!.deck },
+      { seatIndex: 2, playerId: "bot-2", deck: manifest.presets[0]!.deck },
+      { seatIndex: 3, playerId: "bot-3", deck: manifest.presets[1]!.deck },
+    ],
+  };
+  const ffaAuth = unwrap(
+    AuthorityOwner.create({
+      module: rules,
+      seed: ffaSeed,
+      format: ffaFormat,
+      catalog,
+      membership: ffaSeed.seats.map((s) => ({
+        seatIndex: s.seatIndex,
+        userId: s.playerId,
+      })),
+    }),
+  );
+
+  // Human Seat 1 starts idle while Bot Seat 0 holds setup direction prompt
+  const humanInit = ffaAuth.project({ kind: "seat", seatIndex: 1 });
+  assert.equal(humanInit.phase, "setup");
+  assert.equal(humanInit.legalActions?.prompt, null);
+  assert.deepEqual(humanInit.legalActions?.actions, []);
+  assert.deepEqual(humanInit.turn.prioritySeats, [0]);
+
+  // Force bot-0 to pick counterclockwise, then let bots 0 -> 3 -> 2 complete their opening turns before human-1 gets first legal action
+  const bot0SetupProj = ffaAuth.project({ kind: "seat", seatIndex: 0 });
+  assert.equal(bot0SetupProj.legalActions?.prompt?.kind, "choose_option");
+  const ccwRes = ffaAuth.dispatch("bot-0", {
+    protocolVersion: PLATFORM_PROTOCOL_VERSION,
+    matchId: ffaSeed.matchId,
+    requestId: "bot0-dir",
+    expectedRevision: ffaAuth.getRevision(),
+    intent: {
+      kind: "prompt_response",
+      promptId: bot0SetupProj.legalActions!.prompt!.promptId,
+      optionId: "counterclockwise",
+    },
+  });
+  assert.equal(ccwRes.receipt.result, "accepted");
+
+  const botSeats = [0, 2, 3];
+  let botSteps = 0;
+  while (botSteps < 200) {
+    const hProj = ffaAuth.project({ kind: "seat", seatIndex: 1 });
+    if (
+      hProj.legalActions &&
+      (hProj.legalActions.prompt !== null ||
+        hProj.legalActions.actions.length > 0)
+    ) {
+      break;
+    }
+    let acted = false;
+    for (const bs of botSeats) {
+      const bProj = ffaAuth.project({ kind: "seat", seatIndex: bs });
+      if (!bProj.legalActions) continue;
+      const decision = chooseDefaultBotAction(
+        bProj,
+        bProj.legalActions,
+        `bf-ffa:${bs}:${botSteps}`,
+      );
+      if (!decision) continue;
+      const res = ffaAuth.dispatch(`bot-${bs}`, {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: ffaSeed.matchId,
+        requestId: `bf-ffa-${botSteps}`,
+        expectedRevision: ffaAuth.getRevision(),
+        intent: decision.intent,
+      });
+      assert.equal(res.receipt.result, "accepted");
+      acted = true;
+      break;
+    }
+    assert.ok(acted, `Bot opening sequence stalled at step ${botSteps}`);
+    botSteps++;
+  }
+  const humanFirstTurn = ffaAuth.project({ kind: "seat", seatIndex: 1 });
+  assert.ok(botSteps >= 3);
+  assert.equal(humanFirstTurn.phase, "main");
+  assert.deepEqual(humanFirstTurn.turn.activeSeats, [1]);
+  assert.ok((humanFirstTurn.legalActions?.actions.length ?? 0) > 0);
+
+  // 2) 2v2: Bot Team Alpha (seats 0 & 1) acts first; if an Alpha bot attacks Beta while Human Seat 2 has Guard,
+  // Human Seat 2 receives choose_guard as its first prompt before Beta's turn starts.
+  const twoVTwo = fixture("2v2", 4);
+  twoVTwo.state.units.push(
+    {
+      ref: { entityId: "alpha-atk", generation: 1 },
+      cardId: "EL-001",
+      ownerSeat: 0,
+      controllerSeat: 0,
+      teamId: "alpha",
+      orientation: "active",
+      damage: 0,
+      deployedTurn: 0,
+      attachment: null,
+      usedSupportTurn: -1,
+    },
+    {
+      ref: { entityId: "beta-guard", generation: 1 },
+      cardId: "EL-003",
+      ownerSeat: 2,
+      controllerSeat: 2,
+      teamId: "beta",
+      orientation: "active",
+      damage: 0,
+      deployedTurn: 0,
+      attachment: null,
+      usedSupportTurn: -1,
+    },
+  );
+  const afterAlphaAtk = unwrap(
+    rules.dispatch(
+      twoVTwo.state,
+      0,
+      {
+        kind: "attack",
+        sourceRef: { entityId: "alpha-atk", generation: 1 },
+        targetTeamId: "beta",
+      },
+      twoVTwo.ctx,
+    ),
+  );
+  const betaHumanProj = rules.projectForSeat(
+    afterAlphaAtk.state,
+    { kind: "seat", seatIndex: 2 },
+    twoVTwo.ctx,
+  );
+  assert.deepEqual(betaHumanProj.turn.activeSeats, [0, 1]);
+  assert.deepEqual(betaHumanProj.turn.prioritySeats, [2]);
+  assert.equal(betaHumanProj.legalActions?.prompt?.kind, "select_entities");
+  assert.equal(betaHumanProj.legalActions?.prompt?.cancelable, true);
+});
+
+test("multi-seat bounds, BOARD_FULL preservation, queryLegalActions isolation, and terminal prioritySeats", () => {
+  // Too few / too many seats fail cleanly
+  const ffa = fixture("ffa", 3);
+  const tooFew = { ...ffa.seed, seats: ffa.seed.seats.slice(0, 2) };
+  rejected(
+    rules.createInitialState(tooFew, ffa.ctx.format, catalog),
+    "INVALID_SEATS",
+  );
+  const oneVOne = fixture("1v1", 2);
+  const tooMany = {
+    ...oneVOne.seed,
+    seats: [
+      ...oneVOne.seed.seats,
+      { seatIndex: 2, playerId: "bot-2", deck: oneVOne.seed.seats[0]!.deck },
+    ],
+  };
+  rejected(
+    rules.createInitialState(tooMany, oneVOne.ctx.format, catalog),
+    "INVALID_SEATS",
+  );
+
+  // BOARD_FULL rejects without mutating hand or mana
+  const maxUnits = Number(oneVOne.ctx.format.params?.maxUnitsPerSide ?? 5);
+  for (let i = 0; i < maxUnits; i++) unit(oneVOne.state, 0);
+  const cardRef = give(oneVOne.state, "EL-001");
+  const snapshot = structuredClone(oneVOne.state);
+  rejected(
+    rules.dispatch(
+      oneVOne.state,
+      0,
+      { kind: "deploy", sourceRef: cardRef },
+      oneVOne.ctx,
+    ),
+    "BOARD_FULL",
+  );
+  assert.deepEqual(oneVOne.state, snapshot);
+
+  // Direct queryLegalActions clones EntityRefs so caller mutations do not affect state
+  const legal = rules.queryLegalActions(oneVOne.state, 0, oneVOne.ctx);
+  for (const act of legal.actions) {
+    if ("sourceRef" in act && act.sourceRef) act.sourceRef.generation += 99;
+  }
+  assert.deepEqual(oneVOne.state, snapshot);
+
+  // Terminal projection clears prioritySeats and legalActions
+  const ended = unwrap(rules.concede!(oneVOne.state, 0, oneVOne.ctx));
+  const endSpec = rules.projectForSeat(
+    ended.state,
+    { kind: "spectator" },
+    oneVOne.ctx,
+  );
+  assert.deepEqual(endSpec.turn.prioritySeats, []);
+  assert.equal(endSpec.legalActions, null);
+});
