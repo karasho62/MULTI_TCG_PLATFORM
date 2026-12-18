@@ -135,6 +135,36 @@ function writeSeries(
   return writeEntry(nk, SERIES_COLLECTION, series.seriesCode, series, version);
 }
 
+function resolveSeatDeck(
+  nk: nkruntime.Nakama,
+  userId: string,
+  packId: string,
+  formatId: string,
+  existingDeck: DeckSubmission | null,
+  input: { presetId?: string; deckId?: string; deck?: DeckSubmission },
+): DeckSubmission {
+  const hasSelection =
+    input.deck !== undefined ||
+    input.deckId !== undefined ||
+    input.presetId !== undefined;
+  if (existingDeck !== null && !hasSelection) {
+    const pack = loadPack(nk, packId);
+    const { format, effectiveCatalog } = getFormatOrThrow(pack, formatId);
+    const valid = pack.module.validateDeck(
+      existingDeck,
+      format,
+      effectiveCatalog,
+    );
+    if (!valid.ok) {
+      throw new Error(
+        `INVALID_DECK:${valid.errors.map((e) => e.code + ":" + e.message).join(";")}`,
+      );
+    }
+    return existingDeck;
+  }
+  return resolveDeckSelection(nk, userId, packId, formatId, input);
+}
+
 function ready(room: PrivateRoomRecord) {
   return room.seats.every(
     (s) => s.userId !== null && s.ready && s.deck !== null,
@@ -317,14 +347,15 @@ export function joinPrivateRoom(
     }
     if (input.seatIndex !== undefined && !Number.isInteger(input.seatIndex))
       throw new Error("SEAT_UNAVAILABLE");
-    const deck = resolveDeckSelection(
+    const existing = room.seats.find((s) => s.userId === userId);
+    const deck = resolveSeatDeck(
       nk,
       userId,
       room.packId,
       room.formatId,
+      existing?.deck ?? null,
       input,
     );
-    const existing = room.seats.find((s) => s.userId === userId);
     if (existing) {
       if (
         input.seatIndex !== undefined &&
@@ -555,14 +586,17 @@ export function joinTeamSeries(
       )
     )
       throw new Error("ALREADY_SEATED");
-    const deck = resolveDeckSelection(
-      nk,
-      userId,
-      series.packId,
-      series.formatId,
-      input,
-    );
     if (board.matchId === null) {
+      const existingDeck =
+        input.team === "A" ? board.teamADeck : board.teamBDeck;
+      const deck = resolveSeatDeck(
+        nk,
+        userId,
+        series.packId,
+        series.formatId,
+        occupant === userId ? existingDeck : null,
+        input,
+      );
       if (input.team === "A") {
         board.teamAUserId = userId;
         board.teamADeck = deck;
@@ -669,12 +703,20 @@ export function reportTeamSeriesBoardResult(
   gameOver: GameOverSummary,
   expectedMatchId?: string,
 ): void {
+  if (
+    !Number.isInteger(boardIndex) ||
+    boardIndex < 0 ||
+    !gameOver ||
+    !Array.isArray(gameOver.winningSeats)
+  )
+    return;
   retryCas(() => {
     const entry = readSeriesEntry(nk, seriesCode);
     if (!entry) return;
     const series = entry.value;
     const board = series.boards[boardIndex];
     if (!board || board.winnerTeam !== null) return;
+    if (series.status === "recruiting" && !board.matchId) return;
 
     if (
       expectedMatchId !== undefined &&

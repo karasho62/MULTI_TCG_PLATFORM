@@ -34,7 +34,14 @@ export function saveMatchReplay(
   replay: ReplayRecord,
   participantUserIds: string[],
 ): ReplaySummary {
-  if (typeof replay?.replayId !== "string" || !replay.replayId.trim())
+  if (
+    !isPlainObject(replay) ||
+    !isPlainObject(replay.seed) ||
+    !Array.isArray(replay.seed.seats) ||
+    !Array.isArray(replay.actions)
+  )
+    throw new Error("INVALID_REPLAY");
+  if (typeof replay.replayId !== "string" || !replay.replayId.trim())
     throw new Error("INVALID_REPLAY_ID");
   const max = 9999999999999;
   const safeRecordedAtMs = Number.isFinite(replay.recordedAtMs)
@@ -108,10 +115,18 @@ export function listUserReplaysPage(
   );
   const out: ReplaySummary[] = [];
   for (const r of rows.objects ?? []) {
-    if (isPlainObject(r?.value)) out.push(r.value as ReplaySummary);
+    if (
+      isPlainObject(r?.value) &&
+      typeof r.value.replayId === "string" &&
+      r.value.replayId.length > 0
+    ) {
+      out.push(r.value as ReplaySummary);
+    }
   }
   out.sort((a, b) => (b.recordedAtMs || 0) - (a.recordedAtMs || 0));
-  return { replays: out, ...(rows.cursor ? { cursor: rows.cursor } : {}) };
+  const nextCursor =
+    rows.cursor && rows.cursor !== cursor ? rows.cursor : undefined;
+  return { replays: out, ...(nextCursor ? { cursor: nextCursor } : {}) };
 }
 
 export function getMatchReplay(
@@ -125,14 +140,23 @@ export function getMatchReplay(
   ]);
   const stored = rows[0]?.value as
     { summary: ReplaySummary; replay: ReplayRecord } | undefined;
-  const participants = stored?.summary?.participants;
+  if (!isPlainObject(stored) || !isPlainObject(stored.summary)) return null;
+  const participants = stored.summary.participants;
   if (
     !Array.isArray(participants) ||
     !participants.length ||
     participants.indexOf(userId) < 0
   )
     return null;
-  return stored?.replay ?? null;
+  const replay = stored.replay;
+  if (
+    !isPlainObject(replay) ||
+    !isPlainObject(replay.seed) ||
+    !Array.isArray(replay.seed.seats) ||
+    !Array.isArray(replay.actions)
+  )
+    return null;
+  return replay;
 }
 
 export function redactReplayForClient(replay: ReplayRecord): ReplayRecord {
@@ -201,9 +225,11 @@ export function buildMatchReplayFrames(
   const replay = getMatchReplay(nk, userId, replayId);
   if (!replay) throw new Error("REPLAY_NOT_FOUND");
   if (
-    viewer.kind === "seat" &&
-    (!Number.isInteger(viewer.seatIndex) ||
-      !replay.seed.seats.some((s) => s.seatIndex === viewer.seatIndex))
+    !viewer ||
+    (viewer.kind !== "spectator" &&
+      (viewer.kind !== "seat" ||
+        !Number.isInteger(viewer.seatIndex) ||
+        !replay.seed.seats.some((s) => s.seatIndex === viewer.seatIndex)))
   )
     throw new Error("INVALID_VIEWER_SEAT");
   const totalFrames = replay.actions.length + 1;

@@ -705,7 +705,56 @@ describe("deck versions and paging", () => {
       cursor: "stuck-cursor",
     });
     assert.equal(stuck.decks.length, 0);
+    assert.equal(stuck.cursor, undefined);
     assert.equal(listCalls, 1);
     h.nk.storageList = origList;
+
+    // Corrupted stored deck missing `deck` object fails closed as DECK_NOT_FOUND
+    h.storage.set("u-corrupt::tcg_decks::demo-elements__broken-deck", {
+      collection: "tcg_decks",
+      key: "demo-elements__broken-deck",
+      userId: "u-corrupt",
+      value: { deckId: "broken-deck", packId: "demo-elements" } as Record<
+        string,
+        unknown
+      >,
+      version: "v-broken",
+      permissionRead: 1,
+      permissionWrite: 0,
+      createTime: 0,
+      updateTime: 0,
+    });
+    assert.throws(
+      () =>
+        resolveDeckSelection(h.nk, "u-corrupt", "demo-elements", "demo-1v1", {
+          deckId: "broken-deck",
+        }),
+      /DECK_NOT_FOUND:broken-deck/,
+    );
+
+    // Filtered listUserDecksPage gathers full page instead of stopping at first partial match
+    registerSecondaryPack(h, { packId: "aaa-mix", withPreset: true });
+    for (let i = 0; i < 4; i++) {
+      saveUserDeck(h.nk, "u-mix", {
+        deckId: `a-${i}`,
+        packId: "aaa-mix",
+        formatId: "alt-1v1",
+        deck: { sections: { main: ["ALT-1"] } },
+      });
+    }
+    for (let i = 0; i < 5; i++) {
+      saveUserDeck(h.nk, "u-mix", {
+        deckId: `d-${i}`,
+        packId: "demo-elements",
+        formatId: "demo-1v1",
+        deck: ember,
+      });
+    }
+    const mixPage = listUserDecksPage(h.nk, "u-mix", {
+      packId: "demo-elements",
+      limit: 5,
+    });
+    assert.equal(mixPage.decks.length, 5);
+    assert.equal(mixPage.cursor, undefined);
   });
 });
