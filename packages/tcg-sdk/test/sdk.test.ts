@@ -885,6 +885,47 @@ test("Pack builder confines inputs, validates exports and emits portable ES5", a
       }),
       /Unknown preset card/,
     );
+    await assert.rejects(build({ boardFile: "" }), /Missing boardFile/);
+    await assert.rejects(build({ rulesEntry: " " }), /Missing rulesEntry/);
+    await assert.rejects(build({ cardFiles: [""] }), /Invalid cardFiles entry/);
+    await assert.rejects(
+      build({ formats: [{ formatId: "dup" }, { formatId: "dup" }] }),
+      /Duplicate formatId/,
+    );
+    await assert.rejects(
+      build({
+        formats: [{ formatId: "f1", banlist: { MISSING: 0 } }],
+      }),
+      /Unknown banlist card/,
+    );
+    await assert.rejects(
+      build({
+        formats: [{ formatId: "f1", banlist: { "TST-01": -1 } }],
+      }),
+      /Invalid banlist limit/,
+    );
+    await assert.rejects(
+      build({
+        presets: [
+          { id: "dup-p", deck: { sections: { main: ["TST-01"] } } },
+          { id: "dup-p", deck: { sections: { main: ["TST-01"] } } },
+        ],
+      }),
+      /Duplicate preset id/,
+    );
+    await assert.rejects(
+      build({
+        formats: [{ formatId: "real-fmt" }],
+        presets: [
+          {
+            id: "p1",
+            formatIds: ["missing-fmt"],
+            deck: { sections: { main: ["TST-01"] } },
+          },
+        ],
+      }),
+      /Unknown formatId/,
+    );
     write("cards.json", []);
     await assert.rejects(build(), /Missing cards in cards\.json/);
     for (const key of ["cardId", "setId", "cardType", "name"]) {

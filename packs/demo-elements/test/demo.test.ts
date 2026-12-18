@@ -754,3 +754,238 @@ test("skipLegalActions omits legalActions without mutating subsequent full proje
     assert.ok(full.legalActions.actions.length > 0);
   }
 });
+
+test("2v2 non-leader end_turn locks only that seat and direct damage eliminates entire team", () => {
+  const { owner, seed } = fixture("2v2", 4);
+  const auth = owner();
+  const nonLeaderEnd = auth.dispatch("bot-0", {
+    protocolVersion: PLATFORM_PROTOCOL_VERSION,
+    matchId: seed.matchId,
+    requestId: "2v2-nl-end",
+    expectedRevision: 0,
+    intent: { kind: "end_turn" },
+  });
+  assert.equal(nonLeaderEnd.receipt.result, "accepted");
+  // Seat 0 is locked until turn advances, while team alpha leader Seat 1 can still act/end turn
+  assert.equal(
+    auth.project({ kind: "seat", seatIndex: 0 }).legalActions?.actions.length,
+    0,
+  );
+  const leaderLegal = auth.project({ kind: "seat", seatIndex: 1 }).legalActions;
+  assert.ok((leaderLegal?.actions.length ?? 0) > 0);
+
+  const { state, ctx } = fixture("2v2", 4);
+  state.bastions.beta = null;
+  state.shields.beta = [];
+  state.units.push({
+    ref: { entityId: "u-alpha", generation: 1 },
+    cardId: "EL-001",
+    ownerSeat: 0,
+    controllerSeat: 0,
+    teamId: "alpha",
+    orientation: "active",
+    damage: 0,
+    deployedTurn: 0,
+    attachment: null,
+    usedSupportTurn: -1,
+  });
+  const res = unwrap(
+    rules.dispatch(
+      state,
+      0,
+      {
+        kind: "attack",
+        sourceRef: { entityId: "u-alpha", generation: 1 },
+        targetTeamId: "beta",
+      },
+      ctx,
+    ),
+  );
+  assert.equal(res.state.gameOver?.reason, "direct_damage");
+  assert.deepEqual(res.state.gameOver?.winningSeats, [0, 1]);
+  assert.deepEqual(res.state.gameOver?.losingSeats, [2, 3]);
+  assert.equal(
+    res.state.seats
+      .filter((s) => s.teamId === "beta")
+      .every((s) => s.eliminated),
+    true,
+  );
+});
+
+test("4P FFA multi-elimination skips eliminated seats for bots and preserves chunked replay parity", () => {
+  const { owner, seed, ctx } = fixture("ffa", 4);
+  const auth = owner();
+  const dirProj = auth.project({ kind: "seat", seatIndex: 0 });
+  const dirAction = chooseDefaultBotAction(
+    dirProj,
+    dirProj.legalActions!,
+    "ffa-dir",
+  );
+  assert.ok(dirAction);
+  assert.equal(
+    auth.dispatch("bot-0", {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: seed.matchId,
+      requestId: "ffa-dir",
+      expectedRevision: 0,
+      intent: dirAction.intent,
+    }).receipt.result,
+    "accepted",
+  );
+  // Eliminate Seat 1 and Seat 2 via concession
+  assert.equal(
+    auth.dispatch("bot-1", {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: seed.matchId,
+      requestId: "ffa-concede-1",
+      expectedRevision: 1,
+      concede: true,
+    }).receipt.result,
+    "accepted",
+  );
+  assert.equal(
+    auth.dispatch("bot-2", {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: seed.matchId,
+      requestId: "ffa-concede-2",
+      expectedRevision: 2,
+      concede: true,
+    }).receipt.result,
+    "accepted",
+  );
+  assert.equal(auth.getGameOver(), null);
+  const p1 = auth.project({ kind: "seat", seatIndex: 1 });
+  const p2 = auth.project({ kind: "seat", seatIndex: 2 });
+  assert.equal(chooseDefaultBotAction(p1, p1.legalActions!, "dead-1"), null);
+  assert.equal(chooseDefaultBotAction(p2, p2.legalActions!, "dead-2"), null);
+
+  let steps = 0;
+  while (!auth.getGameOver() && steps < 500) {
+    let moved = false;
+    for (const seat of [0, 3]) {
+      const proj = auth.project({ kind: "seat", seatIndex: seat });
+      const decision = chooseDefaultBotAction(
+        proj,
+        proj.legalActions!,
+        `ffa-surv:${seat}:${steps}`,
+      );
+      if (!decision) continue;
+      assert.equal(
+        auth.dispatch(`bot-${seat}`, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId: seed.matchId,
+          requestId: `ffa-s-${steps}`,
+          expectedRevision: auth.getRevision(),
+          intent: decision.intent,
+        }).receipt.result,
+        "accepted",
+      );
+      moved = true;
+      break;
+    }
+    assert.ok(moved);
+    steps++;
+  }
+  assert.ok(auth.getGameOver() !== null);
+
+  const replay: ReplayRecord = {
+    schema: "tcg-replay-1",
+    replayId: "ffa-multi-elim",
+    packId: seed.packId,
+    packVersion: seed.packVersion,
+    formatId: seed.formatId,
+    recordedAtMs: 2000,
+    seed,
+    actions: auth.getActionLog(),
+    gameOver: auth.getGameOver(),
+  };
+  const chunk = unwrap(
+    buildReplayTimelineChunk({
+      module: rules,
+      ...ctx,
+      replay,
+      viewer: { kind: "seat", seatIndex: 0 },
+      startStep: 0,
+      omitFrameTopology: true,
+    }),
+  );
+  assert.equal(chunk.truncated, false);
+  assert.equal(chunk.frames.length, replay.actions.length + 1);
+});
+
+test("Support modifier is pruned immediately from state.modifiers when buffed unit is destroyed", () => {
+  const { state, ctx } = fixture("1v1", 2);
+  const supporter: DemoUnit = {
+    ref: { entityId: "sup-1", generation: 1 },
+    cardId: "EL-015",
+    ownerSeat: 0,
+    controllerSeat: 0,
+    teamId: "team-0",
+    orientation: "active",
+    damage: 0,
+    deployedTurn: 0,
+    attachment: null,
+    usedSupportTurn: -1,
+  };
+  const ally: DemoUnit = {
+    ref: { entityId: "ally-1", generation: 1 },
+    cardId: "EL-001",
+    ownerSeat: 0,
+    controllerSeat: 0,
+    teamId: "team-0",
+    orientation: "rested",
+    damage: 0,
+    deployedTurn: 0,
+    attachment: null,
+    usedSupportTurn: -1,
+  };
+  const enemy: DemoUnit = {
+    ref: { entityId: "enemy-1", generation: 1 },
+    cardId: "EL-001",
+    ownerSeat: 1,
+    controllerSeat: 1,
+    teamId: "team-1",
+    orientation: "active",
+    damage: 0,
+    deployedTurn: 0,
+    attachment: null,
+    usedSupportTurn: -1,
+  };
+  state.units.push(supporter, ally, enemy);
+  const buffed = unwrap(
+    rules.dispatch(
+      state,
+      0,
+      { kind: "support", sourceRef: supporter.ref, targetRef: ally.ref },
+      ctx,
+    ),
+  );
+  assert.equal(buffed.state.modifiers.length, 1);
+
+  // Enemy casts EL-010 (or attacks rested ally) to destroy buffed ally
+  buffed.state.pending = {
+    kind: "select_damage_target",
+    promptId: "kill-ally",
+    seatIndex: 1,
+    amount: 10,
+    sourceCardId: "EL-010",
+    candidateRefs: [ally.ref],
+  };
+  const killed = unwrap(
+    rules.dispatch(
+      buffed.state,
+      1,
+      {
+        kind: "prompt_response",
+        promptId: "kill-ally",
+        selectedRefs: [ally.ref],
+      },
+      ctx,
+    ),
+  );
+  assert.equal(
+    killed.state.units.some((u) => u.ref.entityId === "ally-1"),
+    false,
+  );
+  assert.equal(killed.state.modifiers.length, 0);
+});

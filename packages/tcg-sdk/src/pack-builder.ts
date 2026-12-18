@@ -127,6 +127,11 @@ export async function buildGamePack(
     throw new Error("Missing formats");
   if (!Array.isArray(manifest.cardFiles) || !manifest.cardFiles.length)
     throw new Error("Missing cardFiles");
+  for (const relCardFile of manifest.cardFiles) {
+    if (!nonempty(relCardFile)) throw new Error("Invalid cardFiles entry");
+  }
+  if (!nonempty(manifest.boardFile)) throw new Error("Missing boardFile");
+  if (!nonempty(manifest.rulesEntry)) throw new Error("Missing rulesEntry");
   const compat = checkEngineCompat(manifest.engineCompat);
   if (!compat.ok) {
     throw new Error(
@@ -174,19 +179,75 @@ export async function buildGamePack(
     }
   }
 
-  for (const fmt of manifest.formats) {
-    if (fmt?.overrides && typeof fmt.overrides === "object") {
+  const seenFormatIds: Record<string, boolean> = Object.create(null);
+  let hasKnownFormatIds = false;
+  for (let i = 0; i < manifest.formats.length; i++) {
+    const fmt = manifest.formats[i];
+    if (!fmt || typeof fmt !== "object") {
+      throw new Error(`Invalid format entry at index ${i}`);
+    }
+    const formatLabel = fmt.formatId ?? "";
+    if (nonempty(fmt.formatId)) {
+      if (seenFormatIds[fmt.formatId]) {
+        throw new Error(`Duplicate formatId: ${fmt.formatId}`);
+      }
+      seenFormatIds[fmt.formatId] = true;
+      hasKnownFormatIds = true;
+    }
+    if (fmt.banlist !== undefined) {
+      if (
+        !fmt.banlist ||
+        typeof fmt.banlist !== "object" ||
+        Array.isArray(fmt.banlist)
+      ) {
+        throw new Error(`Invalid banlist in format '${formatLabel}'`);
+      }
+      for (const cardId of Object.keys(fmt.banlist)) {
+        if (!mergedCards[cardId]) {
+          throw new Error(
+            `Unknown banlist card '${cardId}' in format '${formatLabel}'`,
+          );
+        }
+        const limit = fmt.banlist[cardId];
+        if (
+          typeof limit !== "number" ||
+          !Number.isInteger(limit) ||
+          limit < 0
+        ) {
+          throw new Error(
+            `Invalid banlist limit for card '${cardId}' in format '${formatLabel}'`,
+          );
+        }
+      }
+    }
+    if (fmt.overrides && typeof fmt.overrides === "object") {
       for (const cardId of Object.keys(fmt.overrides)) {
         if (!mergedCards[cardId]) {
           throw new Error(
-            `Unknown override card '${cardId}' in format '${fmt.formatId ?? ""}'`,
+            `Unknown override card '${cardId}' in format '${formatLabel}'`,
           );
         }
       }
     }
   }
   if (Array.isArray(manifest.presets)) {
+    const seenPresetIds: Record<string, boolean> = Object.create(null);
     for (const preset of manifest.presets) {
+      if (nonempty(preset?.id)) {
+        if (seenPresetIds[preset.id]) {
+          throw new Error(`Duplicate preset id: ${preset.id}`);
+        }
+        seenPresetIds[preset.id] = true;
+      }
+      if (hasKnownFormatIds && Array.isArray(preset?.formatIds)) {
+        for (const fid of preset.formatIds) {
+          if (typeof fid !== "string" || !seenFormatIds[fid]) {
+            throw new Error(
+              `Unknown formatId '${String(fid)}' in preset '${preset?.id ?? ""}'`,
+            );
+          }
+        }
+      }
       const sections = preset?.deck?.sections;
       if (!sections || typeof sections !== "object") continue;
       for (const sectionId of Object.keys(sections)) {
