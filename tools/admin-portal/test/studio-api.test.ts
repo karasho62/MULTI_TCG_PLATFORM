@@ -12,6 +12,7 @@ import {
   upsertCardDraft,
 } from "../server/authoring-service.js";
 import {
+  computeCardSourceDigest as computeFastDigest,
   updatePackCard,
   computeDistFreshness,
   readPackManifest,
@@ -2515,5 +2516,220 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     } finally {
       await new Promise<void>((resolve) => mockNk.close(() => resolve()));
     }
+  });
+
+  test("native SHA-256 digest matches kernel 100%, slim /drafts omits duplicate map, and unedited batch import skips unparsed cards", async () => {
+    // 1. Exact SHA-256 parity across edge-case synthetic cards
+    for (const card of [
+      {
+        cardId: "SYN-1",
+        setId: "S1",
+        name: { en: "Synthetic One", ja: "合成壱", zh: "合成一" },
+        cardType: "unit",
+        colors: ["amber", "cobalt"],
+        cost: 0,
+        stats: { ap: 2, hp: 3 },
+        traits: ["Construct", "Alpha"],
+        keywords: ["Guard"],
+        text: {
+          en: "[Deploy] Draw 1.",
+          ja: "【配備】1枚引く。",
+          zh: "【部署】抽1张。",
+        },
+        extra: {
+          sourceDigest: "ignored",
+          tags: ["a", "b"],
+          nested: { z: 1, a: 2 },
+        },
+      },
+      {
+        cardId: "SYN-2",
+        setId: "S2",
+        name: { en: "Minimal Spell" },
+        cardType: "spell",
+        colors: [],
+        stats: {},
+        traits: [],
+        keywords: [],
+      },
+    ]) {
+      assert.equal(computeFastDigest(card), computeCardSourceDigest(card));
+    }
+
+    // 2. GET /drafts omits duplicate store.drafts by default, includes it with ?includeStoreDrafts=1
+    const slimDrafts = await fetchJson<{
+      store: { revision: number; drafts?: unknown };
+      cards: DraftCardView[];
+    }>(baseUrl, "/api/packs/fixture-core/drafts");
+    assert.equal(slimDrafts.status, 200);
+    assert.equal("drafts" in slimDrafts.data.store, false);
+    assert.ok(typeof slimDrafts.data.store.revision === "number");
+    assert.ok(slimDrafts.data.cards.some((c) => c.draft !== null));
+
+    const fullDrafts = await fetchJson<{
+      store: { revision: number; drafts?: Record<string, unknown> };
+      cards: DraftCardView[];
+    }>(baseUrl, "/api/packs/fixture-core/drafts?includeStoreDrafts=1");
+    assert.equal(fullDrafts.status, 200);
+    assert.ok(
+      fullDrafts.data.store.drafts &&
+        typeof fullDrafts.data.store.drafts === "object",
+    );
+
+    // 3. Bare { batchId } import of unedited export bundle skips unparsed cards + Markdown includes JA/ZH names + emit skip reasons + idempotent close()
+    const wave2Dir = path.join(platformRoot, "packs", "fixture-wave2");
+    createFixturePack(wave2Dir, { packId: "fixture-wave2" });
+
+    const exported = await fetchJson<AgentBatchExportResult>(
+      baseUrl,
+      "/api/packs/fixture-wave2/authoring/agent-batch/export",
+      {
+        method: "POST",
+        body: JSON.stringify({ cardIds: ["FX-001", "FX-002"] }),
+      },
+    );
+    assert.equal(exported.status, 201);
+    const mdText = fs.readFileSync(exported.data.markdownPath, "utf8");
+    assert.match(mdText, /\*\*Name \(JA\)\*\*: 時計仕掛けの番人/);
+    assert.match(mdText, /\*\*Name \(ZH\)\*\*: 发条哨卫/);
+
+    const bareImport = await fetchJson<AgentBatchImportResult>(
+      baseUrl,
+      "/api/packs/fixture-wave2/authoring/agent-batch/import",
+      {
+        method: "POST",
+        body: JSON.stringify({ batchId: exported.data.batchId }),
+      },
+    );
+    assert.equal(bareImport.status, 200);
+    assert.deepEqual(bareImport.data.applied, []);
+    assert.deepEqual(bareImport.data.proposed, []);
+    assert.equal(bareImport.data.skipped.length, 2);
+
+    // 4. Informative NO_EMITTABLE_DRAFTS diagnostics for verified card with unparsedClauses
+    await fetchJson(baseUrl, "/api/packs/fixture-wave2/drafts/FX-001", {
+      method: "PUT",
+      body: JSON.stringify({
+        status: "verified",
+        declarativeSpec: { ok: true },
+        unparsedClauses: ["Needs manual check"],
+      }),
+    });
+    const emitBlocked = await request<{
+      error: { code: string; message: string };
+    }>("/api/packs/fixture-wave2/authoring/emit", {
+      cardIds: ["FX-001"],
+    });
+    assert.equal(emitBlocked.status, 400);
+    assert.equal(emitBlocked.data.error.code, "NO_EMITTABLE_DRAFTS");
+    assert.match(emitBlocked.data.error.message, /unparsedClauses/);
+
+    // 5. StudioAppHandle.close() is safe before start() and idempotent
+    const unstartedApp = createStudioApp({
+      platformRoot,
+      externalPacksRoot: null,
+      settingsFile: path.join(tmpRoot, ".studio.unstarted.json"),
+    });
+    await unstartedApp.close();
+    await unstartedApp.close();
+
+    // 6. Malformed formats/presets do not corrupt manifest.json on disk, Nakama create validates roomMode/seatCount, and validateConfig flags escaping dirs / unsafe commands pre-trust
+    const manifestPath = path.join(wave2Dir, "manifest.json");
+    const manifestBefore = fs.readFileSync(manifestPath, "utf8");
+
+    const badPresetRes = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-wave2/manifest",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          presets: [
+            {
+              id: "broken-preset",
+              name: { en: "Broken Preset" },
+              formatIds: null,
+              deck: null,
+            },
+          ],
+        }),
+      },
+    );
+    assert.equal(badPresetRes.status, 422);
+    assert.equal(badPresetRes.data.error.code, "VALIDATION_ERROR");
+
+    const badFormatRes = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-wave2/manifest",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          formats: [
+            {
+              formatId: "broken-format",
+              overrides: "not-an-object",
+              banlist: "bad",
+            },
+          ],
+        }),
+      },
+    );
+    assert.equal(badFormatRes.status, 422);
+    assert.equal(badFormatRes.data.error.code, "VALIDATION_ERROR");
+    assert.equal(fs.readFileSync(manifestPath, "utf8"), manifestBefore);
+
+    const detailStillOk = await fetchJson<PackDetail>(
+      baseUrl,
+      "/api/packs/fixture-wave2",
+    );
+    assert.equal(detailStillOk.status, 200);
+
+    const badModeRes = await request<{ error: { code: string } }>(
+      "/api/nakama/rooms/create",
+      {
+        packId: "fixture-wave2",
+        formatId: "fixture-1v1",
+        roomMode: "invalid-mode",
+      },
+    );
+    assert.equal(badModeRes.status, 422);
+    assert.equal(badModeRes.data.error.code, "VALIDATION_ERROR");
+
+    const badSeatsRes = await request<{ error: { code: string } }>(
+      "/api/nakama/rooms/create",
+      {
+        packId: "fixture-wave2",
+        formatId: "fixture-1v1",
+        roomMode: "hotseat",
+        seatCount: -5,
+      },
+    );
+    assert.equal(badSeatsRes.status, 422);
+    assert.equal(badSeatsRes.data.error.code, "VALIDATION_ERROR");
+
+    const unsafeCfgDir = path.join(platformRoot, "packs", "fixture-unsafe-cfg");
+    createFixturePack(unsafeCfgDir, { packId: "fixture-unsafe-cfg" });
+    fs.writeFileSync(
+      path.join(unsafeCfgDir, "studio.config.json"),
+      JSON.stringify({
+        schema: "tcg-pack-studio-1",
+        packId: "fixture-unsafe-cfg",
+        inboxDir: "../../etc",
+        commands: { test: "echo ok; uname" },
+      }),
+    );
+    const unsafeListRes = await fetchJson<{
+      packs: Array<{ packId: string; studioConfigError?: string }>;
+    }>(baseUrl, "/api/packs");
+    assert.equal(unsafeListRes.status, 200);
+    const unsafeSummary = unsafeListRes.data.packs.find(
+      (p) => p.packId === "fixture-unsafe-cfg",
+    );
+    assert.ok(unsafeSummary?.studioConfigError);
+    const unsafeTrustRes = await request<{ error: { code: string } }>(
+      "/api/packs/fixture-unsafe-cfg/trust",
+      {},
+    );
+    assert.equal(unsafeTrustRes.status, 422);
+    assert.equal(unsafeTrustRes.data.error.code, "INVALID_STUDIO_CONFIG");
   });
 });

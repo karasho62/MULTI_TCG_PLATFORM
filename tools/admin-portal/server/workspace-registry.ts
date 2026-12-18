@@ -12,6 +12,7 @@ import type {
 import {
   StudioError,
   atomicWriteFileSync,
+  parseCommandString,
   validateHttpUrl,
   resolveInsideDir,
 } from "./command-utils.js";
@@ -176,25 +177,51 @@ function digest(bytes: Buffer | null) {
 function validateConfig(
   bytes: Buffer | null,
   id: string,
+  dir: string,
 ): StudioConfigDiagnostic {
   if (!bytes) return { config: null };
   const raw = JSON.parse(bytes.toString("utf8")) as PackStudioPluginConfig;
   const object = (v: unknown) =>
     v !== null && typeof v === "object" && !Array.isArray(v);
-  const command = (v: unknown) => typeof v === "string" && v.trim() !== "";
+  const command = (v: unknown) => {
+    if (typeof v !== "string" || v.trim() === "") return false;
+    try {
+      parseCommandString(v);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const invalid = (field: string) => ({
     config: null,
     error: "Invalid studio.config.json " + field,
   });
   if (raw?.schema !== "tcg-pack-studio-1") return invalid("schema");
   if (raw.packId !== id) return invalid("packId");
-  for (const key of [
-    "inboxDir",
-    "authoringDir",
-    "assetNamespace",
-    "godotAssetSubdir",
-  ] as const)
-    if (key in raw && typeof raw[key] !== "string") return invalid(key);
+  for (const key of ["inboxDir", "authoringDir"] as const) {
+    if (key in raw) {
+      const val = raw[key];
+      if (typeof val !== "string" || !val.trim() || path.isAbsolute(val))
+        return invalid(key);
+      try {
+        resolveInsideDir(dir, val);
+      } catch {
+        return invalid(key);
+      }
+    }
+  }
+  for (const key of ["assetNamespace", "godotAssetSubdir"] as const) {
+    if (key in raw) {
+      const val = raw[key];
+      if (
+        typeof val !== "string" ||
+        !val.trim() ||
+        path.isAbsolute(val) ||
+        val.split(/[\\/]/).includes("..")
+      )
+        return invalid(key);
+    }
+  }
   if (raw.commands !== undefined) {
     if (!object(raw.commands)) return invalid("commands");
     for (const [key, value] of Object.entries(raw.commands))
@@ -224,7 +251,7 @@ function validateConfig(
 function readStudioConfig(dir: string, id: string) {
   try {
     const bytes = configBytes(dir);
-    const result = validateConfig(bytes, id);
+    const result = validateConfig(bytes, id, dir);
     return {
       studioConfig: result.config,
       configDigest: digest(bytes),

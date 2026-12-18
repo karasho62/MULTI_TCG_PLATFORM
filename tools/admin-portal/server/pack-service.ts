@@ -1,10 +1,11 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
   PLATFORM_PROTOCOL_VERSION,
   PACK_MANIFEST_SCHEMA,
   applyFormatOverrides,
-  computeCardSourceDigest,
+  canonicalJson,
   validateDeckAgainstFormat,
   type BoardLayoutMode,
   type BoardTopologySpec,
@@ -109,7 +110,34 @@ function validateLocalizedText(
   return out;
 }
 
-export { computeCardSourceDigest };
+/**
+ * Fast Node-native SHA-256 provenance digest of printed card facts.
+ * Strips `extra.sourceDigest` so storing the digest inside `extra` is idempotent,
+ * and uses canonicalJson to stay byte-for-byte identical to `@tcg/platform-kernel`.
+ */
+export function computeCardSourceDigest(card: CardMetadata): string {
+  const extraRaw = card.extra ?? {};
+  const extra: Record<string, unknown> = {};
+  for (const k of Object.keys(extraRaw)) {
+    if (k === "sourceDigest") continue;
+    extra[k] = extraRaw[k];
+  }
+  const canonical = canonicalJson({
+    cardId: card.cardId,
+    setId: card.setId,
+    name: card.name,
+    cardType: card.cardType,
+    colors: card.colors,
+    cost: card.cost ?? null,
+    level: card.level ?? null,
+    stats: card.stats,
+    traits: card.traits,
+    keywords: card.keywords,
+    text: card.text ?? null,
+    extra,
+  });
+  return crypto.createHash("sha256").update(canonical, "utf8").digest("hex");
+}
 
 export function readPackManifest(pack: DiscoveredPack): PackManifest {
   const raw = JSON.parse(
@@ -333,28 +361,133 @@ type CardFileEnvelope =
   | { shape: "array"; cards: CardMetadata[] }
   | { shape: "object"; raw: Record<string, unknown>; cards: CardMetadata[] };
 
-function readCardFileEnvelope(filePath: string): CardFileEnvelope {
-  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-  if (Array.isArray(parsed)) {
-    return { shape: "array", cards: parsed as CardMetadata[] };
-  }
+type CachedCardFile = {
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  envelope: CardFileEnvelope;
+  digests?: Array<string | undefined>;
+};
+
+const MAX_CARD_FILE_CACHE = 64;
+const cardFileCache = new Map<string, CachedCardFile>();
+
+function getCachedCardFile(filePath: string): CachedCardFile {
+  const stat = fs.statSync(filePath);
+  const existing = cardFileCache.get(filePath);
   if (
+    existing &&
+    existing.mtimeMs === stat.mtimeMs &&
+    existing.ctimeMs === stat.ctimeMs &&
+    existing.size === stat.size
+  ) {
+    // Refresh LRU order
+    cardFileCache.delete(filePath);
+    cardFileCache.set(filePath, existing);
+    return existing;
+  }
+  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+  let envelope: CardFileEnvelope;
+  if (Array.isArray(parsed)) {
+    envelope = { shape: "array", cards: parsed as CardMetadata[] };
+  } else if (
     parsed !== null &&
     typeof parsed === "object" &&
     Array.isArray((parsed as { cards?: unknown }).cards)
   ) {
     const obj = parsed as Record<string, unknown>;
-    return {
+    envelope = {
       shape: "object",
       raw: obj,
       cards: obj.cards as CardMetadata[],
     };
+  } else {
+    throw new StudioError(
+      422,
+      "INVALID_CARD_FILE",
+      `Card file ${path.basename(filePath)} must be a CardMetadata[] or { cards: CardMetadata[] }`,
+    );
   }
-  throw new StudioError(
-    422,
-    "INVALID_CARD_FILE",
-    `Card file ${path.basename(filePath)} must be a CardMetadata[] or { cards: CardMetadata[] }`,
-  );
+  const entry: CachedCardFile = {
+    mtimeMs: stat.mtimeMs,
+    ctimeMs: stat.ctimeMs,
+    size: stat.size,
+    envelope,
+  };
+  cardFileCache.set(filePath, entry);
+  if (cardFileCache.size > MAX_CARD_FILE_CACHE) {
+    const oldestKey = cardFileCache.keys().next().value;
+    if (oldestKey !== undefined) cardFileCache.delete(oldestKey);
+  }
+  return entry;
+}
+
+function resolveDigestAt(cached: CachedCardFile, index: number): string {
+  if (!cached.digests) {
+    cached.digests = new Array<string | undefined>(
+      cached.envelope.cards.length,
+    );
+  }
+  let digest = cached.digests[index];
+  if (digest === undefined) {
+    digest = computeCardSourceDigest(cached.envelope.cards[index]!);
+    cached.digests[index] = digest;
+  }
+  return digest;
+}
+
+export function loadPackCardMetadataEntries(
+  pack: DiscoveredPack,
+  manifest?: PackManifest,
+): Array<{ card: CardMetadata; cardFile: string }> {
+  const m = manifest ?? readPackManifest(pack);
+  const records: Array<{ card: CardMetadata; cardFile: string }> = [];
+  for (const relFile of m.cardFiles) {
+    const full = resolveInsideDir(pack.packDir, relFile);
+    if (!fs.existsSync(full)) continue;
+    const { envelope } = getCachedCardFile(full);
+    for (const card of envelope.cards) {
+      records.push({
+        card,
+        cardFile: relFile,
+      });
+    }
+  }
+  return records;
+}
+
+/**
+ * Returns card metadata entries with lazy, cache-backed SHA-256 digest lookup
+ * so callers can filter/paginate without hashing and still reuse cached digests.
+ */
+export function loadPackCardLazyEntries(
+  pack: DiscoveredPack,
+  manifest?: PackManifest,
+): Array<{
+  card: CardMetadata;
+  cardFile: string;
+  getSourceDigest: () => string;
+}> {
+  const m = manifest ?? readPackManifest(pack);
+  const records: Array<{
+    card: CardMetadata;
+    cardFile: string;
+    getSourceDigest: () => string;
+  }> = [];
+  for (const relFile of m.cardFiles) {
+    const full = resolveInsideDir(pack.packDir, relFile);
+    if (!fs.existsSync(full)) continue;
+    const cached = getCachedCardFile(full);
+    const { cards } = cached.envelope;
+    for (let i = 0; i < cards.length; i++) {
+      records.push({
+        card: cards[i]!,
+        cardFile: relFile,
+        getSourceDigest: () => resolveDigestAt(cached, i),
+      });
+    }
+  }
+  return records;
 }
 
 export function loadPackCardRecords(
@@ -366,12 +499,13 @@ export function loadPackCardRecords(
   for (const relFile of m.cardFiles) {
     const full = resolveInsideDir(pack.packDir, relFile);
     if (!fs.existsSync(full)) continue;
-    const envelope = readCardFileEnvelope(full);
-    for (const card of envelope.cards) {
+    const cached = getCachedCardFile(full);
+    const { cards } = cached.envelope;
+    for (let i = 0; i < cards.length; i++) {
       records.push({
-        card,
+        card: cards[i]!,
         cardFile: relFile,
-        sourceDigest: computeCardSourceDigest(card),
+        sourceDigest: resolveDigestAt(cached, i),
       });
     }
   }
@@ -380,7 +514,7 @@ export function loadPackCardRecords(
 
 export function buildCardCatalog(
   manifest: PackManifest,
-  records: CardRecordWithSource[],
+  records: ReadonlyArray<{ card: CardMetadata }>,
 ): CardCatalog {
   const cards: Record<string, CardMetadata> = {};
   for (const rec of records) {
@@ -502,7 +636,7 @@ export function buildPackSummary(
 ): PackSummary {
   const manifest = preloaded?.manifest ?? readPackManifest(pack);
   const cardCount =
-    preloaded?.cardCount ?? loadPackCardRecords(pack, manifest).length;
+    preloaded?.cardCount ?? loadPackCardMetadataEntries(pack, manifest).length;
   const compat = checkEngineCompat(manifest.engineCompat);
   const { hasDist, distFreshness } = computeDistFreshness(pack, manifest);
   const assetNamespace =
@@ -632,7 +766,7 @@ export function getPackDetail(
 ): PackDetail {
   const manifest = readPackManifest(pack);
   const board = readPackBoard(pack, manifest);
-  const records = loadPackCardRecords(pack, manifest);
+  const records = loadPackCardMetadataEntries(pack, manifest);
   const catalog = buildCardCatalog(manifest, records);
   const summary = buildPackSummary(pack, registry, {
     manifest,
@@ -658,6 +792,208 @@ export function getPackDetail(
     cardTypes: Array.from(cardTypes).sort(),
     colors: Array.from(colors).sort(),
   };
+}
+
+function validateFormatPolicy(raw: unknown, index: number): FormatPolicy {
+  if (!isPlainObject(raw)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `formats[${index}] must be an object`,
+    );
+  }
+  if (typeof raw.formatId !== "string" || !raw.formatId.trim()) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `formats[${index}].formatId must be a non-empty string`,
+    );
+  }
+  validateLocalizedText(raw.name, `formats[${index}].name`);
+  if (raw.description !== undefined) {
+    validateLocalizedText(
+      raw.description,
+      `formats[${index}].description`,
+      true,
+    );
+  }
+  if (
+    typeof raw.seatCount !== "number" ||
+    !Number.isInteger(raw.seatCount) ||
+    raw.seatCount < 1
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `formats[${index}].seatCount must be a positive integer`,
+    );
+  }
+  if (
+    raw.minSeats !== undefined &&
+    (typeof raw.minSeats !== "number" ||
+      !Number.isInteger(raw.minSeats) ||
+      raw.minSeats < 1)
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `formats[${index}].minSeats must be a positive integer`,
+    );
+  }
+  if (
+    raw.turnSchedule !== "alternating_seat" &&
+    raw.turnSchedule !== "simultaneous_team" &&
+    raw.turnSchedule !== "n_pattern_team"
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `formats[${index}].turnSchedule is invalid`,
+    );
+  }
+  if (raw.roomKind !== "single_table" && raw.roomKind !== "team_series") {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `formats[${index}].roomKind is invalid`,
+    );
+  }
+  if (!isPlainObject(raw.deckRules) || !Array.isArray(raw.deckRules.sections)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `formats[${index}].deckRules.sections must be an array`,
+    );
+  }
+  for (let sIdx = 0; sIdx < raw.deckRules.sections.length; sIdx++) {
+    const sec = raw.deckRules.sections[sIdx];
+    if (!isPlainObject(sec)) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `formats[${index}].deckRules.sections[${sIdx}] must be an object`,
+      );
+    }
+    if (typeof sec.sectionId !== "string" || !sec.sectionId.trim()) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `formats[${index}].deckRules.sections[${sIdx}].sectionId must be a non-empty string`,
+      );
+    }
+    if (sec.label !== undefined) {
+      validateLocalizedText(
+        sec.label,
+        `formats[${index}].deckRules.sections[${sIdx}].label`,
+      );
+    }
+    if (
+      typeof sec.minCards !== "number" ||
+      !Number.isFinite(sec.minCards) ||
+      typeof sec.maxCards !== "number" ||
+      !Number.isFinite(sec.maxCards) ||
+      typeof sec.maxCopiesPerCard !== "number" ||
+      !Number.isFinite(sec.maxCopiesPerCard) ||
+      !isStringArray(sec.allowedCardTypes)
+    ) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `formats[${index}].deckRules.sections[${sIdx}] has invalid bounds or allowedCardTypes`,
+      );
+    }
+  }
+  if (!isPlainObject(raw.banlist)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `formats[${index}].banlist must be an object`,
+    );
+  }
+  for (const [cardId, limit] of Object.entries(raw.banlist)) {
+    if (typeof limit !== "number" || !Number.isFinite(limit) || limit < 0) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `formats[${index}].banlist['${cardId}'] must be a non-negative number`,
+      );
+    }
+  }
+  if (raw.overrides !== undefined) {
+    if (!isPlainObject(raw.overrides)) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `formats[${index}].overrides must be an object`,
+      );
+    }
+    for (const [cardId, patch] of Object.entries(raw.overrides)) {
+      if (!isPlainObject(patch)) {
+        throw new StudioError(
+          422,
+          "VALIDATION_ERROR",
+          `formats[${index}].overrides['${cardId}'] must be an object`,
+        );
+      }
+    }
+  }
+  return raw as FormatPolicy;
+}
+
+function validatePresetDeckSpec(raw: unknown, index: number): PresetDeckSpec {
+  if (!isPlainObject(raw)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `presets[${index}] must be an object`,
+    );
+  }
+  if (typeof raw.id !== "string" || !raw.id.trim()) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `presets[${index}].id must be a non-empty string`,
+    );
+  }
+  validateLocalizedText(raw.name, `presets[${index}].name`);
+  if (raw.description !== undefined) {
+    validateLocalizedText(
+      raw.description,
+      `presets[${index}].description`,
+      true,
+    );
+  }
+  if (!isStringArray(raw.colors)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `presets[${index}].colors must be an array of strings`,
+    );
+  }
+  if (!isStringArray(raw.formatIds)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `presets[${index}].formatIds must be an array of strings`,
+    );
+  }
+  if (!isPlainObject(raw.deck) || !isPlainObject(raw.deck.sections)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `presets[${index}].deck.sections must be an object`,
+    );
+  }
+  for (const [sectionId, cardIds] of Object.entries(raw.deck.sections)) {
+    if (!isStringArray(cardIds)) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `presets[${index}].deck.sections['${sectionId}'] must be an array of card IDs`,
+      );
+    }
+  }
+  return raw as PresetDeckSpec;
 }
 
 export async function updatePackManifest(
@@ -712,14 +1048,9 @@ export async function updatePackManifest(
         );
       }
       const seenFormats = new Set<string>();
-      for (const fmt of patch.formats) {
-        if (!fmt || typeof fmt.formatId !== "string" || !fmt.formatId.trim()) {
-          throw new StudioError(
-            422,
-            "VALIDATION_ERROR",
-            "Every format must have a non-empty formatId",
-          );
-        }
+      const validatedFormats: FormatPolicy[] = [];
+      for (let i = 0; i < patch.formats.length; i++) {
+        const fmt = validateFormatPolicy(patch.formats[i], i);
         if (seenFormats.has(fmt.formatId)) {
           throw new StudioError(
             422,
@@ -728,8 +1059,9 @@ export async function updatePackManifest(
           );
         }
         seenFormats.add(fmt.formatId);
+        validatedFormats.push(fmt);
       }
-      next.formats = patch.formats;
+      next.formats = validatedFormats;
     }
     if (patch.presets !== undefined) {
       if (!Array.isArray(patch.presets)) {
@@ -740,14 +1072,9 @@ export async function updatePackManifest(
         );
       }
       const seenPresets = new Set<string>();
-      for (const preset of patch.presets) {
-        if (!preset || typeof preset.id !== "string" || !preset.id.trim()) {
-          throw new StudioError(
-            422,
-            "VALIDATION_ERROR",
-            "Every preset must have a non-empty id",
-          );
-        }
+      const validatedPresets: PresetDeckSpec[] = [];
+      for (let i = 0; i < patch.presets.length; i++) {
+        const preset = validatePresetDeckSpec(patch.presets[i], i);
         if (seenPresets.has(preset.id)) {
           throw new StudioError(
             422,
@@ -756,9 +1083,15 @@ export async function updatePackManifest(
           );
         }
         seenPresets.add(preset.id);
+        validatedPresets.push(preset);
       }
-      next.presets = patch.presets;
+      next.presets = validatedPresets;
     }
+
+    // Dry-run catalog + preset validation in memory before mutating manifest.json on disk.
+    const records = loadPackCardMetadataEntries(pack, next);
+    const catalog = buildCardCatalog(next, records);
+    validateAllPresets(next, catalog);
 
     atomicWriteFileSync(
       resolveInsideDirForWrite(pack.packDir, "manifest.json"),
@@ -782,7 +1115,7 @@ export function validateDeckForPack(
       `Format '${formatId}' not found in pack '${pack.packId}'`,
     );
   }
-  const records = loadPackCardRecords(pack, manifest);
+  const records = loadPackCardMetadataEntries(pack, manifest);
   const catalog = buildCardCatalog(manifest, records);
   const effectiveCatalog = applyFormatOverrides(catalog, format.overrides);
   const outcome = validateDeckAgainstFormat(deck, format, effectiveCatalog);
@@ -941,7 +1274,28 @@ export async function updatePackCard(
     for (const relFile of manifest.cardFiles) {
       const full = resolveInsideDir(pack.packDir, relFile);
       if (!fs.existsSync(full)) continue;
-      const envelope = readCardFileEnvelope(full);
+      const parsed = JSON.parse(fs.readFileSync(full, "utf8")) as unknown;
+      let envelope: CardFileEnvelope;
+      if (Array.isArray(parsed)) {
+        envelope = { shape: "array", cards: parsed as CardMetadata[] };
+      } else if (
+        parsed !== null &&
+        typeof parsed === "object" &&
+        Array.isArray((parsed as { cards?: unknown }).cards)
+      ) {
+        const obj = parsed as Record<string, unknown>;
+        envelope = {
+          shape: "object",
+          raw: obj,
+          cards: obj.cards as CardMetadata[],
+        };
+      } else {
+        throw new StudioError(
+          422,
+          "INVALID_CARD_FILE",
+          `Card file ${path.basename(full)} must be a CardMetadata[] or { cards: CardMetadata[] }`,
+        );
+      }
       const idx = envelope.cards.findIndex((c) => c.cardId === cardId);
       if (idx < 0) continue;
 
@@ -973,10 +1327,10 @@ export async function updatePackCard(
               null,
               2,
             ) + "\n";
-      atomicWriteFileSync(
-        resolveInsideDirForWrite(pack.packDir, relFile),
-        serialized,
-      );
+      const writePath = resolveInsideDirForWrite(pack.packDir, relFile);
+      atomicWriteFileSync(writePath, serialized);
+      cardFileCache.delete(full);
+      cardFileCache.delete(writePath);
 
       return {
         card: updated,
@@ -1007,7 +1361,7 @@ function isRegularFile(filePath: string): boolean {
   }
 }
 
-function findPackCardMetadata(
+export function findPackCardMetadata(
   pack: DiscoveredPack,
   manifest: PackManifest,
   cardId: string,
@@ -1015,7 +1369,7 @@ function findPackCardMetadata(
   for (const relFile of manifest.cardFiles) {
     const full = resolveInsideDir(pack.packDir, relFile);
     if (!fs.existsSync(full)) continue;
-    const envelope = readCardFileEnvelope(full);
+    const { envelope } = getCachedCardFile(full);
     const found = envelope.cards.find((c) => c.cardId === cardId);
     if (found) return found;
   }

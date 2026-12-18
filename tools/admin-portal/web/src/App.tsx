@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Component, type ReactNode, useEffect, useRef, useState } from "react";
 import type {
   LlmProviderKind,
   NakamaStatusReport,
@@ -21,6 +21,46 @@ const defaults = {
   ],
   anthropic: ["https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"],
 } as const;
+const TAB_ORDER: ActiveTab[] = ["doctor", "packs", "studio", "nakama"];
+
+class StudioErrorBoundary extends Component<
+  { children: ReactNode; resetKey: string },
+  { error: Error | null }
+> {
+  override state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  override componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  override render() {
+    if (this.state.error) {
+      return (
+        <div className="panel stack" role="alert">
+          <div className="banner error">
+            View error: {this.state.error.message}
+          </div>
+          <div className="row">
+            <button
+              className="sm primary"
+              onClick={() => this.setState({ error: null })}
+            >
+              Retry View
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export function App() {
   const [tab, setTab] = useState<ActiveTab>("doctor");
   const [packs, setPacks] = useState<PackSummary[]>([]);
@@ -133,6 +173,14 @@ export function App() {
       setLlmBaseUrl(settings.llm.baseUrl);
       setLlmModel(settings.llm.model);
       setLlmApiKeyEnv(settings.llm.apiKeyEnv ?? "");
+    } else {
+      setGodotAssetDir("");
+      setNakamaUrl("http://127.0.0.1:7350");
+      setNakamaConsoleUrl("http://127.0.0.1:7351");
+      setLlmProvider("openai-compatible");
+      setLlmBaseUrl(defaults["openai-compatible"][0]);
+      setLlmModel("gpt-4o-mini");
+      setLlmApiKeyEnv(defaults["openai-compatible"][1]);
     }
     setSettingsMsg(null);
     setShowSettingsModal(true);
@@ -205,39 +253,47 @@ export function App() {
           <span>Multi-TCG Pack Studio</span>
         </div>
 
-        <nav className="nav-tabs" role="tablist" aria-label="Studio Sections">
-          <button
-            role="tab"
-            aria-selected={tab === "doctor"}
-            className={`nav-tab ${tab === "doctor" ? "active" : ""}`}
-            onClick={() => setTab("doctor")}
-          >
-            Upgrade Doctor
-          </button>
-          <button
-            role="tab"
-            aria-selected={tab === "packs"}
-            className={`nav-tab ${tab === "packs" ? "active" : ""}`}
-            onClick={() => setTab("packs")}
-          >
-            Packs &amp; Formats
-          </button>
-          <button
-            role="tab"
-            aria-selected={tab === "studio"}
-            className={`nav-tab ${tab === "studio" ? "active" : ""}`}
-            onClick={() => setTab("studio")}
-          >
-            Card Studio &amp; Inbox
-          </button>
-          <button
-            role="tab"
-            aria-selected={tab === "nakama"}
-            className={`nav-tab ${tab === "nakama" ? "active" : ""}`}
-            onClick={() => setTab("nakama")}
-          >
-            Live Nakama Ops
-          </button>
+        <nav
+          className="nav-tabs"
+          role="tablist"
+          aria-label="Studio Sections"
+          onKeyDown={(e) => {
+            const idx = TAB_ORDER.indexOf(tab);
+            let nextIdx = -1;
+            if (e.key === "ArrowRight") nextIdx = (idx + 1) % TAB_ORDER.length;
+            else if (e.key === "ArrowLeft")
+              nextIdx = (idx - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+            else if (e.key === "Home") nextIdx = 0;
+            else if (e.key === "End") nextIdx = TAB_ORDER.length - 1;
+            if (nextIdx >= 0) {
+              e.preventDefault();
+              const nextTab = TAB_ORDER[nextIdx]!;
+              setTab(nextTab);
+              document.getElementById(`studio-tab-${nextTab}`)?.focus();
+            }
+          }}
+        >
+          {(
+            [
+              ["doctor", "Upgrade Doctor"],
+              ["packs", "Packs & Formats"],
+              ["studio", "Card Studio & Inbox"],
+              ["nakama", "Live Nakama Ops"],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              id={`studio-tab-${id}`}
+              role="tab"
+              aria-selected={tab === id}
+              aria-controls={`studio-tabpanel-${id}`}
+              tabIndex={tab === id ? 0 : -1}
+              className={`nav-tab ${tab === id ? "active" : ""}`}
+              onClick={() => setTab(id)}
+            >
+              {label}
+            </button>
+          ))}
         </nav>
 
         <div className="topbar-right">
@@ -299,33 +355,41 @@ export function App() {
             </div>
           </div>
         )}
-        {tab === "doctor" && (
-          <DoctorTab
-            activePackId={activePackId}
-            onPacksChanged={() => void loadWorkspace()}
-          />
-        )}
-        {tab === "packs" && (
-          <PacksTab
-            key={activePackId}
-            packs={packs}
-            activePackId={activePackId}
-            onSelectPack={(id) => setActivePackId(id)}
-            onRefreshPacks={() => void loadWorkspace()}
-          />
-        )}
-        {tab === "studio" && (
-          <CardStudioTab
-            key={activePackId}
-            onPacksChanged={() => void loadWorkspace()}
-            packId={activePackId}
-            settings={settings}
-            onOpenSettings={openSettings}
-          />
-        )}
-        {tab === "nakama" && (
-          <NakamaOpsTab onStatusUpdated={(s) => setNakamaStatus(s)} />
-        )}
+        <StudioErrorBoundary resetKey={`${tab}:${activePackId ?? ""}`}>
+          <div
+            role="tabpanel"
+            id={`studio-tabpanel-${tab}`}
+            aria-labelledby={`studio-tab-${tab}`}
+          >
+            {tab === "doctor" && (
+              <DoctorTab
+                activePackId={activePackId}
+                onPacksChanged={() => void loadWorkspace()}
+              />
+            )}
+            {tab === "packs" && (
+              <PacksTab
+                key={activePackId}
+                packs={packs}
+                activePackId={activePackId}
+                onSelectPack={(id) => setActivePackId(id)}
+                onRefreshPacks={() => void loadWorkspace()}
+              />
+            )}
+            {tab === "studio" && (
+              <CardStudioTab
+                key={activePackId}
+                onPacksChanged={() => void loadWorkspace()}
+                packId={activePackId}
+                settings={settings}
+                onOpenSettings={openSettings}
+              />
+            )}
+            {tab === "nakama" && (
+              <NakamaOpsTab onStatusUpdated={(s) => setNakamaStatus(s)} />
+            )}
+          </div>
+        </StudioErrorBoundary>
       </main>
 
       {/* Mount External Pack Modal */}
@@ -439,8 +503,11 @@ export function App() {
             )}
 
             <div className="field">
-              <label>Godot User Asset Packs Directory</label>
+              <label htmlFor="settings-godot-dir">
+                Godot User Asset Packs Directory
+              </label>
               <input
+                id="settings-godot-dir"
                 type="text"
                 value={godotAssetDir}
                 onChange={(e) => setGodotAssetDir(e.target.value)}
@@ -449,16 +516,22 @@ export function App() {
 
             <div className="grid-2">
               <div className="field">
-                <label>Nakama HTTP Endpoint</label>
+                <label htmlFor="settings-nakama-url">
+                  Nakama HTTP Endpoint
+                </label>
                 <input
+                  id="settings-nakama-url"
                   type="text"
                   value={nakamaUrl}
                   onChange={(e) => setNakamaUrl(e.target.value)}
                 />
               </div>
               <div className="field">
-                <label>Nakama Console URL</label>
+                <label htmlFor="settings-nakama-console">
+                  Nakama Console URL
+                </label>
                 <input
+                  id="settings-nakama-console"
                   type="text"
                   value={nakamaConsoleUrl}
                   onChange={(e) => setNakamaConsoleUrl(e.target.value)}
@@ -467,8 +540,9 @@ export function App() {
             </div>
 
             <div className="field">
-              <label>Nakama Server Key</label>
+              <label htmlFor="settings-nakama-key">Nakama Server Key</label>
               <input
+                id="settings-nakama-key"
                 type="password"
                 placeholder={
                   settings?.nakama.hasServerKey
@@ -506,8 +580,9 @@ export function App() {
 
             <div className="grid-2">
               <div className="field">
-                <label>Provider</label>
+                <label htmlFor="settings-llm-provider">Provider</label>
                 <select
+                  id="settings-llm-provider"
                   value={llmProvider}
                   onChange={(e) =>
                     changeProvider(e.target.value as LlmProviderKind)
@@ -519,8 +594,9 @@ export function App() {
                 </select>
               </div>
               <div className="field">
-                <label>Model</label>
+                <label htmlFor="settings-llm-model">Model</label>
                 <input
+                  id="settings-llm-model"
                   type="text"
                   value={llmModel}
                   onChange={(e) => setLlmModel(e.target.value)}
@@ -529,8 +605,9 @@ export function App() {
             </div>
 
             <div className="field">
-              <label>API Base URL</label>
+              <label htmlFor="settings-llm-base-url">API Base URL</label>
               <input
+                id="settings-llm-base-url"
                 type="text"
                 value={llmBaseUrl}
                 onChange={(e) => setLlmBaseUrl(e.target.value)}
@@ -539,8 +616,11 @@ export function App() {
 
             <div className="grid-2">
               <div className="field">
-                <label>API Key Environment Variable</label>
+                <label htmlFor="settings-llm-key-env">
+                  API Key Environment Variable
+                </label>
                 <input
+                  id="settings-llm-key-env"
                   type="text"
                   placeholder="OPENAI_API_KEY"
                   value={llmApiKeyEnv}
@@ -558,8 +638,11 @@ export function App() {
                 )}
               </div>
               <div className="field">
-                <label>Local API Key Override (Optional)</label>
+                <label htmlFor="settings-llm-api-key">
+                  Local API Key Override (Optional)
+                </label>
                 <input
+                  id="settings-llm-api-key"
                   type="password"
                   placeholder={
                     settings?.llm.hasLocalApiKey

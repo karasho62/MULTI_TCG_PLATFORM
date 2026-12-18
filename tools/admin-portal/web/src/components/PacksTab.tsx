@@ -16,6 +16,14 @@ import {
   subscribeToJobStream,
 } from "../api.js";
 
+function parseJsonObject(raw: string, label: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(raw);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${label} must be a JSON object`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
 type Props = {
   packs: PackSummary[];
   activePackId: string | null;
@@ -24,6 +32,7 @@ type Props = {
 };
 
 type SubView = "formats" | "presets" | "board";
+const SUBVIEW_ORDER: SubView[] = ["formats", "presets", "board"];
 
 export function PacksTab({
   packs,
@@ -32,6 +41,7 @@ export function PacksTab({
   onRefreshPacks,
 }: Props) {
   const [saving, setSaving] = useState(false);
+  const [trustingPackId, setTrustingPackId] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detail, setDetail] = useState<PackDetail | null>(null);
   const [subView, setSubView] = useState<SubView>("formats");
@@ -54,6 +64,7 @@ export function PacksTab({
   const [activeJob, setActiveJob] = useState<JobRecord | null>(null);
   const jobUnsubRef = useRef<(() => void) | null>(null);
 
+  const mountedRef = useRef(true);
   const loadAbortRef = useRef<AbortController | null>(null);
   const loadGenRef = useRef(0);
   const jobGenRef = useRef(0);
@@ -92,6 +103,7 @@ export function PacksTab({
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     activePackRef.current = activePackId;
     syncedPackRef.current = null;
     formatDirty.current = false;
@@ -109,6 +121,7 @@ export function PacksTab({
     setJobLog("");
     if (activePackId) void loadDetail(activePackId);
     return () => {
+      mountedRef.current = false;
       activePackRef.current = null;
       loadGenRef.current++;
       jobGenRef.current++;
@@ -190,7 +203,7 @@ export function PacksTab({
   const handleApplyBanEntry = () => {
     if (!banCardId.trim()) return;
     try {
-      const parsed = JSON.parse(formatJson) as FormatPolicy;
+      const parsed = parseJsonObject(formatJson, "Format JSON") as FormatPolicy;
       const limit = Number.parseInt(banLimit, 10);
       const nextBanlist = { ...(parsed.banlist ?? {}) };
       if (Number.isNaN(limit) || limit < 0) {
@@ -212,19 +225,21 @@ export function PacksTab({
 
   const handleSaveFormat = async () => {
     if (!detail) return;
+    const targetPackId = detail.summary.packId;
     setSaving(true);
     setMessage(null);
     try {
-      const edited = JSON.parse(formatJson) as FormatPolicy;
+      const edited = parseJsonObject(formatJson, "Format JSON") as FormatPolicy;
       const nextFormats = detail.manifest.formats.map((f) =>
         f.formatId === selectedFormatId ? edited : f,
       );
       if (!nextFormats.some((f) => f.formatId === edited.formatId)) {
         nextFormats.push(edited);
       }
-      const updated = await studioApi.updateManifest(detail.summary.packId, {
+      const updated = await studioApi.updateManifest(targetPackId, {
         formats: nextFormats,
       });
+      if (!mountedRef.current || activePackRef.current !== targetPackId) return;
       loadAbortRef.current?.abort();
       setDetail(updated);
       formatDirty.current = false;
@@ -236,12 +251,14 @@ export function PacksTab({
       });
       onRefreshPacks();
     } catch (err) {
-      setMessage({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      if (mountedRef.current && activePackRef.current === targetPackId) {
+        setMessage({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 
@@ -255,19 +272,24 @@ export function PacksTab({
 
   const handleSavePreset = async () => {
     if (!detail) return;
+    const targetPackId = detail.summary.packId;
     setSaving(true);
     setMessage(null);
     try {
-      const edited = JSON.parse(presetJson) as PresetDeckSpec;
+      const edited = parseJsonObject(
+        presetJson,
+        "Preset JSON",
+      ) as PresetDeckSpec;
       const nextPresets = detail.manifest.presets.map((p) =>
         p.id === selectedPresetId ? edited : p,
       );
       if (!nextPresets.some((p) => p.id === edited.id)) {
         nextPresets.push(edited);
       }
-      const updated = await studioApi.updateManifest(detail.summary.packId, {
+      const updated = await studioApi.updateManifest(targetPackId, {
         presets: nextPresets,
       });
+      if (!mountedRef.current || activePackRef.current !== targetPackId) return;
       loadAbortRef.current?.abort();
       setDetail(updated);
       presetDirty.current = false;
@@ -279,46 +301,56 @@ export function PacksTab({
       });
       onRefreshPacks();
     } catch (err) {
-      setMessage({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      if (mountedRef.current && activePackRef.current === targetPackId) {
+        setMessage({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 
   const handleValidateEditedPreset = async () => {
     if (!detail) return;
+    const targetPackId = detail.summary.packId;
     setMessage(null);
     try {
-      const edited = JSON.parse(presetJson) as PresetDeckSpec;
+      const edited = parseJsonObject(
+        presetJson,
+        "Preset JSON",
+      ) as PresetDeckSpec;
       const fmtId =
-        edited.formatIds[0] ?? detail.manifest.formats[0]?.formatId ?? "";
+        (Array.isArray(edited.formatIds) ? edited.formatIds[0] : undefined) ??
+        detail.manifest.formats[0]?.formatId ??
+        "";
       const res = await studioApi.validateDeck(
-        detail.summary.packId,
+        targetPackId,
         fmtId,
         edited.deck as DeckSubmission,
       );
+      if (!mountedRef.current || activePackRef.current !== targetPackId) return;
       setValidateResult(res);
     } catch (err) {
-      setMessage({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      if (mountedRef.current && activePackRef.current === targetPackId) {
+        setMessage({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
   };
 
   const handleSaveBoard = async () => {
     if (!detail) return;
+    const targetPackId = detail.summary.packId;
     setSaving(true);
     setMessage(null);
     try {
-      const parsed = JSON.parse(boardJson) as Record<string, unknown>;
-      const updated = await studioApi.updateBoard(
-        detail.summary.packId,
-        parsed,
-      );
+      const parsed = parseJsonObject(boardJson, "Board JSON");
+      const updated = await studioApi.updateBoard(targetPackId, parsed);
+      if (!mountedRef.current || activePackRef.current !== targetPackId) return;
       loadAbortRef.current?.abort();
       setDetail(updated);
       boardDirty.current = false;
@@ -329,12 +361,14 @@ export function PacksTab({
       });
       onRefreshPacks();
     } catch (err) {
-      setMessage({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      if (mountedRef.current && activePackRef.current === targetPackId) {
+        setMessage({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 
@@ -342,12 +376,14 @@ export function PacksTab({
     setMessage(null);
     try {
       await studioApi.unmountPack(packDir);
-      onRefreshPacks();
+      if (mountedRef.current) onRefreshPacks();
     } catch (err) {
-      setMessage({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      if (mountedRef.current) {
+        setMessage({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
   };
 
@@ -427,20 +463,29 @@ export function PacksTab({
                     </span>
                     <button
                       className="sm"
+                      disabled={trustingPackId === p.packId}
                       onClick={async (e) => {
                         e.stopPropagation();
+                        setTrustingPackId(p.packId);
                         try {
                           await studioApi.setPackTrust(
                             p.packId,
                             !p.trust.trusted,
                           );
-                          onRefreshPacks();
+                          if (mountedRef.current) onRefreshPacks();
                         } catch (err) {
-                          setMessage({ kind: "error", text: String(err) });
+                          if (mountedRef.current)
+                            setMessage({ kind: "error", text: String(err) });
+                        } finally {
+                          if (mountedRef.current) setTrustingPackId(null);
                         }
                       }}
                     >
-                      {p.trust.trusted ? "Revoke Trust" : "Trust Pack Scripts"}
+                      {trustingPackId === p.packId
+                        ? "Updating..."
+                        : p.trust.trusted
+                          ? "Revoke Trust"
+                          : "Trust Pack Scripts"}
                     </button>
                     {p.studioConfigError && (
                       <div className="banner warn">{p.studioConfigError}</div>
@@ -594,10 +639,34 @@ export function PacksTab({
             </div>
           </div>
 
-          <div className="subtabs" role="tablist" aria-label="Pack Sections">
+          <div
+            className="subtabs"
+            role="tablist"
+            aria-label="Pack Sections"
+            onKeyDown={(e) => {
+              const idx = SUBVIEW_ORDER.indexOf(subView);
+              let nextIdx = -1;
+              if (e.key === "ArrowRight")
+                nextIdx = (idx + 1) % SUBVIEW_ORDER.length;
+              else if (e.key === "ArrowLeft")
+                nextIdx =
+                  (idx - 1 + SUBVIEW_ORDER.length) % SUBVIEW_ORDER.length;
+              else if (e.key === "Home") nextIdx = 0;
+              else if (e.key === "End") nextIdx = SUBVIEW_ORDER.length - 1;
+              if (nextIdx >= 0) {
+                e.preventDefault();
+                const nextView = SUBVIEW_ORDER[nextIdx]!;
+                setSubView(nextView);
+                document.getElementById(`pack-subtab-${nextView}`)?.focus();
+              }
+            }}
+          >
             <button
+              id="pack-subtab-formats"
               role="tab"
               aria-selected={subView === "formats"}
+              aria-controls="pack-subpanel-formats"
+              tabIndex={subView === "formats" ? 0 : -1}
               className={`subtab ${subView === "formats" ? "active" : ""}`}
               onClick={() => setSubView("formats")}
             >
@@ -605,16 +674,22 @@ export function PacksTab({
               {detail.manifest.formats.length})
             </button>
             <button
+              id="pack-subtab-presets"
               role="tab"
               aria-selected={subView === "presets"}
+              aria-controls="pack-subpanel-presets"
+              tabIndex={subView === "presets" ? 0 : -1}
               className={`subtab ${subView === "presets" ? "active" : ""}`}
               onClick={() => setSubView("presets")}
             >
               Presets &amp; Deck Validator ({detail.manifest.presets.length})
             </button>
             <button
+              id="pack-subtab-board"
               role="tab"
               aria-selected={subView === "board"}
+              aria-controls="pack-subpanel-board"
+              tabIndex={subView === "board" ? 0 : -1}
               className={`subtab ${subView === "board" ? "active" : ""}`}
               onClick={() => setSubView("board")}
             >
@@ -623,7 +698,12 @@ export function PacksTab({
           </div>
 
           {subView === "formats" && (
-            <div className="stack">
+            <div
+              className="stack"
+              role="tabpanel"
+              id="pack-subpanel-formats"
+              aria-labelledby="pack-subtab-formats"
+            >
               <div className="row-between">
                 <div className="row">
                   <select
@@ -684,7 +764,12 @@ export function PacksTab({
           )}
 
           {subView === "presets" && (
-            <div className="stack">
+            <div
+              className="stack"
+              role="tabpanel"
+              id="pack-subpanel-presets"
+              aria-labelledby="pack-subtab-presets"
+            >
               <div className="table-wrap">
                 <table>
                   <thead>
@@ -720,7 +805,7 @@ export function PacksTab({
                         <td>
                           {pv.errors.length === 0 ? (
                             <span className="muted">
-                              Passed validateDeckAgainstFormat
+                              Deck meets all format rules
                             </span>
                           ) : (
                             pv.errors.map((e, idx) => (
@@ -790,7 +875,12 @@ export function PacksTab({
           )}
 
           {subView === "board" && (
-            <div className="stack">
+            <div
+              className="stack"
+              role="tabpanel"
+              id="pack-subpanel-board"
+              aria-labelledby="pack-subtab-board"
+            >
               <div className="row-between">
                 <div className="row">
                   <span className="pill info">
@@ -859,10 +949,11 @@ export function PacksTab({
                 </table>
               </div>
               <div className="field">
-                <label>
+                <label htmlFor="pack-board-json">
                   Edit Board Topology JSON ({detail.manifest.boardFile})
                 </label>
                 <textarea
+                  id="pack-board-json"
                   className="code"
                   rows={16}
                   value={boardJson}

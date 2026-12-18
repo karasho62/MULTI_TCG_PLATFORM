@@ -49,8 +49,12 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
   const copyTimerRef = useRef<number | null>(null);
   const loadRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
-  const reloadReplays = async () => {
+  const reloadReplays = async (fromAction = false) => {
     const signal = loadRef.current?.signal;
+    if (fromAction) {
+      setError(null);
+      setActionBusy(true);
+    }
     try {
       const result = await studioApi.listNakamaReplays(signal);
       if (mountedRef.current && !signal?.aborted) setReplays(result.replays);
@@ -58,6 +62,8 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
       if (mountedRef.current && !signal?.aborted && !isAbortError(err)) {
         setError(err instanceof Error ? err.message : String(err));
       }
+    } finally {
+      if (fromAction && mountedRef.current) setActionBusy(false);
     }
   };
   const refreshStatus = async () => {
@@ -84,8 +90,11 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
           chosen.presets?.some((p) => p.id === prev) ? prev : pre,
         );
         await reloadReplays();
-      } else if (!s.online) {
-        setReplays([]);
+      } else {
+        setPackId("");
+        setFormatId("");
+        setPresetId("");
+        if (!s.online) setReplays([]);
       }
     } catch (err) {
       if (mountedRef.current && !signal.aborted && !isAbortError(err)) {
@@ -162,10 +171,12 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
 
   const handleInspectPack = (targetPackId: string) => {
     if (!targetPackId) return;
-    setInspectedPackId(targetPackId);
     return runAction(async () => {
       const data = await studioApi.getNakamaPack(targetPackId);
-      if (mountedRef.current) setInspectedPack(data);
+      if (mountedRef.current) {
+        setInspectedPackId(targetPackId);
+        setInspectedPack(data);
+      }
     });
   };
 
@@ -282,8 +293,9 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
           </div>
           <div className="grid-2">
             <div className="field">
-              <label>Mounted Pack</label>
+              <label htmlFor="nakama-pack-select">Mounted Pack</label>
               <select
+                id="nakama-pack-select"
                 value={packId}
                 onChange={(e) => handlePackChange(e.target.value)}
                 disabled={!status?.online}
@@ -296,8 +308,9 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               </select>
             </div>
             <div className="field">
-              <label>Format</label>
+              <label htmlFor="nakama-format-select">Format</label>
               <select
+                id="nakama-format-select"
                 value={formatId}
                 onChange={(e) => setFormatId(e.target.value)}
                 disabled={!status?.online}
@@ -310,8 +323,9 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               </select>
             </div>
             <div className="field">
-              <label>Room Mode</label>
+              <label htmlFor="nakama-mode-select">Room Mode</label>
               <select
+                id="nakama-mode-select"
                 value={roomMode}
                 onChange={(e) =>
                   setRoomMode(
@@ -326,8 +340,9 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               </select>
             </div>
             <div className="field">
-              <label>Host Preset Deck</label>
+              <label htmlFor="nakama-preset-select">Host Preset Deck</label>
               <select
+                id="nakama-preset-select"
                 value={presetId}
                 onChange={(e) => setPresetId(e.target.value)}
                 disabled={!status?.online}
@@ -478,7 +493,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               <button
                 key={p.packId}
                 className={`sm ${inspectedPackId === p.packId ? "primary" : ""}`}
-                disabled={!status?.online}
+                disabled={actionBusy || loading || !status?.online}
                 onClick={() => void handleInspectPack(p.packId)}
               >
                 Inspect {p.packId}
@@ -500,8 +515,8 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
           </h3>
           <button
             className="sm"
-            disabled={!status?.online}
-            onClick={() => void reloadReplays()}
+            disabled={actionBusy || loading || !status?.online}
+            onClick={() => void reloadReplays(true)}
           >
             Reload Replays
           </button>

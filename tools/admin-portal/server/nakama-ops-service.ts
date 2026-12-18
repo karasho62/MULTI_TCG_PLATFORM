@@ -278,22 +278,50 @@ export async function createNakamaRoom(
     seatCount?: number;
   },
 ): Promise<Record<string, unknown>> {
-  if (!input.packId || !input.formatId) {
+  const packId = typeof input.packId === "string" ? input.packId.trim() : "";
+  const formatId =
+    typeof input.formatId === "string" ? input.formatId.trim() : "";
+  if (!packId || !formatId) {
     throw new StudioError(
       400,
       "VALIDATION_ERROR",
       "packId and formatId are required to create a room",
     );
   }
+  const roomMode = input.roomMode ?? "hotseat";
+  if (
+    roomMode !== "hotseat" &&
+    roomMode !== "bot" &&
+    roomMode !== "multiplayer"
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "roomMode must be one of: hotseat, bot, multiplayer",
+    );
+  }
+  if (
+    input.seatCount !== undefined &&
+    (typeof input.seatCount !== "number" ||
+      !Number.isInteger(input.seatCount) ||
+      input.seatCount < 2 ||
+      input.seatCount > 8)
+  ) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "seatCount must be an integer between 2 and 8",
+    );
+  }
   const cfg = registry.getSettings().nakama;
   const payload: Record<string, unknown> = {
-    packId: input.packId,
-    formatId: input.formatId,
-    roomMode: input.roomMode ?? "hotseat",
+    packId,
+    formatId,
+    roomMode,
   };
   if (input.presetId) payload.presetId = input.presetId;
   if (input.botPresetId) payload.botPresetId = input.botPresetId;
-  if (typeof input.seatCount === "number") payload.seatCount = input.seatCount;
+  if (input.seatCount !== undefined) payload.seatCount = input.seatCount;
   return callNakamaRpc<Record<string, unknown>>(
     cfg,
     "tcg_room_create",

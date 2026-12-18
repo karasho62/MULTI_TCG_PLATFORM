@@ -242,7 +242,12 @@ export const studioApi = {
   getDrafts(
     packId: string,
     signal?: AbortSignal,
-  ): Promise<{ store: AuthoringStore; cards: DraftCardView[] }> {
+  ): Promise<{
+    store: Omit<AuthoringStore, "drafts"> & {
+      drafts?: AuthoringStore["drafts"];
+    };
+    cards: DraftCardView[];
+  }> {
     return requestJson(
       `/api/packs/${encodeURIComponent(packId)}/drafts`,
       signal ? { signal } : undefined,
@@ -436,17 +441,26 @@ export function subscribeToJobStream(
   let closed = false,
     finished = false,
     recovering = false;
+  const isObj = (v: unknown): v is Record<string, unknown> =>
+    v !== null && typeof v === "object" && !Array.isArray(v);
   const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/stream`);
   es.addEventListener("snapshot", (ev) => {
     if (closed || finished || recovering) return;
     try {
-      const data = JSON.parse((ev as MessageEvent<string>).data) as {
-        jobId: string;
-        status: JobRecord["status"];
-        exitCode: number | null;
-        output: string;
-      };
-      callbacks.onSnapshot(data);
+      const data: unknown = JSON.parse((ev as MessageEvent<string>).data);
+      if (
+        isObj(data) &&
+        typeof data.jobId === "string" &&
+        typeof data.status === "string" &&
+        typeof data.output === "string"
+      ) {
+        callbacks.onSnapshot({
+          jobId: data.jobId,
+          status: data.status as JobRecord["status"],
+          exitCode: typeof data.exitCode === "number" ? data.exitCode : null,
+          output: data.output,
+        });
+      }
     } catch {
       /* ignore malformed SSE frame */
     }
@@ -454,10 +468,10 @@ export function subscribeToJobStream(
   es.addEventListener("chunk", (ev) => {
     if (closed || finished || recovering) return;
     try {
-      const data = JSON.parse((ev as MessageEvent<string>).data) as {
-        chunk: string;
-      };
-      callbacks.onChunk(data.chunk);
+      const data: unknown = JSON.parse((ev as MessageEvent<string>).data);
+      if (isObj(data) && typeof data.chunk === "string") {
+        callbacks.onChunk(data.chunk);
+      }
     } catch {
       /* ignore malformed SSE frame */
     }
@@ -465,13 +479,19 @@ export function subscribeToJobStream(
   es.addEventListener("done", (ev) => {
     if (closed || finished || recovering) return;
     try {
-      const data = JSON.parse((ev as MessageEvent<string>).data) as {
-        status: JobRecord["status"];
-        exitCode: number;
-      };
-      finished = true;
-      callbacks.onDone(data);
-      es.close();
+      const data: unknown = JSON.parse((ev as MessageEvent<string>).data);
+      if (
+        isObj(data) &&
+        typeof data.status === "string" &&
+        typeof data.exitCode === "number"
+      ) {
+        finished = true;
+        callbacks.onDone({
+          status: data.status as JobRecord["status"],
+          exitCode: data.exitCode,
+        });
+        es.close();
+      }
     } catch {
       /* ignore malformed SSE frame */
     }

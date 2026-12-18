@@ -21,6 +21,9 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
     null,
   );
   const [loading, setLoading] = useState(false);
+  const [startingTask, setStartingTask] = useState(false);
+  const [cancelingJob, setCancelingJob] = useState(false);
+  const [trustingPackId, setTrustingPackId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const consoleRef = useRef<HTMLDivElement | null>(null);
 
@@ -96,8 +99,12 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
     }
   }, [streamOutput]);
 
+  const taskBusy = startingTask || streamStatus === "running";
+
   const triggerTask = async (task: string, packId?: string) => {
+    if (taskBusy) return;
     setError(null);
+    setStartingTask(true);
     try {
       const job = await studioApi.runDoctorTask(task, packId);
       if (!mountedRef.current) return;
@@ -108,6 +115,25 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
     } catch (err) {
       if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) setStartingTask(false);
+    }
+  };
+
+  const handleCancelActiveJob = async () => {
+    if (!activeJobId || cancelingJob) return;
+    setCancelingJob(true);
+    try {
+      const job = await studioApi.cancelJob(activeJobId);
+      if (mountedRef.current && jobRef.current === job.jobId) {
+        setStreamStatus(job.status);
+        setJobs((prev) => prev.map((j) => (j.jobId === job.jobId ? job : j)));
+      }
+    } catch (err) {
+      if (mountedRef.current)
+        setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) setCancelingJob(false);
     }
   };
 
@@ -196,28 +222,50 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
         <div className="row">
           <button
             className="primary"
+            disabled={taskBusy}
             onClick={() => void triggerTask("ci:fast")}
           >
             Run ci:fast
           </button>
-          <button onClick={() => void triggerTask("format:check")}>
+          <button
+            disabled={taskBusy}
+            onClick={() => void triggerTask("format:check")}
+          >
             format:check
           </button>
-          <button onClick={() => void triggerTask("build:server")}>
+          <button
+            disabled={taskBusy}
+            onClick={() => void triggerTask("build:server")}
+          >
             build:server
           </button>
           <button
             className="ok"
+            disabled={taskBusy}
             onClick={() => void triggerTask("stage:packs")}
           >
             stage:packs (All Built Packs)
           </button>
-          <button onClick={() => void triggerTask("test:godot")}>
+          <button
+            disabled={taskBusy}
+            onClick={() => void triggerTask("test:godot")}
+          >
             test:godot
           </button>
-          <button onClick={() => void triggerTask("test:nakama-smoke")}>
+          <button
+            disabled={taskBusy}
+            onClick={() => void triggerTask("test:nakama-smoke")}
+          >
             test:nakama-smoke
           </button>
+          {activeJobId && streamStatus === "running" && (
+            <button
+              className="danger"
+              onClick={() => void handleCancelActiveJob()}
+            >
+              Cancel Running Job
+            </button>
+          )}
         </div>
       </div>
 
@@ -254,8 +302,10 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                     </span>
                     <button
                       className="sm"
+                      disabled={trustingPackId === p.packId}
                       onClick={async (e) => {
                         e.stopPropagation();
+                        setTrustingPackId(p.packId);
                         try {
                           await studioApi.setPackTrust(
                             p.packId,
@@ -267,10 +317,16 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                           }
                         } catch (err) {
                           if (mountedRef.current) setError(String(err));
+                        } finally {
+                          if (mountedRef.current) setTrustingPackId(null);
                         }
                       }}
                     >
-                      {p.trust.trusted ? "Revoke Trust" : "Trust Pack Scripts"}
+                      {trustingPackId === p.packId
+                        ? "Updating..."
+                        : p.trust.trusted
+                          ? "Revoke Trust"
+                          : "Trust Pack Scripts"}
                     </button>
                     {p.studioConfigError && (
                       <div className="banner warn">{p.studioConfigError}</div>
@@ -334,9 +390,29 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                         {p.stagingDetails}
                       </div>
                     )}
+                    {!p.trust.trusted && (
+                      <div style={{ color: "var(--warn)", fontSize: 12 }}>
+                        Untrusted:{" "}
+                        {p.trust.reason ??
+                          "Click Trust Pack Scripts to enable pack gates."}
+                      </div>
+                    )}
+                    {p.distFreshness !== "fresh" && (
+                      <div style={{ color: "var(--warn)", fontSize: 12 }}>
+                        dist/ {p.distFreshness}: run pack:build
+                        {p.trust.trusted ? "" : " (after trusting scripts)"}.
+                      </div>
+                    )}
+                    {p.stagingStatus === "unstaged" && p.hasDist && (
+                      <div className="muted" style={{ fontSize: 12 }}>
+                        Built dist/ is unstaged: run stage:packs above.
+                      </div>
+                    )}
                     {p.compat.errors.length === 0 &&
                       p.compat.warnings.length === 0 &&
-                      p.stagingStatus !== "stale" && (
+                      p.trust.trusted &&
+                      p.distFreshness === "fresh" &&
+                      p.stagingStatus === "fresh" && (
                         <span className="muted">
                           Matches {p.compat.protocolVersion} / SDK{" "}
                           {p.compat.sdkApiVersion}
@@ -347,11 +423,13 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                     <div className="row">
                       <button
                         className="sm"
-                        disabled={!p.trust.trusted}
+                        disabled={!p.trust.trusted || taskBusy}
                         title={
-                          p.trust.trusted
-                            ? "Run pack typecheck"
-                            : "Trust pack scripts to run pack gates"
+                          !p.trust.trusted
+                            ? "Trust pack scripts to run pack gates"
+                            : taskBusy
+                              ? "Wait for the active job to finish"
+                              : "Run pack typecheck"
                         }
                         onClick={() =>
                           void triggerTask("pack:typecheck", p.packId)
@@ -361,11 +439,13 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                       </button>
                       <button
                         className="sm"
-                        disabled={!p.trust.trusted}
+                        disabled={!p.trust.trusted || taskBusy}
                         title={
-                          p.trust.trusted
-                            ? "Run pack tests"
-                            : "Trust pack scripts to run pack gates"
+                          !p.trust.trusted
+                            ? "Trust pack scripts to run pack gates"
+                            : taskBusy
+                              ? "Wait for the active job to finish"
+                              : "Run pack tests"
                         }
                         onClick={() => void triggerTask("pack:test", p.packId)}
                       >
@@ -373,11 +453,13 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                       </button>
                       <button
                         className="sm"
-                        disabled={!p.trust.trusted}
+                        disabled={!p.trust.trusted || taskBusy}
                         title={
-                          p.trust.trusted
-                            ? "Build pack"
-                            : "Trust pack scripts to run pack gates"
+                          !p.trust.trusted
+                            ? "Trust pack scripts to run pack gates"
+                            : taskBusy
+                              ? "Wait for the active job to finish"
+                              : "Build pack"
                         }
                         onClick={() => void triggerTask("pack:build", p.packId)}
                       >
@@ -406,21 +488,11 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
             <h3 className="panel-title">Live Job Console</h3>
             {activeJobId && streamStatus === "running" && (
               <button
-                onClick={async () => {
-                  try {
-                    const job = await studioApi.cancelJob(activeJobId);
-                    if (
-                      mountedRef.current &&
-                      jobRef.current === job.jobId &&
-                      job.status !== "running"
-                    )
-                      setStreamStatus(job.status);
-                  } catch (err) {
-                    if (mountedRef.current) setError(String(err));
-                  }
-                }}
+                className="sm danger"
+                disabled={cancelingJob}
+                onClick={() => void handleCancelActiveJob()}
               >
-                Cancel Job
+                {cancelingJob ? "Cancelling..." : "Cancel Job"}
               </button>
             )}
             {streamStatus && (
@@ -449,6 +521,9 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
                 if (found) {
                   setStreamOutput(appendBoundedLog("", found.output));
                   setStreamStatus(found.status);
+                } else {
+                  setStreamOutput("");
+                  setStreamStatus(null);
                 }
               }}
             >
