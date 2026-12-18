@@ -18,11 +18,13 @@ func _init() -> void:
 	_banner = PanelContainer.new()
 	_banner.visible = false
 	_banner.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_banner.anchor_left = 0.25
-	_banner.anchor_right = 0.75
+	_banner.anchor_left = 0.15
+	_banner.anchor_right = 0.85
 	_banner.anchor_top = 0.42
 	_banner.anchor_bottom = 0.52
 	_banner_label = Label.new()
+	_banner_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_banner_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_banner_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_banner_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	_banner_label.add_theme_font_size_override("font_size", 22)

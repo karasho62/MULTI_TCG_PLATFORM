@@ -245,7 +245,8 @@ func setup(
 	var card_id := TcgUtils.as_string(entity.get("cardId", ""))
 	card_meta = _assets.get_card_meta(pack_id, card_id)
 	var colors := TcgUtils.as_array(card_meta.get("colors"))
-	var primary_color: Color = TcgThemeFactory.faction_color(TcgUtils.as_string(colors[0]) if colors.size() > 0 else "colorless")
+	var primary_key := TcgUtils.as_string(colors[0]).to_lower() if colors.size() > 0 else "colorless"
+	var primary_color: Color = TcgThemeFactory.faction_color(primary_key)
 
 	var has_link := false
 	for b in TcgUtils.as_array(entity.get("badges", [])):
@@ -268,10 +269,15 @@ func setup(
 		"panel",
 		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL_ELEVATED, border_col, 8, border_w, 4),
 	)
+	var hdr_bg := Color("#111827") if primary_key == "black" else primary_color.darkened(0.25)
 	_header_bar.add_theme_stylebox_override(
 		"panel",
-		TcgThemeFactory.make_panel_style(primary_color.darkened(0.25), primary_color, 4, 1, 3),
+		TcgThemeFactory.make_panel_style(hdr_bg, primary_color, 4, 1, 3),
 	)
+	var hdr_lum := hdr_bg.get_luminance()
+	_cost_label.add_theme_color_override("font_color", Color("#0f172a") if hdr_lum > 0.50 else Color.WHITE)
+	var chip_col := Color("#1e293b") if hdr_lum > 0.50 else (Color.WHITE if hdr_lum > 0.35 else Color("#fef08a"))
+	_seat_chip.add_theme_color_override("font_color", chip_col)
 
 	var lv: Variant = card_meta.get("level")
 	var cost: Variant = card_meta.get("cost")
