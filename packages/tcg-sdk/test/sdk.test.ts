@@ -934,6 +934,12 @@ test("Pack builder confines inputs, validates exports and emits portable ES5", a
       build({ presets: "bad" }),
       /Invalid presets in manifest/,
     );
+    for (const badPreset of [[null], [["bad"]]]) {
+      await assert.rejects(
+        build({ presets: badPreset }),
+        /Invalid preset entry at index 0/,
+      );
+    }
     write("cards.json", []);
     await assert.rejects(build(), /Missing cards in cards\.json/);
     for (const key of ["cardId", "setId", "cardType", "name"]) {
@@ -1236,4 +1242,257 @@ test("property invariant sweep: TriggerScheduler pruning across seeded multi-sea
   assert.equal(done.prompt, null);
   assert.deepEqual(ctx.state.log, ["emit"]);
   assert.equal(frame.bindings.out, "emit");
+});
+
+test("ContinuationStack edge cases: bounds clamping, pause idempotency, JSON round-trip, and nested fx.when", () => {
+  const r1: EntityRef = { entityId: "E-1", generation: 0 };
+  const r2: EntityRef = { entityId: "E-2", generation: 0 };
+  const r3: EntityRef = { entityId: "E-3", generation: 0 };
+  const sourceRef: EntityRef = { entityId: "SRC", generation: 0 };
+  const initialBindings: Record<string, unknown> = { seed: 7 };
+  const steps: EffectStep[] = [
+    {
+      step: "choose_entities",
+      bind: "impossibleStrict",
+      seatIndex: 0,
+      label: { en: "Strict min>max" },
+      min: 3,
+      max: 2,
+      strictMin: true,
+      candidateRefs: [r1, r2, r3],
+    },
+    {
+      step: "choose_entities",
+      bind: "nanMax",
+      seatIndex: 0,
+      label: { en: "NaN max" },
+      min: 1,
+      max: Number.NaN,
+      candidateRefs: [r1, r2],
+    },
+    {
+      step: "choose_entities",
+      bind: "clamped",
+      seatIndex: 0,
+      label: { en: "Clamped min>max" },
+      min: 3,
+      max: 1,
+      ordered: true,
+      candidateRefs: [r1, r2, r3],
+    },
+    fx.when(
+      "clamped",
+      [
+        fx.chooseOption("branchOpt", 0, { en: "Branch" }, [
+          {
+            id: "inner",
+            label: { en: "Inner" },
+            description: { en: "Run inner" },
+          },
+        ]),
+        fx.when("branchOpt", [fx.op("inner_op", { n: 1 })]),
+      ],
+      [fx.op("else_op", { n: 2 })],
+    ),
+    fx.op("outer_op", {}, "outerOut"),
+  ];
+
+  const frame = createContinuationFrame({
+    frameId: "cont-edge",
+    sourceRef,
+    controllerSeat: 0,
+    cardId: "C-EDGE",
+    abilityId: "ab-edge",
+    steps,
+    initialBindings,
+  });
+  // Mutating caller inputs must not leak into frame
+  sourceRef.generation = 99;
+  steps.pop();
+  initialBindings.seed = 999;
+  assert.equal(frame.sourceRef.generation, 0);
+  assert.equal(frame.remaining.length, 5);
+  assert.equal(frame.bindings.seed, 7);
+
+  let seq = 0;
+  const ctx = {
+    state: { ops: [] as string[] },
+    executeOp: (s: { ops: string[] }, op: string) => {
+      s.ops.push(op);
+      return `res:${op}`;
+    },
+    allocatePromptId: () => `edge-p-${++seq}`,
+  };
+
+  // Strict min>max & NaN max skipped; clamped min>max caps min<=max<=1
+  const pause1 = advanceContinuation(frame, ctx);
+  assert.equal(pause1.done, false);
+  assert.deepEqual(frame.bindings.impossibleStrict, []);
+  assert.deepEqual(frame.bindings.nanMax, []);
+  assert.equal(pause1.prompt?.kind, "select_entities");
+  assert.equal(pause1.prompt.min, 1);
+  assert.equal(pause1.prompt.max, 1);
+  assert.equal(pause1.prompt.ordered, true);
+
+  // Idempotent advance while paused
+  const pause1Again = advanceContinuation(frame, ctx);
+  assert.deepEqual(pause1Again, pause1);
+  assert.equal(seq, 1);
+
+  // JSON round-trip mid-pause and resume
+  const restored = JSON.parse(JSON.stringify(frame)) as ContinuationFrame;
+  assert.equal(resumeContinuation(restored, "edge-p-1", [r2]), true);
+  // Resuming again after prompt cleared fails cleanly
+  assert.equal(resumeContinuation(restored, "edge-p-1", [r1]), false);
+
+  const pause2 = advanceContinuation(restored, ctx);
+  assert.equal(pause2.done, false);
+  assert.equal(pause2.prompt?.kind, "choose_option");
+  assert.equal(pause2.prompt.options[0]?.description?.en, "Run inner");
+  assert.equal(resumeContinuation(restored, "edge-p-2", "inner"), true);
+
+  const finished = advanceContinuation(restored, ctx);
+  assert.equal(finished.done, true);
+  assert.equal(finished.prompt, null);
+  assert.deepEqual(ctx.state.ops, ["inner_op", "outer_op"]);
+  assert.equal("undefined" in restored.bindings, false);
+  assert.equal(restored.bindings.outerOut, "res:outer_op");
+});
+
+test("ResourceShieldKit edge cases: preferConsumable, cost > 8 validation, and safe interleaved team stacks", () => {
+  const mk = (id: string, active: boolean, consumable: boolean) => ({
+    ref: { entityId: id, generation: 0 } as EntityRef,
+    active,
+    consumable,
+  });
+  const pool = [
+    mk("n-rested", false, false),
+    mk("c-1", true, true),
+    mk("n-1", true, false),
+    mk("c-rested", false, true),
+    mk("c-2", true, true),
+    mk("n-2", true, false),
+  ];
+  assert.deepEqual(suggestResourcePayment(pool, 3, false), [
+    { entityId: "n-1", generation: 0 },
+    { entityId: "n-2", generation: 0 },
+    { entityId: "c-1", generation: 0 },
+  ]);
+  assert.deepEqual(suggestResourcePayment(pool, 3, true), [
+    { entityId: "c-1", generation: 0 },
+    { entityId: "c-2", generation: 0 },
+    { entityId: "n-1", generation: 0 },
+  ]);
+  assert.equal(
+    validateResourcePayment(pool, [pool[0]!.ref, pool[2]!.ref], 2),
+    false,
+  );
+  assert.equal(
+    validateResourcePayment(pool, null as unknown as EntityRef[], 0),
+    false,
+  );
+
+  // Cost > 8 exercises Object.create(null) seen-map path safely even with __proto__/constructor ids
+  const largePool = [
+    "__proto__",
+    "constructor",
+    "toString",
+    ...Array.from({ length: 7 }, (_, i) => `res-${i}`),
+  ].map((id) => mk(id, true, false));
+  const largeSuggest = suggestResourcePayment(largePool, 10);
+  assert.equal(largeSuggest?.length, 10);
+  assert.equal(validateResourcePayment(largePool, largeSuggest!, 10), true);
+  assert.equal(
+    validateResourcePayment(
+      largePool,
+      [...largeSuggest!.slice(0, 9), largeSuggest![0]!],
+      10,
+    ),
+    false,
+  );
+
+  // Uneven decks + surplus preservation
+  const dA = ["a1", "a2", "a3"];
+  const dB = ["b1"];
+  assert.deepEqual(buildInterleavedTeamStack([dA, dB], 2), ["a1", "b1", "a2"]);
+  assert.deepEqual(dA, ["a3"]);
+  assert.deepEqual(dB, []);
+
+  // Invalid/non-finite cardsPerMember must not hang or mutate decks
+  const safeDeck = ["x1", "x2"];
+  for (const badCount of [0, -2, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.deepEqual(buildInterleavedTeamStack([safeDeck], badCount), []);
+  }
+  assert.deepEqual(buildInterleavedTeamStack([], 3), []);
+  assert.deepEqual(buildInterleavedTeamStack([[]], 3), []);
+  assert.deepEqual(safeDeck, ["x1", "x2"]);
+});
+
+test("StackKit edge cases: CCW ring, unknown start/remove seats, and wraparound elimination pass tracking", () => {
+  const fourSeats = [
+    { seatIndex: 0, playerId: "p0", eliminated: false },
+    { seatIndex: 1, playerId: "p1", eliminated: false },
+    { seatIndex: 2, playerId: "p2", eliminated: true },
+    { seatIndex: 3, playerId: "p3", eliminated: false },
+  ];
+  const ccw = openPriorityWindow({
+    windowId: "ccw",
+    seats: fourSeats,
+    startSeat: 1,
+    direction: "counterclockwise",
+    includeStart: false,
+  });
+  assert.deepEqual(ccw.order, [0, 3, 1]);
+  assert.equal(currentPrioritySeat(ccw), 0);
+
+  const missingStart = openPriorityWindow({
+    windowId: "missing",
+    seats: fourSeats,
+    startSeat: 99,
+  });
+  assert.equal(missingStart.closed, true);
+  assert.equal(currentPrioritySeat(missingStart), null);
+  assert.deepEqual(removePrioritySeat(missingStart, 0), {
+    closed: true,
+    nextSeat: null,
+  });
+
+  // Wraparound elimination: 0 acts -> 1 passes -> 2 passes -> current=0 (consecutivePasses=2)
+  const ring = openPriorityWindow({
+    windowId: "wrap",
+    seats: [
+      { seatIndex: 0, playerId: "p0", eliminated: false },
+      { seatIndex: 1, playerId: "p1", eliminated: false },
+      { seatIndex: 2, playerId: "p2", eliminated: false },
+    ],
+    startSeat: 0,
+    includeStart: true,
+  });
+  assert.equal(recordPriorityAction(ring).nextSeat, 1);
+  assert.equal(recordPriorityPass(ring).nextSeat, 2);
+  assert.equal(recordPriorityPass(ring).nextSeat, 0);
+  // Removing unknown seat is a no-op
+  assert.deepEqual(removePrioritySeat(ring, 77), {
+    closed: false,
+    nextSeat: 0,
+  });
+  assert.equal(ring.consecutivePasses, 2);
+
+  // Removing seat 2 (just passed before current holder 0) decrements consecutivePasses 2 -> 1
+  const wrapCopy = structuredClone(ring);
+  assert.deepEqual(removePrioritySeat(wrapCopy, 2), {
+    closed: false,
+    nextSeat: 0,
+  });
+  assert.equal(wrapCopy.consecutivePasses, 1);
+  assert.deepEqual(recordPriorityPass(wrapCopy), {
+    closed: true,
+    nextSeat: null,
+  });
+
+  // Removing current holder 0 when 1 & 2 already passed closes immediately
+  assert.deepEqual(removePrioritySeat(ring, 0), {
+    closed: true,
+    nextSeat: null,
+  });
 });

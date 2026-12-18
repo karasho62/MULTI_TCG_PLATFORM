@@ -61,7 +61,12 @@ export function validateResourcePayment(
   chosenRefs: readonly EntityRef[],
   cost: number,
 ): boolean {
-  if (chosenRefs.length !== cost || resources.length < cost) return false;
+  if (
+    !Array.isArray(chosenRefs) ||
+    chosenRefs.length !== cost ||
+    resources.length < cost
+  )
+    return false;
   if (cost === 0) return true;
   const seen: Record<string, boolean> | null =
     cost > 8 ? Object.create(null) : null;
@@ -99,10 +104,24 @@ export function buildInterleavedTeamStack<T>(
   cardsPerMember: number,
 ): T[] {
   const stack: T[] = [];
-  if (cardsPerMember <= 0 || memberDecks.length === 0) return stack;
+  if (
+    typeof cardsPerMember !== "number" ||
+    !isFinite(cardsPerMember) ||
+    Math.floor(cardsPerMember) !== cardsPerMember ||
+    cardsPerMember <= 0 ||
+    memberDecks.length === 0
+  ) {
+    return stack;
+  }
+  let maxDeckLen = 0;
   const taken: number[] = [];
-  for (let m = 0; m < memberDecks.length; m++) taken.push(0);
-  for (let round = 0; round < cardsPerMember; round++) {
+  for (let m = 0; m < memberDecks.length; m++) {
+    taken.push(0);
+    const len = memberDecks[m]!.length;
+    if (len > maxDeckLen) maxDeckLen = len;
+  }
+  const rounds = Math.min(cardsPerMember, maxDeckLen);
+  for (let round = 0; round < rounds; round++) {
     for (let m = 0; m < memberDecks.length; m++) {
       const deck = memberDecks[m]!;
       if (round < deck.length) {

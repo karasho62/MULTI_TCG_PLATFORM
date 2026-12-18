@@ -120,13 +120,15 @@ export function advanceContinuation<TState>(
     if (next.step === "choose_entities") {
       if (
         next.candidateRefs.length === 0 ||
-        next.max <= 0 ||
-        (next.strictMin === true && next.candidateRefs.length < next.min)
+        !(next.max > 0) ||
+        (next.strictMin === true &&
+          (next.candidateRefs.length < next.min || next.min > next.max))
       ) {
         frame.bindings[next.bind] = [];
         continue;
       }
-      const min = Math.min(Math.max(0, next.min), next.candidateRefs.length);
+      const max = Math.min(next.max, next.candidateRefs.length);
+      const min = Math.min(Math.max(0, next.min), max);
       let candidateMeta: Record<string, PromptCandidateMeta> | undefined;
       if (ctx.describeCandidate) {
         const collected: Record<string, PromptCandidateMeta> =
@@ -149,7 +151,7 @@ export function advanceContinuation<TState>(
         seatIndex: next.seatIndex,
         label: next.label,
         min,
-        max: Math.min(Math.max(min, next.max), next.candidateRefs.length),
+        max,
         ordered: next.ordered === true,
         candidateRefs: next.candidateRefs.map((r) => ({ ...r })),
         ...(candidateMeta !== undefined ? { candidateMeta } : {}),
