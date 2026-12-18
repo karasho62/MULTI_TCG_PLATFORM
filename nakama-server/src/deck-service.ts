@@ -84,15 +84,16 @@ export function listUserDecks(
   const decks: StoredDeck[] = [];
   let cursor: string | undefined;
   for (let i = 0; i < 20; i++) {
+    const prevCursor = cursor;
     const page = listUserDecksPage(nk, userId, {
       ...(packId ? { packId } : {}),
       ...(cursor ? { cursor } : {}),
     });
     decks.push(...page.decks);
     cursor = page.cursor;
-    if (!cursor) break;
+    if (!cursor || cursor === prevCursor) break;
   }
-  return decks.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  return decks.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
 }
 
 export function listUserDecksPage(
@@ -106,6 +107,7 @@ export function listUserDecksPage(
   const items: StoredDeck[] = [];
   const maxPages = packId ? 100 : 1;
   for (let i = 0; i < maxPages; i++) {
+    const prevCursor = nextCursor;
     const result = nk.storageList(
       userId,
       DECK_COLLECTION,
@@ -113,14 +115,15 @@ export function listUserDecksPage(
       nextCursor,
     );
     for (const obj of result.objects ?? []) {
+      if (!isPlainObject(obj?.value)) continue;
       const val = obj.value as StoredDeck;
       if (!packId || val.packId === packId)
         items.push({ ...val, version: obj.version });
     }
     nextCursor = result.cursor;
-    if (!nextCursor || items.length > 0) break;
+    if (!nextCursor || nextCursor === prevCursor || items.length > 0) break;
   }
-  items.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  items.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
   return { decks: items, ...(nextCursor ? { cursor: nextCursor } : {}) };
 }
 

@@ -534,9 +534,12 @@ export const matchJoin: nkruntime.MatchJoinFunction = (
   if (seatJoined) {
     syncClocks(closure, nowMs, logger);
     broadcastProjections(closure, dispatcher, nowMs, logger);
-  } else
+  } else {
+    const clockJson =
+      presences.length > 1 ? buildClockJson(closure, nowMs, logger) : undefined;
     for (const p of presences)
-      sendProjectionTo(closure, dispatcher, p, nowMs, logger);
+      sendProjectionTo(closure, dispatcher, p, nowMs, logger, clockJson);
+  }
   return { state };
 };
 
@@ -828,6 +831,7 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
         if (closure.lastBotIdleRevision !== currentRev) {
           let botRejected = false;
           for (const botSeat of closure.botSeats) {
+            if (closure.eliminatedSeats[botSeat]) continue;
             const proj = closure.authority.project({
               kind: "seat",
               seatIndex: botSeat,

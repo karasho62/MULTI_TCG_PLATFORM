@@ -3033,4 +3033,243 @@ describe("bot-first cooldown, reject backoff, and human disconnect pause", () =>
       matchTerminate(...bArgs, 0);
     }
   });
+
+  it("handles spectator reconnect, overlapping seat reconnect, matchmaking cancellation, replay pagination, and storage error sanitization", (t) => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const { ember, tide } = demoDecks(h);
+
+    // 1. Overlapping seat reconnect + multi-spectator reconnect & OP_SYNC isolation
+    let nowMs = 5_000_000;
+    t.mock.method(Date, "now", () => nowMs);
+    const d = createMockDispatcher();
+    const ctx = createMockContext({ matchId: "spec-reconn.test" });
+    const init = matchInit(ctx, logger, h.nk, {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      roomMode: "multiplayer",
+      allowSpectators: true,
+      hostUserId: "p0",
+      seats: [
+        {
+          seatIndex: 0,
+          userId: "p0",
+          displayName: "P0",
+          isBot: false,
+          deck: ember,
+        },
+        {
+          seatIndex: 1,
+          userId: "p1",
+          displayName: "P1",
+          isBot: false,
+          deck: tide,
+        },
+      ],
+    });
+    const args = [ctx, logger, h.nk, d, 1, init.state] as const;
+    try {
+      const p0a = createMockPresence("p0", { sessionId: "s-p0-1" });
+      const p0b = createMockPresence("p0", { sessionId: "s-p0-2" });
+      const p1 = createMockPresence("p1", { sessionId: "s-p1-1" });
+      const sp1 = createMockPresence("sp1", { sessionId: "s-sp1-1" });
+      const sp2 = createMockPresence("sp2", { sessionId: "s-sp2-1" });
+      const sp1Re = createMockPresence("sp1", { sessionId: "s-sp1-2" });
+
+      assert.equal(matchJoinAttempt(...args, p0a, {})?.accept, true);
+      assert.equal(matchJoinAttempt(...args, p1, {})?.accept, true);
+      matchJoin(...args, [p0a, p1]);
+
+      // Batch of 2 spectators joins without disturbing playing clocks
+      assert.equal(
+        matchJoinAttempt(...args, sp1, { spectator: "true" })?.accept,
+        true,
+      );
+      assert.equal(
+        matchJoinAttempt(...args, sp2, { spectator: "true" })?.accept,
+        true,
+      );
+      matchJoin(...args, [sp1, sp2]);
+      const specProjs = d
+        .byOpCode(OP_PROJECTION)
+        .map((m) => d.parseJson<RecipientProjection>(m))
+        .filter((p) => p.viewer.kind === "spectator");
+      assert.equal(specProjs.length, 2);
+
+      // Spectator disconnects and reconnects cleanly, then syncs via OP_SYNC
+      matchLeave(...args, [sp1]);
+      nowMs += 10_000;
+      matchLoop(...args, []);
+      assert.equal(
+        matchJoinAttempt(...args, sp1Re, { spectator: "true" })?.accept,
+        true,
+      );
+      matchJoin(...args, [sp1Re]);
+      const beforeSync = d.byOpCode(OP_PROJECTION).length;
+      matchLoop(...args, [createMatchMessage(sp1Re, OP_SYNC, {})]);
+      assert.equal(d.byOpCode(OP_PROJECTION).length, beforeSync + 1);
+      const latestSpecProj = d.parseJson<RecipientProjection>(
+        d.byOpCode(OP_PROJECTION).at(-1)!,
+      );
+      assert.equal(latestSpecProj.viewer.kind, "spectator");
+
+      // Overlapping seat reconnect: p0b joins before p0a leaves -> seat 0 stays connected!
+      assert.equal(matchJoinAttempt(...args, p0b, {})?.accept, true);
+      matchJoin(...args, [p0b]);
+      matchLeave(...args, [p0a]);
+      const afterOldLeave = d.parseJson<ClockSnapshot>(
+        d.byOpCode(OP_CLOCKS).at(-1)!,
+      );
+      assert.equal(afterOldLeave.seats[0]?.connected, true);
+
+      // Only when p0b also leaves does seat 0 enter disconnected grace (even though sp1Re remains!)
+      matchLeave(...args, [p0b]);
+      const afterLastLeave = d.parseJson<ClockSnapshot>(
+        d.byOpCode(OP_CLOCKS).at(-1)!,
+      );
+      assert.equal(afterLastLeave.seats[0]?.connected, false);
+    } finally {
+      matchTerminate(...args, 0);
+    }
+
+    // 2. Matchmaking cancellation / waiting-phase timeout abort
+    let mmNow = 6_000_000;
+    t.mock.method(Date, "now", () => mmNow);
+    const mmRawId = matchmakerMatched(
+      createMockContext({ executionMode: "matchmaker" }),
+      logger,
+      h.nk,
+      [
+        {
+          presence: createMockPresence("mm-a"),
+          properties: { packId: "demo-elements", formatId: "demo-1v1" },
+        },
+        {
+          presence: createMockPresence("mm-b"),
+          properties: { packId: "demo-elements", formatId: "demo-1v1" },
+        },
+      ],
+    );
+    assert.equal(typeof mmRawId, "string");
+    const mmId = mmRawId as string;
+    const mmCreated = h.createdMatches.find((m) => m.matchId === mmId)!;
+    const mmCtx = createMockContext({ matchId: mmId });
+    const mmDisp = createMockDispatcher();
+    const mmInit = matchInit(mmCtx, logger, h.nk, {
+      ...mmCreated.params,
+      waitingTimeoutMs: 5_000,
+    });
+    const mmArgs = [mmCtx, logger, h.nk, mmDisp, 1, mmInit.state] as const;
+    const mmA = createMockPresence("mm-a", { sessionId: "s-mm-a" });
+    matchJoinAttempt(...mmArgs, mmA, {});
+    matchJoin(...mmArgs, [mmA]);
+    // While waiting_for_players, OP_INTENT is rejected cleanly
+    matchLoop(...mmArgs, [
+      createMatchMessage(mmA, OP_INTENT, {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: mmId,
+        requestId: "mm-early",
+        expectedRevision: 0,
+        intent: { kind: "concede" },
+      }),
+    ]);
+    assert.equal(
+      mmDisp.parseJson<{ code: string }>(mmDisp.byOpCode(OP_RECEIPT).at(-1)!)
+        .code,
+      "INVALID_REQUEST",
+    );
+    // Player B cancels / never joins -> waitingTimeoutMs expires -> match closes & kicks mmA with 0 replays
+    mmNow += 6_000;
+    const endedLoop = matchLoop(...mmArgs, []);
+    assert.equal(endedLoop, null);
+    assert.deepEqual(
+      mmDisp.kicked.flat().map((p) => p.sessionId),
+      ["s-mm-a"],
+    );
+    assert.equal(listUserReplays(h.nk, "mm-a").length, 0);
+    assert.equal(JSON.parse(matchSignal(...mmArgs, "")!.data!).revision, -1);
+
+    // 3. Replay cursor pagination across 5 replays + null storage row + storage error sanitization
+    for (let i = 0; i < 5; i++) {
+      const rec = buildRealDemoReplay(h, {
+        replayId: `rep-pg-${i}`,
+        recordedAtMs: 1_000 + i * 100,
+        matchId: `m-pg-${i}`,
+      });
+      saveMatchReplay(h.nk, rec, ["u0", "u1"]);
+    }
+    h.storage.set("u0::tcg_user_replays::bad-corrupt", {
+      collection: "tcg_user_replays",
+      key: "bad-corrupt",
+      userId: "u0",
+      value: null as unknown as Record<string, unknown>,
+      version: "v-bad",
+      permissionRead: 1,
+      permissionWrite: 0,
+      createTime: 0,
+      updateTime: 0,
+    });
+    const u0Ctx = createMockContext({ userId: "u0" });
+    const seenIds: string[] = [];
+    let cursor: string | undefined;
+    for (let p = 0; p < 5; p++) {
+      const res = parseRpc<{
+        replays: Array<{ replayId: string }>;
+        cursor?: string;
+      }>(
+        rpcReplayList(
+          u0Ctx,
+          logger,
+          h.nk,
+          JSON.stringify({ limit: 2, ...(cursor ? { cursor } : {}) }),
+        ),
+      );
+      assert.equal(res.ok, true);
+      if (res.ok) {
+        for (const r of res.value.replays) seenIds.push(r.replayId);
+        cursor = res.value.cursor;
+        if (!cursor) break;
+      }
+    }
+    assert.deepEqual(seenIds, [
+      "rep-pg-4",
+      "rep-pg-3",
+      "rep-pg-2",
+      "rep-pg-1",
+      "rep-pg-0",
+    ]);
+
+    // Storage failures inside RPC wrappers return sanitized INTERNAL_ERROR (never raw DB errors)
+    const origList = h.nk.storageList;
+    const origRead = h.nk.storageRead;
+    h.nk.storageList = () => {
+      throw new Error("postgres connection refused: host=10.0.0.5");
+    };
+    h.nk.storageRead = () => {
+      throw new Error("postgres connection refused: host=10.0.0.5");
+    };
+    for (const raw of [
+      rpcDeckList(u0Ctx, logger, h.nk, "{}"),
+      rpcReplayList(u0Ctx, logger, h.nk, "{}"),
+      rpcRoomStatus(
+        u0Ctx,
+        logger,
+        h.nk,
+        JSON.stringify({ roomCode: "ABCDEF" }),
+      ),
+    ]) {
+      const parsed = parseRpc(raw);
+      assert.equal(parsed.ok, false);
+      if (!parsed.ok) assert.equal(parsed.error, "INTERNAL_ERROR");
+    }
+    assert.ok(
+      logger.entries.some(
+        (e) =>
+          e.level === "error" &&
+          e.args.some((a) => String(a).includes("10.0.0.5")),
+      ),
+    );
+    h.nk.storageList = origList;
+    h.nk.storageRead = origRead;
+  });
 });
