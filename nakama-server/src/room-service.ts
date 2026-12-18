@@ -219,6 +219,14 @@ export function createPrivateRoom(
     pack.module.validateDeck(candidate, format, effectiveCatalog).ok
       ? candidate
       : hostDeck;
+  const botDeck =
+    mode === "bot"
+      ? input.botPresetId
+        ? resolveDeckSelection(nk, userId, input.packId, input.formatId, {
+            presetId: input.botPresetId,
+          })
+        : fallbackDeck
+      : null;
   const seats: RoomSeatSlot[] = [];
   for (let i = 0; i < seatCount; i++) {
     const team = format.teams?.find((t) => t.seats.indexOf(i) >= 0);
@@ -243,11 +251,6 @@ export function createPrivateRoom(
         deck: i % 2 === 1 ? fallbackDeck : hostDeck,
       });
     } else if (mode === "bot") {
-      const botDeck = input.botPresetId
-        ? resolveDeckSelection(nk, userId, input.packId, input.formatId, {
-            presetId: input.botPresetId,
-          })
-        : fallbackDeck;
       seats.push({
         seatIndex: i,
         ...(team ? { teamId: team.teamId } : {}),
@@ -540,12 +543,14 @@ export function joinTeamSeries(
       series.formatId,
       input,
     );
-    if (input.team === "A") {
-      board.teamAUserId = userId;
-      board.teamADeck = deck;
-    } else {
-      board.teamBUserId = userId;
-      board.teamBDeck = deck;
+    if (board.matchId === null) {
+      if (input.team === "A") {
+        board.teamAUserId = userId;
+        board.teamADeck = deck;
+      } else {
+        board.teamBUserId = userId;
+        board.teamBDeck = deck;
+      }
     }
 
     const readyToLaunch = series.boards.every(
@@ -560,48 +565,59 @@ export function joinTeamSeries(
   const participants: string[] = [];
   for (const b of series.boards)
     participants.push(b.teamAUserId!, b.teamBUserId!);
-  for (const b of series.boards) {
-    if (b.matchId) continue;
-    const subRoom: PrivateRoomRecord = {
-      roomCode: `${series.seriesCode}-B${b.boardIndex + 1}`,
-      packId: series.packId,
-      formatId: series.formatId,
-      roomMode: "multiplayer",
-      allowSpectators: series.allowSpectators === true,
-      hostUserId: series.hostUserId,
-      seriesCode: series.seriesCode,
-      boardIndex: b.boardIndex,
-      seats: [
-        {
-          seatIndex: 0,
-          teamId: "A",
-          userId: b.teamAUserId,
-          displayName: `Team A - Board ${b.boardIndex + 1}`,
-          isBot: false,
-          ready: true,
-          deck: b.teamADeck,
-        },
-        {
-          seatIndex: 1,
-          teamId: "B",
-          userId: b.teamBUserId,
-          displayName: `Team B - Board ${b.boardIndex + 1}`,
-          isBot: false,
-          ready: true,
-          deck: b.teamBDeck,
-        },
-      ],
-      matchId: null,
-      createdAtMs: Date.now(),
-    };
-    const matchId = launchMatchFromRoom(nk, subRoom, participants);
-    updateSeries(nk, series.seriesCode, (current) => {
-      current.boards[b.boardIndex]!.matchId = matchId;
+  try {
+    for (const b of series.boards) {
+      if (b.matchId) continue;
+      const subRoom: PrivateRoomRecord = {
+        roomCode: `${series.seriesCode}-B${b.boardIndex + 1}`,
+        packId: series.packId,
+        formatId: series.formatId,
+        roomMode: "multiplayer",
+        allowSpectators: series.allowSpectators === true,
+        hostUserId: series.hostUserId,
+        seriesCode: series.seriesCode,
+        boardIndex: b.boardIndex,
+        seats: [
+          {
+            seatIndex: 0,
+            teamId: "A",
+            userId: b.teamAUserId,
+            displayName: `Team A - Board ${b.boardIndex + 1}`,
+            isBot: false,
+            ready: true,
+            deck: b.teamADeck,
+          },
+          {
+            seatIndex: 1,
+            teamId: "B",
+            userId: b.teamBUserId,
+            displayName: `Team B - Board ${b.boardIndex + 1}`,
+            isBot: false,
+            ready: true,
+            deck: b.teamBDeck,
+          },
+        ],
+        matchId: null,
+        createdAtMs: Date.now(),
+      };
+      const matchId = launchMatchFromRoom(nk, subRoom, participants);
+      updateSeries(nk, series.seriesCode, (current) => {
+        current.boards[b.boardIndex]!.matchId = matchId;
+      });
+    }
+    return updateSeries(nk, series.seriesCode, (current) => {
+      if (current.status === "launching") current.status = "running";
     });
+  } catch (error) {
+    try {
+      updateSeries(nk, series.seriesCode, (current) => {
+        if (current.status === "launching") current.status = "recruiting";
+      });
+    } catch {
+      /* Preserve the original launch failure. */
+    }
+    throw error;
   }
-  return updateSeries(nk, series.seriesCode, (current) => {
-    if (current.status === "launching") current.status = "running";
-  });
 }
 // Board results may arrive while later boards are being created.
 function updateSeries(
@@ -647,8 +663,10 @@ export function reportTeamSeriesBoardResult(
       board.matchId !== expectedMatchId
     )
       return;
-    if (gameOver.winningSeats.indexOf(0) >= 0) board.winnerTeam = "A";
-    else if (gameOver.winningSeats.indexOf(1) >= 0) board.winnerTeam = "B";
+    const aWon = gameOver.winningSeats.indexOf(0) >= 0;
+    const bWon = gameOver.winningSeats.indexOf(1) >= 0;
+    if (aWon && !bWon) board.winnerTeam = "A";
+    else if (bWon && !aWon) board.winnerTeam = "B";
     else board.winnerTeam = "draw";
 
     series.scoreA = series.boards.filter((b) => b.winnerTeam === "A").length;

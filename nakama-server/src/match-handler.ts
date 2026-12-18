@@ -62,12 +62,14 @@ type MatchRuntimeClosure = {
   boardIndex: number;
   botSeats: number[];
   timedOutSeats: number[];
+  eliminatedSeats: Record<number, boolean>;
   authority: AuthorityOwner<unknown, unknown>;
   clocks: LifecycleClockManager;
   presences: Record<string, nkruntime.Presence>;
   spectatorSessionIds: Record<string, boolean>;
   hotseatViewSeat: number;
   botCooldownTicks: number;
+  botConsecutiveRejects: number;
   botStepCounter: number;
   allowSpectators: boolean;
   authorizedSpectatorUserIds: Record<string, boolean>;
@@ -167,6 +169,33 @@ function broadcastProjections(
     );
 }
 
+function refreshEliminatedSeats(
+  closure: MatchRuntimeClosure,
+  nowMs: number,
+  logger: nkruntime.Logger,
+) {
+  if (
+    closure.authority.getGameOver() ||
+    closure.authority.seed.seats.length <= 2 ||
+    closure.authority.format.teams?.length
+  )
+    return;
+  try {
+    const seats = closure.authority.project(
+      { kind: "spectator" },
+      { skipLegalActions: true },
+    ).seats;
+    for (const s of seats) {
+      if (s.eliminated && !closure.eliminatedSeats[s.seatIndex]) {
+        closure.eliminatedSeats[s.seatIndex] = true;
+        closure.clocks.markConnected(s.seatIndex, nowMs);
+      }
+    }
+  } catch (error) {
+    logger.error("Eliminated seat sync failed: %s", String(error));
+  }
+}
+
 function syncClocks(
   closure: MatchRuntimeClosure,
   nowMs: number,
@@ -180,7 +209,9 @@ function syncClocks(
       )
         return;
       closure.clocks.setPhase("playing", nowMs);
+      closure.botCooldownTicks = 4;
     }
+    refreshEliminatedSeats(closure, nowMs, logger);
     closure.clocks.syncFacts(facts, nowMs);
   } catch (error) {
     logger.error("Clock sync failed: %s", String(error));
@@ -318,6 +349,7 @@ export const matchInit: nkruntime.MatchInitFunction = (
     seed,
     format,
     catalog: effectiveCatalog,
+    catalogAlreadyOverridden: true,
     membership,
     ...(roomMode === "hotseat" ? { hotseatOwnerUserId: hostUserId } : {}),
   });
@@ -377,12 +409,14 @@ export const matchInit: nkruntime.MatchInitFunction = (
     boardIndex,
     botSeats,
     timedOutSeats: [],
+    eliminatedSeats: Object.create(null),
     authority: created.value,
     clocks,
     presences: Object.create(null),
     spectatorSessionIds: Object.create(null),
-    hotseatViewSeat: 0,
+    hotseatViewSeat: seatParams[0]?.seatIndex ?? 0,
     botCooldownTicks: 0,
+    botConsecutiveRejects: 0,
     botStepCounter: 0,
     replaySaved: false,
     closingTicks: 0,
@@ -498,11 +532,12 @@ export const matchLeave: nkruntime.MatchLeaveFunction = (
 
   let seatLeft = false;
   for (const p of presences) {
+    const wasPresent = Boolean(closure.presences[p.sessionId]);
     const wasSpectator = closure.spectatorSessionIds[p.sessionId];
     delete closure.pendingJoinRoles[p.sessionId];
     delete closure.presences[p.sessionId];
     delete closure.spectatorSessionIds[p.sessionId];
-    if (wasSpectator) continue;
+    if (!wasPresent || wasSpectator) continue;
     seatLeft = true;
     const seat = closure.authority.getSeatForUser(p.userId);
     if (seat !== null && closure.roomMode === "multiplayer") {
@@ -512,7 +547,11 @@ export const matchLeave: nkruntime.MatchLeaveFunction = (
           closure.presences[sid]!.userId === p.userId,
       );
       // Eliminated FFA seats no longer owe a reconnect.
-      if (!stillConnected && closure.timedOutSeats.indexOf(seat) < 0) {
+      if (
+        !stillConnected &&
+        closure.timedOutSeats.indexOf(seat) < 0 &&
+        !closure.eliminatedSeats[seat]
+      ) {
         closure.clocks.markDisconnected(seat, nowMs);
       }
     }
@@ -569,9 +608,14 @@ function advanceClocks(
     let failed = false;
     for (const { seatIndex } of expiries) {
       if (authority.getGameOver()) break;
+      const seatSeed = all.find((s) => s.seatIndex === seatIndex);
+      if (!seatSeed) {
+        failed = true;
+        break;
+      }
       try {
         const out = authority.dispatch(
-          all[seatIndex]!.playerId,
+          seatSeed.playerId,
           {
             protocolVersion: PLATFORM_PROTOCOL_VERSION,
             matchId: closure.matchId,
@@ -586,6 +630,7 @@ function advanceClocks(
           break;
         }
         closure.timedOutSeats.push(seatIndex);
+        closure.eliminatedSeats[seatIndex] = true;
         clocks.markConnected(seatIndex, nowMs);
         syncClocks(closure, nowMs, logger);
       } catch (error) {
@@ -598,6 +643,10 @@ function advanceClocks(
   }
   for (const seat of closure.timedOutSeats)
     if (losingSeats.indexOf(seat) < 0) losingSeats.push(seat);
+  for (const key of Object.keys(closure.eliminatedSeats)) {
+    const seat = Number(key);
+    if (losingSeats.indexOf(seat) < 0) losingSeats.push(seat);
+  }
   authority.forceTerminal(
     {
       reason,
@@ -688,8 +737,7 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
           if (
             typeof seat === "number" &&
             Number.isInteger(seat) &&
-            seat >= 0 &&
-            seat < closure.authority.seed.seats.length
+            closure.authority.seed.seats.some((s) => s.seatIndex === seat)
           )
             closure.hotseatViewSeat = seat;
         }
@@ -725,13 +773,20 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
       stateChanged = true;
       syncClocks(closure, nowMs, logger);
       closure.botCooldownTicks = 4;
+      closure.botConsecutiveRejects = 0;
     }
   }
   try {
     // Practice Bot driver (plays cleanly through the exact same AuthorityOwner!)
+    const hasConnectedHuman =
+      closure.roomMode !== "bot" ||
+      Object.keys(closure.presences).some(
+        (sid) => !closure.spectatorSessionIds[sid],
+      );
     if (
       closure.clocks.getPhase() === "playing" &&
       closure.botSeats.length > 0 &&
+      hasConnectedHuman &&
       !closure.authority.getGameOver()
     ) {
       if (closure.botCooldownTicks > 0) {
@@ -755,9 +810,12 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
             `${closure.matchId}:bot:${closure.botStepCounter++}`,
           );
           if (!decision) continue;
-          const botUser = closure.authority.seed.seats[botSeat]!.playerId;
+          const botSeatSeed = closure.authority.seed.seats.find(
+            (s) => s.seatIndex === botSeat,
+          );
+          if (!botSeatSeed) continue;
           const out = closure.authority.dispatch(
-            botUser,
+            botSeatSeed.playerId,
             {
               protocolVersion: PLATFORM_PROTOCOL_VERSION,
               matchId: closure.matchId,
@@ -771,8 +829,23 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
             stateChanged = true;
             syncClocks(closure, nowMs, logger);
             closure.botCooldownTicks = 4;
+            closure.botConsecutiveRejects = 0;
             break;
           }
+          closure.botConsecutiveRejects++;
+          closure.botCooldownTicks = Math.min(
+            50,
+            5 * closure.botConsecutiveRejects,
+          );
+          logger.warn(
+            "Bot dispatch rejected in match %s seat %d (consecutive=%d, reason=%s, code=%s)",
+            closure.matchId,
+            botSeat,
+            closure.botConsecutiveRejects,
+            decision.reason,
+            out.receipt.result === "rejected" ? out.receipt.code : "UNCHANGED",
+          );
+          break;
         }
       }
     }

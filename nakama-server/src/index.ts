@@ -342,12 +342,23 @@ export const rpcReplayGet = authenticated((nk, userId, body) => {
 
 export const rpcReplayFrames = authenticated((nk, userId, body) => {
   const replayId = requireString(body, "replayId"),
-    seat = optionalInteger(body, "viewerSeat", -1) ?? -1;
+    seat = optionalInteger(body, "viewerSeat", -1) ?? -1,
+    startStep = optionalInteger(body, "startStep", 0),
+    maxFrames = optionalInteger(body, "maxFrames", 1),
+    includeLegalActions = optionalBoolean(body, "includeLegalActions"),
+    compactTopology = optionalBoolean(body, "compactTopology");
+  if (maxFrames !== undefined && maxFrames > 200) invalid("maxFrames");
   return buildMatchReplayFrames(
     nk,
     userId,
     replayId,
     seat < 0 ? { kind: "spectator" } : { kind: "seat", seatIndex: seat },
+    {
+      ...(startStep !== undefined ? { startStep } : {}),
+      ...(maxFrames !== undefined ? { maxFrames } : {}),
+      ...(includeLegalActions !== undefined ? { includeLegalActions } : {}),
+      ...(compactTopology !== undefined ? { compactTopology } : {}),
+    },
   );
 });
 
@@ -359,15 +370,29 @@ export const matchmakerMatched: nkruntime.MatchmakerMatchedFunction = (
 ) => {
   if (!matches.length) invalid("seatCount");
   const firstProps = matches[0]?.properties ?? {};
-  const packId = String(firstProps.packId ?? "demo-elements");
-  const formatId = String(firstProps.formatId ?? "demo-1v1");
+  const packId =
+    firstProps.packId === undefined
+      ? "demo-elements"
+      : typeof firstProps.packId === "string" && firstProps.packId.trim()
+        ? firstProps.packId
+        : invalid("packId");
+  const formatId =
+    firstProps.formatId === undefined
+      ? "demo-1v1"
+      : typeof firstProps.formatId === "string" && firstProps.formatId.trim()
+        ? firstProps.formatId
+        : invalid("formatId");
   const { format } = getFormatOrThrow(loadPack(nk, packId), formatId);
+  if (format.roomKind === "team_series") invalid("formatId");
   if (
     matches.length < (format.minSeats ?? format.seatCount) ||
     matches.length > format.seatCount
   )
     invalid("seatCount");
-  for (const { properties } of matches) {
+  const seenUsers: Record<string, boolean> = Object.create(null);
+  for (const { presence, properties } of matches) {
+    if (!presence?.userId || seenUsers[presence.userId]) invalid("seatUsers");
+    seenUsers[presence.userId] = true;
     if (properties?.packId !== undefined && properties.packId !== packId)
       invalid("packId");
     if (properties?.formatId !== undefined && properties.formatId !== formatId)

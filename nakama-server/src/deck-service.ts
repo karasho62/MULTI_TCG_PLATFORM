@@ -100,21 +100,28 @@ export function listUserDecksPage(
   userId: string,
   options: { packId?: string; limit?: number; cursor?: string } = {},
 ): { decks: StoredDeck[]; cursor?: string } {
-  const { packId, cursor, limit = 100 } = options;
-  const result = nk.storageList(
-    userId,
-    DECK_COLLECTION,
-    Math.max(1, Math.min(100, Math.floor(limit))) || 100,
-    cursor,
-  );
+  const { packId, limit = 100 } = options;
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(limit))) || 100;
+  let nextCursor = options.cursor;
   const items: StoredDeck[] = [];
-  for (const obj of result.objects ?? []) {
-    const val = obj.value as StoredDeck;
-    if (!packId || val.packId === packId)
-      items.push({ ...val, version: obj.version });
+  const maxPages = packId ? 20 : 1;
+  for (let i = 0; i < maxPages; i++) {
+    const result = nk.storageList(
+      userId,
+      DECK_COLLECTION,
+      safeLimit,
+      nextCursor,
+    );
+    for (const obj of result.objects ?? []) {
+      const val = obj.value as StoredDeck;
+      if (!packId || val.packId === packId)
+        items.push({ ...val, version: obj.version });
+    }
+    nextCursor = result.cursor;
+    if (!nextCursor || items.length > 0) break;
   }
   items.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-  return { decks: items, ...(result.cursor ? { cursor: result.cursor } : {}) };
+  return { decks: items, ...(nextCursor ? { cursor: nextCursor } : {}) };
 }
 
 export function deleteUserDeck(

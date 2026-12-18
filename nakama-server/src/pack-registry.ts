@@ -21,6 +21,7 @@ export type LoadedPack = {
   catalog: CardCatalog;
   module: GameModule<unknown, unknown>;
   clientPackJson: string;
+  effectiveCatalogsByFormat: Record<string, CardCatalog>;
 };
 
 const packCache: Record<string, LoadedPack> = Object.create(null);
@@ -143,6 +144,7 @@ export function loadPack(
     catalog,
     module: gameModule,
     clientPackJson,
+    effectiveCatalogsByFormat: Object.create(null),
   };
   packCache[packId] = loaded;
   return loaded;
@@ -156,9 +158,15 @@ export function getFormatOrThrow(
   if (!format) {
     throw new Error(`FORMAT_NOT_FOUND:${pack.manifest.packId}:${formatId}`);
   }
+  const cache = (pack.effectiveCatalogsByFormat ??= Object.create(null));
+  let effectiveCatalog = cache[formatId];
+  if (!effectiveCatalog) {
+    effectiveCatalog = applyFormatOverrides(pack.catalog, format.overrides);
+    cache[formatId] = effectiveCatalog;
+  }
   return {
     format,
-    effectiveCatalog: applyFormatOverrides(pack.catalog, format.overrides),
+    effectiveCatalog,
   };
 }
 
