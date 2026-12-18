@@ -14,6 +14,8 @@ type Props = {
   activePackId: string | null;
   onPacksChanged: () => void;
   onOpenSettings?: () => void;
+  onOpenApiExplorer?: () => void;
+  onWritableSettingsChange?: (writable: boolean) => void;
 };
 
 type PackMatrixRowProps = {
@@ -392,6 +394,8 @@ export function DoctorTab({
   activePackId,
   onPacksChanged,
   onOpenSettings,
+  onOpenApiExplorer,
+  onWritableSettingsChange,
 }: Props) {
   const { t } = useI18n();
   const [report, setReport] = useState<DoctorReport | null>(null);
@@ -414,6 +418,8 @@ export function DoctorTab({
   jobRef.current = activeJobId;
   const onPacksChangedRef = useRef(onPacksChanged);
   onPacksChangedRef.current = onPacksChanged;
+  const onWritableSettingsChangeRef = useRef(onWritableSettingsChange);
+  onWritableSettingsChangeRef.current = onWritableSettingsChange;
 
   const loadDoctor = useCallback(async () => {
     loadRef.current?.abort();
@@ -434,6 +440,9 @@ export function DoctorTab({
       ]);
       if (stale()) return;
       setReport(doc);
+      if (doc.runtime?.writableSettings !== undefined) {
+        onWritableSettingsChangeRef.current?.(doc.runtime.writableSettings);
+      }
       setJobs(jobList.jobs);
       if (hasLoadedRef.current) {
         setStatusAnnouncement(
@@ -632,6 +641,11 @@ export function DoctorTab({
             <div className="muted">{t("doctor.subtitle")}</div>
           </div>
           <div className="row">
+            {onOpenApiExplorer && (
+              <button type="button" onClick={onOpenApiExplorer}>
+                {t("app.openapi_button")}
+              </button>
+            )}
             <button
               type="button"
               aria-disabled={loading}
@@ -678,12 +692,22 @@ export function DoctorTab({
                 </div>
               ))}
             </div>
+            {report.runtime?.writableSettings === false && (
+              <div
+                className="banner warn"
+                role="status"
+                style={{ fontSize: 12, marginTop: 10 }}
+              >
+                {t("doctor.runtime.settings_readonly_hint")}
+              </div>
+            )}
             {report.runtime &&
               (report.runtime.uptimeSec !== undefined ||
                 report.runtime.rssBytes !== undefined ||
                 report.runtime.activeSseStreams !== undefined ||
                 report.runtime.activeJobs !== undefined ||
                 report.runtime.historyJobs !== undefined ||
+                report.runtime.oldestRunningJobAgeMs !== undefined ||
                 report.runtime.cacheCounts !== undefined ||
                 report.runtime.llmStats !== undefined) && (
                 <div
@@ -720,6 +744,15 @@ export function DoctorTab({
                       {t("doctor.runtime.jobs", {
                         active: report.runtime.activeJobs ?? 0,
                         history: report.runtime.historyJobs ?? 0,
+                      })}
+                    </span>
+                  )}
+                  {report.runtime.oldestRunningJobAgeMs !== undefined && (
+                    <span className="pill">
+                      {t("doctor.runtime.oldest_job_age", {
+                        seconds: Math.round(
+                          report.runtime.oldestRunningJobAgeMs / 1000,
+                        ),
                       })}
                     </span>
                   )}

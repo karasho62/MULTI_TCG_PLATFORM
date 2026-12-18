@@ -28,6 +28,7 @@ import type { TestContext } from "node:test";
 import {
   resolveInsideDir,
   resolveInsideDirForWrite,
+  isPathWritableOrCreatable,
   JobManager,
   StudioError,
   buildIsolatedHookEnv,
@@ -39,7 +40,11 @@ import {
   withReadOnlyPackGuard,
   withReadOnlyPackGuardAsync,
 } from "../server/command-utils.js";
-import { clearDoctorToolchainCacheForTests } from "../server/doctor-service.js";
+import {
+  clearDoctorToolchainCacheForTests,
+  getDoctorToolchainCacheSizesForTests,
+  runDoctorReport,
+} from "../server/doctor-service.js";
 import {
   generateCardRulesWithLlm,
   getLlmRuntimeStats,
@@ -49,6 +54,7 @@ import {
 import {
   callNakamaRpc,
   clearNakamaReadCache,
+  getNakamaReplayFrames,
 } from "../server/nakama-ops-service.js";
 import { getOpenApiSpec, OPENAPI_ROUTE_SPECS } from "../server/openapi.js";
 import assert from "node:assert/strict";
@@ -61,7 +67,12 @@ import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import zlib from "node:zlib";
 import { computeCardSourceDigest } from "@tcg/platform-kernel";
-import { createStudioApp, type StudioAppHandle } from "../server/index.js";
+import {
+  createStudioApp,
+  createStudioAuditLoggerFromEnv,
+  type StudioAuditLogEvent,
+  type StudioAppHandle,
+} from "../server/index.js";
 import type {
   AgentBatchExportResult,
   AgentBatchImportResult,
@@ -8397,5 +8408,644 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     const llmStats = getLlmRuntimeStats();
     assert.equal(llmStats.llmInvalidJson, 1);
     assert.ok(llmStats.llmRequests >= 6);
+  });
+
+  test("Wave 14 server hardening: /replays/:id/frames proxy, 106 error codes, OpenAPI queries, audit responseBytes, SSE buffer cleanup, probe LRU, writableSettings & archive-retention", async (t) => {
+    // 1. StudioErrorCode union completeness (106 codes incl. all 10 Wave 14 codes)
+    const typesSource = fs.readFileSync(
+      path.resolve(
+        path.dirname(new URL(import.meta.url).pathname),
+        "../server/studio-types.ts",
+      ),
+      "utf8",
+    );
+    const unionMatch = typesSource.match(
+      /export type StudioErrorCode =\n([\s\S]*?);/,
+    );
+    assert.ok(unionMatch);
+    const codes: string[] = unionMatch[1]!.match(/"([A-Z0-9_]+)"/g) ?? [];
+    assert.equal(codes.length, 106);
+    const wave14Codes: StudioErrorCode[] = [
+      "INVALID_DELTA_ENCODE",
+      "INVALID_VIEWER_KIND",
+      "INVALID_VIEWER_SEAT",
+      "INVALID_START_STEP",
+      "INVALID_MAX_FRAMES",
+      "INVALID_MAX_DELETES",
+      "INVALID_MAX_SCAN_PAGES",
+      "VERSION_CONFLICT",
+      "REPLAY_TOO_LARGE",
+      "REPLAY_BUILD_FAILED",
+    ];
+    for (const code of wave14Codes) {
+      assert.ok(codes.includes(`"${code}"`), `Missing StudioErrorCode ${code}`);
+    }
+
+    // 2. STUDIO_AUDIT_LOG=json opt-in logger helper
+    assert.equal(createStudioAuditLoggerFromEnv({}), undefined);
+    const jsonLogger = createStudioAuditLoggerFromEnv({
+      STUDIO_AUDIT_LOG: "json",
+    });
+    assert.equal(typeof jsonLogger, "function");
+
+    // 3. Isolated fixture workspace + mock Nakama RPC server
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "studio-wave14-"));
+    const packDir = path.join(tmpRoot, "packs", "base-pack");
+    createFixturePack(packDir, {
+      packId: "base-pack",
+      protocolVersion: "0.2.0",
+    });
+    const sseFloodScript = path.join(packDir, "sse-flood.mjs");
+    fs.writeFileSync(
+      sseFloodScript,
+      "let n=0;const c='s'.repeat(131072);const t=setInterval(()=>{process.stdout.write(c);if(++n>=80)clearInterval(t);},20);\n",
+      "utf8",
+    );
+    const hookCmd = `${JSON.stringify(process.execPath)} sse-flood.mjs`;
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(packDir, "manifest.json"), "utf8"),
+    ) as Record<string, unknown>;
+    manifest.studio = { hooks: { fetch: { command: hookCmd } } };
+    fs.writeFileSync(
+      path.join(packDir, "manifest.json"),
+      JSON.stringify(manifest, null, 2),
+    );
+    fs.writeFileSync(
+      path.join(packDir, "studio.config.json"),
+      JSON.stringify(
+        {
+          schema: "tcg-pack-studio-1",
+          packId: "base-pack",
+          hooks: { fetch: { command: hookCmd } },
+        },
+        null,
+        2,
+      ),
+    );
+
+    const settingsDir = path.join(tmpRoot, "settings-dir");
+    fs.mkdirSync(settingsDir, { recursive: true });
+    const settingsFile = path.join(settingsDir, ".studio.local.json");
+    fs.writeFileSync(settingsFile, JSON.stringify({}), "utf8");
+    // Seed quarantine backup BEFORE app creation to prove cold-start recovery scan
+    fs.writeFileSync(
+      path.join(settingsDir, ".studio.local.json.corrupt.1700000000000.bak"),
+      "{bad json",
+      "utf8",
+    );
+
+    const capturedFramesBodies: Array<Record<string, unknown>> = [];
+    let emitWave14Metrics = true;
+    let upstreamFrameOverride: Record<string, unknown> | null = null;
+    let upstreamPruneOverride: Record<string, unknown> | null = null;
+    let framesDelayMs = 0;
+
+    const mockNakama = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(Buffer.from(c)));
+      req.on("end", () => {
+        const sendRpc = (payloadObj: unknown) => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ payload: JSON.stringify(payloadObj) }));
+        };
+        if (reqUrl.pathname === "/v2/account/authenticate/device") {
+          const fakeJwtPayload = Buffer.from(
+            JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 }),
+          ).toString("base64url");
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ token: `h.${fakeJwtPayload}.s` }));
+          return;
+        }
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        let innerBody: Record<string, unknown> = {};
+        try {
+          const outerStr = JSON.parse(rawBody) as string;
+          innerBody = JSON.parse(outerStr) as Record<string, unknown>;
+        } catch {
+          innerBody = {};
+        }
+        if (reqUrl.pathname === "/v2/rpc/tcg_health") {
+          sendRpc({
+            ok: true,
+            value: {
+              service: "nakama-test",
+              protocolVersion: "0.2.0",
+              packCount: 1,
+              packRefs: ["base-pack@1.0.0"],
+              packs: [],
+              metrics: {
+                activeMatches: 1,
+                syncRateLimited: 0,
+                matchesInitialized: 2,
+                matchesCompleted: 1,
+                matchLoopMaxMs: 2.5,
+                waitingTimeoutForfeits: 0,
+                replaySaveFailures: 0,
+                seriesReportFailures: 0,
+                casRetries: 0,
+                staleLaunchRecoveries: 0,
+                seriesRestartRecoveries: 0,
+                packCacheHits: 5,
+                packCacheMisses: 1,
+                ...(emitWave14Metrics
+                  ? {
+                      opsReplaysPrunedOrphans: 12,
+                      opsReplaysPrunedExpired: 34,
+                      opsReplayPruneCasSkips: 2,
+                      seriesReportExhausted: 1,
+                    }
+                  : {}),
+                packs: {},
+              },
+            },
+          });
+          return;
+        }
+        if (reqUrl.pathname === "/v2/rpc/tcg_list_packs") {
+          sendRpc({ ok: true, value: { packs: [] } });
+          return;
+        }
+        if (reqUrl.pathname === "/v2/rpc/tcg_replay_frames") {
+          capturedFramesBodies.push(innerBody);
+          const respond = () => {
+            if (upstreamFrameOverride) {
+              sendRpc(upstreamFrameOverride);
+              return;
+            }
+            sendRpc({
+              ok: true,
+              value: {
+                totalFrames: 3,
+                startStep: innerBody.startStep ?? 0,
+                nextStartStep: 2,
+                truncated: true,
+                topology: { zones: [] },
+                frames: [{ step: 0, activeSeat: 0 }],
+                deltaFrames: [{ step: 1, changedZones: [], removedZones: [] }],
+              },
+            });
+          };
+          if (framesDelayMs > 0) {
+            setTimeout(respond, framesDelayMs).unref();
+          } else {
+            respond();
+          }
+          return;
+        }
+        if (reqUrl.pathname === "/v2/rpc/tcg_ops_prune_replays") {
+          if (upstreamPruneOverride) {
+            sendRpc(upstreamPruneOverride);
+            return;
+          }
+          sendRpc({
+            ok: true,
+            value: { deletedReplays: 0, scanned: 0 },
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      mockNakama.listen(0, "127.0.0.1", resolve),
+    );
+    const mockAddr = mockNakama.address() as AddressInfo;
+
+    const auditEvents: StudioAuditLogEvent[] = [];
+    const app = createStudioApp({
+      platformRoot: tmpRoot,
+      externalPacksRoot: null,
+      settingsFile,
+      logger: (ev) => auditEvents.push(ev),
+    });
+    const prevBackupsDir = process.env.STUDIO_BACKUPS_DIR;
+    const prevMaxAgeHours = process.env.STUDIO_BACKUP_MAX_AGE_HOURS;
+    const prevContainer = process.env.STUDIO_CONTAINER;
+    const prevPath = process.env.PATH;
+
+    t.after(async () => {
+      if (prevBackupsDir === undefined) delete process.env.STUDIO_BACKUPS_DIR;
+      else process.env.STUDIO_BACKUPS_DIR = prevBackupsDir;
+      if (prevMaxAgeHours === undefined)
+        delete process.env.STUDIO_BACKUP_MAX_AGE_HOURS;
+      else process.env.STUDIO_BACKUP_MAX_AGE_HOURS = prevMaxAgeHours;
+      if (prevContainer === undefined) delete process.env.STUDIO_CONTAINER;
+      else process.env.STUDIO_CONTAINER = prevContainer;
+      process.env.PATH = prevPath;
+      fs.chmodSync(settingsDir, 0o755);
+      clearDoctorToolchainCacheForTests();
+      clearNakamaReadCache();
+      await app.close();
+      await new Promise<void>((resolve) => mockNakama.close(() => resolve()));
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    });
+
+    const started = await app.start(0, "127.0.0.1");
+    await fetchJson(started.url, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        nakama: {
+          httpUrl: `http://127.0.0.1:${mockAddr.port}`,
+          consoleUrl: `http://127.0.0.1:${mockAddr.port}`,
+          serverKey: "test-server-key",
+        },
+      }),
+    });
+
+    // 4. OpenAPI query descriptors & ReplayTimelineChunk schema parity
+    const openapiRes = await fetchJson<{
+      paths: Record<
+        string,
+        Record<
+          string,
+          {
+            tags?: string[];
+            parameters?: Array<{ name: string; in: string }>;
+          }
+        >
+      >;
+      components: { schemas: Record<string, unknown> };
+    }>(started.url, "/api/openapi.json");
+    assert.equal(openapiRes.status, 200);
+    assert.ok(openapiRes.data.components.schemas.ReplayTimelineChunk);
+    const framesOp =
+      openapiRes.data.paths["/api/nakama/replays/{replayId}/frames"]?.get;
+    assert.ok(framesOp);
+    assert.deepEqual(framesOp.tags, ["Nakama"]);
+    const queryParamNames = (framesOp.parameters ?? [])
+      .filter((p) => p.in === "query")
+      .map((p) => p.name);
+    for (const qName of [
+      "viewerKind",
+      "viewerSeat",
+      "startStep",
+      "maxFrames",
+      "includeLegalActions",
+      "compactTopology",
+      "deltaEncode",
+      "maxResponseBytes",
+    ]) {
+      assert.ok(
+        queryParamNames.includes(qName),
+        `OpenAPI frames route missing query param ${qName}`,
+      );
+    }
+    const replaysOp = openapiRes.data.paths["/api/nakama/replays"]?.get;
+    assert.ok(
+      replaysOp?.parameters?.some(
+        (p) => p.in === "query" && p.name === "packId",
+      ),
+    );
+
+    // 5. GET /api/nakama/replays/:replayId/frames proxy, default viewer, 160-char ID & bounds
+    const longId160 = `r${"a".repeat(159)}`;
+    const framesOk = await fetchJson<{
+      totalFrames: number;
+      nextStartStep: number;
+      truncated: boolean;
+    }>(
+      started.url,
+      `/api/nakama/replays/${longId160}/frames?startStep=0&maxFrames=5&deltaEncode=true&compactTopology=true&includeLegalActions=true&maxResponseBytes=16384`,
+    );
+    assert.equal(framesOk.status, 200);
+    assert.equal(framesOk.data.totalFrames, 3);
+    assert.equal(framesOk.data.truncated, true);
+    assert.equal(capturedFramesBodies.at(-1)?.replayId, longId160);
+    assert.equal(capturedFramesBodies.at(-1)?.viewerKind, "spectator");
+    assert.equal(capturedFramesBodies.at(-1)?.maxFrames, 5);
+    assert.equal(capturedFramesBodies.at(-1)?.deltaEncode, true);
+
+    const framesSeat = await fetchJson(
+      started.url,
+      "/api/nakama/replays/r1/frames?viewerKind=seat&viewerSeat=1",
+    );
+    assert.equal(framesSeat.status, 200);
+    assert.equal(capturedFramesBodies.at(-1)?.viewerKind, "seat");
+    assert.equal(capturedFramesBodies.at(-1)?.viewerSeat, 1);
+
+    const invalidQueryCases: Array<[string, number, StudioErrorCode]> = [
+      [
+        `/api/nakama/replays/${"r".repeat(161)}/frames`,
+        400,
+        "INVALID_REPLAY_ID",
+      ],
+      [
+        "/api/nakama/replays/r1/frames?deltaEncode=maybe",
+        400,
+        "INVALID_DELTA_ENCODE",
+      ],
+      [
+        "/api/nakama/replays/r1/frames?viewerKind=admin",
+        400,
+        "INVALID_VIEWER_KIND",
+      ],
+      [
+        "/api/nakama/replays/r1/frames?viewerKind=seat",
+        400,
+        "INVALID_VIEWER_SEAT",
+      ],
+      [
+        "/api/nakama/replays/r1/frames?viewerSeat=-1",
+        400,
+        "INVALID_VIEWER_SEAT",
+      ],
+      ["/api/nakama/replays/r1/frames?startStep=-1", 400, "INVALID_START_STEP"],
+      ["/api/nakama/replays/r1/frames?maxFrames=0", 400, "INVALID_LIMIT"],
+      ["/api/nakama/replays/r1/frames?maxFrames=201", 400, "INVALID_LIMIT"],
+      [
+        "/api/nakama/replays/r1/frames?maxResponseBytes=512",
+        400,
+        "INVALID_MAX_RESPONSE_BYTES",
+      ],
+      [
+        "/api/nakama/replays/r1/frames?maxResponseBytes=2097153",
+        400,
+        "INVALID_MAX_RESPONSE_BYTES",
+      ],
+    ];
+    for (const [reqPath, expectedStatus, expectedCode] of invalidQueryCases) {
+      const bad = await fetchJson<{ error: { code: StudioErrorCode } }>(
+        started.url,
+        reqPath,
+      );
+      assert.equal(bad.status, expectedStatus, reqPath);
+      assert.equal(bad.data.error.code, expectedCode, reqPath);
+    }
+
+    // Upstream RPC error mappings & AbortController -> 408 REQUEST_ABORTED
+    const upstreamFrameErrors: Array<[StudioErrorCode, number]> = [
+      ["REPLAY_TOO_LARGE", 413],
+      ["REPLAY_BUILD_FAILED", 502],
+      ["REPLAY_NOT_FOUND", 404],
+    ];
+    for (const [rpcCode, expectedStatus] of upstreamFrameErrors) {
+      upstreamFrameOverride = {
+        ok: false,
+        errorCode: rpcCode,
+        error: `simulated ${rpcCode}`,
+      };
+      const resErr = await fetchJson<{ error: { code: StudioErrorCode } }>(
+        started.url,
+        "/api/nakama/replays/r1/frames",
+      );
+      assert.equal(resErr.status, expectedStatus);
+      assert.equal(resErr.data.error.code, rpcCode);
+    }
+    upstreamFrameOverride = null;
+
+    const upstreamPruneErrors: Array<[StudioErrorCode, number]> = [
+      ["INVALID_MAX_DELETES", 400],
+      ["INVALID_MAX_SCAN_PAGES", 400],
+      ["VERSION_CONFLICT", 409],
+    ];
+    for (const [rpcCode, expectedStatus] of upstreamPruneErrors) {
+      upstreamPruneOverride = {
+        ok: false,
+        errorCode: rpcCode,
+        error: `simulated ${rpcCode}`,
+      };
+      const resErr = await fetchJson<{ error: { code: StudioErrorCode } }>(
+        started.url,
+        "/api/nakama/ops/prune-replays",
+        { method: "POST", body: JSON.stringify({}) },
+      );
+      assert.equal(resErr.status, expectedStatus);
+      assert.equal(resErr.data.error.code, rpcCode);
+    }
+    upstreamPruneOverride = null;
+
+    framesDelayMs = 200;
+    const abortCtrl = new AbortController();
+    setTimeout(() => abortCtrl.abort(), 25).unref();
+    await assert.rejects(
+      () => getNakamaReplayFrames(app.registry, "r1", {}, abortCtrl.signal),
+      (err: unknown) =>
+        err instanceof StudioError &&
+        err.statusCode === 408 &&
+        err.code === "REQUEST_ABORTED",
+    );
+    framesDelayMs = 0;
+
+    // 6. Rolling-upgrade NakamaHealthMetrics (Wave 14 + Wave 13 backward compat)
+    const statusWave14 = await fetchJson<NakamaStatusReport>(
+      started.url,
+      "/api/nakama/status",
+    );
+    assert.equal(statusWave14.status, 200);
+    assert.equal(statusWave14.data.metrics?.opsReplaysPrunedOrphans, 12);
+    assert.equal(statusWave14.data.metrics?.opsReplaysPrunedExpired, 34);
+    assert.equal(statusWave14.data.metrics?.opsReplayPruneCasSkips, 2);
+    assert.equal(statusWave14.data.metrics?.seriesReportExhausted, 1);
+
+    emitWave14Metrics = false;
+    clearNakamaReadCache();
+    const statusWave13 = await fetchJson<NakamaStatusReport>(
+      started.url,
+      "/api/nakama/status",
+    );
+    assert.equal(statusWave13.status, 200);
+    assert.equal(statusWave13.data.metrics?.opsReplaysPrunedOrphans, undefined);
+    assert.equal(statusWave13.data.metrics?.seriesReportExhausted, undefined);
+
+    // 7. Structured audit log responseBytes & zero query secret leak
+    auditEvents.length = 0;
+    const auditProbe = await fetch(
+      `${started.url}/api/health?detail=1&http_key=never-leak-w14`,
+    );
+    assert.equal(auditProbe.status, 200);
+    await new Promise((r) => setTimeout(r, 20));
+    const healthAudit = auditEvents.find((e) => e.path === "/api/health");
+    assert.ok(healthAudit);
+    assert.ok((healthAudit.responseBytes ?? 0) > 10);
+    assert.equal(JSON.stringify(auditEvents).includes("never-leak-w14"), false);
+
+    // 8. Toolchain probe LRU cap (MAX_PROBE_CACHE = 8)
+    clearDoctorToolchainCacheForTests();
+    for (let i = 0; i < 10; i++) {
+      process.env.PATH = path.join(tmpRoot, `missing-bin-${i}`);
+      await runDoctorReport(app.registry);
+    }
+    assert.equal(getDoctorToolchainCacheSizesForTests().npm, 8);
+    assert.equal(getDoctorToolchainCacheSizesForTests().godot, 8);
+    process.env.PATH = prevPath;
+
+    // 9. Cold-start settings-recovery + archive-retention matrix
+    delete process.env.STUDIO_BACKUPS_DIR;
+    const docDefault = await fetchJson<DoctorReport>(
+      started.url,
+      "/api/doctor",
+    );
+    assert.equal(docDefault.status, 200);
+    const recoveryCheck = docDefault.data.checks.find(
+      (c) => c.id === "settings-recovery",
+    );
+    assert.equal(recoveryCheck?.status, "warn");
+    assert.equal(recoveryCheck?.value, "Quarantined");
+    assert.ok(
+      recoveryCheck?.details?.includes(
+        ".studio.local.json.corrupt.1700000000000.bak",
+      ),
+    );
+    const archiveUnset = docDefault.data.checks.find(
+      (c) => c.id === "archive-retention",
+    );
+    assert.equal(archiveUnset?.status, "ok");
+    assert.equal(archiveUnset?.value, "Not mounted");
+
+    const backupsDir = path.join(tmpRoot, "backups");
+    fs.mkdirSync(backupsDir, { recursive: true });
+    process.env.STUDIO_BACKUPS_DIR = backupsDir;
+    const dumpPath = path.join(
+      backupsDir,
+      "nakama-backup-20261219T000000Z.dump",
+    );
+    fs.writeFileSync(dumpPath, "PGDMP-DATA", "utf8");
+    const shaPath = `${dumpPath}.sha256`;
+    fs.writeFileSync(
+      shaPath,
+      `${"a".repeat(64)}  nakama-backup-20261219T000000Z.dump\n`,
+      "utf8",
+    );
+    // Recent active .tmp within grace window should NOT warn
+    fs.writeFileSync(
+      path.join(backupsDir, ".nakama-backup-live.dump.tmp"),
+      "partial",
+      "utf8",
+    );
+    const docFreshBackup = await runDoctorReport(app.registry);
+    assert.equal(
+      docFreshBackup.checks.find((c) => c.id === "archive-retention")?.status,
+      "ok",
+    );
+
+    // Stale .tmp older than 15m grace -> warn
+    const oldDate = new Date(Date.now() - 30 * 60 * 1000);
+    fs.utimesSync(
+      path.join(backupsDir, ".nakama-backup-live.dump.tmp"),
+      oldDate,
+      oldDate,
+    );
+    const docStaleTmp = await runDoctorReport(app.registry);
+    assert.equal(
+      docStaleTmp.checks.find((c) => c.id === "archive-retention")?.status,
+      "warn",
+    );
+    fs.rmSync(path.join(backupsDir, ".nakama-backup-live.dump.tmp"));
+
+    // Stale dump > 26h -> warn
+    const staleDate = new Date(Date.now() - 30 * 3600 * 1000);
+    fs.utimesSync(dumpPath, staleDate, staleDate);
+    const docStaleDump = await runDoctorReport(app.registry);
+    assert.equal(
+      docStaleDump.checks.find((c) => c.id === "archive-retention")?.status,
+      "warn",
+    );
+
+    // Fresh dump without .sha256 -> warn
+    const nowDate = new Date();
+    fs.utimesSync(dumpPath, nowDate, nowDate);
+    fs.rmSync(shaPath);
+    const docMissingSha = await runDoctorReport(app.registry);
+    assert.equal(
+      docMissingSha.checks.find((c) => c.id === "archive-retention")?.status,
+      "warn",
+    );
+    delete process.env.STUDIO_BACKUPS_DIR;
+
+    // 10. isPathWritableOrCreatable read-only parent rejection + container uid hint
+    if ((process.geteuid?.() ?? -1) !== 0) {
+      fs.chmodSync(settingsDir, 0o555);
+      try {
+        assert.equal(isPathWritableOrCreatable(settingsFile), false);
+        process.env.STUDIO_CONTAINER = "1";
+        const docReadOnlyParent = await runDoctorReport(app.registry);
+        assert.equal(docReadOnlyParent.runtime?.writableSettings, false);
+        const runtimeCheck = docReadOnlyParent.checks.find(
+          (c) => c.id === "studio-runtime",
+        );
+        assert.equal(runtimeCheck?.status, "warn");
+        assert.match(runtimeCheck?.details ?? "", /uid=\d+.*gid=\d+/);
+      } finally {
+        fs.chmodSync(settingsDir, 0o755);
+        if (prevContainer === undefined) delete process.env.STUDIO_CONTAINER;
+        else process.env.STUDIO_CONTAINER = prevContainer;
+      }
+    }
+
+    // 11. Paused-socket SSE MAX_SSE_BUFFER_BYTES (512 KB) disconnect + oldestRunningJobAgeMs
+    const trustRes = await fetchJson(
+      started.url,
+      "/api/packs/base-pack/trust",
+      {
+        method: "POST",
+        body: JSON.stringify({ trusted: true }),
+      },
+    );
+    assert.equal(trustRes.status, 200);
+    const fetchJobRes = await fetchJson<{ jobId: string }>(
+      started.url,
+      "/api/packs/base-pack/hooks/fetch",
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    assert.equal(fetchJobRes.status, 202);
+
+    const healthDetailWhileRunning = await fetchJson<{
+      activeSseStreams: number;
+      oldestRunningJobAgeMs?: number;
+    }>(started.url, "/api/health?detail=1");
+    assert.equal(healthDetailWhileRunning.status, 200);
+    assert.ok(
+      typeof healthDetailWhileRunning.data.oldestRunningJobAgeMs === "number" &&
+        healthDetailWhileRunning.data.oldestRunningJobAgeMs >= 0,
+    );
+
+    let sseReqRef: http.ClientRequest | undefined;
+    let sseResRef: http.IncomingMessage | undefined;
+    await new Promise<void>((resolve, reject) => {
+      sseReqRef = http.get(
+        `${started.url}/api/jobs/${encodeURIComponent(fetchJobRes.data.jobId)}/stream`,
+        (sseRes) => {
+          sseResRef = sseRes;
+          sseRes.pause();
+          resolve();
+        },
+      );
+      sseReqRef.once("error", reject);
+      setTimeout(
+        () => reject(new Error("Timed out connecting SSE")),
+        2000,
+      ).unref();
+    });
+
+    // Wait briefly until server drops backpressured stream (activeSseStreams -> 0) while job runs
+    let cleanedUp = false;
+    for (let i = 0; i < 60; i++) {
+      const h = await fetchJson<{ activeSseStreams: number }>(
+        started.url,
+        "/api/health?detail=1",
+      );
+      if (h.status === 200 && h.data.activeSseStreams === 0) {
+        cleanedUp = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.equal(
+      cleanedUp,
+      true,
+      "Paused SSE stream should be disconnected when buffer exceeds MAX_SSE_BUFFER_BYTES",
+    );
+    sseResRef?.resume();
+    sseReqRef?.destroy();
+    await new Promise((r) => setTimeout(r, 50));
+    const healthAfterSseClose = await fetchJson<{ activeSseStreams: number }>(
+      started.url,
+      "/api/health?detail=1",
+    );
+    assert.equal(healthAfterSseClose.status, 200);
+    assert.equal(healthAfterSseClose.data.activeSseStreams, 0);
   });
 });

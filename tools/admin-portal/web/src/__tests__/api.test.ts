@@ -673,4 +673,85 @@ describe("subscribeToJobStream", () => {
     );
     unsubShutdown();
   });
+
+  it("handles OpenAPI spec, text/plain Prometheus GET preview, subpath base URLs, and delta replay frames", async () => {
+    expect(apiUrl("/api/openapi.json", "./")).toBe("./api/openapi.json");
+    expect(apiUrl("/api/openapi.json", "/studio/")).toBe(
+      "/studio/api/openapi.json",
+    );
+
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          openapi: "3.1.0",
+          info: { title: "Studio", version: "1.0.0" },
+          paths: {},
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        },
+      ),
+    );
+    const spec = await studioApi.getOpenApiSpec();
+    expect(spec.openapi).toBe("3.1.0");
+    expect(fetchMock.mock.calls.at(-1)![0]).toBe("/api/openapi.json");
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        '# TYPE tcg_ops_prune_calls_total counter\ntcg_ops_prune_calls_total{op="rooms"} 2\n',
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
+          },
+        },
+      ),
+    );
+    const metricsPreview = await studioApi.readOnlyGetPreview(
+      "/api/nakama/metrics",
+    );
+    expect(metricsPreview.format).toBe("text");
+    expect(metricsPreview.rawText).toContain("tcg_ops_prune_calls_total");
+    expect(fetchMock.mock.calls.at(-1)![0]).toBe("/api/nakama/metrics");
+
+    const beforeBlockedCalls = fetchMock.mock.calls.length;
+    await expect(
+      studioApi.readOnlyGetPreview("/api/nakama/ops/prune-rooms"),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "CLIENT_ERROR",
+      retryable: false,
+    });
+    expect(fetchMock.mock.calls.length).toBe(beforeBlockedCalls);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          totalFrames: 1,
+          startStep: 0,
+          nextStartStep: 1,
+          truncated: false,
+          frames: [],
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        },
+      ),
+    );
+    await studioApi.getNakamaReplayFrames("rep-1", {
+      viewerKind: "seat",
+      viewerSeat: 1,
+      maxFrames: 50,
+      compactTopology: true,
+      deltaEncode: true,
+    });
+    expect(fetchMock.mock.calls.at(-1)![0]).toBe(
+      "/api/nakama/replays/rep-1/frames?viewerKind=seat&viewerSeat=1&maxFrames=50&compactTopology=true&deltaEncode=true",
+    );
+  });
 });

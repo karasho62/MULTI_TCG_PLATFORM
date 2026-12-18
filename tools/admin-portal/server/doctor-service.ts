@@ -40,7 +40,12 @@ import type { WorkspaceRegistry } from "./workspace-registry.js";
 
 const NAKAMA_BUNDLE_BUDGET_BYTES = 1_572_864; // 1.5 MB
 const TOOLCHAIN_PROBE_TTL_MS = 60_000;
+const MAX_PROBE_CACHE = 8;
 const MAX_FILE_SHA256_CACHE = 64;
+const DEFAULT_BACKUP_MAX_AGE_HOURS = 26;
+const STALE_BACKUP_TMP_GRACE_MS = 15 * 60 * 1000;
+const BACKUP_FILE_RE = /^[A-Za-z0-9._-]+\.dump$/i;
+const SHA256_LINE_RE = /^([a-f0-9]{64})(?:\s+\*?(.+))?$/i;
 
 const fileSha256Cache = new Map<string, { sig: string; sha256: string }>();
 
@@ -54,10 +59,34 @@ const godotProbeCache = new Map<
   { checkedAtMs: number; value: GodotProbeResult }
 >();
 
+function setProbeCacheLru<T>(
+  cache: Map<string, T>,
+  key: string,
+  value: T,
+): void {
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > MAX_PROBE_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
 export function clearDoctorToolchainCacheForTests(): void {
   npmProbeCache.clear();
   godotProbeCache.clear();
   fileSha256Cache.clear();
+}
+
+export function getDoctorToolchainCacheSizesForTests(): {
+  npm: number;
+  godot: number;
+} {
+  return {
+    npm: npmProbeCache.size,
+    godot: godotProbeCache.size,
+  };
 }
 
 function isSupportedGodotVersion(versionText: string): boolean {
@@ -167,38 +196,35 @@ async function probeGodotBinary(cwd: string): Promise<GodotProbeResult> {
   return { kind: "missing" };
 }
 
-async function probeNpmVersionCached(cwd: string): Promise<NpmProbeResult> {
-  const key = process.env.PATH ?? "";
+async function withProbeCache<T>(
+  cache: Map<string, { checkedAtMs: number; value: T }>,
+  key: string,
+  probe: () => Promise<T>,
+): Promise<T> {
   const now = Date.now();
-  const cached = npmProbeCache.get(key);
+  const cached = cache.get(key);
   if (cached && now - cached.checkedAtMs < TOOLCHAIN_PROBE_TTL_MS) {
+    setProbeCacheLru(cache, key, cached);
     return cached.value;
   }
-  const res = await runSubprocess("npm", ["--version"], {
-    cwd,
-    timeoutMs: 5000,
-  });
-  const value: NpmProbeResult = {
-    exitCode: res.exitCode,
-    stdout: res.stdout,
-    stderr: res.stderr,
-  };
-  npmProbeCache.clear();
-  npmProbeCache.set(key, { checkedAtMs: now, value });
+  const value = await probe();
+  setProbeCacheLru(cache, key, { checkedAtMs: now, value });
   return value;
 }
 
-async function probeGodotBinaryCached(cwd: string): Promise<GodotProbeResult> {
+function probeNpmVersionCached(cwd: string): Promise<NpmProbeResult> {
+  return withProbeCache(npmProbeCache, process.env.PATH ?? "", async () => {
+    const res = await runSubprocess("npm", ["--version"], {
+      cwd,
+      timeoutMs: 5000,
+    });
+    return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
+  });
+}
+
+function probeGodotBinaryCached(cwd: string): Promise<GodotProbeResult> {
   const key = `${process.env.GODOT_BIN ?? ""}\0${process.env.PATH ?? ""}\0${os.homedir()}`;
-  const now = Date.now();
-  const cached = godotProbeCache.get(key);
-  if (cached && now - cached.checkedAtMs < TOOLCHAIN_PROBE_TTL_MS) {
-    return cached.value;
-  }
-  const value = await probeGodotBinary(cwd);
-  godotProbeCache.clear();
-  godotProbeCache.set(key, { checkedAtMs: now, value });
-  return value;
+  return withProbeCache(godotProbeCache, key, () => probeGodotBinary(cwd));
 }
 
 type StagedPackEntry = DoctorReport["stagedPacks"][number];
@@ -478,8 +504,132 @@ function inspectPackStaging(
 
 export type DoctorRuntimeContext = {
   getActiveSseStreams?: () => number;
-  getJobStats?: () => { activeJobs: number; historyJobs: number };
+  getJobStats?: () => {
+    activeJobs: number;
+    historyJobs: number;
+    oldestRunningJobAgeMs?: number;
+  };
 };
+
+function scanQuarantinedSettingsBackups(settingsFile: string): string[] {
+  try {
+    const dir = path.dirname(path.resolve(settingsFile));
+    const base = path.basename(settingsFile);
+    const prefix = `${base}.corrupt.`;
+    return fs
+      .readdirSync(dir)
+      .filter((name) => name.startsWith(prefix) && name.endsWith(".bak"))
+      .sort()
+      .reverse();
+  } catch {
+    return [];
+  }
+}
+
+function describeSettingsPermissionHint(settingsFile: string): string {
+  try {
+    let p = path.dirname(path.resolve(settingsFile));
+    while (!fs.existsSync(p)) {
+      const next = path.dirname(p);
+      if (next === p) return "";
+      p = next;
+    }
+    const st = fs.lstatSync(p);
+    return ` (uid=${process.geteuid?.() ?? "?"} gid=${process.getegid?.() ?? "?"}, dir uid=${st.uid} gid=${st.gid})`;
+  } catch {
+    return "";
+  }
+}
+
+function checkArchiveRetention(nowMs = Date.now()): DoctorCheckItem {
+  const ret = (
+    status: DoctorCheckItem["status"],
+    value: string,
+    details: string,
+  ): DoctorCheckItem => ({
+    id: "archive-retention",
+    label: "Archive Retention",
+    status,
+    value,
+    details,
+  });
+  const rawDir = process.env.STUDIO_BACKUPS_DIR?.trim();
+  if (!rawDir) return ret("ok", "Not mounted", "STUDIO_BACKUPS_DIR unset");
+  const maxAge = Number(process.env.STUDIO_BACKUP_MAX_AGE_HOURS?.trim());
+  const maxH =
+    Number.isFinite(maxAge) && maxAge > 0
+      ? maxAge
+      : DEFAULT_BACKUP_MAX_AGE_HOURS;
+  const dir = path.resolve(rawDir);
+  const dStat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!dStat || dStat.isSymbolicLink() || !dStat.isDirectory()) {
+    return ret("warn", !dStat ? "Directory missing" : "Invalid path", dir);
+  }
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch (e) {
+    const c = (e as NodeJS.ErrnoException | null)?.code;
+    return ret(
+      "warn",
+      c === "EACCES" || c === "EPERM" ? "Permission denied" : "Unreadable",
+      `uid=${process.geteuid?.() ?? "?"} dir uid=${dStat.uid} gid=${dStat.gid}`,
+    );
+  }
+  const fileStat = (p: string) => {
+    const s = fs.lstatSync(p, { throwIfNoEntry: false });
+    return s && !s.isSymbolicLink() && s.isFile() ? s : null;
+  };
+  const dumps: Array<{ n: string; sz: number; mt: number; sha: boolean }> = [];
+  const staleTmp: string[] = [];
+  for (const n of entries) {
+    const abs = path.join(dir, n);
+    const st = fileStat(abs);
+    if (!st) continue;
+    if (
+      n.toLowerCase().endsWith(".tmp") &&
+      nowMs - st.mtimeMs > STALE_BACKUP_TMP_GRACE_MS
+    ) {
+      staleTmp.push(n);
+      continue;
+    }
+    if (n.startsWith(".") || !BACKUP_FILE_RE.test(n)) continue;
+    const shaSt = fileStat(`${abs}.sha256`);
+    let sha = false;
+    if (shaSt && shaSt.size > 0 && shaSt.size <= 512) {
+      try {
+        sha = SHA256_LINE_RE.test(
+          fs.readFileSync(`${abs}.sha256`, "utf8").trim(),
+        );
+      } catch {}
+    }
+    dumps.push({ n, sz: st.size, mt: st.mtimeMs, sha });
+  }
+  dumps.sort((a, b) => b.mt - a.mt || b.n.localeCompare(a.n));
+  if (!dumps.length)
+    return ret(
+      "warn",
+      staleTmp.length ? "Incomplete backup" : "No archives",
+      staleTmp[0] ?? "No *.dump",
+    );
+  const top = dumps[0]!;
+  const ageH = Math.max(0, nowMs - top.mt) / 3_600_000;
+  if (top.sz <= 0) return ret("warn", "Empty latest archive", top.n);
+  if (!top.sha) return ret("warn", "Missing .sha256", top.n);
+  if (ageH > maxH)
+    return ret(
+      "warn",
+      `Stale (${ageH.toFixed(1)}h old)`,
+      `${top.n} > ${maxH}h`,
+    );
+  if (staleTmp.length)
+    return ret("warn", "Stale temp file(s)", staleTmp.slice(0, 3).join(", "));
+  return ret(
+    "ok",
+    `${ageH.toFixed(1)}h old (${dumps.length})`,
+    `${top.n} (${top.sz} B)`,
+  );
+}
 
 export async function runDoctorReport(
   registry: WorkspaceRegistry,
@@ -918,6 +1068,19 @@ export async function runDoctorReport(
       value: "Quarantined",
       details: recoveryWarning,
     });
+  } else {
+    const quarantinedBackups = scanQuarantinedSettingsBackups(
+      registry.settingsFile,
+    );
+    if (quarantinedBackups.length > 0) {
+      checks.push({
+        id: "settings-recovery",
+        label: "Local Settings Recovery",
+        status: "warn",
+        value: "Quarantined",
+        details: `Detected ${quarantinedBackups.length} quarantined settings backup(s) (${quarantinedBackups[0]}). Review and delete stale .bak files when no longer needed.`,
+      });
+    }
   }
   const dupPackWarnings = registry.getDuplicatePackShadowingWarnings();
   if (dupPackWarnings.length > 0) {
@@ -934,6 +1097,7 @@ export async function runDoctorReport(
         .join("; "),
     });
   }
+  checks.push(checkArchiveRetention());
 
   const writableSettings = isPathWritableOrCreatable(registry.settingsFile);
   const bindHost = process.env.STUDIO_BIND_HOST?.trim().toLowerCase() ?? "";
@@ -964,6 +1128,14 @@ export async function runDoctorReport(
     ),
     activeJobs: Math.max(0, Math.trunc(jobStats.activeJobs)),
     historyJobs: Math.max(0, Math.trunc(jobStats.historyJobs)),
+    ...(jobStats.oldestRunningJobAgeMs !== undefined
+      ? {
+          oldestRunningJobAgeMs: Math.max(
+            0,
+            Math.trunc(jobStats.oldestRunningJobAgeMs),
+          ),
+        }
+      : {}),
     cacheCounts: {
       cardFiles: packCaches.cardFiles,
       catalogIndexes: packCaches.catalogIndexes,
@@ -973,6 +1145,10 @@ export async function runDoctorReport(
   };
   const insecureNonLoopback =
     nonLoopbackBind && !Boolean(process.env.STUDIO_ALLOWED_HOSTS?.trim());
+  const settingsPermHint =
+    isContainer && !writableSettings
+      ? describeSettingsPermissionHint(registry.settingsFile)
+      : "";
   checks.push({
     id: "studio-runtime",
     label: "Pack Studio Runtime",
@@ -987,7 +1163,7 @@ export async function runDoctorReport(
       : readOnlyPacksCount > 0
         ? `Workspace (${readOnlyPacksCount} read-only pack(s))`
         : "Workspace",
-    details: `${writablePacksCount} writable / ${readOnlyPacksCount} read-only pack(s); settings ${writableSettings ? "writable" : "read-only"}.`,
+    details: `${writablePacksCount} writable / ${readOnlyPacksCount} read-only pack(s); settings ${writableSettings ? "writable" : "read-only"}${settingsPermHint}.`,
   });
 
   return {

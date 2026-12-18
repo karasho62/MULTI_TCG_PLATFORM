@@ -140,6 +140,7 @@ type MatchRuntimeClosure = {
   seriesReported: boolean;
   seriesReportAttempts: number;
   seriesReportCooldownTicks: number;
+  seriesReportExhausted: boolean;
   replayReadySent: boolean;
   closingTicks: number;
   lastClockBroadcastMs: number;
@@ -154,13 +155,13 @@ let matchesInitializedCount = 0;
 let matchesCompletedCount = 0;
 let matchLoopCount = 0;
 let matchLoopTotalMs = 0;
-let matchLoopSumSec = 0;
 let matchLoopMaxMs = 0;
 let waitingTimeoutForfeitsCount = 0;
 let emptyAbandonedClosesCount = 0;
 let watchdogTerminationsCount = 0;
 let replaySaveFailuresCount = 0;
 let seriesReportFailuresCount = 0;
+let seriesReportExhaustedCount = 0;
 const matchLoopBucketCounts: number[] = MATCH_LOOP_HISTOGRAM_BOUNDS_SEC.map(
   () => 0,
 );
@@ -178,6 +179,7 @@ export function getMatchRuntimeMetrics(): {
   watchdogTerminations: number;
   replaySaveFailures: number;
   seriesReportFailures: number;
+  seriesReportExhausted: number;
   matchLoopDurationBuckets: {
     boundsSec: readonly number[];
     cumulativeCounts: readonly number[];
@@ -198,11 +200,12 @@ export function getMatchRuntimeMetrics(): {
     watchdogTerminations: watchdogTerminationsCount,
     replaySaveFailures: replaySaveFailuresCount,
     seriesReportFailures: seriesReportFailuresCount,
+    seriesReportExhausted: seriesReportExhaustedCount,
     matchLoopDurationBuckets: {
       boundsSec: [...MATCH_LOOP_HISTOGRAM_BOUNDS_SEC],
       cumulativeCounts: matchLoopBucketCounts.slice(),
       count: matchLoopCount,
-      sumSec: matchLoopSumSec,
+      sumSec: Number((matchLoopTotalMs / 1000).toFixed(3)),
     },
   };
 }
@@ -213,13 +216,13 @@ export function resetMatchRuntimeMetricsForTests(): void {
   matchesCompletedCount = 0;
   matchLoopCount = 0;
   matchLoopTotalMs = 0;
-  matchLoopSumSec = 0;
   matchLoopMaxMs = 0;
   waitingTimeoutForfeitsCount = 0;
   emptyAbandonedClosesCount = 0;
   watchdogTerminationsCount = 0;
   replaySaveFailuresCount = 0;
   seriesReportFailuresCount = 0;
+  seriesReportExhaustedCount = 0;
   for (let i = 0; i < matchLoopBucketCounts.length; i++) {
     matchLoopBucketCounts[i] = 0;
   }
@@ -492,6 +495,60 @@ function syncClocks(
   }
 }
 
+function attemptReportSeriesBoard(
+  closure: MatchRuntimeClosure,
+  nk: nkruntime.Nakama,
+  gameOver: NonNullable<
+    ReturnType<AuthorityOwner<unknown, unknown>["getGameOver"]>
+  >,
+  logger: nkruntime.Logger,
+  failEventName: string,
+): boolean {
+  try {
+    reportTeamSeriesBoardResult(
+      nk,
+      closure.seriesCode,
+      closure.boardIndex,
+      gameOver,
+      closure.matchId,
+      logger,
+      { suppressFailureLog: true },
+    );
+    closure.seriesReported = true;
+    return true;
+  } catch (error) {
+    seriesReportFailuresCount++;
+    logStructured(logger, "error", failEventName, {
+      matchId: closure.matchId,
+      seriesCode: closure.seriesCode,
+      boardIndex: closure.boardIndex,
+      attempt: closure.seriesReportAttempts,
+      error: String(error),
+    });
+    return false;
+  }
+}
+
+function logSeriesBoardAbandonedIfNeeded(
+  closure: MatchRuntimeClosure,
+  logger: nkruntime.Logger | undefined,
+  phase: string,
+): void {
+  if (
+    !closure.seriesCode ||
+    closure.boardIndex < 0 ||
+    closure.authority.getGameOver()
+  ) {
+    return;
+  }
+  logStructured(logger, "warn", "series_board_abandoned", {
+    phase,
+    matchId: closure.matchId,
+    seriesCode: closure.seriesCode,
+    boardIndex: closure.boardIndex,
+  });
+}
+
 function flushPendingSeriesReport(
   closure: MatchRuntimeClosure,
   nk: nkruntime.Nakama,
@@ -501,26 +558,13 @@ function flushPendingSeriesReport(
     return;
   const gameOver = closure.authority.getGameOver();
   if (!gameOver) return;
-  try {
-    reportTeamSeriesBoardResult(
-      nk,
-      closure.seriesCode,
-      closure.boardIndex,
-      gameOver,
-      closure.matchId,
-      logger,
-    );
-    closure.seriesReported = true;
-  } catch (error) {
-    seriesReportFailuresCount++;
-    logStructured(logger, "error", "series_report_flush_failed", {
-      matchId: closure.matchId,
-      seriesCode: closure.seriesCode,
-      boardIndex: closure.boardIndex,
-      attempt: closure.seriesReportAttempts,
-      error: String(error),
-    });
-  }
+  attemptReportSeriesBoard(
+    closure,
+    nk,
+    gameOver,
+    logger,
+    "series_report_flush_failed",
+  );
 }
 
 function trySavePendingMatchReplay(
@@ -599,29 +643,32 @@ function finalizeMatchIfTerminal(
       closure.seriesReportCooldownTicks--;
     } else {
       closure.seriesReportAttempts++;
-      try {
-        reportTeamSeriesBoardResult(
+      if (
+        !attemptReportSeriesBoard(
+          closure,
           nk,
-          closure.seriesCode,
-          closure.boardIndex,
           gameOver,
-          closure.matchId,
           logger,
-        );
-        closure.seriesReported = true;
-      } catch (error) {
-        seriesReportFailuresCount++;
+          "series_report_failed",
+        )
+      ) {
         closure.seriesReportCooldownTicks =
           closure.seriesReportAttempts <= 1
             ? 0
             : Math.min(20, 2 * (closure.seriesReportAttempts - 1));
-        logStructured(logger, "error", "series_report_failed", {
-          matchId: closure.matchId,
-          seriesCode: closure.seriesCode,
-          boardIndex: closure.boardIndex,
-          attempt: closure.seriesReportAttempts,
-          error: String(error),
-        });
+        if (
+          closure.seriesReportAttempts >= MAX_SERIES_REPORT_RETRIES &&
+          !closure.seriesReportExhausted
+        ) {
+          closure.seriesReportExhausted = true;
+          seriesReportExhaustedCount++;
+          logStructured(logger, "error", "series_report_exhausted", {
+            matchId: closure.matchId,
+            seriesCode: closure.seriesCode,
+            boardIndex: closure.boardIndex,
+            attempts: closure.seriesReportAttempts,
+          });
+        }
       }
     }
   }
@@ -744,6 +791,15 @@ export const matchInit: nkruntime.MatchInitFunction = (
       seatByIndex[s.seatIndex] = s;
     }
   }
+  const waitingTimeoutMs = positive(
+    safeParams.waitingTimeoutMs,
+    DEFAULT_WAITING_TIMEOUT_MS,
+  );
+  const rawEmptyAbandonTimeoutMs = positive(
+    safeParams.emptyAbandonTimeoutMs,
+    DEFAULT_EMPTY_ABANDON_TIMEOUT_MS,
+  );
+  const isSeriesBoard = Boolean(seriesCode) && boardIndex >= 0;
   closures[matchId] = {
     allowSpectators: safeParams.allowSpectators === true,
     authorizedSpectatorUserIds,
@@ -751,14 +807,11 @@ export const matchInit: nkruntime.MatchInitFunction = (
     createdAtMs: nowMs,
     lastProgressMs: nowMs,
     emptySinceMs: nowMs,
-    waitingTimeoutMs: positive(
-      safeParams.waitingTimeoutMs,
-      DEFAULT_WAITING_TIMEOUT_MS,
-    ),
-    emptyAbandonTimeoutMs: positive(
-      safeParams.emptyAbandonTimeoutMs,
-      DEFAULT_EMPTY_ABANDON_TIMEOUT_MS,
-    ),
+    waitingTimeoutMs,
+    // Series sub-matches must settle waiting-timeout forfeits before empty abandon closes with null gameOver.
+    emptyAbandonTimeoutMs: isSeriesBoard
+      ? Math.max(rawEmptyAbandonTimeoutMs, waitingTimeoutMs)
+      : rawEmptyAbandonTimeoutMs,
     maxMatchLifetimeMs: positive(
       safeParams.maxMatchLifetimeMs,
       DEFAULT_MAX_MATCH_LIFETIME_MS,
@@ -779,6 +832,7 @@ export const matchInit: nkruntime.MatchInitFunction = (
     seriesReported: false,
     seriesReportAttempts: 0,
     seriesReportCooldownTicks: 0,
+    seriesReportExhausted: false,
     replayReadySent: false,
     matchId,
     packId,
@@ -1054,6 +1108,7 @@ function closeMatch(
   nk?: nkruntime.Nakama,
   logger?: nkruntime.Logger,
 ) {
+  logSeriesBoardAbandonedIfNeeded(closure, logger, "close_match");
   if (nk && logger) flushPendingSeriesReport(closure, nk, logger);
   const remaining = Object.keys(closure.presences).map(
     (id) => closure.presences[id]!,
@@ -1253,7 +1308,6 @@ export const matchLoop: nkruntime.MatchLoopFunction = (
     const elapsedSec = elapsed / 1000;
     matchLoopCount++;
     matchLoopTotalMs += elapsed;
-    matchLoopSumSec += elapsedSec;
     if (elapsed > matchLoopMaxMs) matchLoopMaxMs = elapsed;
     for (let i = 0; i < MATCH_LOOP_HISTOGRAM_BOUNDS_SEC.length; i++) {
       if (elapsedSec <= MATCH_LOOP_HISTOGRAM_BOUNDS_SEC[i]!) {
@@ -1638,6 +1692,7 @@ export const matchTerminate: nkruntime.MatchTerminateFunction = (
         closure.terminalAtMs ??= Date.now();
         trySavePendingMatchReplay(closure, nk, logger);
       }
+      logSeriesBoardAbandonedIfNeeded(closure, logger, "match_terminate");
       flushPendingSeriesReport(closure, nk, logger);
     }
     delete closures[ctx.matchId];

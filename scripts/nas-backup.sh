@@ -4,7 +4,7 @@
 set -eu
 
 ENV_FILE="${ENV_FILE:-.env.nas}"
-BACKUP_DIR="${BACKUP_DIR:-backups}"
+BACKUP_DIR="${BACKUP_DIR:-}"
 KEEP="${KEEP:-7}"
 MAX_AGE_HOURS="${MAX_AGE_HOURS:-26}"
 EXPECT_PACKS="${EXPECT_PACKS:-1}"
@@ -13,6 +13,7 @@ if [ -z "${NAKAMA_HTTP_URL:-}" ]; then
 fi
 STUDIO_URL="${STUDIO_URL:-}"
 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-}"
+VERIFY_CHECK_METRICS="${VERIFY_CHECK_METRICS:-0}"
 VERIFY_RETRY_ATTEMPTS="${VERIFY_RETRY_ATTEMPTS:-12}"
 VERIFY_RETRY_DELAY_SEC="${VERIFY_RETRY_DELAY_SEC:-2}"
 LOCK_FILE="${LOCK_FILE:-/tmp/tcg-nas-backup.lock}"
@@ -22,6 +23,31 @@ if [ -L "$ENV_FILE" ] || [ ! -f "$ENV_FILE" ]; then
   echo "NAS_BACKUP_SH_ERROR: env file missing or symlink: $ENV_FILE" >&2
   exit 2
 fi
+
+if [ -z "$BACKUP_DIR" ]; then
+  if [ -n "${NAS_BACKUP_DIR:-}" ]; then
+    BACKUP_DIR="$NAS_BACKUP_DIR"
+  else
+    ENV_NAS_BACKUP_DIR="$(awk '
+      /^[[:space:]]*(export[[:space:]]+)?NAS_BACKUP_DIR=/ {
+        val = $0
+        sub(/^[[:space:]]*(export[[:space:]]+)?NAS_BACKUP_DIR=/, "", val)
+        sub(/[[:space:]]*$/, "", val)
+        sq = sprintf("%c", 39)
+        if ((substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"") ||
+            (substr(val, 1, 1) == sq && substr(val, length(val), 1) == sq)) {
+          val = substr(val, 2, length(val) - 2)
+        }
+        found = val
+      }
+      END { printf "%s", found }
+    ' "$ENV_FILE")"
+    BACKUP_DIR="${ENV_NAS_BACKUP_DIR:-backups}"
+  fi
+fi
+
+NAS_BACKUP_DIR="$BACKUP_DIR"
+export BACKUP_DIR NAS_BACKUP_DIR
 
 if [ -L "$BACKUP_DIR" ]; then
   echo "NAS_BACKUP_SH_ERROR: backup directory must not be a symlink: $BACKUP_DIR" >&2
@@ -60,6 +86,8 @@ fi
 shift
 
 compose_cmd() {
+  NAS_BACKUP_DIR="$BACKUP_DIR"
+  export NAS_BACKUP_DIR
   if [ -n "$COMPOSE_PROJECT_NAME" ]; then
     docker compose -p "$COMPOSE_PROJECT_NAME" --env-file "$ENV_FILE" -f docker-compose.yml -f docker-compose.nas.yml "$@"
   else
@@ -83,6 +111,9 @@ run_verify_runner() {
     set -- "$@" -e "STUDIO_URL=$STUDIO_URL"
   fi
   set -- "$@" verify-runner --env-file "$ENV_FILE" --health-only --expect-packs "$EXPECT_PACKS" --expect-zero-skipped
+  if [ -n "$STUDIO_URL" ] || [ "$VERIFY_CHECK_METRICS" = "1" ]; then
+    set -- "$@" --check-metrics
+  fi
   if [ "$INCLUDE_BACKUP_AGE" = "1" ]; then
     set -- "$@" --max-backup-age-hours "$MAX_AGE_HOURS"
   fi
@@ -123,12 +154,32 @@ do_prune() {
   if [ ! -d "$BACKUP_DIR" ]; then
     return 0
   fi
-  set -- "$BACKUP_DIR"/*.dump
-  [ -e "$1" ] || return 0
-  ls -1t "$@" | awk -v keep="$KEEP_COUNT" 'NR > keep' | while IFS= read -r old_dump; do
-    [ -f "$old_dump" ] || continue
-    rm -f -- "$old_dump" "${old_dump}.sha256"
-  done
+  (
+    for dump_file in "$BACKUP_DIR"/*.dump; do
+      [ -f "$dump_file" ] && [ ! -L "$dump_file" ] || continue
+      base_name="$(basename "$dump_file")"
+      case "$base_name" in
+        .*) continue ;;
+      esac
+      mtime="$(stat -c '%Y' "$dump_file" 2>/dev/null || stat -f '%m' "$dump_file" 2>/dev/null || printf '0')"
+      case "$mtime" in
+        ''|*[!0-9]*) mtime=0 ;;
+      esac
+      printf '%s:%s\0' "$mtime" "$dump_file"
+    done
+  ) | sort -z -t: -k1,1nr -k2,2r | xargs -0 /bin/sh -c '
+    keep="$1"
+    shift
+    idx=0
+    for entry in "$@"; do
+      idx=$((idx + 1))
+      if [ "$idx" -gt "$keep" ]; then
+        old_dump="${entry#*:}"
+        [ -f "$old_dump" ] || continue
+        rm -f -- "$old_dump" "${old_dump}.sha256"
+      fi
+    done
+  ' _ "$KEEP_COUNT"
 }
 
 case "$SUBCOMMAND" in

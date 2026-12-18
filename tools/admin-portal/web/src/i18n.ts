@@ -2686,6 +2686,341 @@ const UI_STRINGS = {
     ja: "ソースダイジェスト確認",
     zh: "确认源码摘要变更",
   },
+  "app.openapi_button": {
+    en: "API Docs",
+    ja: "API ドキュメント",
+    zh: "API 文档",
+  },
+  "app.settings_modal.readonly_hint": {
+    en: "Settings file or directory is not writable (for example read-only rootfs or host UID/GID mismatch). Config changes cannot be persisted.",
+    ja: "設定ファイルまたはディレクトリに書き込み権限がありません（read-only rootfs やホスト UID/GID 不一致など）。変更を保存できません。",
+    zh: "设置文件或目录不可写（例如只读根文件系统或宿主机 UID/GID 不匹配），无法持久化保存更改。",
+  },
+  "doctor.runtime.settings_readonly_hint": {
+    en: "Studio settings directory is read-only. Saving settings will fail with EACCES until volume ownership matches the container user.",
+    ja: "スタジオ設定ディレクトリが読み取り専用です。ボリューム所有権をコンテナユーザーに合わせるまで設定保存は EACCES で失敗します。",
+    zh: "工坊设置目录当前为只读，在卷权限与容器用户匹配前保存设置将返回 EACCES 错误。",
+  },
+  "doctor.runtime.oldest_job_age": {
+    en: "Oldest job {seconds}s",
+    ja: "最長ジョブ {seconds}秒",
+    zh: "最长任务 {seconds}秒",
+  },
+  "openapi.title": {
+    en: "Offline OpenAPI 3.1 Explorer",
+    ja: "オフライン OpenAPI 3.1 エクスプローラー",
+    zh: "离线 OpenAPI 3.1 接口浏览器",
+  },
+  "openapi.subtitle": {
+    en: "Inspect server OpenAPI routes and schemas offline, or probe parameterless GET endpoints.",
+    ja: "サーバーの OpenAPI ルートとスキーマをオフラインで確認し、引数なしの GET エンドポイントを試行します。",
+    zh: "离线查看服务端 OpenAPI 路由与数据结构，或探测无参数 GET 只读端点。",
+  },
+  "openapi.reload": {
+    en: "Reload Spec",
+    ja: "仕様を再読込",
+    zh: "重新加载规范",
+  },
+  "openapi.loading": {
+    en: "Loading OpenAPI specification...",
+    ja: "OpenAPI 仕様を読み込み中...",
+    zh: "正在加载 OpenAPI 规范...",
+  },
+  "openapi.search_label": {
+    en: "Filter path or summary",
+    ja: "パスまたは概要で絞り込み",
+    zh: "按路径或摘要筛选",
+  },
+  "openapi.search_placeholder": {
+    en: "/api/nakama/replays",
+    ja: "/api/nakama/replays",
+    zh: "/api/nakama/replays",
+  },
+  "openapi.tag_label": {
+    en: "Tag",
+    ja: "タグ",
+    zh: "分组标签",
+  },
+  "openapi.tag_all": {
+    en: "All Tags",
+    ja: "すべてのタグ",
+    zh: "全部分组",
+  },
+  "openapi.method_label": {
+    en: "Method",
+    ja: "メソッド",
+    zh: "请求方法",
+  },
+  "openapi.method_all": {
+    en: "All Methods",
+    ja: "すべてのメソッド",
+    zh: "全部方法",
+  },
+  "openapi.routes_heading": {
+    en: "Endpoints ({count})",
+    ja: "エンドポイント ({count})",
+    zh: "接口列表 ({count})",
+  },
+  "openapi.empty_routes": {
+    en: "No routes match the current filters.",
+    ja: "現在のフィルタに一致するルートがありません。",
+    zh: "没有符合当前筛选条件的接口。",
+  },
+  "openapi.schema_label": {
+    en: "Operation & Schema",
+    ja: "オペレーションとスキーマ",
+    zh: "接口定义与模式",
+  },
+  "openapi.probe_button": {
+    en: "Test Read-Only GET",
+    ja: "読み取り専用 GET をテスト",
+    zh: "测试只读 GET",
+  },
+  "openapi.probing": {
+    en: "Testing...",
+    ja: "テスト中...",
+    zh: "请求中...",
+  },
+  "openapi.probe_guard_hint": {
+    en: "Direct test execution is restricted to safe parameterless GET endpoints.",
+    ja: "直接テスト実行は安全な引数なし GET エンドポイントのみ許可されています。",
+    zh: "仅允许直接测试安全的无参数 GET 只读端点。",
+  },
+  "openapi.probe_result_label": {
+    en: "GET Probe Response ({status})",
+    ja: "GET プローブ応答 ({status})",
+    zh: "GET 探测响应 ({status})",
+  },
+  "packs.compare.title": {
+    en: "Cross-Pack Format & Preset Diff",
+    ja: "パック間フォーマット・プリセット差分",
+    zh: "跨卡包赛制与预设卡组对比",
+  },
+  "packs.compare.target_label": {
+    en: "Compare against pack",
+    ja: "比較対象パック",
+    zh: "对比目标卡包",
+  },
+  "packs.compare.select_placeholder": {
+    en: "Select another mounted pack...",
+    ja: "別のマウント済みパックを選択...",
+    zh: "选择另一个已挂载卡包...",
+  },
+  "packs.compare.loading": {
+    en: "Loading comparison pack details...",
+    ja: "比較対象パックの詳細を読み込み中...",
+    zh: "正在加载对比卡包详情...",
+  },
+  "packs.compare.empty": {
+    en: "Select another mounted pack to compare FormatPolicy banlists, deck limits, and preset deck card-count deltas.",
+    ja: "別のマウント済みパックを選択すると、FormatPolicy の禁止カード・デッキ制限・プリセット構成の差分を比較できます。",
+    zh: "选择另一个已挂载卡包，对比 FormatPolicy 禁限表、卡组限制与预设卡组张数差异。",
+  },
+  "packs.compare.format_table": {
+    en: "Format Policy Differences",
+    ja: "フォーマット規定の差分",
+    zh: "赛制规则差异",
+  },
+  "packs.compare.preset_table": {
+    en: "Preset Deck Card Deltas",
+    ja: "プリセットデッキ枚数差分",
+    zh: "预设卡组张数差异",
+  },
+  "packs.compare.col_item": {
+    en: "Format / Field",
+    ja: "フォーマット / 項目",
+    zh: "赛制 / 字段",
+  },
+  "packs.compare.col_source": {
+    en: "Active ({packId})",
+    ja: "現在 ({packId})",
+    zh: "当前 ({packId})",
+  },
+  "packs.compare.col_target": {
+    en: "Target ({packId})",
+    ja: "比較先 ({packId})",
+    zh: "目标 ({packId})",
+  },
+  "packs.compare.col_status": {
+    en: "Delta",
+    ja: "差分",
+    zh: "差异状态",
+  },
+  "packs.compare.col_preset": {
+    en: "Preset / Card",
+    ja: "プリセット / カード",
+    zh: "预设 / 卡牌",
+  },
+  "packs.compare.prefix_added": {
+    en: "Added",
+    ja: "追加",
+    zh: "新增",
+  },
+  "packs.compare.prefix_removed": {
+    en: "Removed",
+    ja: "削除",
+    zh: "移除",
+  },
+  "packs.compare.prefix_changed": {
+    en: "Changed",
+    ja: "変更",
+    zh: "变更",
+  },
+  "packs.compare.no_diffs": {
+    en: "No differences detected between selected formats or presets.",
+    ja: "選択したフォーマットとプリセット間に差分はありません。",
+    zh: "所选卡包的赛制与预设卡组之间没有差异。",
+  },
+  "packs.compare.banlist_delta": {
+    en: "Banlist +{added} / -{removed} ({summary})",
+    ja: "禁止カード +{added} / -{removed} ({summary})",
+    zh: "禁限表 +{added} / -{removed} ({summary})",
+  },
+  "packs.compare.deck_limits": {
+    en: "Deck min {min}, max {max}, maxCopies {copies}, seats {seats}",
+    ja: "最小 {min} / 最大 {max} / 同名上限 {copies} / 席数 {seats}",
+    zh: "最小 {min} / 最大 {max} / 同名上限 {copies} / 座位数 {seats}",
+  },
+  "nakama.replays.scrubber_title": {
+    en: "Delta Replay Step Scrubber",
+    ja: "差分リプレイステップスクラバー",
+    zh: "增量录像单步检视器",
+  },
+  "nakama.replays.scrubber_step_status": {
+    en: "Step {step} / {total}",
+    ja: "ステップ {step} / {total}",
+    zh: "第 {step} / {total} 步",
+  },
+  "nakama.replays.scrubber_step_aria": {
+    en: "Timeline step ({step} / {total})",
+    ja: "タイムライン移動 ({step} / {total})",
+    zh: "时间线步进 ({step} / {total})",
+  },
+  "nakama.replays.prev_step": {
+    en: "Prev Step",
+    ja: "前のステップ",
+    zh: "上一步",
+  },
+  "nakama.replays.next_step": {
+    en: "Next Step",
+    ja: "次のステップ",
+    zh: "下一步",
+  },
+  "nakama.replays.raw_delta_toggle": {
+    en: "Raw Delta",
+    ja: "生デルタ表示",
+    zh: "原始增量",
+  },
+  "nakama.replays.changed_zones": {
+    en: "Changed Zones ({count})",
+    ja: "変更ゾーン ({count})",
+    zh: "变更区域 ({count})",
+  },
+  "nakama.replays.removed_zones": {
+    en: "Removed Zones ({count})",
+    ja: "削除ゾーン ({count})",
+    zh: "移除区域 ({count})",
+  },
+  "nakama.replays.seats_teams_changed": {
+    en: "Seats changed: {seats} · Teams changed: {teams}",
+    ja: "席変更: {seats} · チーム変更: {teams}",
+    zh: "座位变更: {seats} · 队伍变更: {teams}",
+  },
+  "nakama.replays.truncated_notice": {
+    en: "Chunk truncated at maxFrames or byte cap (nextStartStep: {next}).",
+    ja: "チャンクは maxFrames またはバイト上限で切り詰められました (nextStartStep: {next})。",
+    zh: "分块已受 maxFrames 或字节上限截断 (nextStartStep: {next})。",
+  },
+  "nakama.replays.no_frames": {
+    en: "No timeline frames available in chunk.",
+    ja: "チャンク内にタイムラインフレームがありません。",
+    zh: "当前分块不包含时间线帧。",
+  },
+  "nakama.replays.non_delta_hint": {
+    en: "Showing full anchor frame (deltaFrames unavailable for this step).",
+    ja: "アンカーフレーム全体を表示中（このステップには deltaFrames がありません）。",
+    zh: "正在显示完整锚点帧（此步骤无增量 deltaFrames）。",
+  },
+  "nakama.replays.import_chunk_json": {
+    en: "Import Chunk JSON",
+    ja: "チャンク JSON 読込",
+    zh: "导入分块 JSON",
+  },
+  "nakama.replays.import_chunk_placeholder": {
+    en: "Paste a ReplayTimelineChunk JSON payload for offline scrubbing...",
+    ja: "オフライン検証用の ReplayTimelineChunk JSON を貼り付け...",
+    zh: "粘贴 ReplayTimelineChunk JSON 数据进行离线单步检视...",
+  },
+  "nakama.replays.import_chunk_file": {
+    en: "Load Chunk File",
+    ja: "チャンクファイル読込",
+    zh: "读取分块文件",
+  },
+  "nakama.replays.import_chunk_invalid": {
+    en: "Invalid ReplayTimelineChunk JSON (requires frames[] array).",
+    ja: "不正な ReplayTimelineChunk JSON です（frames[] 配列が必要）。",
+    zh: "ReplayTimelineChunk JSON 格式无效（需要包含 frames[] 数组）。",
+  },
+  "nakama.replays.viewer_kind_label": {
+    en: "Frame Viewer",
+    ja: "視点モード",
+    zh: "帧视角",
+  },
+  "nakama.replays.viewer_seat_label": {
+    en: "Seat Index",
+    ja: "席番号",
+    zh: "座位索引",
+  },
+  "nakama.replays.fetch_frames": {
+    en: "Load Delta Frames",
+    ja: "差分フレーム読込",
+    zh: "加载增量帧",
+  },
+  "nakama.replays.loading_frames": {
+    en: "Loading replay frames...",
+    ja: "リプレイフレームを読み込み中...",
+    zh: "正在加载录像帧...",
+  },
+  "nakama.replays.frame_preview_label": {
+    en: "Step {step} Frame Payload",
+    ja: "ステップ {step} フレーム内容",
+    zh: "第 {step} 步帧数据",
+  },
+  "nakama.series.reason_label": {
+    en: "Outcome Reasons",
+    ja: "終了理由",
+    zh: "结束原因",
+  },
+  "nakama.series.reason.waiting_forfeit": {
+    en: "Waiting Forfeit ({reason})",
+    ja: "待機タイムアウト敗北 ({reason})",
+    zh: "等待超时判负 ({reason})",
+  },
+  "nakama.series.reason.clock_timeout": {
+    en: "Clock Timeout ({reason})",
+    ja: "持ち時間切れ ({reason})",
+    zh: "计时超时 ({reason})",
+  },
+  "nakama.series.reason.watchdog": {
+    en: "Match Lifetime Limit ({reason})",
+    ja: "対局時間上限終了 ({reason})",
+    zh: "对局时长上限结束 ({reason})",
+  },
+  "nakama.series.reason.abandoned": {
+    en: "Abandoned ({reason})",
+    ja: "放棄終了 ({reason})",
+    zh: "弃局结束 ({reason})",
+  },
+  "nakama.series.reason.ko": {
+    en: "Knockout ({reason})",
+    ja: "決着 ({reason})",
+    zh: "击倒结束 ({reason})",
+  },
+  "nakama.series.reason.other": {
+    en: "Board Result ({reason})",
+    ja: "対戦結果 ({reason})",
+    zh: "对局结果 ({reason})",
+  },
 } as const satisfies Record<string, Record<LocaleCode, string>>;
 
 export type UiMessageKey = keyof typeof UI_STRINGS;
@@ -2831,6 +3166,11 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     ja: "ページネーションカーソルが無効です。",
     zh: "分页游标令牌无效。",
   },
+  INVALID_DELTA_ENCODE: {
+    en: "deltaEncode query parameter must be a boolean.",
+    ja: "deltaEncode パラメータは真偽値である必要があります。",
+    zh: "deltaEncode 参数必须为布尔值。",
+  },
   INVALID_FILENAME: {
     en: "Provided filename contains disallowed characters or paths.",
     ja: "ファイル名に許可されていない文字またはパスが含まれています。",
@@ -2866,10 +3206,25 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     ja: "最大保持期間 (ms) は 0 以上の整数である必要があります。",
     zh: "最大保留时长 (ms) 必须为非负整数。",
   },
+  INVALID_MAX_DELETES: {
+    en: "maxDeletes must be an integer between 1 and 100.",
+    ja: "maxDeletes は 1〜100 の整数である必要があります。",
+    zh: "maxDeletes 必须为 1 到 100 之间的整数。",
+  },
+  INVALID_MAX_FRAMES: {
+    en: "maxFrames must be an integer between 1 and 200.",
+    ja: "maxFrames は 1〜200 の整数である必要があります。",
+    zh: "maxFrames 必须为 1 到 200 之间的整数。",
+  },
   INVALID_MAX_RESPONSE_BYTES: {
     en: "Requested response byte cap is outside allowed bounds.",
     ja: "レスポンスバイト上限が許容範囲外です。",
     zh: "请求的响应字节上限超出允许范围。",
+  },
+  INVALID_MAX_SCAN_PAGES: {
+    en: "maxScanPages is outside allowed bounds.",
+    ja: "maxScanPages が許容範囲外です。",
+    zh: "maxScanPages 超出允许范围。",
   },
   INVALID_OUTCOME: {
     en: "Replay outcome filter must be win, loss, or draw.",
@@ -2926,6 +3281,11 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     ja: "開始タイムスタンプは 0 以上の整数かつ終了日時以前である必要があります。",
     zh: "起始时间戳必须为有效的非负整数且不晚于截止时间。",
   },
+  INVALID_START_STEP: {
+    en: "startStep must be a non-negative integer.",
+    ja: "startStep は 0 以上の整数である必要があります。",
+    zh: "startStep 必须为非负整数。",
+  },
   INVALID_STUDIO_CONFIG: {
     en: "Pack studio.config.json failed validation.",
     ja: "studio.config.json の検証に失敗しました。",
@@ -2945,6 +3305,16 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     en: "Until timestamp must be a valid non-negative integer and >= Since.",
     ja: "終了タイムスタンプは 0 以上の整数かつ開始日時以降である必要があります。",
     zh: "截止时间戳必须为有效的非负整数且不早于起始时间。",
+  },
+  INVALID_VIEWER_KIND: {
+    en: "viewerKind must be spectator or seat.",
+    ja: "viewerKind は spectator または seat を指定してください。",
+    zh: "viewerKind 必须为 spectator 或 seat。",
+  },
+  INVALID_VIEWER_SEAT: {
+    en: "viewerSeat must be a valid non-negative integer seat index.",
+    ja: "viewerSeat は 0 以上の整数席番号である必要があります。",
+    zh: "viewerSeat 必须为非负整数座位索引。",
   },
   JOB_CONCURRENCY_LIMIT: {
     en: "Maximum concurrent background jobs reached. Retry after one finishes.",
@@ -3101,10 +3471,20 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     ja: "このパックは読み取り専用でマウントされているため変更できません。",
     zh: "此卡包以只读方式挂载，无法修改。",
   },
+  REPLAY_BUILD_FAILED: {
+    en: "Failed to simulate or build replay frames upstream.",
+    ja: "上流でリプレイフレームの構築に失敗しました。",
+    zh: "上游构建录像帧失败。",
+  },
   REPLAY_NOT_FOUND: {
     en: "Requested replay was not found or is no longer accessible.",
     ja: "指定されたリプレイが見つからないか、アクセスできません。",
     zh: "未找到指定的录像或无权访问。",
+  },
+  REPLAY_TOO_LARGE: {
+    en: "Replay response exceeds byte limit. Lower maxFrames or enable deltaEncode.",
+    ja: "リプレイ応答がサイズ上限を超えました。maxFrames を減らすか deltaEncode を有効にしてください。",
+    zh: "录像响应超出大小上限，请减少 maxFrames 或启用 deltaEncode。",
   },
   REQUEST_ABORTED: {
     en: "Request was aborted before completion.",
@@ -3200,6 +3580,11 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     en: "Input validation failed. Check field details below.",
     ja: "入力検証エラーです。以下のフィールド詳細を確認してください。",
     zh: "输入校验失败，请检查下方字段详情。",
+  },
+  VERSION_CONFLICT: {
+    en: "Concurrent storage version conflict. Reload and try again.",
+    ja: "保存データのバージョン競合が発生しました。再読込して再試行してください。",
+    zh: "存储版本发生并发冲突，请重新加载后再试。",
   },
 };
 

@@ -746,3 +746,131 @@ test("nas-backup supports --project/-p, lists verify in usage error, and emits t
   assert.equal(errJson.ok, false);
   assert.match(errJson.error, /verify/);
 });
+
+test("nas-backup.sh resolves NAS_BACKUP_DIR from env file, forwards --check-metrics, and prunes safely", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "nas-backup-sh-w14-"));
+  const binDir = path.join(tmp, "bin");
+  const customBackupDir = path.join(tmp, "custom-backups");
+  fs.mkdirSync(binDir, { recursive: true });
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const envFile = path.join(tmp, ".env.nas");
+  fs.writeFileSync(
+    envFile,
+    [
+      "POSTGRES_PASSWORD=StrongDbValue987",
+      "NAKAMA_BIND_HOST=127.0.0.1",
+      `NAS_BACKUP_DIR="${customBackupDir}"`,
+    ].join("\n") + "\n",
+  );
+  const dockerLog = path.join(tmp, "docker-calls.log");
+  const dockerStub = path.join(binDir, "docker");
+  fs.writeFileSync(
+    dockerStub,
+    `#!/bin/sh
+set -eu
+printf 'NAS_BACKUP_DIR=%s|%s\n' "\${NAS_BACKUP_DIR:-}" "$*" >> "${dockerLog}"
+if echo " $* " | grep -q " ps -q "; then
+  echo "stub-cid-123"
+  exit 0
+fi
+if echo " $* " | grep -q " backup-runner"; then
+  ts="20261219-090003"
+  printf 'PGDMP' > "\${NAS_BACKUP_DIR}/nakama-backup-\${ts}.dump"
+  printf 'deadbeef  nakama-backup-%s.dump\n' "\${ts}" > "\${NAS_BACKUP_DIR}/nakama-backup-\${ts}.dump.sha256"
+  exit 0
+fi
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  const flockStub = path.join(binDir, "flock");
+  fs.writeFileSync(
+    flockStub,
+    `#!/bin/sh
+set -eu
+shift 2
+exec "$@"
+`,
+    { mode: 0o755 },
+  );
+
+  const shPath = path.join(REPO_ROOT, "scripts", "nas-backup.sh");
+  const baseEnv = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH || ""}`,
+    ENV_FILE: envFile,
+    FLOCK_BIN: flockStub,
+    LOCK_FILE: path.join(tmp, "cron.lock"),
+  };
+  delete baseEnv.BACKUP_DIR;
+  delete baseEnv.NAS_BACKUP_DIR;
+
+  // Empty/non-existent directory prune exits 0 cleanly
+  const emptyPrune = spawnSync("sh", [shPath, "prune", "1"], {
+    encoding: "utf8",
+    env: baseEnv,
+  });
+  assert.equal(emptyPrune.status, 0, emptyPrune.stderr);
+
+  // Invalid keep counts fail with exit 2
+  for (const badKeep of ["0", "abc"]) {
+    const badRes = spawnSync("sh", [shPath, "prune", badKeep], {
+      encoding: "utf8",
+      env: baseEnv,
+    });
+    assert.equal(badRes.status, 2);
+    assert.match(badRes.stderr, /positive integer/);
+  }
+
+  // Seed 2 timestamped dumps (+ space-named dump to validate NUL-delimited safety)
+  fs.mkdirSync(customBackupDir, { recursive: true });
+  const oldDump = path.join(
+    customBackupDir,
+    "nakama backup 20261219-090001.dump",
+  );
+  const midDump = path.join(
+    customBackupDir,
+    "nakama-backup-20261219-090002.dump",
+  );
+  fs.writeFileSync(oldDump, "OLD");
+  fs.writeFileSync(`${oldDump}.sha256`, "aaa  old\n");
+  fs.writeFileSync(midDump, "MID");
+  fs.writeFileSync(`${midDump}.sha256`, "bbb  mid\n");
+  fs.utimesSync(oldDump, 1000, 1000);
+  fs.utimesSync(midDump, 2000, 2000);
+
+  // cron-backup 1 creates 090003 and prunes old + mid + their .sha256 sidecars
+  const cronRes = spawnSync("sh", [shPath, "cron-backup", "1"], {
+    encoding: "utf8",
+    env: baseEnv,
+  });
+  assert.equal(cronRes.status, 0, cronRes.stderr);
+  assert.equal(fs.existsSync(oldDump), false);
+  assert.equal(fs.existsSync(`${oldDump}.sha256`), false);
+  assert.equal(fs.existsSync(midDump), false);
+  assert.equal(fs.existsSync(`${midDump}.sha256`), false);
+
+  const listRes = spawnSync("sh", [shPath, "list"], {
+    encoding: "utf8",
+    env: baseEnv,
+  });
+  assert.equal(listRes.status, 0, listRes.stderr);
+  assert.match(listRes.stdout, /nakama-backup-20261219-090003\.dump/);
+
+  // verify forwards --check-metrics when STUDIO_URL is set
+  const verifyRes = spawnSync("sh", [shPath, "verify"], {
+    encoding: "utf8",
+    env: { ...baseEnv, STUDIO_URL: "http://studio:4173" },
+  });
+  assert.equal(verifyRes.status, 0, verifyRes.stderr);
+
+  const calls = fs.readFileSync(dockerLog, "utf8");
+  assert.match(
+    calls,
+    new RegExp(
+      `NAS_BACKUP_DIR=${customBackupDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\|.*backup-runner`,
+    ),
+  );
+  assert.match(calls, /verify-runner .* --check-metrics .* --json/);
+});

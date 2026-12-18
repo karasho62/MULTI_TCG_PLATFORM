@@ -1,4 +1,5 @@
 import type { CardMetadata, DeckSubmission } from "@tcg/platform-kernel";
+import type { ReplayTimelineChunk } from "@tcg/platform-kernel/replay";
 import type {
   AgentBatchExportResult,
   AgentBatchImportEntry,
@@ -25,6 +26,7 @@ import type {
   NakamaPruneReplaysResult,
   NakamaPruneRoomsOptions,
   NakamaPruneRoomsResult,
+  NakamaReplayFramesOptions,
   NakamaReplayListFilters,
   NakamaStatusReport,
   PackAuditReport,
@@ -273,11 +275,11 @@ export function appendBoundedLog(
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const LONG_REQUEST_TIMEOUT_MS = 90_000;
 
-async function requestJson<T>(
+async function fetchResponseText(
   url: string,
   init?: RequestInit,
   timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
-): Promise<T> {
+): Promise<{ res: Response; text: string }> {
   const method = (init?.method ?? "GET").toUpperCase();
   const isMutating =
     method === "POST" ||
@@ -337,9 +339,13 @@ async function requestJson<T>(
     callerSignal?.removeEventListener("abort", onCallerAbort);
   }
   const text = await res.text();
-  let data: unknown;
+  return { res, text };
+}
+
+function throwApiErrorFromText(res: Response, text: string): never {
+  let parsed: unknown = null;
   try {
-    data = JSON.parse(text);
+    parsed = JSON.parse(text);
   } catch {
     throw new StudioApiError({
       status: res.status,
@@ -350,19 +356,37 @@ async function requestJson<T>(
       retryable: res.status === 408 || res.status === 429 || res.status >= 502,
     });
   }
+  const errBody = parsed as Partial<ApiErrorBody>;
+  const msg =
+    errBody?.error?.message || `Request failed with HTTP ${res.status}`;
+  const code = errBody?.error?.code || "HTTP_ERROR";
+  throw new StudioApiError({
+    status: res.status,
+    code,
+    message: msg,
+    details: errBody?.error?.details,
+  });
+}
+
+async function requestJson<T>(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+): Promise<T> {
+  const { res, text } = await fetchResponseText(url, init, timeoutMs);
   if (!res.ok) {
-    const errBody = data as Partial<ApiErrorBody>;
-    const msg =
-      errBody?.error?.message || `Request failed with HTTP ${res.status}`;
-    const code = errBody?.error?.code || "HTTP_ERROR";
+    throwApiErrorFromText(res, text);
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
     throw new StudioApiError({
       status: res.status,
-      code,
-      message: msg,
-      details: errBody?.error?.details,
+      code: "INVALID_RESPONSE",
+      message: "Received invalid JSON response from studio server",
+      retryable: res.status === 408 || res.status === 429 || res.status >= 502,
     });
   }
-  return data as T;
 }
 
 export type DraftsQueryParams = {
@@ -400,7 +424,102 @@ export type DraftSaveResponse = AuthoringCardDraft & {
   staleDigest?: boolean;
 };
 
+export type OpenApiOperationDoc = {
+  tags?: string[];
+  summary?: string;
+  operationId?: string;
+  parameters?: Array<{
+    name?: string;
+    in?: string;
+    required?: boolean;
+    schema?: unknown;
+  }>;
+  requestBody?: unknown;
+  responses?: Record<string, unknown>;
+};
+
+export type OpenApiSpecDoc = {
+  openapi: string;
+  info?: { title?: string; version?: string; description?: string };
+  paths?: Record<string, Record<string, OpenApiOperationDoc>>;
+  components?: { schemas?: Record<string, unknown> };
+};
+
+export const SAFE_READ_ONLY_GET_PATHS: ReadonlySet<string> = new Set([
+  "/api/health",
+  "/api/doctor",
+  "/api/packs",
+  "/api/nakama/status",
+  "/api/nakama/metrics",
+]);
+
+export type ReadOnlyGetPreviewResult = {
+  status: number;
+  contentType: string;
+  format: "json" | "text";
+  data: unknown;
+  rawText: string;
+};
+
 export const studioApi = {
+  getOpenApiSpec(signal?: AbortSignal): Promise<OpenApiSpecDoc> {
+    return requestJson<OpenApiSpecDoc>(
+      "/api/openapi.json",
+      signal ? { signal } : undefined,
+    );
+  },
+  async readOnlyGetPreview(
+    endpointPath: string,
+    signal?: AbortSignal,
+  ): Promise<ReadOnlyGetPreviewResult> {
+    if (!SAFE_READ_ONLY_GET_PATHS.has(endpointPath)) {
+      throw new StudioApiError({
+        status: 400,
+        code: "CLIENT_ERROR",
+        message:
+          "Direct test execution is restricted to safe parameterless GET endpoints.",
+        retryable: false,
+      });
+    }
+    const { res, text } = await fetchResponseText(
+      endpointPath,
+      signal ? { method: "GET", signal } : { method: "GET" },
+    );
+    if (!res.ok) {
+      throwApiErrorFromText(res, text);
+    }
+    const rawCt = res.headers.get("content-type") ?? "";
+    const contentType = rawCt.trim() || "text/plain";
+    const isJson = /\bjson\b/i.test(contentType);
+    if (isJson || !rawCt) {
+      try {
+        const parsed: unknown = JSON.parse(text);
+        return {
+          status: res.status,
+          contentType: rawCt ? contentType : "application/json",
+          format: "json",
+          data: parsed,
+          rawText: text,
+        };
+      } catch {
+        if (isJson) {
+          throw new StudioApiError({
+            status: res.status,
+            code: "INVALID_RESPONSE",
+            message: "Received invalid JSON response from studio server",
+            retryable: false,
+          });
+        }
+      }
+    }
+    return {
+      status: res.status,
+      contentType,
+      format: "text",
+      data: text,
+      rawText: text,
+    };
+  },
   // Settings & Packs Mounting
   getSettings(signal?: AbortSignal): Promise<PublicStudioSettings> {
     return requestJson("/api/settings", signal ? { signal } : undefined);
@@ -819,6 +938,54 @@ export const studioApi = {
   ): Promise<Record<string, unknown>> {
     return requestJson(
       `/api/nakama/replays/${encodeURIComponent(replayId)}`,
+      signal ? { signal } : undefined,
+    );
+  },
+  getNakamaReplayFrames(
+    replayId: string,
+    options: NakamaReplayFramesOptions = {},
+    signal?: AbortSignal,
+  ): Promise<ReplayTimelineChunk> {
+    const qs = new URLSearchParams();
+    if (options.viewerKind) qs.set("viewerKind", options.viewerKind);
+    if (
+      typeof options.viewerSeat === "number" &&
+      Number.isFinite(options.viewerSeat)
+    ) {
+      qs.set("viewerSeat", String(options.viewerSeat));
+    }
+    if (
+      typeof options.startStep === "number" &&
+      Number.isFinite(options.startStep)
+    ) {
+      qs.set("startStep", String(options.startStep));
+    }
+    if (
+      typeof options.maxFrames === "number" &&
+      Number.isFinite(options.maxFrames)
+    ) {
+      qs.set("maxFrames", String(options.maxFrames));
+    }
+    if (typeof options.includeLegalActions === "boolean") {
+      qs.set("includeLegalActions", String(options.includeLegalActions));
+    }
+    if (typeof options.compactTopology === "boolean") {
+      qs.set("compactTopology", String(options.compactTopology));
+    }
+    if (typeof options.deltaEncode === "boolean") {
+      qs.set("deltaEncode", String(options.deltaEncode));
+    }
+    if (
+      typeof options.maxResponseBytes === "number" &&
+      Number.isFinite(options.maxResponseBytes)
+    ) {
+      qs.set("maxResponseBytes", String(options.maxResponseBytes));
+    }
+    const query = qs.toString();
+    return requestJson<ReplayTimelineChunk>(
+      query
+        ? `/api/nakama/replays/${encodeURIComponent(replayId)}/frames?${query}`
+        : `/api/nakama/replays/${encodeURIComponent(replayId)}/frames`,
       signal ? { signal } : undefined,
     );
   },

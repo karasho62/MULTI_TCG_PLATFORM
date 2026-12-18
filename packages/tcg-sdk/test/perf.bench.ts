@@ -2,7 +2,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { pathToFileURL } from "node:url";
+import { pathToFileURL, fileURLToPath } from "node:url";
+import * as acorn from "acorn";
+import {
+  diagnoseEs5RuntimeStdlib,
+  ES5_PARSE_OPTIONS,
+  extractAstSnippet,
+  parseAndValidateEs5,
+} from "@tcg/sdk/es5-ast-guard";
 import { sha256 } from "@tcg/platform-kernel";
 import {
   advanceContinuation,
@@ -603,6 +610,67 @@ export async function runSdkBenchmarks(): Promise<{
             }
             return null;
           },
+        },
+        multiplier,
+      ),
+    );
+  }
+
+  if (matchesFilter("B2i")) {
+    const demoRulesPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../../packs/demo-elements/dist/rules.es5.js",
+    );
+    const demoRulesSrc = fs.readFileSync(demoRulesPath, "utf8");
+    const badSamples = Array.from(
+      { length: 10 },
+      (_, idx) =>
+        `var step${idx} = 0;\nfunction bad${idx}(arr) { return Object.assign({}, { idx: ${idx}, ok: arr.includes(1) }); }\n`,
+    );
+    const badAsts = badSamples.map((src) => ({
+      src,
+      ast: acorn.parse(src, ES5_PARSE_OPTIONS),
+    }));
+    let astStmtCount = 0;
+    let diagHits = 0;
+    let lastSnippet: string | null = null;
+
+    cases.push(
+      await measureBenchCase(
+        {
+          id: "B2i",
+          label:
+            "parseAndValidateEs5 on demo-elements rules.es5.js + extractAstSnippet diagnostics x10",
+          softWarnMs: 65,
+          hardFailMs: 160,
+          run: () => {
+            const ast = parseAndValidateEs5(demoRulesSrc, acorn.parse, {
+              label: "demo-elements",
+            });
+            astStmtCount = ast.body.length;
+            diagHits = 0;
+            for (let i = 0; i < badAsts.length; i++) {
+              const entry = badAsts[i]!;
+              const diag = diagnoseEs5RuntimeStdlib(entry.ast, {
+                label: "b2i-probe",
+                source: entry.src,
+              });
+              if (!diag.ok && diag.code === "ES5_STDLIB_FORBIDDEN") {
+                diagHits++;
+                lastSnippet = extractAstSnippet(entry.src, {
+                  start: entry.src.indexOf("Object.assign"),
+                  end: entry.src.indexOf("Object.assign") + 13,
+                });
+              }
+            }
+          },
+          checkInvariant: () =>
+            astStmtCount > 0 &&
+            diagHits === 10 &&
+            typeof lastSnippet === "string" &&
+            lastSnippet.includes(">>>Object.assign<<<")
+              ? null
+              : `B2i failed: stmts=${astStmtCount}, diagHits=${diagHits}, snippet=${String(lastSnippet)}`,
         },
         multiplier,
       ),

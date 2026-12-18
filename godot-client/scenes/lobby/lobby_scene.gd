@@ -44,7 +44,9 @@ var _status_arg: String = ""
 var _room_info_state: String = ""
 var _room_info_args: Array = []
 var _last_series_val: Dictionary = {}
+var _active_series_code: String = ""
 var _series_error_args: Array = []
+var _retry_packs_btn: Button
 
 var _endpoint_preset_opt: OptionButton
 var _endpoint_edit: LineEdit
@@ -161,6 +163,16 @@ func _build_ui() -> void:
 	_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_status_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 	v1.add_child(_status_label)
+
+	_retry_packs_btn = Button.new()
+	_retry_packs_btn.text = "Retry Packs"
+	_retry_packs_btn.visible = false
+	_retry_packs_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_retry_packs_btn.clip_text = true
+	_retry_packs_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	TcgThemeFactory.style_button(_retry_packs_btn, true)
+	_retry_packs_btn.pressed.connect(refresh_packs)
+	v1.add_child(_retry_packs_btn)
 
 	v1.add_child(HSeparator.new())
 
@@ -416,13 +428,9 @@ func _input(event: InputEvent) -> void:
 		return
 	if _waiting_room_code != "" and event.is_action_pressed("ui_cancel") and not event.is_echo():
 		var vp := get_viewport()
-		var owner := vp.gui_get_focus_owner() if vp != null else null
-		if owner != null:
-			var p: Node = owner
-			while p != null:
-				if p is Popup or p is AcceptDialog:
-					return
-				p = p.get_parent()
+		var lobby_popups: Array = [_endpoint_preset_opt, _pack_opt, _format_opt, _deck_opt, _series_board_count_opt, _series_team_opt, _series_board_idx_opt]
+		if TcgUtils.should_bypass_scene_shortcuts(vp, lobby_popups):
+			return
 		cancel_room_polling()
 		_room_info_state = "left"
 		_room_info_args = []
@@ -468,6 +476,11 @@ func _update_status_label() -> void:
 			_status_label.text = err_txt if err_txt.begins_with("⚠") else "⚠ " + err_txt
 			_status_label.tooltip_text = _status_arg
 			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK)
+		"pack_error":
+			var pack_err := _tr("lobby.pack_fetch_error_fmt", "⚠ Failed to load packs: %s") % _status_arg
+			_status_label.text = pack_err if pack_err.begins_with("⚠") else "⚠ " + pack_err
+			_status_label.tooltip_text = _status_arg
+			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK)
 		"no_packs":
 			var np_txt := _tr("lobby.no_packs", "No packs mounted on server")
 			_status_label.text = np_txt if np_txt.begins_with("⚠") else "⚠ " + np_txt
@@ -478,6 +491,8 @@ func _update_status_label() -> void:
 			_status_label.text = ("⚠ " + disc_txt if not disc_txt.begins_with("⚠") else disc_txt) if _status_arg == "dropped" else disc_txt
 			_status_label.tooltip_text = ""
 			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK if _status_arg == "dropped" else TcgThemeFactory.TEXT_MUTED)
+	if _retry_packs_btn != null:
+		_retry_packs_btn.visible = (_status_state == "pack_error")
 
 func _current_room_code_for_copy() -> String:
 	if _waiting_room_code != "":
@@ -635,6 +650,9 @@ func refresh_locale() -> void:
 		_update_recover_button()
 		if _recover_series_btn != null:
 			_recover_series_btn.tooltip_text = i18n.tr_key("lobby.recover_series_hint")
+		if _retry_packs_btn != null:
+			_retry_packs_btn.text = i18n.tr_key("lobby.retry_packs")
+			_retry_packs_btn.tooltip_text = _retry_packs_btn.text
 		if not _last_series_val.is_empty():
 			_render_series_status(_last_series_val)
 		elif not _series_error_args.is_empty():
@@ -644,12 +662,19 @@ func refresh_locale() -> void:
 		if _packs_summary.is_empty() and _pack_opt.disabled and _pack_opt.item_count == 1:
 			_pack_opt.set_item_text(0, i18n.tr_key("lobby.no_packs"))
 		_refresh_dropdown_locales()
-		_apply_theme_from_cosmetics()
+		_apply_theme_from_cosmetics_impl(false)
 
 func _apply_theme_from_cosmetics() -> void:
+	_apply_theme_from_cosmetics_impl(true)
+
+func _apply_theme_from_cosmetics_impl(re_render_series: bool) -> void:
 	if cosmetics != null:
 		TcgThemeFactory.apply_cosmetics(cosmetics)
 	var scale_x := maxf(1.0, TcgThemeFactory.ui_scale)
+	if _retry_packs_btn != null:
+		TcgThemeFactory.style_button(_retry_packs_btn, true)
+	if _recover_series_btn != null:
+		TcgThemeFactory.style_button(_recover_series_btn, false)
 	if _toggle_key_btn != null:
 		_toggle_key_btn.custom_minimum_size = Vector2(roundi(72.0 * scale_x), 0)
 		TcgThemeFactory.style_button(_toggle_key_btn, false)
@@ -681,6 +706,8 @@ func _apply_theme_from_cosmetics() -> void:
 		if inp != null and is_instance_valid(inp):
 			TcgThemeFactory.style_input(inp)
 	_update_status_label()
+	if re_render_series and not _last_series_val.is_empty():
+		_render_series_status(_last_series_val)
 
 func _make_card_panel(title: String) -> PanelContainer:
 	var p := PanelContainer.new()
@@ -864,11 +891,18 @@ func _on_socket_connected() -> void:
 		if is_inside_tree():
 			_room_poll_timer.start()
 		_poll_room()
-	if not _last_series_val.is_empty() and session != null and session.has_active_session():
+	if session != null and session.has_active_session() and (not _last_series_val.is_empty() or _active_series_code != ""):
+		if _series_code_edit != null and _series_code_edit.text.strip_edges() == "" and _active_series_code != "":
+			_series_code_edit.text = _active_series_code
 		_on_inspect_series()
 
 func _on_session_ws_error(code: int, message: String) -> void:
 	if code == ERR_CANT_CONNECT and message == "Reconnect attempts exhausted":
+		_room_req_in_flight = false
+		_recover_in_flight = false
+		_pack_req_token += 1
+		_series_req_token += 1
+		_update_recover_button()
 		_status_state = "exhausted"
 		_status_arg = "dropped"
 		_update_status_label()
@@ -878,6 +912,8 @@ func _on_socket_disconnected() -> void:
 	if not reconnecting:
 		_room_req_in_flight = false
 		_recover_in_flight = false
+		_pack_req_token += 1
+		_series_req_token += 1
 		_update_recover_button()
 	if reconnecting:
 		_room_poll_timer.stop()
@@ -901,11 +937,24 @@ func _on_session_rpc_error(rpc_id: String, msg: String) -> void:
 		if rpc_id == "tcg_series_recover":
 			_recover_in_flight = false
 			_update_recover_button()
+		var typed_code := _series_code_edit.text.strip_edges().to_upper() if _series_code_edit != null else ""
+		if typed_code != "":
+			_active_series_code = typed_code
 		_last_series_val = {}
 		_series_error_args = [rpc_id, msg]
 		_series_info_label.text = _tr("lobby.series_not_member", "[%s] %s — Join Team Series first if you are not yet a member.") % _series_error_args
+	elif rpc_id in ["tcg_list_packs", "tcg_get_pack", "tcg_deck_list"]:
+		_status_state = "pack_error"
+		_status_arg = msg
+		_update_status_label()
 
 func _on_connect() -> void:
+	_room_req_in_flight = false
+	_recover_in_flight = false
+	_pack_req_token += 1
+	_deck_req_token += 1
+	_series_req_token += 1
+	_update_recover_button()
 	var norm_url := TcgSession._normalize_http_endpoint(_endpoint_edit.text)
 	if norm_url == "":
 		_connect_btn.disabled = false
@@ -955,6 +1004,10 @@ func refresh_packs() -> void:
 			return
 		_pack_opt.disabled = false
 		_format_opt.disabled = false
+		if _status_state in ["pack_error", "no_packs"]:
+			_status_state = "connected"
+			_status_arg = session.username if session != null else ""
+			_update_status_label()
 		for p in _packs_summary:
 			_pack_opt.add_item(i18n.resolve_text(p.get("name", p.get("packId", ""))))
 		_on_pack_changed(0)
@@ -1159,6 +1212,7 @@ func _on_create_series() -> void:
 func _on_join_series() -> void:
 	var code := _series_code_edit.text.strip_edges().to_upper()
 	if code != "":
+		_active_series_code = code
 		_series_req_token += 1
 		var token := _series_req_token
 		var req := {"seriesCode": code, "team": _series_team_opt.get_selected_metadata(),
@@ -1172,6 +1226,7 @@ func _on_join_series() -> void:
 func _on_inspect_series() -> void:
 	var code := _series_code_edit.text.strip_edges().to_upper()
 	if code != "":
+		_active_series_code = code
 		_series_req_token += 1
 		var token := _series_req_token
 		session.call_rpc("tcg_series_status", {"seriesCode": code}, func(val: Variant) -> void:
@@ -1183,6 +1238,7 @@ func _on_recover_series() -> void:
 	var code := _series_code_edit.text.strip_edges().to_upper()
 	if code == "" or _recover_in_flight or session == null:
 		return
+	_active_series_code = code
 	_recover_in_flight = true
 	_update_recover_button()
 	_series_req_token += 1
@@ -1206,6 +1262,8 @@ func _render_series_status(val: Dictionary) -> void:
 	_last_series_val = val
 	_series_error_args = []
 	var code := TcgUtils.as_nonempty_string(val.get("seriesCode"))
+	if code != "":
+		_active_series_code = code
 	_series_code_edit.text = code
 	_update_copy_buttons()
 	_update_recover_button()
@@ -1229,6 +1287,7 @@ func _render_series_status(val: Dictionary) -> void:
 		var b := TcgUtils.as_nonempty_string(board.get("teamBUserId"))
 		var number := TcgUtils.as_int(board.get("boardIndex")) + 1
 		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 6)
 		_series_boards_box.add_child(row)
 		var label := Label.new()
 		label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -1236,12 +1295,15 @@ func _render_series_status(val: Dictionary) -> void:
 		label.text = _tr("lobby.series_board_row", "Board %d · A: %s · B: %s · Winner: %s") % [number,
 			taken_lbl if a else open_lbl, taken_lbl if b else open_lbl, TcgUtils.as_string(board.get("winnerTeam"), "-")]
 		row.add_child(label)
+		var reason := TcgUtils.as_nonempty_string(board.get("finishedReason"))
+		if reason != "":
+			row.add_child(_build_series_reason_pill(reason))
 		var mid := TcgUtils.as_nonempty_string(board.get("matchId"))
 		if mid != "":
 			var spectate := session == null or session.user_id == "" or session.user_id not in [a, b]
 			var btn := Button.new()
 			btn.text = _tr("lobby.spectate_short", "Spectate") if spectate else _tr("lobby.join_short", "Join")
-			btn.custom_minimum_size = Vector2(76, 0)
+			btn.custom_minimum_size = Vector2(roundi(76.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 			btn.clip_text = true
 			btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 			TcgThemeFactory.style_button(btn, false)
@@ -1257,3 +1319,42 @@ func _render_series_status(val: Dictionary) -> void:
 			first_board_btn.grab_focus.call_deferred()
 		elif _inspect_series_btn != null and _inspect_series_btn.is_visible_in_tree():
 			_inspect_series_btn.grab_focus.call_deferred()
+
+func _build_series_reason_pill(reason: String) -> Control:
+	var glyph := "• "
+	var accent: Color = TcgThemeFactory.border_subtle()
+	var text_val: String = reason
+	if reason == "waiting_timeout_forfeit":
+		glyph = "⏱ "
+		accent = TcgThemeFactory.GLOW_LINK
+		text_val = _tr("lobby.series_reason_waiting_forfeit", "Waiting Forfeit (%s)") % reason
+	elif reason.begins_with("clock_timeout"):
+		glyph = "⏱ "
+		accent = TcgThemeFactory.GLOW_LINK
+		text_val = _tr("lobby.series_reason_clock_timeout", "Clock Timeout (%s)") % reason
+	elif reason == "watchdog_max_lifetime":
+		glyph = "⚠ "
+		accent = TcgThemeFactory.GLOW_ATTACK
+		text_val = _tr("lobby.series_reason_watchdog", "Match Lifetime Limit (%s)") % reason
+	elif reason == "abandoned":
+		glyph = "⚠ "
+		accent = TcgThemeFactory.GLOW_ATTACK
+		text_val = _tr("lobby.series_reason_abandoned", "Abandoned (%s)") % reason
+	elif reason == "ko":
+		glyph = "🏆 "
+		accent = TcgThemeFactory.GLOW_LEGAL
+		text_val = _tr("lobby.series_reason_ko", "Knockout (%s)") % reason
+	var pill := PanelContainer.new()
+	pill.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	pill.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	var pill_bg := TcgThemeFactory.panel_bg() if TcgThemeFactory.high_contrast else accent.darkened(0.72)
+	var pill_border := Color("#fde047") if (TcgThemeFactory.high_contrast and accent == TcgThemeFactory.GLOW_LINK) else accent
+	pill.add_theme_stylebox_override("panel", TcgThemeFactory.make_panel_style(pill_bg, pill_border, 6, 1, 4))
+	var lbl := Label.new()
+	lbl.text = glyph + text_val
+	lbl.tooltip_text = lbl.text
+	lbl.clip_text = false
+	lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(10))
+	lbl.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY if TcgThemeFactory.high_contrast else accent.lightened(0.35))
+	pill.add_child(lbl)
+	return pill

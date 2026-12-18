@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+import { expandReplayTimelineChunk as expandReplaySubpath } from "@tcg/platform-kernel/replay";
 import {
   AuthorityOwner,
   clone,
@@ -4730,4 +4734,470 @@ test("Wave 13: pooled sha256 scratch buffers and sha256FirstUint32 match NIST ve
       assert.ok(u32 >= 0 && u32 <= 0xffffffff);
     }
   }
+});
+
+test("Wave 14: @tcg/platform-kernel/replay has zero node:* imports and expandReplayTimelineChunk handles paginated deltas, custom field removal, and malformed chunks", () => {
+  // 1) Browser-safety AST/source scan across all files under packages/platform-kernel/src
+  assert.equal(expandReplaySubpath, expandReplayTimelineChunk);
+  const srcDir = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../src",
+  );
+  const srcFiles = fs
+    .readdirSync(srcDir)
+    .filter((f) => f.endsWith(".ts"))
+    .sort();
+  assert.ok(srcFiles.includes("replay-expand.ts"));
+  for (const fileName of srcFiles) {
+    const srcText = fs.readFileSync(path.join(srcDir, fileName), "utf8");
+    assert.equal(
+      /\b(?:from\s+["']node:|import\s*\(\s*["']node:)/.test(srcText),
+      false,
+      `${fileName} must not import node:* built-ins`,
+    );
+    assert.equal(
+      /(?:^|[^\w$.])(?:process\.|Buffer\.|require\s*\()/m.test(srcText),
+      false,
+      `${fileName} must not reference Node-only globals`,
+    );
+  }
+  const replayExpandText = fs.readFileSync(
+    path.join(srcDir, "replay-expand.ts"),
+    "utf8",
+  );
+  for (const forbiddenDep of [
+    "authority.js",
+    "seat-ring.js",
+    "validation.js",
+    "lifecycle.js",
+    "practice-bot.js",
+    "replay.js",
+  ]) {
+    assert.equal(
+      replayExpandText.includes(forbiddenDep),
+      false,
+      `replay-expand.ts must not depend on ${forbiddenDep}`,
+    );
+  }
+
+  // 2) Custom field additions/removals across steps + paginated deltaEncode parity
+  type CustomState = { step: number };
+  type CustomIntent = { kind: "advance" };
+  const base = scenario();
+  const baseFormat: FormatPolicy = {
+    ...base.format,
+    formatId: "fmt-w14-delta",
+    seatCount: 2,
+    deckRules: {
+      sections: [
+        {
+          sectionId: "main",
+          label: { en: "Main" },
+          minCards: 2,
+          maxCards: 10,
+          maxCopiesPerCard: 4,
+          allowedCardTypes: ["unit"],
+        },
+      ],
+      minColors: 0,
+      maxColors: 2,
+    },
+  };
+  const customMod: GameModule<CustomState, CustomIntent> = {
+    packId: "p-w14-delta",
+    packVersion: "1.0.0",
+    boardTopology: {
+      layoutMode: "1v1",
+      cardZones: [
+        {
+          zoneId: "board",
+          label: { en: "Board" },
+          owner: "shared",
+          visibility: "public",
+          kind: "row",
+          anchor: "front_row",
+        },
+      ],
+    },
+    validateDeck: () => ok(true),
+    createInitialState: () => ok({ step: 0 }),
+    dispatch: (state, _seat, intent) => {
+      if (intent.kind !== "advance") {
+        return fail("UNKNOWN_INTENT", "Expected advance");
+      }
+      const nextStep = state.step + 1;
+      return ok({
+        state: { step: nextStep },
+        events: [
+          {
+            seq: 0,
+            kind: "advanced",
+            payload: { step: nextStep },
+          },
+        ],
+        gameOver:
+          nextStep >= 5
+            ? { reason: "goal", winningSeats: [0], losingSeats: [1] }
+            : null,
+      });
+    },
+    projectForSeat: (state, viewer, ctx) => {
+      const baseProj: RecipientProjection & Record<string, unknown> = {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: "m-w14-delta",
+        packId: "p-w14-delta",
+        packVersion: "1.0.0",
+        formatId: baseFormat.formatId,
+        revision: state.step,
+        turnNumber: state.step + 1,
+        phase: state.step >= 3 ? "combat" : "setup",
+        viewer,
+        seats: [
+          { seatIndex: 0, playerId: "p0", eliminated: false },
+          { seatIndex: 1, playerId: "p1", eliminated: false },
+        ],
+        turn: {
+          activeSeats: [state.step % 2],
+          turnDirection: "clockwise",
+          prioritySeats: [state.step % 2],
+        },
+        topology: customMod.boardTopology,
+        zones: [
+          {
+            zoneId: "board",
+            ownerScope: "shared",
+            visibility: "public",
+            count: state.step,
+            entities: [],
+          },
+        ],
+        combat: null,
+        recentEvents: [],
+        legalActions:
+          viewer.kind === "seat" && !ctx.skipLegalActions
+            ? {
+                seatIndex: viewer.seatIndex,
+                revision: state.step,
+                actions: [],
+                prompt: null,
+                canConcede: true,
+              }
+            : null,
+        gameOver:
+          state.step >= 5
+            ? { reason: "goal", winningSeats: [0], losingSeats: [1] }
+            : null,
+      };
+      if (state.step <= 1) {
+        baseProj.customPhaseBadge = `setup-${state.step}`;
+      } else if (state.step >= 3) {
+        baseProj.customTurnTag = `combat-${state.step}`;
+      }
+      return baseProj;
+    },
+    queryLegalActions: (state, seatIndex) => ({
+      seatIndex,
+      revision: state.step,
+      actions: [],
+      prompt: null,
+      canConcede: true,
+    }),
+    extractClockFacts: (state) => ({
+      terminal: state.step >= 5,
+      turnNumber: state.step + 1,
+      turnOwnerSeats: [state.step % 2],
+      decisionSeats: [],
+      turnClockRunning: state.step < 5,
+      decisionClockRunning: false,
+    }),
+  };
+
+  const catalog: CardCatalog = {
+    schema: PACK_CATALOG_SCHEMA,
+    packId: "p-w14-delta",
+    packVersion: "1.0.0",
+    cards: {
+      "C-01": {
+        cardId: "C-01",
+        setId: "S1",
+        name: { en: "Spark" },
+        cardType: "unit",
+        colors: ["red"],
+        stats: {},
+        traits: [],
+        keywords: [],
+      },
+    },
+  };
+  const seed = {
+    matchId: "m-w14-delta",
+    packId: "p-w14-delta",
+    packVersion: "1.0.0",
+    formatId: baseFormat.formatId,
+    randomSeed: "seed-w14-delta",
+    seats: [
+      {
+        seatIndex: 0,
+        playerId: "p0",
+        deck: { sections: { main: ["C-01", "C-01"] } },
+      },
+      {
+        seatIndex: 1,
+        playerId: "p1",
+        deck: { sections: { main: ["C-01", "C-01"] } },
+      },
+    ],
+  };
+  const authRes = AuthorityOwner.create({
+    module: customMod,
+    seed,
+    format: baseFormat,
+    catalog,
+    membership: [
+      { userId: "p0", seatIndex: 0 },
+      { userId: "p1", seatIndex: 1 },
+    ],
+  });
+  assert.ok(authRes.ok);
+  const auth = authRes.value;
+  for (let i = 0; i < 5; i++) {
+    const res = auth.dispatch(`p${i % 2}`, {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: "m-w14-delta",
+      requestId: `w14-adv-${i}`,
+      expectedRevision: i,
+      intent: { kind: "advance" },
+    });
+    assert.equal(res.receipt.result, "accepted");
+  }
+  const replay: ReplayRecord = {
+    schema: "tcg-replay-1",
+    replayId: "rep-w14-delta",
+    packId: "p-w14-delta",
+    packVersion: "1.0.0",
+    formatId: baseFormat.formatId,
+    recordedAtMs: 500,
+    seed,
+    actions: auth.getActionLog(),
+    gameOver: auth.getGameOver(),
+  };
+
+  // Non-boolean deltaEncode rejected fail-closed with INVALID_REPLAY_PARAMS
+  const badDeltaFlag = buildReplayTimelineChunk({
+    replay,
+    module: customMod,
+    format: baseFormat,
+    catalog,
+    viewer: { kind: "spectator" },
+    deltaEncode: "yes" as unknown as boolean,
+  });
+  assert.equal(badDeltaFlag.ok, false);
+  if (!badDeltaFlag.ok) {
+    assert.equal(badDeltaFlag.errors[0]!.code, "INVALID_REPLAY_PARAMS");
+  }
+
+  for (const viewer of [
+    { kind: "seat", seatIndex: 0 } as const,
+    { kind: "spectator" } as const,
+  ]) {
+    const full = buildReplayTimeline({
+      replay,
+      module: customMod,
+      format: baseFormat,
+      catalog,
+      viewer,
+    });
+    assert.ok(full.ok);
+
+    // Custom field additions & deletions across turns never leak stale keys
+    const fullDelta = buildReplayTimelineChunk({
+      replay,
+      module: customMod,
+      format: baseFormat,
+      catalog,
+      viewer,
+      includeLegalActions: true,
+      omitFrameTopology: true,
+      deltaEncode: true,
+    });
+    assert.ok(fullDelta.ok);
+    const expandedFull = expandReplaySubpath(
+      JSON.parse(JSON.stringify(fullDelta.value)) as ReplayTimelineChunk,
+    );
+    assert.deepEqual(expandedFull, full.value);
+    const step1 = expandedFull[1]!.projection as unknown as Record<
+      string,
+      unknown
+    >;
+    const step2 = expandedFull[2]!.projection as unknown as Record<
+      string,
+      unknown
+    >;
+    const step3 = expandedFull[3]!.projection as unknown as Record<
+      string,
+      unknown
+    >;
+    assert.equal(step1.customPhaseBadge, "setup-1");
+    assert.equal("customPhaseBadge" in step2, false);
+    assert.equal(step3.customTurnTag, "combat-3");
+    assert.equal("customPhaseBadge" in step3, false);
+
+    // Multi-page pagination across maxFrames = 1, 2, 7, 50 yields identical frames with 0 gaps/dupes
+    for (const maxFrames of [1, 2, 7, 50]) {
+      const hydrated: ReplayFrame[] = [];
+      let cursor = 0;
+      let cp: ReplayCheckpoint | undefined;
+      let guard = 0;
+      while (guard++ < 20) {
+        const page = buildReplayTimelineChunk({
+          replay,
+          module: customMod,
+          format: baseFormat,
+          catalog,
+          viewer,
+          startStep: cursor,
+          maxFrames,
+          includeLegalActions: true,
+          omitFrameTopology: true,
+          deltaEncode: true,
+          ...(cp ? { checkpoint: cp } : {}),
+        });
+        assert.ok(page.ok);
+        hydrated.push(...expandReplaySubpath(page.value));
+        if (!page.value.truncated) break;
+        cp = page.value.checkpoint;
+        cursor = page.value.nextStartStep;
+      }
+      assert.deepEqual(hydrated, full.value);
+      assert.deepEqual(
+        hydrated.map((f) => f.stepIndex),
+        full.value.map((f) => f.stepIndex),
+      );
+    }
+  }
+
+  // 3) Malformed chunks & __proto__ sanitization fail safely
+  const sampleDeltaChunk = buildReplayTimelineChunk({
+    replay,
+    module: customMod,
+    format: baseFormat,
+    catalog,
+    viewer: { kind: "spectator" },
+    omitFrameTopology: true,
+    deltaEncode: true,
+  });
+  assert.ok(sampleDeltaChunk.ok);
+  const sampleDelta = sampleDeltaChunk.value.deltaFrames![0]!;
+
+  assert.throws(
+    () =>
+      expandReplaySubpath({
+        totalFrames: 2,
+        startStep: 0,
+        nextStartStep: 2,
+        truncated: false,
+        frames: [],
+        deltaFrames: [sampleDelta],
+      }),
+    /anchor frame/,
+  );
+  assert.throws(
+    () =>
+      expandReplaySubpath({
+        totalFrames: 2,
+        startStep: 0,
+        nextStartStep: 2,
+        truncated: false,
+        frames: sampleDeltaChunk.value.frames,
+        deltaFrames: {} as unknown as NonNullable<
+          ReplayTimelineChunk["deltaFrames"]
+        >,
+      }),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      expandReplaySubpath({
+        totalFrames: 2,
+        startStep: 0,
+        nextStartStep: 2,
+        truncated: false,
+        frames: sampleDeltaChunk.value.frames,
+        deltaFrames: [
+          {
+            ...sampleDelta,
+            changedZones: null as unknown as typeof sampleDelta.changedZones,
+          },
+        ],
+      }),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      expandReplaySubpath({
+        totalFrames: 2,
+        startStep: 0,
+        nextStartStep: 2,
+        truncated: false,
+        frames: sampleDeltaChunk.value.frames,
+        deltaFrames: [
+          {
+            ...sampleDelta,
+            removedZones: [
+              { zoneId: "board", ownerScope: "invalid" as "shared" },
+            ],
+          },
+        ],
+      }),
+    TypeError,
+  );
+  assert.throws(
+    () =>
+      expandReplaySubpath({
+        totalFrames: 1,
+        startStep: 0,
+        nextStartStep: 1,
+        truncated: false,
+        frames: sampleDeltaChunk.value.frames,
+      }),
+    TypeError,
+  );
+
+  // __proto__ / constructor / prototype in parsed JSON customFields cannot pollute prototype or attach
+  const parsedWireChunk = JSON.parse(
+    JSON.stringify({
+      ...sampleDeltaChunk.value,
+      deltaFrames: [
+        {
+          ...sampleDelta,
+          customFields: "__REPLACE__",
+        },
+      ],
+    }).replace(
+      '"__REPLACE__"',
+      '{"__proto__":{"pollutedW14":true},"constructor":{"bad":1},"prototype":{"bad":2},"safeBadge":"verified"}',
+    ),
+  ) as ReplayTimelineChunk;
+  const sanitized = expandReplaySubpath(parsedWireChunk);
+  const hydratedProj = sanitized[1]!.projection as unknown as Record<
+    string,
+    unknown
+  >;
+  assert.equal(hydratedProj.safeBadge, "verified");
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(hydratedProj, "__proto__"),
+    false,
+  );
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(hydratedProj, "constructor"),
+    false,
+  );
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(hydratedProj, "prototype"),
+    false,
+  );
+  assert.equal(
+    (Object.prototype as Record<string, unknown>).pollutedW14,
+    undefined,
+  );
 });

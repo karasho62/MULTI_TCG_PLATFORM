@@ -27,6 +27,7 @@ import {
   type PackManifest,
   type ReplayCheckpoint,
 } from "@tcg/platform-kernel";
+import { expandReplayTimelineChunk as expandReplaySubpath } from "@tcg/platform-kernel/replay";
 import { createRuntimeSdk } from "@tcg/sdk";
 import demoElementsModule, {
   cloneDemoState,
@@ -2168,4 +2169,185 @@ test("Wave 13: demo-elements standalone applyFormatOverrides, replayMode checkpo
   assert.ok(rulesBytes > 0 && rulesBytes < 60 * 1024);
   assert.ok(rulesBytes < DEFAULT_RULES_BUNDLE_WARN_BYTES);
   assert.ok(clientPackBytes < DEFAULT_CLIENT_PACK_WARN_BYTES);
+});
+
+test("Wave 14: demo-elements 4P FFA (demo-ffa) presets, paginated deltaEncode expansion via @tcg/platform-kernel/replay, and bundle budget", () => {
+  assert.equal(expandReplaySubpath, expandReplayTimelineChunk);
+  const ffaFormat = manifest.formats.find((f) => f.formatId === "demo-ffa")!;
+  assert.ok(ffaFormat);
+  assert.equal(ffaFormat.seatCount, 4);
+  assert.equal(ffaFormat.minSeats, 3);
+
+  const patchedCatalog = applyFormatOverrides(catalog, ffaFormat.overrides);
+  for (const presetId of ["demo-ember-aegis", "demo-tide-gale"]) {
+    const preset = manifest.presets.find((p) => p.id === presetId)!;
+    assert.ok(preset, `Missing preset ${presetId}`);
+    assert.equal(preset.formatIds.includes("demo-ffa"), true);
+    const v = rules.validateDeck(preset.deck, ffaFormat, patchedCatalog);
+    assert.equal(v.ok, true, `${presetId} failed demo-ffa validateDeck`);
+  }
+
+  const ffa = fixture("ffa", 4);
+  const auth = ffa.owner();
+
+  // Projection privacy across seat 0, seat 2, and spectator in 4P FFA (ffa_ring)
+  const specProj = auth.project({ kind: "spectator" });
+  const seat0Proj = auth.project({ kind: "seat", seatIndex: 0 });
+  const seat2Proj = auth.project({ kind: "seat", seatIndex: 2 });
+  assert.equal(specProj.schema, "tcg-projection-1");
+  assert.equal(specProj.topology.layoutMode, "ffa_ring");
+  assert.equal(specProj.legalActions, null);
+  for (const zone of specProj.zones) {
+    if (zone.zoneId === "hand" || zone.zoneId === "shields") {
+      for (const ent of zone.entities) {
+        assert.equal(ent.hidden, true);
+        assert.equal(ent.orientation, "face_down");
+        assert.equal("cardId" in ent, false);
+      }
+    }
+  }
+  const s0OwnHand = seat0Proj.zones.find(
+    (z) => z.zoneId === "hand" && z.ownerSeat === 0,
+  )!;
+  assert.ok(s0OwnHand.entities.length > 0);
+  assert.equal(typeof s0OwnHand.entities[0]!.cardId, "string");
+  for (const oppSeat of [1, 2, 3]) {
+    const oppHand = seat0Proj.zones.find(
+      (z) => z.zoneId === "hand" && z.ownerSeat === oppSeat,
+    )!;
+    assert.ok(oppHand.entities.length > 0);
+    assert.equal(oppHand.entities[0]!.hidden, true);
+    assert.equal("cardId" in oppHand.entities[0]!, false);
+  }
+  assert.ok(
+    seat2Proj.zones.some(
+      (z) => z.zoneId === "grave" && z.visibility === "public",
+    ),
+  );
+  assert.ok(
+    seat2Proj.zones.some(
+      (z) => z.zoneId === "battlefield" && z.visibility === "public",
+    ),
+  );
+  assert.ok(
+    seat2Proj.zones.some(
+      (z) => z.zoneId === "bastion" && z.visibility === "public",
+    ),
+  );
+
+  // Advance deterministic 4P FFA actions
+  let step = 0;
+  while (!auth.getGameOver() && step < 40) {
+    let progressed = false;
+    for (const s of ffa.seed.seats) {
+      const proj = auth.project({ kind: "seat", seatIndex: s.seatIndex });
+      if (
+        !proj.legalActions ||
+        (!proj.legalActions.prompt && proj.legalActions.actions.length === 0)
+      ) {
+        continue;
+      }
+      const decision = chooseDefaultBotAction(
+        proj,
+        proj.legalActions,
+        `w14-ffa-${s.seatIndex}-${step}`,
+      );
+      if (!decision) continue;
+      const dispatchRes = auth.dispatch(s.playerId, {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: ffa.seed.matchId,
+        requestId: `w14-ffa-${step}`,
+        expectedRevision: auth.getRevision(),
+        intent: decision.intent,
+      });
+      assert.equal(dispatchRes.receipt.result, "accepted");
+      progressed = true;
+      break;
+    }
+    assert.ok(progressed);
+    step++;
+  }
+  assert.ok(step >= 8);
+
+  const replay: ReplayRecord = {
+    schema: "tcg-replay-1",
+    replayId: "rep-w14-demo-ffa",
+    packId: manifest.packId,
+    packVersion: manifest.packVersion,
+    formatId: "demo-ffa",
+    recordedAtMs: 2000,
+    seed: ffa.seed,
+    actions: auth.getActionLog(),
+    gameOver: auth.getGameOver(),
+  };
+
+  for (const viewer of [
+    { kind: "spectator" } as const,
+    { kind: "seat", seatIndex: 0 } as const,
+    { kind: "seat", seatIndex: 1 } as const,
+    { kind: "seat", seatIndex: 2 } as const,
+    { kind: "seat", seatIndex: 3 } as const,
+  ]) {
+    const full = unwrap(
+      buildReplayTimeline({
+        replay,
+        module: rules,
+        format: ffaFormat,
+        catalog,
+        viewer,
+      }),
+    );
+    const fullDelta = unwrap(
+      buildReplayTimelineChunk({
+        replay,
+        module: rules,
+        format: ffaFormat,
+        catalog,
+        viewer,
+        includeLegalActions: true,
+        omitFrameTopology: true,
+        deltaEncode: true,
+      }),
+    );
+    const deltaBytes = Buffer.byteLength(JSON.stringify(fullDelta), "utf8");
+    const fullBytes = Buffer.byteLength(JSON.stringify(full), "utf8");
+    assert.ok(
+      deltaBytes < fullBytes,
+      `expected deltaBytes (${deltaBytes}) < fullBytes (${fullBytes})`,
+    );
+
+    const restored: ReplayFrame[] = [];
+    let cursor = 0;
+    let cp: ReplayCheckpoint | undefined;
+    let guard = 0;
+    while (guard++ < 30) {
+      const ch = unwrap(
+        buildReplayTimelineChunk({
+          replay,
+          module: rules,
+          format: ffaFormat,
+          catalog,
+          viewer,
+          startStep: cursor,
+          maxFrames: 4,
+          includeLegalActions: true,
+          omitFrameTopology: true,
+          deltaEncode: true,
+          ...(cp ? { checkpoint: cp } : {}),
+        }),
+      );
+      restored.push(...expandReplaySubpath(ch));
+      if (!ch.truncated) break;
+      cp = ch.checkpoint;
+      cursor = ch.nextStartStep;
+    }
+    assert.deepEqual(restored, full);
+  }
+
+  const rulesBytes = fs.statSync(path.join(DIR, "dist/rules.es5.js")).size;
+  const clientPackBytes = fs.statSync(
+    path.join(DIR, "dist/client-pack.json"),
+  ).size;
+  assert.ok(rulesBytes > 0 && rulesBytes < 60 * 1024);
+  assert.ok(clientPackBytes > 0 && clientPackBytes < 20 * 1024);
 });

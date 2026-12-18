@@ -4,6 +4,7 @@ import {
   AuthorityOwner,
   buildReplayTimelineChunk,
   canonicalJson,
+  expandReplayTimelineChunk,
   LifecycleClockManager,
   nextTurnSeats,
   ok,
@@ -323,6 +324,57 @@ let b1hShaCalls = 0;
 let b1hU32Calls = 0;
 let b1hEnvOk = 0;
 let b1hDeckOk = 0;
+
+const fixture4 = makeBenchFixture(4);
+const replay4 = (() => {
+  const created = AuthorityOwner.create({
+    ...fixture4,
+    trustedPureModule: true,
+  });
+  assert.ok(created.ok);
+  const auth = created.value;
+  for (let i = 0; i < 500; i++) {
+    const seat = i % 4;
+    const res = auth.dispatch(`u${seat}`, {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: "bench-m",
+      requestId: `req4-${i}`,
+      expectedRevision: i,
+      intent: { kind: "act", tag: `t-${i}` },
+    });
+    assert.equal(res.receipt.result, "accepted");
+  }
+  return {
+    schema: "tcg-replay-1" as const,
+    replayId: "rep-4-500",
+    packId: "kernel-bench",
+    packVersion: "1.0.0",
+    formatId: fixture4.format.formatId,
+    recordedAtMs: 1000,
+    seed: fixture4.seed,
+    actions: auth.getActionLog(),
+    gameOver: auth.getGameOver(),
+  };
+})();
+
+const b1iFullProbe = buildReplayTimelineChunk({
+  ...fixture4,
+  replay: replay4,
+  viewer: { kind: "spectator" },
+  startStep: 0,
+  includeLegalActions: false,
+  omitFrameTopology: false,
+  deltaEncode: false,
+  trustedPureModule: true,
+});
+assert.ok(b1iFullProbe.ok);
+const b1iFullBytes = Buffer.byteLength(
+  JSON.stringify(b1iFullProbe.value),
+  "utf8",
+);
+let b1iFrames = 0;
+let b1iLastStep = -1;
+let b1iLastChunk: ReturnType<typeof buildReplayTimelineChunk> | null = null;
 let b1hLastHex = "";
 let b1hLastU32 = 0;
 
@@ -717,6 +769,44 @@ await runPerfSuite("platform-kernel", [
         u32Calls: b1hU32Calls,
         envOk: b1hEnvOk,
         deckOk: b1hDeckOk,
+      };
+    },
+  },
+  {
+    id: "B1i",
+    name: "500-action 4P buildReplayTimelineChunk(deltaEncode+compactTopology) + expandReplayTimelineChunk",
+    softWarnMs: 35,
+    hardFailMs: 90,
+    fn() {
+      const chunkRes = buildReplayTimelineChunk({
+        ...fixture4,
+        replay: replay4,
+        viewer: { kind: "spectator" },
+        startStep: 0,
+        includeLegalActions: false,
+        omitFrameTopology: true,
+        deltaEncode: true,
+        trustedPureModule: true,
+      });
+      if (!chunkRes.ok) throw new Error("B1i delta chunk failed");
+      const expanded = expandReplayTimelineChunk(chunkRes.value);
+      b1iFrames = expanded.length;
+      b1iLastStep = expanded[expanded.length - 1]!.stepIndex;
+      b1iLastChunk = chunkRes;
+    },
+    check() {
+      assert.equal(b1iFrames, 501);
+      assert.equal(b1iLastStep, 500);
+      assert.ok(b1iLastChunk && b1iLastChunk.ok);
+      const deltaBytes = Buffer.byteLength(
+        JSON.stringify(b1iLastChunk.value),
+        "utf8",
+      );
+      assert.ok(deltaBytes > 0 && deltaBytes < b1iFullBytes);
+      return {
+        frames: b1iFrames,
+        deltaBytes,
+        fullBytes: b1iFullBytes,
       };
     },
   },

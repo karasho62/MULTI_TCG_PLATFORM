@@ -44,6 +44,10 @@ const checkpointOrder: string[] = [];
 let checkpointCacheHits = 0;
 let checkpointCacheMisses = 0;
 let checkpointCacheEvictions = 0;
+let opsReplaysPrunedOrphans = 0;
+let opsReplaysPrunedExpired = 0;
+let opsReplayPruneCasSkips = 0;
+let opsReplayPruneCalls = 0;
 
 export function clearReplayCheckpointCacheForTests(): void {
   for (const k of Object.keys(checkpointCache)) {
@@ -89,6 +93,27 @@ export function getReplayCheckpointCacheStats(nowMs = Date.now()): {
     misses: checkpointCacheMisses,
     evictions: checkpointCacheEvictions,
   };
+}
+
+export function getReplayServiceMetrics(): {
+  opsReplaysPrunedOrphans: number;
+  opsReplaysPrunedExpired: number;
+  opsReplayPruneCasSkips: number;
+  opsReplayPruneCalls: number;
+} {
+  return {
+    opsReplaysPrunedOrphans,
+    opsReplaysPrunedExpired,
+    opsReplayPruneCasSkips,
+    opsReplayPruneCalls,
+  };
+}
+
+export function resetReplayServiceMetricsForTests(): void {
+  opsReplaysPrunedOrphans = 0;
+  opsReplaysPrunedExpired = 0;
+  opsReplayPruneCasSkips = 0;
+  opsReplayPruneCalls = 0;
 }
 
 function touchCheckpointOrder(cacheKey: string): void {
@@ -294,53 +319,68 @@ export function saveMatchReplay(
   return summary;
 }
 
+const MAX_DETACH_CAS_RETRIES = 4;
+
 function detachParticipantFromReplay(
   nk: nkruntime.Nakama,
   userId: string,
   replayId: string,
 ): void {
-  const rows = nk.storageRead([
-    { collection: REPLAY_COLLECTION, key: replayId, userId: SYSTEM_USER_ID },
-  ]);
-  const obj = rows[0];
-  const stored = obj?.value as
-    { summary?: ReplaySummary; replay?: ReplayRecord } | undefined;
-  if (!obj || !isPlainObject(stored) || !isPlainObject(stored.summary)) return;
-  const participants = Array.isArray(stored.summary.participants)
-    ? stored.summary.participants
-    : [];
-  const remaining: string[] = [];
-  for (let i = 0; i < participants.length; i++) {
-    const p = participants[i]!;
-    if (p !== userId) remaining.push(p);
-  }
-  if (remaining.length === participants.length) return;
-  const hasHumanRemaining = remaining.some(
-    (p) => p && p.indexOf("hotseat-seat-") !== 0 && p.indexOf("bot-") !== 0,
-  );
-  if (!hasHumanRemaining) {
-    nk.storageDelete([
-      {
-        collection: REPLAY_COLLECTION,
-        key: replayId,
-        userId: SYSTEM_USER_ID,
-        version: obj.version,
-      },
+  for (let attempt = 0; attempt < MAX_DETACH_CAS_RETRIES; attempt++) {
+    const rows = nk.storageRead([
+      { collection: REPLAY_COLLECTION, key: replayId, userId: SYSTEM_USER_ID },
     ]);
-    return;
+    const obj = rows[0];
+    const stored = obj?.value as
+      { summary?: ReplaySummary; replay?: ReplayRecord } | undefined;
+    if (!obj || !isPlainObject(stored) || !isPlainObject(stored.summary))
+      return;
+    const participants = Array.isArray(stored.summary.participants)
+      ? stored.summary.participants
+      : [];
+    const remaining: string[] = [];
+    for (let i = 0; i < participants.length; i++) {
+      const p = participants[i]!;
+      if (p !== userId) remaining.push(p);
+    }
+    if (remaining.length === participants.length) return;
+    const hasHumanRemaining = remaining.some(
+      (p) => p && p.indexOf("hotseat-seat-") !== 0 && p.indexOf("bot-") !== 0,
+    );
+    try {
+      if (!hasHumanRemaining) {
+        nk.storageDelete([
+          {
+            collection: REPLAY_COLLECTION,
+            key: replayId,
+            userId: SYSTEM_USER_ID,
+            version: obj.version,
+          },
+        ]);
+        return;
+      }
+      stored.summary.participants = remaining;
+      nk.storageWrite([
+        {
+          collection: REPLAY_COLLECTION,
+          key: replayId,
+          userId: SYSTEM_USER_ID,
+          value: stored,
+          version: obj.version,
+          permissionRead: 0,
+          permissionWrite: 0,
+        },
+      ]);
+      return;
+    } catch (error) {
+      if (
+        attempt + 1 >= MAX_DETACH_CAS_RETRIES ||
+        !isReplayVersionConflictError(error)
+      ) {
+        throw error;
+      }
+    }
   }
-  stored.summary.participants = remaining;
-  nk.storageWrite([
-    {
-      collection: REPLAY_COLLECTION,
-      key: replayId,
-      userId: SYSTEM_USER_ID,
-      value: stored,
-      version: obj.version,
-      permissionRead: 0,
-      permissionWrite: 0,
-    },
-  ]);
 }
 
 function pruneUserReplays(nk: nkruntime.Nakama, userId: string): void {
@@ -412,35 +452,44 @@ export function deleteMatchReplay(
   if (participants.indexOf(userId) < 0) {
     return { deleted: false };
   }
-  const max = 9999999999999;
-  const safeRecordedAtMs = isFiniteNumber(stored.summary.recordedAtMs)
-    ? Math.min(max, Math.max(0, Math.floor(stored.summary.recordedAtMs)))
-    : 0;
-  const revTs = ("0000000000000" + (max - safeRecordedAtMs)).slice(-13);
-  const directKey = `${revTs}__${replayId}`;
-  const deletes: nkruntime.StorageDeleteRequest[] = [
+  const directKey = formatReverseTimestampKey(
+    stored.summary.recordedAtMs,
+    replayId,
+  );
+  const directRows = nk.storageRead([
     { collection: USER_REPLAYS_COLLECTION, key: directKey, userId },
-  ];
-  let cursor: string | undefined;
-  for (let page = 0; page < 10; page++) {
-    const prev = cursor;
-    const list = nk.storageList(userId, USER_REPLAYS_COLLECTION, 100, cursor);
-    for (const r of list.objects ?? []) {
-      const sumId = isPlainObject(r?.value)
-        ? (r.value as { replayId?: unknown }).replayId
-        : undefined;
-      if (sumId === replayId && r.key !== directKey) {
-        deletes.push({
-          collection: USER_REPLAYS_COLLECTION,
-          key: r.key,
-          userId,
-        });
+  ]);
+  const deletes: nkruntime.StorageDeleteRequest[] = [];
+  if (directRows.length > 0) {
+    deletes.push({
+      collection: USER_REPLAYS_COLLECTION,
+      key: directKey,
+      userId,
+    });
+  } else {
+    let cursor: string | undefined;
+    for (let page = 0; page < 10; page++) {
+      const prev = cursor;
+      const list = nk.storageList(userId, USER_REPLAYS_COLLECTION, 100, cursor);
+      for (const r of list.objects ?? []) {
+        const sumId = isPlainObject(r?.value)
+          ? (r.value as { replayId?: unknown }).replayId
+          : undefined;
+        if (sumId === replayId) {
+          deletes.push({
+            collection: USER_REPLAYS_COLLECTION,
+            key: r.key,
+            userId,
+          });
+        }
       }
+      cursor = list.cursor;
+      if (!cursor || cursor === prev) break;
     }
-    cursor = list.cursor;
-    if (!cursor || cursor === prev) break;
   }
-  nk.storageDelete(deletes);
+  if (deletes.length > 0) {
+    nk.storageDelete(deletes);
+  }
   detachParticipantFromReplay(nk, userId, replayId);
   disposeReplayCheckpointsById(replayId);
   return { deleted: true };
@@ -522,6 +571,7 @@ export function pruneOrphanAndExpiredReplays(
   ) {
     throw new Error("INVALID_CURSOR");
   }
+  opsReplayPruneCalls++;
 
   type PruneCandidate = {
     req: nkruntime.StorageDeleteRequest;
@@ -671,6 +721,7 @@ export function pruneOrphanAndExpiredReplays(
           succeeded.push(cand);
         } catch (innerErr) {
           if (!isReplayVersionConflictError(innerErr)) throw innerErr;
+          opsReplayPruneCasSkips++;
         }
       }
     }
@@ -691,6 +742,8 @@ export function pruneOrphanAndExpiredReplays(
       }
     }
   }
+  opsReplaysPrunedOrphans += deletedOrphans;
+  opsReplaysPrunedExpired += deletedExpired;
   if (stoppedMidPage && deletedOrphans + deletedExpired > 0) {
     cursor = `r:${stoppedAtCursor ?? ""}`;
   }

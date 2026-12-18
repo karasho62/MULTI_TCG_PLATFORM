@@ -185,13 +185,19 @@ export function isDirWritable(dir: string): boolean {
 
 export function isPathWritableOrCreatable(targetPath: string): boolean {
   try {
-    let probe = path.resolve(targetPath);
-    while (!fs.existsSync(probe)) {
-      const parent = path.dirname(probe);
-      if (parent === probe) return false;
-      probe = parent;
+    const resolved = path.resolve(targetPath);
+    const exists = fs.existsSync(resolved);
+    if (exists) {
+      fs.accessSync(resolved, fs.constants.W_OK);
     }
-    fs.accessSync(probe, fs.constants.W_OK);
+    // atomicWriteFileSync + quarantine backups also write and rename in the parent directory
+    let parentProbe = exists ? path.dirname(resolved) : resolved;
+    while (!fs.existsSync(parentProbe)) {
+      const parent = path.dirname(parentProbe);
+      if (parent === parentProbe) return false;
+      parentProbe = parent;
+    }
+    fs.accessSync(parentProbe, fs.constants.W_OK);
     return true;
   } catch {
     return false;
@@ -773,10 +779,29 @@ export class JobManager {
     return this.jobs.get(jobId) ?? null;
   }
 
-  getRuntimeStats(): { activeJobs: number; historyJobs: number } {
+  getRuntimeStats(nowMs = Date.now()): {
+    activeJobs: number;
+    historyJobs: number;
+    oldestRunningJobAgeMs?: number;
+  } {
+    let oldestRunningJobAgeMs: number | undefined;
+    for (const id of this.children.keys()) {
+      const rec = this.jobs.get(id);
+      if (!rec || rec.status !== "running") continue;
+      const startedMs = Date.parse(rec.startedAt);
+      if (!Number.isFinite(startedMs)) continue;
+      const ageMs = Math.max(0, nowMs - startedMs);
+      if (
+        oldestRunningJobAgeMs === undefined ||
+        ageMs > oldestRunningJobAgeMs
+      ) {
+        oldestRunningJobAgeMs = ageMs;
+      }
+    }
     return {
       activeJobs: this.children.size,
       historyJobs: this.jobs.size,
+      ...(oldestRunningJobAgeMs !== undefined ? { oldestRunningJobAgeMs } : {}),
     };
   }
 

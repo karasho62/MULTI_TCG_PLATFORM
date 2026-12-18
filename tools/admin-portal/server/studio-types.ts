@@ -449,6 +449,7 @@ export type StudioRuntimeInfo = {
   activeSseStreams?: number;
   activeJobs?: number;
   historyJobs?: number;
+  oldestRunningJobAgeMs?: number;
   cacheCounts?: StudioCacheCounts;
   llmStats?: StudioLlmStats;
 };
@@ -584,6 +585,10 @@ export type NakamaHealthMetrics = {
   watchdogTerminations?: number;
   opsRoomsPruned?: number;
   opsSeriesPruned?: number;
+  opsReplaysPrunedOrphans?: number;
+  opsReplaysPrunedExpired?: number;
+  opsReplayPruneCasSkips?: number;
+  seriesReportExhausted?: number;
   packCacheHits: number;
   packCacheMisses: number;
   packHotReloads?: number;
@@ -604,6 +609,17 @@ export type NakamaReplayListFilters = {
 export type NakamaBatchDeleteResult = {
   deletedIds: string[];
   missingIds: string[];
+};
+
+export type NakamaReplayFramesOptions = {
+  viewerKind?: "spectator" | "seat";
+  viewerSeat?: number;
+  startStep?: number;
+  maxFrames?: number;
+  includeLegalActions?: boolean;
+  compactTopology?: boolean;
+  deltaEncode?: boolean;
+  maxResponseBytes?: number;
 };
 
 export type NakamaPruneRoomsOptions = {
@@ -681,6 +697,7 @@ export type StudioErrorCode =
   | "INVALID_COMMAND"
   | "INVALID_COMPILER_OUTPUT"
   | "INVALID_CURSOR"
+  | "INVALID_DELTA_ENCODE"
   | "INVALID_FILENAME"
   | "INVALID_HOST"
   | "INVALID_JSON"
@@ -688,7 +705,10 @@ export type StudioErrorCode =
   | "INVALID_LIMIT"
   | "INVALID_MANIFEST"
   | "INVALID_MAX_AGE_MS"
+  | "INVALID_MAX_DELETES"
+  | "INVALID_MAX_FRAMES"
   | "INVALID_MAX_RESPONSE_BYTES"
+  | "INVALID_MAX_SCAN_PAGES"
   | "INVALID_OUTCOME"
   | "INVALID_PACK_ID"
   | "INVALID_PACK_PATH"
@@ -699,10 +719,13 @@ export type StudioErrorCode =
   | "INVALID_SERIES_CODE"
   | "INVALID_SET_ID"
   | "INVALID_SINCE_MS"
+  | "INVALID_START_STEP"
   | "INVALID_STUDIO_CONFIG"
   | "INVALID_TRUST"
   | "INVALID_UNTIL_MS"
   | "INVALID_URL"
+  | "INVALID_VIEWER_KIND"
+  | "INVALID_VIEWER_SEAT"
   | "JOB_CONCURRENCY_LIMIT"
   | "JOB_NOT_FOUND"
   | "LLM_ABORTED"
@@ -733,7 +756,9 @@ export type StudioErrorCode =
   | "PROPOSAL_NOT_FOUND"
   | "RATE_LIMITED"
   | "READ_ONLY_PACK"
+  | "REPLAY_BUILD_FAILED"
   | "REPLAY_NOT_FOUND"
+  | "REPLAY_TOO_LARGE"
   | "REQUEST_ABORTED"
   | "REVISION_CONFLICT"
   | "SERIES_ALREADY_STARTED"
@@ -750,7 +775,8 @@ export type StudioErrorCode =
   | "UPSTREAM_READ_FAILED"
   | "UPSTREAM_TIMEOUT"
   | "UPSTREAM_TOO_LARGE"
-  | "VALIDATION_ERROR";
+  | "VALIDATION_ERROR"
+  | "VERSION_CONFLICT";
 
 export type ApiErrorBody = {
   error: {

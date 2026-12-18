@@ -332,7 +332,7 @@ func _input(event: InputEvent) -> void:
 		return
 	if deck_lab_scene != null and ((deck_lab_scene._json_dialog != null and deck_lab_scene._json_dialog.visible) or (deck_lab_scene._delete_dialog != null and deck_lab_scene._delete_dialog.visible)):
 		return
-	if replay_scene != null and replay_scene._delete_dialog != null and replay_scene._delete_dialog.visible:
+	if replay_scene != null and ((replay_scene._delete_dialog != null and replay_scene._delete_dialog.visible) or (replay_scene._json_dialog != null and replay_scene._json_dialog.visible)):
 		return
 	if _error_bar.visible and event.is_action_pressed("ui_cancel") and not event.is_echo():
 		_dismiss_error_bar()

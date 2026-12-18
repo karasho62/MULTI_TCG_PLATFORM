@@ -8,6 +8,7 @@ import {
   buildGamePack,
   DEFAULT_CLIENT_PACK_WARN_BYTES,
   DEFAULT_RULES_BUNDLE_WARN_BYTES,
+  diagnoseEs5RuntimeStdlib,
   extractAstSnippet,
   normalizePackManifest,
   PACK_CATALOG_SCHEMA,
@@ -16,6 +17,7 @@ import {
 import {
   DEFAULT_CLIENT_PACK_WARN_BYTES as GUARD_CLIENT_WARN,
   DEFAULT_RULES_BUNDLE_WARN_BYTES as GUARD_RULES_WARN,
+  diagnoseEs5RuntimeStdlib as diagnoseEs5FromGuard,
   ES5_PARSE_OPTIONS,
   extractAstSnippet as extractAstSnippetFromGuard,
   parseAndValidateEs5,
@@ -56,6 +58,7 @@ import {
   createRngState,
   createRuntimeSdk,
   createTriggerQueue,
+  DEFAULT_MAX_CONTINUATION_FRAMES,
   enqueueTriggerBatch,
   fx,
   openPriorityWindow,
@@ -3655,6 +3658,270 @@ export default {
     await assert.rejects(
       buildGamePack({ packDir, outDir }),
       /GameModule packVersion mismatch/,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Wave 14: es5-ast-guard structured diagnostics, ContinuationStack maxDepth cap, ContinuousLayer non-finite costDelta guard, and pack-builder override/extra checks", async () => {
+  // 1) diagnoseEs5RuntimeStdlib structured diagnostics + re-export parity
+  assert.equal(diagnoseEs5RuntimeStdlib, diagnoseEs5FromGuard);
+  const okSrc = "var x = typeof Set === 'function' ? new Set() : [];";
+  const okAst = acorn.parse(okSrc, ES5_PARSE_OPTIONS);
+  assert.deepEqual(diagnoseEs5RuntimeStdlib(okAst, { source: okSrc }), {
+    ok: true,
+  });
+
+  const badSrc = "function f() {\n  return Object.assign({}, { a: 1 });\n}";
+  const badAst = acorn.parse(badSrc, ES5_PARSE_OPTIONS);
+  const diag = diagnoseEs5RuntimeStdlib(badAst, {
+    label: "w14-diag",
+    source: badSrc,
+  });
+  assert.equal(diag.ok, false);
+  if (!diag.ok) {
+    assert.equal(diag.code, "ES5_STDLIB_FORBIDDEN");
+    assert.equal(diag.line, 2);
+    assert.equal(diag.column, 10);
+    assert.match(diag.snippet ?? "", />>>Object\.assign<<</);
+    assert.throws(
+      () =>
+        validateEs5RuntimeStdlib(badAst, { label: "w14-diag", source: badSrc }),
+      (err: unknown) => err instanceof Error && err.message === diag.message,
+    );
+  }
+
+  // 2) ContinuationStack configurable maxDepth (DEFAULT_MAX_CONTINUATION_FRAMES = 64)
+  assert.equal(DEFAULT_MAX_CONTINUATION_FRAMES, 64);
+  const stackDefault = createContinuationStack();
+  for (let i = 0; i < 64; i++) {
+    pushContinuationFrame(stackDefault, {
+      frameId: `df-${i}`,
+      sourceRef: { entityId: "u1", generation: 0 },
+      controllerSeat: 0,
+      cardId: "C1",
+      abilityId: "ab",
+      steps: [fx.op("noop")],
+    });
+  }
+  assert.throws(
+    () =>
+      pushContinuationFrame(stackDefault, {
+        frameId: "df-64",
+        sourceRef: { entityId: "u1", generation: 0 },
+        controllerSeat: 0,
+        cardId: "C1",
+        abilityId: "ab",
+        steps: [fx.op("noop")],
+      }),
+    (err: unknown) =>
+      isContinuationError(err) &&
+      err.code === "STACK_DEPTH_EXCEEDED" &&
+      err.frameId === "df-64",
+  );
+
+  const stackSmall = createContinuationStack();
+  for (let i = 0; i < 2; i++) {
+    pushContinuationFrame(
+      stackSmall,
+      {
+        frameId: `sm-${i}`,
+        sourceRef: { entityId: "u1", generation: 0 },
+        controllerSeat: 0,
+        cardId: "C1",
+        abilityId: "ab",
+        steps: [fx.op("noop")],
+      },
+      2,
+    );
+  }
+  assert.throws(
+    () =>
+      pushContinuationFrame(
+        stackSmall,
+        {
+          frameId: "sm-2",
+          sourceRef: { entityId: "u1", generation: 0 },
+          controllerSeat: 0,
+          cardId: "C1",
+          abilityId: "ab",
+          steps: [fx.op("noop")],
+        },
+        2,
+      ),
+    (err: unknown) =>
+      isContinuationError(err) && err.code === "STACK_DEPTH_EXCEEDED",
+  );
+  assert.throws(
+    () =>
+      pushContinuationFrame(
+        stackSmall,
+        {
+          frameId: "sm-bad",
+          sourceRef: { entityId: "u1", generation: 0 },
+          controllerSeat: 0,
+          cardId: "C1",
+          abilityId: "ab",
+          steps: [fx.op("noop")],
+        },
+        0,
+      ),
+    (err: unknown) =>
+      isContinuationError(err) && err.code === "INVALID_CONTINUATION_STATE",
+  );
+
+  // 3) ContinuousLayer non-finite costDelta & overflow guards + deterministic sorting
+  const singleInf = mergeContinuousContributions([
+    { costDelta: Number.POSITIVE_INFINITY },
+  ]);
+  assert.equal(singleInf.costDelta, 0);
+  const singleNegZero = mergeContinuousContributions([{ costDelta: -0 }]);
+  assert.equal(Object.is(singleNegZero.costDelta, 0), true);
+  const multiCost = mergeContinuousContributions([
+    { costDelta: Number.NaN, statDeltas: { power: Number.NaN } },
+    { costDelta: Number.POSITIVE_INFINITY, statDeltas: { power: 2 } },
+    {
+      costDelta: Number.NEGATIVE_INFINITY,
+      statDeltas: { power: Number.POSITIVE_INFINITY },
+    },
+    { costDelta: -2 },
+  ]);
+  assert.equal(multiCost.costDelta, -2);
+  assert.equal(multiCost.statDeltas.power, 2);
+
+  const overflowCost = mergeContinuousContributions([
+    { costDelta: Number.MAX_VALUE },
+    { costDelta: Number.MAX_VALUE },
+  ]);
+  assert.equal(Number.isFinite(overflowCost.costDelta), true);
+
+  const sortedNonFinite = sortContinuousLayers([
+    { id: "b", layer: Number.NaN, timestamp: Number.POSITIVE_INFINITY },
+    { id: "a", layer: 0, timestamp: 0 },
+  ]);
+  assert.deepEqual(
+    sortedNonFinite.map((x) => x.id),
+    ["a", "b"],
+  );
+
+  // 4) pack-builder cardRaw.extra prototype pollution guard & orphan overrides rejection
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-w14-pack-"));
+  try {
+    const packDir = path.join(root, "pack");
+    const outDir = path.join(root, "dist");
+    fs.mkdirSync(packDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(packDir, "board.json"),
+      JSON.stringify({
+        layoutMode: "1v1",
+        cardZones: [
+          {
+            zoneId: "hand",
+            label: { en: "Hand" },
+            owner: "seat",
+            visibility: "owner_only",
+            kind: "fan",
+            anchor: "hand",
+          },
+        ],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(packDir, "rules.ts"),
+      `import { validateDeckAgainstFormat } from "@tcg/platform-kernel";
+export default {
+  packId: "w14-pack",
+  packVersion: "1.0.0",
+  validateDeck(d, f, c) { return validateDeckAgainstFormat(d, f, c); },
+  createInitialState() { return { ok: true, value: {} }; },
+  dispatch(s) { return { ok: true, value: { state: s, events: [], gameOver: null } }; },
+  projectForSeat() { return {}; },
+  queryLegalActions() { return null; },
+  extractClockFacts() { return { terminal: false, turnNumber: 1, turnOwnerSeats: [0], decisionSeats: [], turnClockRunning: true, decisionClockRunning: false }; }
+};`,
+    );
+    const baseManifest = {
+      schema: "tcg-pack-manifest-1",
+      packId: "w14-pack",
+      packVersion: "1.0.0",
+      engineCompat: {
+        protocolVersion: "tcg-platform-v1",
+        minSdkVersion: "1.0.0",
+      },
+      name: { en: "W14 Pack" },
+      formats: [
+        {
+          formatId: "std",
+          name: { en: "Std" },
+          seatCount: 2,
+          turnSchedule: "alternating_seat",
+          roomKind: "single_table",
+          deckRules: {
+            sections: [
+              {
+                sectionId: "main",
+                label: { en: "Main" },
+                minCards: 1,
+                maxCards: 4,
+                maxCopiesPerCard: 2,
+                allowedCardTypes: ["unit"],
+              },
+            ],
+          },
+          banlist: {},
+        },
+      ],
+      boardFile: "board.json",
+      cardFiles: ["cards.json"],
+      rulesEntry: "rules.ts",
+    };
+    fs.writeFileSync(
+      path.join(packDir, "manifest.json"),
+      JSON.stringify(baseManifest),
+    );
+
+    for (const unsafeKey of ["__proto__", "constructor", "prototype"]) {
+      fs.writeFileSync(
+        path.join(packDir, "cards.json"),
+        `[{"cardId":"W14-01","setId":"W14","cardType":"unit","name":{"en":"Card"},"colors":["red"],"stats":{"ap":1},"extra":{"nested":{"${unsafeKey}":{"polluted":true}}}}]`,
+      );
+      await assert.rejects(
+        buildGamePack({ packDir, outDir }),
+        new RegExp(`Unsafe property key '${unsafeKey}'`),
+      );
+    }
+
+    // Valid card extra succeeds, then orphan format override cardId fails
+    fs.writeFileSync(
+      path.join(packDir, "cards.json"),
+      JSON.stringify([
+        {
+          cardId: "W14-01",
+          setId: "W14",
+          cardType: "unit",
+          name: { en: "Card" },
+          colors: ["red"],
+          stats: { ap: 1 },
+          extra: { rarity: "rare" },
+        },
+      ]),
+    );
+    fs.writeFileSync(
+      path.join(packDir, "manifest.json"),
+      JSON.stringify({
+        ...baseManifest,
+        formats: [
+          {
+            ...baseManifest.formats[0],
+            overrides: { "W14-TYPO": { cost: 2 } },
+          },
+        ],
+      }),
+    );
+    await assert.rejects(
+      buildGamePack({ packDir, outDir }),
+      /Unknown override card 'W14-TYPO' in format 'std'/,
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

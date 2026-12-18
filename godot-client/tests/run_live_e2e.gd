@@ -488,6 +488,13 @@ func _run_suite() -> void:
 							return int(tabletop._last_projection.get("viewer", {}).get("seatIndex", -1)) == 3
 						, 6.0)
 						_assert(switched_p4, "Hotseat P4 switcher updated viewer.seatIndex to 3 (%s)" % pid)
+						_assert(tabletop._inspector._end_btn.tooltip_text != "", "2v2 Hotseat inspector controls expose non-empty tooltips (%s)" % pid)
+						tabletop.size = Vector2(780, 620)
+						tabletop._sync_responsive_layout()
+						_assert(tabletop._main_split.vertical and tabletop._inspector_toggle_btn.visible,
+							"2v2 Hotseat switches cleanly to vertical <= 800px compact drawer layout (%s)" % pid)
+						tabletop.size = Vector2(1280, 760)
+						tabletop._sync_responsive_layout()
 						# Check teammate hand strip when teammate hand has visible cards
 						var has_visible_mate := false
 						var v_seat := int(tabletop._last_projection.get("viewer", {}).get("seatIndex", 0))
@@ -557,6 +564,11 @@ func _run_suite() -> void:
 								spec_surf.set_spectator_focus_seat(ffa_seats - 1)
 								_assert(not spec_surf._hand_panel.visible and spec_surf._opponents_box.get_child_count() == ffa_seats - 1,
 									"Spectator seat rotation preserves hidden hands and opponent ring count")
+								tabletop.apply_projection(spec_sess.last_projection)
+								tabletop._on_spectator_seat_selected(0)
+								_assert(tabletop.cycle_spectator_seat(1) and tabletop._surface.spectator_focus_seat == 1 and "Viewing Seat P2" in tabletop._inspector._log_box.get_parsed_text(),
+									"Live FFA TabletopScene spectator cycling rotates seat 0 -> 1 with Viewing Seat feedback")
+								tabletop.reset_for_match()
 								root.remove_child(spec_surf)
 								spec_surf.queue_free()
 							spec_sess.leave_match()
@@ -631,12 +643,89 @@ func _run_suite() -> void:
 		_assert(bool(out_loss_res["ok"]) and (out_loss_res["value"] as Dictionary).get("replays") is Array,
 			"tcg_replay_list supports live outcome filter ('loss')")
 		if target_del_id != "":
-			var batch_del_res := await _rpc_await(session, "tcg_replay_delete", {"replayIds": [target_del_id]})
-			var del_ids := TcgUtils.as_array(TcgUtils.as_dict(batch_del_res.get("value")).get("deletedIds"))
-			_assert(bool(batch_del_res["ok"]) and del_ids.has(target_del_id),
-				"tcg_replay_delete batch { replayIds } deleted live replay '%s'" % target_del_id)
+			var delta_res := await _rpc_await(session, "tcg_replay_frames", {
+				"replayId": target_del_id, "viewerKind": "spectator", "viewerSeat": -1,
+				"startStep": 0, "maxFrames": 50, "deltaEncode": true, "compactTopology": true,
+			})
+			var full_res := await _rpc_await(session, "tcg_replay_frames", {
+				"replayId": target_del_id, "viewerKind": "spectator", "viewerSeat": -1,
+				"startStep": 0, "maxFrames": 50, "deltaEncode": false, "compactTopology": true,
+			})
+			if bool(delta_res["ok"]) and bool(full_res["ok"]):
+				var d_expanded: Array = TcgUtils.expand_replay_chunk(TcgUtils.as_dict(delta_res["value"]))
+				var f_expanded: Array = TcgUtils.expand_replay_chunk(TcgUtils.as_dict(full_res["value"]))
+				_assert(d_expanded.size() == f_expanded.size() and d_expanded.size() >= 2,
+					"tcg_replay_frames({ deltaEncode: true }) expands 1:1 with full frames (%d)" % d_expanded.size())
+			var cont_steps: Array[int] = []
+			var cont_cursor := 0
+			var guard := 0
+			while guard < 10:
+				guard += 1
+				var page_res := await _rpc_await(session, "tcg_replay_frames", {
+					"replayId": target_del_id, "viewerKind": "spectator", "viewerSeat": -1,
+					"startStep": cont_cursor, "maxFrames": 50, "maxResponseBytes": 2048, "deltaEncode": true,
+				})
+				_assert(bool(page_res["ok"]), "maxResponseBytes: 2048 chunk page %d succeeded" % guard)
+				if not bool(page_res["ok"]):
+					break
+				var pv := TcgUtils.as_dict(page_res["value"])
+				for pf in TcgUtils.expand_replay_chunk(pv):
+					cont_steps.append(TcgUtils.as_int((pf as Dictionary).get("stepIndex"), -1))
+				if not TcgUtils.as_bool(pv.get("truncated"), false):
+					break
+				var n_next := TcgUtils.as_int(pv.get("nextStartStep"), -1)
+				if n_next <= cont_cursor:
+					break
+				cont_cursor = n_next
+			var contiguous := not cont_steps.is_empty()
+			for si in range(cont_steps.size()):
+				if cont_steps[si] != si:
+					contiguous = false
+			_assert(contiguous, "maxResponseBytes: 2048 continuation delivers gapless contiguous stepIndex sequence")
+			var bad_bytes_res := await _rpc_await(session, "tcg_replay_frames", {
+				"replayId": target_del_id, "maxResponseBytes": 64,
+			})
+			_assert(not bool(bad_bytes_res["ok"]), "tcg_replay_frames rejects maxResponseBytes: 64 cleanly")
+			# UI-driven outcome filter + SELECT_MULTI batch delete
+			var loss_opt_idx := -1
+			for oi in range(rp._outcome_filter_opt.item_count):
+				if str(rp._outcome_filter_opt.get_item_metadata(oi)) == "loss":
+					loss_opt_idx = oi
+					break
+			if loss_opt_idx >= 0:
+				rp._outcome_filter_opt.select(loss_opt_idx)
+				rp._outcome_filter_opt.item_selected.emit(loss_opt_idx)
+				rp._outcome_filter_opt.select(0)
+				rp._outcome_filter_opt.item_selected.emit(0)
+			rp._replay_list.deselect_all()
+			for li in range(rp._filtered_replays.size()):
+				if str(TcgUtils.as_dict(rp._filtered_replays[li]).get("replayId")) == target_del_id:
+					rp._replay_list.select(li, false)
+					rp._prompt_delete_replay()
+					_assert(rp._pending_delete_ids.has(target_del_id), "ReplayPlayerScene SELECT_MULTI stages batch delete ID")
+					rp._on_delete_replay_confirmed()
+					var gone := await _wait_until(func() -> bool:
+						for r_item in rp._replays:
+							if str(TcgUtils.as_dict(r_item).get("replayId")) == target_del_id:
+								return false
+						return true
+					, 8.0)
+					_assert(gone, "UI-driven batch delete removed live replay '%s'" % target_del_id)
+					break
 
-	# 8. Live EN -> JA -> ZH Locale Switching
+	# 8. Live EN -> JA -> ZH Locale Switching, 1.3x/High-Contrast/Reset & Reconnect Exhaustion Banner
+	shell.cosmetics.set_ui_scale(1.3)
+	shell.cosmetics.set_high_contrast(true)
+	_assert(is_equal_approx(TcgThemeFactory.ui_scale, 1.3) and TcgThemeFactory.high_contrast,
+		"AppShell live cosmetics enabled 1.3x ui_scale and high_contrast")
+	shell.cosmetics.reset_defaults()
+	_assert(is_equal_approx(TcgThemeFactory.ui_scale, 1.0) and not TcgThemeFactory.high_contrast and shell.cosmetics.sfx_volume_pct == 100,
+		"AppShell CosmeticsManager.reset_defaults restored default theme & volume")
+	tabletop._socket_banner_state = "exhausted"
+	tabletop._update_waiting_banner()
+	_assert(tabletop._wait_banner.visible and tabletop._wait_label.text.begins_with("⚠"),
+		"TabletopScene displays localized reconnect exhaustion banner")
+	tabletop.reset_for_match()
 	shell.set_language("ja")
 	_assert(shell.i18n.current_locale == "ja" and (shell._nav_buttons["deck_lab"] as Button).text == "デッキラボ", "AppShell live-switched to JA")
 	shell.set_language("zh")

@@ -40,6 +40,23 @@ var _viewer_seat_count := 4
 
 const REPLAY_CHUNK_SIZE := 50
 const MAX_REPLAY_BATCH_DELETE := 25
+const MAX_BOOKMARKS_PER_REPLAY := 64
+
+var bookmarks_path: String = "user://replay_bookmarks.cfg"
+var _bookmark_steps: Array[int] = []
+var _bookmark_btn: Button
+var _prev_bm_btn: Button
+var _next_bm_btn: Button
+var _export_json_btn: Button
+var _import_json_btn: Button
+var _json_dialog: AcceptDialog
+var _json_edit: TextEdit
+var _json_copy_btn: Button
+var _json_paste_btn: Button
+var _json_preview_lbl: Label
+var _json_mode: String = ""
+var _json_opener: Control = null
+var _last_copied_json: String = ""
 
 var _list_req_token := 0
 var _load_seq := 0
@@ -61,6 +78,7 @@ var _frames: Array = []
 var _current_index: int = 0
 var _total_frames: int = 0
 var _loading_chunks: bool = false
+var use_delta_encode: bool = false
 var _playing: bool = false
 var _playback_speed: float = 1.0
 var _accum: float = 0.0
@@ -76,6 +94,8 @@ func _notification(what: int) -> void:
 	if what == NOTIFICATION_ENTER_TREE:
 		if session != null and not session.rpc_error.is_connected(_on_rpc_error):
 			session.rpc_error.connect(_on_rpc_error)
+		if session != null and not session.socket_disconnected.is_connected(_on_socket_disconnected):
+			session.socket_disconnected.connect(_on_socket_disconnected)
 		if assets != null and not assets.textures_cleared.is_connected(refresh_locale):
 			assets.textures_cleared.connect(refresh_locale)
 		if cosmetics != null and not cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
@@ -86,6 +106,8 @@ func _notification(what: int) -> void:
 		pause_playback()
 		if session != null and session.rpc_error.is_connected(_on_rpc_error):
 			session.rpc_error.disconnect(_on_rpc_error)
+		if session != null and session.socket_disconnected.is_connected(_on_socket_disconnected):
+			session.socket_disconnected.disconnect(_on_socket_disconnected)
 		if assets != null and assets.textures_cleared.is_connected(refresh_locale):
 			assets.textures_cleared.disconnect(refresh_locale)
 		if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_apply_theme_from_cosmetics):
@@ -221,6 +243,29 @@ func _build_ui() -> void:
 	_delete_replay_btn.pressed.connect(_prompt_delete_replay)
 	left_v.add_child(_delete_replay_btn)
 
+	var json_row := HBoxContainer.new()
+	json_row.add_theme_constant_override("separation", 6)
+	_export_json_btn = Button.new()
+	_export_json_btn.text = "Export JSON"
+	_export_json_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_export_json_btn.clip_text = true
+	_export_json_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	TcgThemeFactory.style_button(_export_json_btn, false)
+	_export_json_btn.pressed.connect(func() -> void: _open_json_dialog("export"))
+	json_row.add_child(_export_json_btn)
+
+	_import_json_btn = Button.new()
+	_import_json_btn.text = "Import JSON"
+	_import_json_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_import_json_btn.clip_text = true
+	_import_json_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	TcgThemeFactory.style_button(_import_json_btn, false)
+	_import_json_btn.pressed.connect(func() -> void: _open_json_dialog("import"))
+	json_row.add_child(_import_json_btn)
+	left_v.add_child(json_row)
+
+	_build_json_dialog()
+
 	_delete_dialog = ConfirmationDialog.new()
 	_delete_dialog.title = "Delete Replay?"
 	TcgThemeFactory.style_dialog(_delete_dialog)
@@ -238,7 +283,7 @@ func _build_ui() -> void:
 	)
 	add_child(_delete_dialog)
 
-	var left_chain: Array[Control] = [_refresh_btn, _replay_search_edit, _pack_filter_opt, _outcome_filter_opt, _replay_list, _viewer_opt, _delete_replay_btn]
+	var left_chain: Array[Control] = [_refresh_btn, _replay_search_edit, _pack_filter_opt, _outcome_filter_opt, _replay_list, _viewer_opt, _delete_replay_btn, _export_json_btn]
 	for li in range(left_chain.size()):
 		if li > 0:
 			left_chain[li].focus_neighbor_top = left_chain[li].get_path_to(left_chain[li - 1])
@@ -312,6 +357,42 @@ func _build_ui() -> void:
 
 	ctrl_v.add_child(row)
 
+	var scale_bm := maxf(1.0, TcgThemeFactory.ui_scale)
+	var bm_row := HBoxContainer.new()
+	bm_row.add_theme_constant_override("separation", 6)
+	_prev_bm_btn = Button.new()
+	_prev_bm_btn.text = "◀ Bookmark"
+	_prev_bm_btn.clip_text = true
+	_prev_bm_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_prev_bm_btn.custom_minimum_size = Vector2(roundi(88.0 * scale_bm), 0)
+	TcgThemeFactory.style_button(_prev_bm_btn, false)
+	_prev_bm_btn.pressed.connect(func() -> void: jump_bookmark(-1))
+	bm_row.add_child(_prev_bm_btn)
+
+	_bookmark_btn = Button.new()
+	_bookmark_btn.text = "Bookmark Step"
+	_bookmark_btn.clip_text = true
+	_bookmark_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_bookmark_btn.custom_minimum_size = Vector2(roundi(124.0 * scale_bm), 0)
+	TcgThemeFactory.style_button(_bookmark_btn, false)
+	_bookmark_btn.pressed.connect(func() -> void: toggle_bookmark_step())
+	bm_row.add_child(_bookmark_btn)
+
+	_next_bm_btn = Button.new()
+	_next_bm_btn.text = "Bookmark ▶"
+	_next_bm_btn.clip_text = true
+	_next_bm_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_next_bm_btn.custom_minimum_size = Vector2(roundi(88.0 * scale_bm), 0)
+	TcgThemeFactory.style_button(_next_bm_btn, false)
+	_next_bm_btn.pressed.connect(func() -> void: jump_bookmark(1))
+	bm_row.add_child(_next_bm_btn)
+
+	var bm_spacer := Control.new()
+	bm_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	bm_spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	bm_row.add_child(bm_spacer)
+	ctrl_v.add_child(bm_row)
+
 	var action_row := HBoxContainer.new()
 	action_row.add_theme_constant_override("separation", 6)
 	_action_icon_lbl = Label.new()
@@ -348,12 +429,27 @@ func _build_ui() -> void:
 	center_v.add_child(controls)
 	_replay_list.focus_neighbor_right = _replay_list.get_path_to(_step_back_btn)
 	_viewer_opt.focus_neighbor_right = _viewer_opt.get_path_to(_scrubber)
+	_export_json_btn.focus_neighbor_right = _export_json_btn.get_path_to(_import_json_btn)
+	_import_json_btn.focus_neighbor_left = _import_json_btn.get_path_to(_export_json_btn)
+	_import_json_btn.focus_neighbor_top = _import_json_btn.get_path_to(_delete_replay_btn)
+	_import_json_btn.focus_neighbor_right = _import_json_btn.get_path_to(_scrubber)
 	_step_back_btn.focus_neighbor_left = _step_back_btn.get_path_to(_replay_list)
-	_step_back_btn.focus_neighbor_bottom = _step_back_btn.get_path_to(_scrubber)
-	_play_btn.focus_neighbor_bottom = _play_btn.get_path_to(_scrubber)
-	_step_fwd_btn.focus_neighbor_bottom = _step_fwd_btn.get_path_to(_scrubber)
-	_speed_btn.focus_neighbor_bottom = _speed_btn.get_path_to(_scrubber)
-	_scrubber.focus_neighbor_top = _scrubber.get_path_to(_play_btn)
+	_step_back_btn.focus_neighbor_bottom = _step_back_btn.get_path_to(_prev_bm_btn)
+	_play_btn.focus_neighbor_bottom = _play_btn.get_path_to(_bookmark_btn)
+	_step_fwd_btn.focus_neighbor_bottom = _step_fwd_btn.get_path_to(_next_bm_btn)
+	_speed_btn.focus_neighbor_bottom = _speed_btn.get_path_to(_next_bm_btn)
+	_prev_bm_btn.focus_neighbor_top = _prev_bm_btn.get_path_to(_step_back_btn)
+	_prev_bm_btn.focus_neighbor_left = _prev_bm_btn.get_path_to(_replay_list)
+	_prev_bm_btn.focus_neighbor_right = _prev_bm_btn.get_path_to(_bookmark_btn)
+	_prev_bm_btn.focus_neighbor_bottom = _prev_bm_btn.get_path_to(_scrubber)
+	_bookmark_btn.focus_neighbor_top = _bookmark_btn.get_path_to(_play_btn)
+	_bookmark_btn.focus_neighbor_left = _bookmark_btn.get_path_to(_prev_bm_btn)
+	_bookmark_btn.focus_neighbor_right = _bookmark_btn.get_path_to(_next_bm_btn)
+	_bookmark_btn.focus_neighbor_bottom = _bookmark_btn.get_path_to(_scrubber)
+	_next_bm_btn.focus_neighbor_top = _next_bm_btn.get_path_to(_step_fwd_btn)
+	_next_bm_btn.focus_neighbor_left = _next_bm_btn.get_path_to(_bookmark_btn)
+	_next_bm_btn.focus_neighbor_bottom = _next_bm_btn.get_path_to(_scrubber)
+	_scrubber.focus_neighbor_top = _scrubber.get_path_to(_bookmark_btn)
 	_scrubber.focus_neighbor_left = _scrubber.get_path_to(_viewer_opt)
 	_update_transport_controls()
 
@@ -375,9 +471,12 @@ func bind_services(
 ) -> void:
 	if session and session.rpc_error.is_connected(_on_rpc_error):
 		session.rpc_error.disconnect(_on_rpc_error)
+	if session and session.socket_disconnected.is_connected(_on_socket_disconnected):
+		session.socket_disconnected.disconnect(_on_socket_disconnected)
 	session = p_session
 	if session:
 		session.rpc_error.connect(_on_rpc_error)
+		session.socket_disconnected.connect(_on_socket_disconnected)
 	i18n = p_i18n
 	if assets and assets.textures_cleared.is_connected(refresh_locale):
 		assets.textures_cleared.disconnect(refresh_locale)
@@ -431,6 +530,29 @@ func _apply_theme_from_cosmetics() -> void:
 		TcgThemeFactory.style_button(_retry_chunk_btn, true)
 	if _delete_replay_btn != null:
 		TcgThemeFactory.style_button(_delete_replay_btn, false)
+	if _export_json_btn != null:
+		TcgThemeFactory.style_button(_export_json_btn, false)
+	if _import_json_btn != null:
+		TcgThemeFactory.style_button(_import_json_btn, false)
+	if _prev_bm_btn != null:
+		_prev_bm_btn.custom_minimum_size = Vector2(roundi(88.0 * scale_x), 0)
+		TcgThemeFactory.style_button(_prev_bm_btn, false)
+	if _bookmark_btn != null:
+		_bookmark_btn.custom_minimum_size = Vector2(roundi(124.0 * scale_x), 0)
+		TcgThemeFactory.style_button(_bookmark_btn, false)
+	if _next_bm_btn != null:
+		_next_bm_btn.custom_minimum_size = Vector2(roundi(88.0 * scale_x), 0)
+		TcgThemeFactory.style_button(_next_bm_btn, false)
+	if _json_dialog != null:
+		TcgThemeFactory.style_dialog(_json_dialog)
+	if _json_edit != null:
+		TcgThemeFactory.style_text_edit(_json_edit)
+	if _json_copy_btn != null:
+		TcgThemeFactory.style_button(_json_copy_btn, false)
+	if _json_paste_btn != null:
+		TcgThemeFactory.style_button(_json_paste_btn, false)
+	if _json_preview_lbl != null:
+		_json_preview_lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 	if _replay_search_edit != null:
 		TcgThemeFactory.style_input(_replay_search_edit)
 	for opt in [_pack_filter_opt, _outcome_filter_opt, _viewer_opt]:
@@ -732,6 +854,24 @@ func refresh_locale() -> void:
 	if _delete_replay_btn != null:
 		_delete_replay_btn.text = i18n.tr_key("replay.delete")
 		_delete_replay_btn.tooltip_text = i18n.tr_key("replay.tooltip_delete")
+	if _export_json_btn != null:
+		_export_json_btn.text = i18n.tr_key("replay.export_json")
+		_export_json_btn.tooltip_text = i18n.tr_key("replay.export_json")
+	if _import_json_btn != null:
+		_import_json_btn.text = i18n.tr_key("replay.import_json")
+		_import_json_btn.tooltip_text = i18n.tr_key("replay.import_json")
+	if _prev_bm_btn != null:
+		_prev_bm_btn.text = i18n.tr_key("replay.bookmark_prev")
+		_prev_bm_btn.tooltip_text = i18n.tr_key("replay.bookmark_prev")
+	if _next_bm_btn != null:
+		_next_bm_btn.text = i18n.tr_key("replay.bookmark_next")
+		_next_bm_btn.tooltip_text = i18n.tr_key("replay.bookmark_next")
+	if _json_dialog != null:
+		_json_dialog.title = i18n.tr_key("replay.json_title")
+	if _json_copy_btn != null:
+		_json_copy_btn.text = i18n.tr_key("deck.copy_json")
+	if _json_paste_btn != null:
+		_json_paste_btn.text = i18n.tr_key("deck.paste_json")
 	if _delete_dialog != null:
 		_delete_dialog.title = i18n.tr_key("replay.confirm_delete_title")
 		var ok_btn := _delete_dialog.get_ok_button()
@@ -762,6 +902,8 @@ func refresh_locale() -> void:
 	else:
 		_update_status_label()
 		_refresh_action_label()
+	_update_bookmark_controls()
+	_update_json_preview()
 
 func _on_rpc_error(id: String, msg: String) -> void:
 	if id == "tcg_replay_list":
@@ -890,6 +1032,23 @@ func _retry_failed_chunks() -> void:
 	var viewer_seat := _viewer_opt.selected - 1
 	_fetch_replay_chunk(_active_replay_id, viewer_seat, _next_chunk_start, seq)
 
+func _on_socket_disconnected() -> void:
+	_refresh_in_flight = false
+	if _refresh_btn != null:
+		_refresh_btn.disabled = false
+	if _loading_chunks:
+		_loading_chunks = false
+		_load_seq += 1
+		if _next_chunk_start > 0:
+			_action_state = "error"
+			_action_arg = "disconnected"
+			if _retry_chunk_btn != null:
+				_retry_chunk_btn.visible = true
+				_sync_retry_chunk_neighbors()
+			_refresh_action_label()
+			_update_status_label()
+			_update_transport_controls()
+
 func _fetch_replay_chunk(replay_id: String, viewer_seat: int, start_step: int, seq: int) -> void:
 	_next_chunk_start = start_step
 	var payload := {
@@ -901,6 +1060,8 @@ func _fetch_replay_chunk(replay_id: String, viewer_seat: int, start_step: int, s
 		"includeLegalActions": false,
 		"compactTopology": true,
 	}
+	if use_delta_encode:
+		payload["deltaEncode"] = true
 	_expected_frames_req_id = session.call_rpc_seq(
 		"tcg_replay_frames",
 		payload,
@@ -927,12 +1088,14 @@ func _fetch_replay_chunk(replay_id: String, viewer_seat: int, start_step: int, s
 			var chunk_topo := TcgUtils.as_dict(val.get("topology"))
 			if not chunk_topo.is_empty():
 				_chunk_topology = chunk_topo
+			var expand_input: Dictionary = val
+			if val.get("topology") == null and not _chunk_topology.is_empty():
+				expand_input = val.duplicate()
+				expand_input["topology"] = _chunk_topology
+			var expanded: Array = TcgUtils.expand_replay_chunk(expand_input)
 			var chunk_frames: Array = []
-			for f in val["frames"]:
+			for f in expanded:
 				if f is Dictionary and f.get("projection") is Dictionary:
-					var proj: Dictionary = f["projection"]
-					if not _chunk_topology.is_empty() and TcgUtils.as_dict(proj.get("topology")).is_empty():
-						proj["topology"] = _chunk_topology
 					chunk_frames.append(f)
 			var was_empty := _frames.is_empty()
 			_frames.append_array(chunk_frames)
@@ -954,10 +1117,12 @@ func _fetch_replay_chunk(replay_id: String, viewer_seat: int, start_step: int, s
 				if was_empty:
 					_current_index = 0
 					_scrubber.set_value_no_signal(0)
+					_load_bookmarks_for_active()
 					_render_current_frame()
 				else:
 					_update_status_label()
 					_update_transport_controls()
+					_update_bookmark_controls()
 			if has_more:
 				_fetch_replay_chunk(replay_id, viewer_seat, int(next_start), seq)
 	)
@@ -983,10 +1148,12 @@ func _clear_replay_view_state(state: String, arg: Variant = null) -> void:
 	_pending_scrub_render = false
 	pause_playback()
 	_frames = []
+	_bookmark_steps.clear()
 	_current_index = 0
 	_scrubber.max_value = 0
 	_update_status_label()
 	_update_transport_controls()
+	_update_bookmark_controls()
 	_refresh_action_label()
 	_surface.clear_board()
 	_inspector.clear_inspection()
@@ -999,10 +1166,240 @@ func load_frames(frames: Array) -> void:
 	_frames = frames.filter(func(f): return f is Dictionary and f.get("projection") is Dictionary)
 	if _frames.is_empty():
 		return
+	var first_topo := TcgUtils.as_dict(TcgUtils.as_dict((_frames[0] as Dictionary).get("projection")).get("topology"))
+	if not first_topo.is_empty():
+		_chunk_topology = first_topo
 	_total_frames = _frames.size()
 	_scrubber.max_value = _frames.size() - 1
 	_scrubber.set_value_no_signal(0)
+	_load_bookmarks_for_active()
 	_render_current_frame()
+	_update_bookmark_controls()
+	_update_transport_controls()
+
+func export_replay_json() -> String:
+	var bundle := {
+		"schema": "tcg-replay-export-1",
+		"replayId": _bookmark_key(),
+		"topology": _chunk_topology,
+		"frames": _frames,
+	}
+	return JSON.stringify(bundle, "  ")
+
+func _parse_replay_json_frames(raw: String) -> Dictionary:
+	var parsed: Variant = JSON.parse_string(raw)
+	if parsed is Array:
+		var valid: Array = (parsed as Array).filter(func(f): return f is Dictionary and f.get("projection") is Dictionary)
+		return {"replayId": "__local__", "topology": {}, "frames": valid}
+	if parsed is Dictionary:
+		var d := parsed as Dictionary
+		var frames: Array = TcgUtils.expand_replay_chunk(d)
+		var valid: Array = frames.filter(func(f): return f is Dictionary and f.get("projection") is Dictionary)
+		var rid := TcgUtils.as_nonempty_string(d.get("replayId"))
+		var topo := TcgUtils.as_dict(d.get("topology"))
+		return {"replayId": rid if rid != "" else "__local__", "topology": topo, "frames": valid}
+	return {"replayId": "__local__", "topology": {}, "frames": []}
+
+func import_replay_json(raw: String) -> bool:
+	var parsed := _parse_replay_json_frames(raw)
+	var frames: Array = parsed["frames"]
+	if frames.is_empty():
+		_clear_replay_view_state("err_invalid_frames")
+		return false
+	var next_id := str(parsed["replayId"])
+	_active_replay_id = "" if next_id == "__local__" else next_id
+	_update_delete_button()
+	load_frames(frames)
+	var topo := TcgUtils.as_dict(parsed["topology"])
+	if not topo.is_empty():
+		_chunk_topology = topo
+	return true
+
+func _build_json_dialog() -> void:
+	_json_dialog = AcceptDialog.new()
+	_json_dialog.title = "Replay JSON"
+	_json_dialog.min_size = Vector2i(620, 440)
+	TcgThemeFactory.style_dialog(_json_dialog)
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 8)
+	var bar := HBoxContainer.new()
+	bar.add_theme_constant_override("separation", 8)
+	_json_copy_btn = Button.new()
+	_json_copy_btn.text = "Copy JSON"
+	TcgThemeFactory.style_button(_json_copy_btn, false)
+	_json_copy_btn.pressed.connect(func() -> void:
+		if _json_edit != null:
+			DisplayServer.clipboard_set(_json_edit.text)
+			_last_copied_json = _json_edit.text
+	)
+	bar.add_child(_json_copy_btn)
+	_json_paste_btn = Button.new()
+	_json_paste_btn.text = "Paste JSON"
+	TcgThemeFactory.style_button(_json_paste_btn, false)
+	_json_paste_btn.pressed.connect(func() -> void:
+		if _json_edit != null and _json_edit.editable:
+			var clip := DisplayServer.clipboard_get()
+			if clip != "":
+				_json_edit.text = clip
+				_update_json_preview()
+	)
+	bar.add_child(_json_paste_btn)
+	_json_preview_lbl = Label.new()
+	_json_preview_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_json_preview_lbl.clip_text = true
+	_json_preview_lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_json_preview_lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+	bar.add_child(_json_preview_lbl)
+	vb.add_child(bar)
+
+	_json_edit = TextEdit.new()
+	_json_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_json_edit.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_json_edit.custom_minimum_size = Vector2(580, 320)
+	TcgThemeFactory.style_text_edit(_json_edit)
+	_json_edit.text_changed.connect(_update_json_preview)
+	vb.add_child(_json_edit)
+	_json_dialog.add_child(vb)
+	_json_dialog.confirmed.connect(func() -> void:
+		if _json_mode == "import" and _json_edit != null:
+			import_replay_json(_json_edit.text)
+		_restore_json_opener_focus()
+	)
+	_json_dialog.canceled.connect(_restore_json_opener_focus)
+	add_child(_json_dialog)
+
+func _update_json_preview() -> void:
+	if _json_preview_lbl == null:
+		return
+	if _json_mode == "export":
+		_json_preview_lbl.text = "%s · %d" % [_tr("replay.export_json", "Export JSON"), _frames.size()]
+		_json_preview_lbl.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
+		return
+	if _json_mode == "import" and _json_edit != null:
+		var parsed := _parse_replay_json_frames(_json_edit.text)
+		var count: int = (parsed["frames"] as Array).size()
+		if count > 0:
+			_json_preview_lbl.text = "✓ %s · %d" % [_tr("replay.import_json", "Import JSON"), count]
+			_json_preview_lbl.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
+		else:
+			_json_preview_lbl.text = _tr("deck.json_preview_invalid", "Invalid JSON syntax")
+			_json_preview_lbl.add_theme_color_override("font_color", Color("#fca5a5"))
+	else:
+		_json_preview_lbl.text = ""
+
+func _restore_json_opener_focus() -> void:
+	var target: Control = _json_opener
+	_json_opener = null
+	if target != null and is_instance_valid(target) and target.is_visible_in_tree() and target.focus_mode != Control.FOCUS_NONE:
+		if not (target is BaseButton and (target as BaseButton).disabled):
+			target.grab_focus()
+			return
+	if _replay_list != null and _replay_list.is_visible_in_tree():
+		_replay_list.grab_focus()
+
+func _open_json_dialog(mode: String) -> void:
+	var vp := get_viewport()
+	var owner := vp.gui_get_focus_owner() if vp != null else null
+	_json_opener = owner if (owner != null and is_instance_valid(owner)) else (_export_json_btn if mode == "export" else _import_json_btn)
+	_json_mode = mode
+	TcgThemeFactory.style_dialog(_json_dialog)
+	TcgThemeFactory.style_text_edit(_json_edit)
+	_json_dialog.title = _tr("replay.json_title", "Replay JSON")
+	_json_edit.editable = (mode == "import")
+	_json_paste_btn.visible = (mode == "import")
+	_json_edit.text = export_replay_json() if mode == "export" else ""
+	_update_json_preview()
+	if is_inside_tree():
+		_json_dialog.popup_centered()
+		if mode == "import":
+			_json_edit.grab_focus.call_deferred()
+		else:
+			_json_copy_btn.grab_focus.call_deferred()
+
+func _bookmark_key() -> String:
+	return _active_replay_id if _active_replay_id != "" else "__local__"
+
+func _load_bookmarks_for_active() -> void:
+	_bookmark_steps.clear()
+	if bookmarks_path == "":
+		return
+	var cfg := ConfigFile.new()
+	if cfg.load(bookmarks_path) != OK:
+		return
+	var raw: Variant = cfg.get_value("bookmarks", _bookmark_key(), [])
+	if raw is Array:
+		var seen: Dictionary = {}
+		for v in raw:
+			var step_idx := TcgUtils.as_int(v, -1)
+			if step_idx >= 0 and step_idx < _frames.size() and not seen.has(step_idx) and _bookmark_steps.size() < MAX_BOOKMARKS_PER_REPLAY:
+				seen[step_idx] = true
+				_bookmark_steps.append(step_idx)
+		_bookmark_steps.sort()
+
+func _save_bookmarks_for_active() -> void:
+	if bookmarks_path == "":
+		return
+	var cfg := ConfigFile.new()
+	cfg.load(bookmarks_path)
+	var out: Array[int] = _bookmark_steps.duplicate()
+	cfg.set_value("bookmarks", _bookmark_key(), out)
+	cfg.save(bookmarks_path)
+
+func toggle_bookmark_step(step_idx: int = -1) -> bool:
+	if _frames.is_empty():
+		return false
+	var target: int = _current_index if step_idx < 0 else clampi(step_idx, 0, _frames.size() - 1)
+	var added := false
+	if _bookmark_steps.has(target):
+		_bookmark_steps.erase(target)
+	else:
+		while _bookmark_steps.size() >= MAX_BOOKMARKS_PER_REPLAY:
+			_bookmark_steps.pop_front()
+		_bookmark_steps.append(target)
+		_bookmark_steps.sort()
+		added = true
+	_save_bookmarks_for_active()
+	_update_bookmark_controls()
+	_update_status_label()
+	return added
+
+func jump_bookmark(direction: int) -> void:
+	if _frames.is_empty() or _bookmark_steps.is_empty():
+		return
+	var valid: Array[int] = []
+	for s in _bookmark_steps:
+		if s >= 0 and s < _frames.size():
+			valid.append(s)
+	if valid.is_empty():
+		return
+	var target: int = valid[0]
+	if direction > 0:
+		for s in valid:
+			if s > _current_index:
+				target = s
+				break
+	else:
+		target = valid[valid.size() - 1]
+		for i in range(valid.size() - 1, -1, -1):
+			if valid[i] < _current_index:
+				target = valid[i]
+				break
+	seek_step(target)
+
+func _update_bookmark_controls() -> void:
+	var empty := _frames.is_empty()
+	if _bookmark_btn != null:
+		_bookmark_btn.disabled = empty
+		var marked := not empty and _bookmark_steps.has(_current_index)
+		var label_txt := _tr("replay.bookmark_remove", "Remove Bookmark") if marked else _tr("replay.bookmark_add", "Bookmark Step")
+		_bookmark_btn.text = label_txt
+		_bookmark_btn.tooltip_text = label_txt
+		TcgThemeFactory.style_button(_bookmark_btn, marked)
+	var has_marks := not empty and not _bookmark_steps.is_empty()
+	if _prev_bm_btn != null:
+		_prev_bm_btn.disabled = not has_marks
+	if _next_bm_btn != null:
+		_next_bm_btn.disabled = not has_marks
 
 func step_forward() -> void:
 	if _frames.is_empty():
@@ -1038,12 +1435,19 @@ func _on_scrubber_changed(val: float) -> void:
 	_pending_scrub_render = true
 
 func _update_status_label() -> void:
+	var bm_mark := " ★" if (not _frames.is_empty() and _bookmark_steps.has(_current_index)) else ""
 	if _frames.is_empty():
 		_status_label.text = _tr("replay.step_empty", "Step 0 / 0")
+		if _scrubber != null:
+			_scrubber.tooltip_text = _tr("replay.tooltip_scrubber", "Scrub timeline")
 	elif _loading_chunks and _total_frames > _frames.size():
-		_status_label.text = _tr("replay.step_loading", "Step %d / %d (loading %d/%d…)") % [_current_index, max(0, _frames.size() - 1), _frames.size(), _total_frames]
+		_status_label.text = (_tr("replay.step_loading", "Step %d / %d (loading %d/%d…)") % [_current_index, max(0, _frames.size() - 1), _frames.size(), _total_frames]) + bm_mark
+		if _scrubber != null:
+			_scrubber.tooltip_text = _tr("replay.tooltip_scrubber_step_fmt", "Scrub timeline (Step %d / %d)") % [_current_index + 1, _frames.size()]
 	else:
-		_status_label.text = _tr("replay.step_fmt", "Step %d / %d") % [_current_index, max(0, _frames.size() - 1)]
+		_status_label.text = (_tr("replay.step_fmt", "Step %d / %d") % [_current_index, max(0, _frames.size() - 1)]) + bm_mark
+		if _scrubber != null:
+			_scrubber.tooltip_text = _tr("replay.tooltip_scrubber_step_fmt", "Scrub timeline (Step %d / %d)") % [_current_index + 1, _frames.size()]
 
 func _update_transport_controls() -> void:
 	var empty := _frames.is_empty()
@@ -1051,6 +1455,9 @@ func _update_transport_controls() -> void:
 	_step_back_btn.disabled = empty or _current_index <= 0
 	_step_fwd_btn.disabled = empty or _current_index >= _frames.size() - 1
 	_scrubber.editable = not empty
+	if _export_json_btn != null:
+		_export_json_btn.disabled = empty
+	_update_bookmark_controls()
 
 func _input(event: InputEvent) -> void:
 	var vp := get_viewport()
@@ -1067,20 +1474,13 @@ func _handle_shortcut_key(event: InputEvent) -> void:
 	if not is_visible_in_tree() or _frames.is_empty():
 		return
 	var vp := get_viewport()
+	var open_popups: Array = [_viewer_opt, _pack_filter_opt, _outcome_filter_opt, _delete_dialog, _json_dialog, _inspector._art_dialog if _inspector != null else null]
+	if TcgUtils.should_bypass_scene_shortcuts(vp, open_popups):
+		return
 	if vp != null:
-		if _viewer_opt.get_popup().visible:
-			return
 		var focus_owner := vp.gui_get_focus_owner()
-		if focus_owner != null:
-			if focus_owner is LineEdit or focus_owner is TextEdit or focus_owner is SpinBox or focus_owner is OptionButton or focus_owner is ItemList or focus_owner.get_parent() is SpinBox:
-				return
-			if event is InputEventKey and focus_owner is Range and (event as InputEventKey).keycode in [KEY_LEFT, KEY_RIGHT, KEY_HOME, KEY_END]:
-				return
-			var p: Node = focus_owner
-			while p != null:
-				if p is Popup or p is AcceptDialog:
-					return
-				p = p.get_parent()
+		if focus_owner != null and event is InputEventKey and focus_owner is Range and (event as InputEventKey).keycode in [KEY_LEFT, KEY_RIGHT, KEY_HOME, KEY_END]:
+			return
 	if event is InputEventJoypadButton:
 		var jb := event as InputEventJoypadButton
 		if not jb.pressed:
@@ -1106,11 +1506,17 @@ func _handle_shortcut_key(event: InputEvent) -> void:
 	if not (event is InputEventKey):
 		return
 	var key := event as InputEventKey
-	if not key.pressed or key.echo:
+	if not key.pressed or key.echo or key.ctrl_pressed or key.meta_pressed or key.alt_pressed:
 		return
 	match key.keycode:
 		KEY_SPACE, KEY_K:
 			toggle_play()
+		KEY_B:
+			toggle_bookmark_step()
+		KEY_BRACKETLEFT:
+			jump_bookmark(-1)
+		KEY_BRACKETRIGHT:
+			jump_bookmark(1)
 		KEY_LEFT:
 			if key.shift_pressed:
 				seek_step(_current_index - 10)
@@ -1178,6 +1584,9 @@ func _render_current_frame() -> void:
 	var proj := TcgUtils.as_dict(frame.get("projection"))
 	_update_status_label()
 	_update_transport_controls()
+	if _action_icon_lbl != null:
+		_action_icon_lbl.visible = false
+		_action_icon_lbl.text = ""
 	var act: Variant = frame.get("action")
 	var action_col := Color("#93c5fd")
 	if act is Dictionary:

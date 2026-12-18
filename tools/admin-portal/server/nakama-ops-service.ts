@@ -18,6 +18,7 @@ import type {
   NakamaPruneReplaysResult,
   NakamaPruneRoomsOptions,
   NakamaPruneRoomsResult,
+  NakamaReplayFramesOptions,
   NakamaReplayListFilters,
   NakamaReplayOutcome,
   NakamaStatusReport,
@@ -32,9 +33,12 @@ const STUDIO_DEVICE_ID = "multi-tcg-pack-studio-ops-v1";
 const NAKAMA_TIMEOUT_MS = 8_000;
 const JWT_EXPIRY_SKEW_MS = 15_000;
 const FALLBACK_TOKEN_TTL_MS = 45_000;
-const REPLAY_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const REPLAY_ID_RE = /^[A-Za-z0-9_.:-]{1,160}$/;
 const FORMAT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const MAX_REPLAY_BATCH_DELETE = 25;
+const MAX_REPLAY_FRAMES_PER_CHUNK = 200;
+const MIN_REPLAY_FRAME_RESPONSE_BYTES = 1024;
+const MAX_REPLAY_FRAME_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_PRUNE_ROOMS_DELETES = 100;
 const MAX_PRUNE_REPLAY_SCAN_PAGES = 20;
 const MAX_CURSOR_LEN = 512;
@@ -49,18 +53,28 @@ const VALID_REPLAY_OUTCOMES = new Set<NakamaReplayOutcome>([
 const NAKAMA_RPC_ERROR_STATUS: Partial<Record<StudioErrorCode, number>> = {
   FORBIDDEN: 403,
   INVALID_CURSOR: 400,
+  INVALID_DELTA_ENCODE: 400,
   INVALID_LIMIT: 400,
   INVALID_MAX_AGE_MS: 400,
+  INVALID_MAX_DELETES: 400,
+  INVALID_MAX_FRAMES: 400,
   INVALID_MAX_RESPONSE_BYTES: 400,
+  INVALID_MAX_SCAN_PAGES: 400,
   INVALID_REPLAY_ID: 400,
   INVALID_REPLAY_IDS: 400,
   INVALID_SERIES_CODE: 400,
+  INVALID_START_STEP: 400,
   INVALID_OUTCOME: 400,
   INVALID_SINCE_MS: 400,
   INVALID_UNTIL_MS: 400,
+  INVALID_VIEWER_KIND: 400,
+  INVALID_VIEWER_SEAT: 400,
+  REPLAY_BUILD_FAILED: 502,
+  REPLAY_NOT_FOUND: 404,
+  REPLAY_TOO_LARGE: 413,
   SERIES_NOT_FOUND: 404,
   SERIES_ALREADY_STARTED: 409,
-  REPLAY_NOT_FOUND: 404,
+  VERSION_CONFLICT: 409,
 };
 
 type TokenCacheEntry = {
@@ -193,6 +207,10 @@ function normalizeNakamaMetrics(raw: unknown): NakamaHealthMetrics | undefined {
     "watchdogTerminations",
     "opsRoomsPruned",
     "opsSeriesPruned",
+    "opsReplaysPrunedOrphans",
+    "opsReplaysPrunedExpired",
+    "opsReplayPruneCasSkips",
+    "seriesReportExhausted",
     "packHotReloads",
     "packReloadFailures",
   ] as const) {
@@ -856,25 +874,11 @@ export async function listNakamaReplays(
     }
     payload.outcome = filters.outcome;
   }
-  if (filters?.sinceMs !== undefined) {
-    if (!Number.isSafeInteger(filters.sinceMs) || filters.sinceMs < 0) {
-      throw new StudioError(
-        400,
-        "INVALID_SINCE_MS",
-        "sinceMs must be a non-negative integer",
-      );
-    }
-    payload.sinceMs = filters.sinceMs;
-  }
-  if (filters?.untilMs !== undefined) {
-    if (!Number.isSafeInteger(filters.untilMs) || filters.untilMs < 0) {
-      throw new StudioError(
-        400,
-        "INVALID_UNTIL_MS",
-        "untilMs must be a non-negative integer",
-      );
-    }
-    payload.untilMs = filters.untilMs;
+  if (filters) {
+    assignIntOpts(filters, payload, [
+      ["sinceMs", "INVALID_SINCE_MS", 400, 0],
+      ["untilMs", "INVALID_UNTIL_MS", 400, 0],
+    ]);
   }
   if (
     typeof payload.sinceMs === "number" &&
@@ -904,6 +908,81 @@ export async function getNakamaReplay(
   return callNakamaRpc<Record<string, unknown>>(cfg, "tcg_replay_get", {
     replayId: trimmed,
   });
+}
+
+function assignIntOpts(
+  src: Record<string, unknown>,
+  dst: Record<string, unknown>,
+  specs: ReadonlyArray<[string, StudioErrorCode, number, number, number?]>,
+): void {
+  for (const [key, code, status, min, max] of specs) {
+    const val = src[key];
+    if (val === undefined) continue;
+    if (
+      typeof val !== "number" ||
+      !Number.isSafeInteger(val) ||
+      val < min ||
+      (max !== undefined && val > max)
+    ) {
+      throw new StudioError(status, code, `${key} is invalid`);
+    }
+    dst[key] = val;
+  }
+}
+
+export async function getNakamaReplayFrames(
+  registry: WorkspaceRegistry,
+  replayId: string,
+  options: NakamaReplayFramesOptions = {},
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+  const trimmed = validateStrictReplayId(replayId);
+  if (!isPlainObject(options)) {
+    throw new StudioError(422, "VALIDATION_ERROR", "Expected plain object");
+  }
+  const viewerKind = options.viewerKind ?? "spectator";
+  if (viewerKind !== "spectator" && viewerKind !== "seat") {
+    throw new StudioError(400, "INVALID_VIEWER_KIND", "Invalid viewerKind");
+  }
+  const payload: Record<string, unknown> = { replayId: trimmed, viewerKind };
+  if (options.viewerSeat !== undefined) {
+    assignIntOpts(options, payload, [
+      ["viewerSeat", "INVALID_VIEWER_SEAT", 400, 0],
+    ]);
+    if (viewerKind !== "seat") delete payload.viewerSeat;
+  } else if (viewerKind === "seat") {
+    throw new StudioError(400, "INVALID_VIEWER_SEAT", "viewerSeat required");
+  }
+  assignIntOpts(options, payload, [
+    ["startStep", "INVALID_START_STEP", 400, 0],
+    ["maxFrames", "INVALID_LIMIT", 400, 1, MAX_REPLAY_FRAMES_PER_CHUNK],
+    [
+      "maxResponseBytes",
+      "INVALID_MAX_RESPONSE_BYTES",
+      400,
+      MIN_REPLAY_FRAME_RESPONSE_BYTES,
+      MAX_REPLAY_FRAME_RESPONSE_BYTES,
+    ],
+  ]);
+  for (const [key, code, status] of [
+    ["deltaEncode", "INVALID_DELTA_ENCODE", 400],
+    ["compactTopology", "VALIDATION_ERROR", 422],
+    ["includeLegalActions", "VALIDATION_ERROR", 422],
+  ] as const) {
+    const val = options[key];
+    if (val === undefined) continue;
+    if (typeof val !== "boolean") {
+      throw new StudioError(status, code, `${key} must be a boolean`);
+    }
+    payload[key] = val;
+  }
+  return callNakamaRpc<Record<string, unknown>>(
+    registry.getSettings().nakama,
+    "tcg_replay_frames",
+    payload,
+    true,
+    signal,
+  );
 }
 
 export async function deleteNakamaReplay(
@@ -1008,46 +1087,11 @@ export async function pruneNakamaRooms(
     );
   }
   const payload: Record<string, string | number> = {};
-  if (options.finishedTtlMs !== undefined) {
-    if (
-      !Number.isSafeInteger(options.finishedTtlMs) ||
-      options.finishedTtlMs < 0
-    ) {
-      throw new StudioError(
-        422,
-        "VALIDATION_ERROR",
-        "finishedTtlMs must be a non-negative safe integer",
-      );
-    }
-    payload.finishedTtlMs = options.finishedTtlMs;
-  }
-  if (options.abandonedTtlMs !== undefined) {
-    if (
-      !Number.isSafeInteger(options.abandonedTtlMs) ||
-      options.abandonedTtlMs < 0
-    ) {
-      throw new StudioError(
-        422,
-        "VALIDATION_ERROR",
-        "abandonedTtlMs must be a non-negative safe integer",
-      );
-    }
-    payload.abandonedTtlMs = options.abandonedTtlMs;
-  }
-  if (options.maxDeletes !== undefined) {
-    if (
-      !Number.isSafeInteger(options.maxDeletes) ||
-      options.maxDeletes < 1 ||
-      options.maxDeletes > MAX_PRUNE_ROOMS_DELETES
-    ) {
-      throw new StudioError(
-        422,
-        "VALIDATION_ERROR",
-        `maxDeletes must be an integer between 1 and ${MAX_PRUNE_ROOMS_DELETES}`,
-      );
-    }
-    payload.maxDeletes = options.maxDeletes;
-  }
+  assignIntOpts(options, payload, [
+    ["finishedTtlMs", "VALIDATION_ERROR", 422, 0],
+    ["abandonedTtlMs", "VALIDATION_ERROR", 422, 0],
+    ["maxDeletes", "VALIDATION_ERROR", 422, 1, MAX_PRUNE_ROOMS_DELETES],
+  ]);
   const roomCursor = validateOptionalCursor(options.roomCursor, "roomCursor");
   if (roomCursor !== undefined) payload.roomCursor = roomCursor;
   const seriesCursor = validateOptionalCursor(
@@ -1091,44 +1135,11 @@ export async function pruneNakamaReplays(
     );
   }
   const payload: Record<string, string | number> = {};
-  if (options.maxAgeMs !== undefined) {
-    if (!Number.isSafeInteger(options.maxAgeMs) || options.maxAgeMs < 0) {
-      throw new StudioError(
-        400,
-        "INVALID_MAX_AGE_MS",
-        "maxAgeMs must be a non-negative safe integer",
-      );
-    }
-    payload.maxAgeMs = options.maxAgeMs;
-  }
-  if (options.maxDeletes !== undefined) {
-    if (
-      !Number.isSafeInteger(options.maxDeletes) ||
-      options.maxDeletes < 1 ||
-      options.maxDeletes > MAX_PRUNE_ROOMS_DELETES
-    ) {
-      throw new StudioError(
-        400,
-        "INVALID_LIMIT",
-        `maxDeletes must be an integer between 1 and ${MAX_PRUNE_ROOMS_DELETES}`,
-      );
-    }
-    payload.maxDeletes = options.maxDeletes;
-  }
-  if (options.maxScanPages !== undefined) {
-    if (
-      !Number.isSafeInteger(options.maxScanPages) ||
-      options.maxScanPages < 1 ||
-      options.maxScanPages > MAX_PRUNE_REPLAY_SCAN_PAGES
-    ) {
-      throw new StudioError(
-        422,
-        "VALIDATION_ERROR",
-        `maxScanPages must be an integer between 1 and ${MAX_PRUNE_REPLAY_SCAN_PAGES}`,
-      );
-    }
-    payload.maxScanPages = options.maxScanPages;
-  }
+  assignIntOpts(options, payload, [
+    ["maxAgeMs", "INVALID_MAX_AGE_MS", 400, 0],
+    ["maxDeletes", "INVALID_LIMIT", 400, 1, MAX_PRUNE_ROOMS_DELETES],
+    ["maxScanPages", "VALIDATION_ERROR", 422, 1, MAX_PRUNE_REPLAY_SCAN_PAGES],
+  ]);
   const cursor = validateOptionalCursor(options.cursor, "cursor");
   if (cursor !== undefined) payload.cursor = cursor;
 

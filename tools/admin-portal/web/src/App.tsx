@@ -1,4 +1,12 @@
-import { Component, type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  Component,
+  lazy,
+  type ReactNode,
+  Suspense,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import type {
   LlmProviderKind,
   NakamaStatusReport,
@@ -6,13 +14,31 @@ import type {
   PublicStudioSettings,
 } from "../../server/studio-types.js";
 import { studioApi, isAbortError } from "./api.js";
-import { CardStudioTab } from "./components/CardStudioTab.js";
-import { DoctorTab } from "./components/DoctorTab.js";
 import { ErrorBanner, type BannerState } from "./components/ErrorBanner.js";
-import { NakamaOpsTab } from "./components/NakamaOpsTab.js";
-import { PacksTab } from "./components/PacksTab.js";
 import { SUPPORTED_UI_LOCALES, useI18n } from "./i18n.js";
 import { useDialogFocus } from "./useDialogFocus.js";
+
+const DoctorTab = lazy(() =>
+  import("./components/DoctorTab.js").then((m) => ({ default: m.DoctorTab })),
+);
+const PacksTab = lazy(() =>
+  import("./components/PacksTab.js").then((m) => ({ default: m.PacksTab })),
+);
+const CardStudioTab = lazy(() =>
+  import("./components/CardStudioTab.js").then((m) => ({
+    default: m.CardStudioTab,
+  })),
+);
+const NakamaOpsTab = lazy(() =>
+  import("./components/NakamaOpsTab.js").then((m) => ({
+    default: m.NakamaOpsTab,
+  })),
+);
+const OpenApiExplorerModal = lazy(() =>
+  import("./components/OpenApiExplorerModal.js").then((m) => ({
+    default: m.OpenApiExplorerModal,
+  })),
+);
 
 type ActiveTab = "doctor" | "packs" | "studio" | "nakama";
 export type UiTheme = "default" | "high-contrast";
@@ -155,6 +181,10 @@ export function App() {
   );
   const [shellAnnouncement, setShellAnnouncement] = useState("");
   const [studioModalOpen, setStudioModalOpen] = useState(false);
+  const [showApiModal, setShowApiModal] = useState(false);
+  const [settingsWritable, setSettingsWritable] = useState<boolean | null>(
+    null,
+  );
 
   // Mount External Pack Modal
   const [showMountModal, setShowMountModal] = useState(false);
@@ -231,6 +261,7 @@ export function App() {
   const settingsDialogRef = useRef<HTMLDivElement | null>(null);
   const settingsInputRef = useRef<HTMLInputElement | null>(null);
   const settingsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const apiBtnRef = useRef<HTMLButtonElement | null>(null);
   const loadWorkspace = async () => {
     loadRef.current?.abort();
     const controller = new AbortController();
@@ -348,6 +379,21 @@ export function App() {
     }
     setSettingsMsg(null);
     setShowSettingsModal(true);
+    if (settingsWritable === null) {
+      void studioApi
+        .getDoctor()
+        .then((doc) => {
+          if (
+            mountedRef.current &&
+            doc.runtime?.writableSettings !== undefined
+          ) {
+            setSettingsWritable(doc.runtime.writableSettings);
+          }
+        })
+        .catch(() => {
+          /* non-fatal hint check */
+        });
+    }
   };
 
   const handleSaveSettings = async () => {
@@ -433,7 +479,8 @@ export function App() {
     }
   };
 
-  const modalOpen = showMountModal || showSettingsModal || studioModalOpen;
+  const modalOpen =
+    showMountModal || showSettingsModal || showApiModal || studioModalOpen;
 
   return (
     <div className="app-shell">
@@ -559,6 +606,15 @@ export function App() {
           </select>
 
           <button
+            ref={apiBtnRef}
+            type="button"
+            className="sm"
+            onClick={() => setShowApiModal(true)}
+          >
+            {t("app.openapi_button")}
+          </button>
+
+          <button
             ref={settingsBtnRef}
             type="button"
             className="sm"
@@ -611,40 +667,50 @@ export function App() {
             aria-labelledby={`studio-tab-${tab}`}
             tabIndex={-1}
           >
-            {tab === "doctor" && (
-              <DoctorTab
-                activePackId={activePackId}
-                onPacksChanged={() => void loadWorkspace()}
-                onOpenSettings={openSettings}
-              />
-            )}
-            {tab === "packs" && (
-              <PacksTab
-                key={activePackId ?? "__none__"}
-                packs={packs}
-                activePackId={activePackId}
-                onSelectPack={(id) => setActivePackId(id)}
-                onRefreshPacks={() => void loadWorkspace()}
-                onOpenSettings={openSettings}
-              />
-            )}
-            {tab === "studio" && (
-              <CardStudioTab
-                key={activePackId ?? "__none__"}
-                onPacksChanged={() => void loadWorkspace()}
-                packId={activePackId}
-                settings={settings}
-                onOpenSettings={openSettings}
-                onModalOpenChange={setStudioModalOpen}
-                onAnnounce={setShellAnnouncement}
-              />
-            )}
-            {tab === "nakama" && (
-              <NakamaOpsTab
-                onStatusUpdated={(s) => setNakamaStatus(s)}
-                onOpenSettings={openSettings}
-              />
-            )}
+            <Suspense
+              fallback={
+                <div className="panel muted" role="status" aria-live="polite">
+                  {t("common.loading")}
+                </div>
+              }
+            >
+              {tab === "doctor" && (
+                <DoctorTab
+                  activePackId={activePackId}
+                  onPacksChanged={() => void loadWorkspace()}
+                  onOpenSettings={openSettings}
+                  onOpenApiExplorer={() => setShowApiModal(true)}
+                  onWritableSettingsChange={setSettingsWritable}
+                />
+              )}
+              {tab === "packs" && (
+                <PacksTab
+                  key={activePackId ?? "__none__"}
+                  packs={packs}
+                  activePackId={activePackId}
+                  onSelectPack={(id) => setActivePackId(id)}
+                  onRefreshPacks={() => void loadWorkspace()}
+                  onOpenSettings={openSettings}
+                />
+              )}
+              {tab === "studio" && (
+                <CardStudioTab
+                  key={activePackId ?? "__none__"}
+                  onPacksChanged={() => void loadWorkspace()}
+                  packId={activePackId}
+                  settings={settings}
+                  onOpenSettings={openSettings}
+                  onModalOpenChange={setStudioModalOpen}
+                  onAnnounce={setShellAnnouncement}
+                />
+              )}
+              {tab === "nakama" && (
+                <NakamaOpsTab
+                  onStatusUpdated={(s) => setNakamaStatus(s)}
+                  onOpenSettings={openSettings}
+                />
+              )}
+            </Suspense>
           </div>
         </StudioErrorBoundary>
       </main>
@@ -850,6 +916,17 @@ export function App() {
                 </div>
               )}
 
+              {settingsWritable === false && (
+                <div
+                  id="settings-readonly-hint"
+                  className="banner warn"
+                  role="alert"
+                  style={{ fontSize: 12 }}
+                >
+                  {t("app.settings_modal.readonly_hint")}
+                </div>
+              )}
+
               <div className="grid-2">
                 <div className="field">
                   <label htmlFor="settings-nakama-url">
@@ -1051,6 +1128,14 @@ export function App() {
           </div>
         </div>
       )}
+      <Suspense fallback={null}>
+        <OpenApiExplorerModal
+          open={showApiModal}
+          onClose={() => setShowApiModal(false)}
+          fallbackFocusRef={apiBtnRef}
+          onOpenSettings={openSettings}
+        />
+      </Suspense>
     </div>
   );
 }

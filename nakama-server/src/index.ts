@@ -138,6 +138,7 @@ import {
   deleteMatchReplaysBatch,
   getRedactedMatchReplay,
   getReplayCheckpointCacheStats,
+  getReplayServiceMetrics,
   listUserReplaysPage,
   MAX_OPS_PRUNE_REPLAY_DELETES,
   MAX_REPLAY_BATCH_DELETE,
@@ -366,6 +367,7 @@ function collectHealthSnapshot(
   const cpStats = getReplayCheckpointCacheStats();
   const matchMetrics = getMatchRuntimeMetrics();
   const roomMetrics = getRoomServiceMetrics();
+  const replayMetrics = getReplayServiceMetrics();
   const packsMap: Record<
     string,
     { loaded: boolean; loadCount: number; contentSha256?: string }
@@ -410,11 +412,15 @@ function collectHealthSnapshot(
       watchdogTerminations: matchMetrics.watchdogTerminations,
       replaySaveFailures: matchMetrics.replaySaveFailures,
       seriesReportFailures: matchMetrics.seriesReportFailures,
+      seriesReportExhausted: matchMetrics.seriesReportExhausted,
       casRetries: roomMetrics.casRetries,
       staleLaunchRecoveries: roomMetrics.staleLaunchRecoveries,
       seriesRestartRecoveries: roomMetrics.seriesRestartRecoveries,
       opsRoomsPruned: roomMetrics.opsRoomsPruned,
       opsSeriesPruned: roomMetrics.opsSeriesPruned,
+      opsReplaysPrunedOrphans: replayMetrics.opsReplaysPrunedOrphans,
+      opsReplaysPrunedExpired: replayMetrics.opsReplaysPrunedExpired,
+      opsReplayPruneCasSkips: replayMetrics.opsReplayPruneCasSkips,
       packCacheHits: packStats.hits,
       packCacheMisses: packStats.misses,
       packHotReloads: packStats.hotReloads,
@@ -440,6 +446,8 @@ export function formatPrometheusMetrics(
   const m = snap.metrics;
   const c = snap.caches;
   const hist = m.matchLoopDurationBuckets;
+  const roomMetrics = getRoomServiceMetrics();
+  const replayMetrics = getReplayServiceMetrics();
   const lines: string[] = [
     "# TYPE tcg_active_matches gauge",
     `tcg_active_matches ${m.activeMatches}`,
@@ -461,6 +469,8 @@ export function formatPrometheusMetrics(
     `tcg_replay_save_failures_total ${m.replaySaveFailures}`,
     "# TYPE tcg_series_report_failures_total counter",
     `tcg_series_report_failures_total ${m.seriesReportFailures}`,
+    "# TYPE tcg_series_report_exhausted_total counter",
+    `tcg_series_report_exhausted_total ${m.seriesReportExhausted}`,
     "# TYPE tcg_cas_retries_total counter",
     `tcg_cas_retries_total ${m.casRetries}`,
     "# TYPE tcg_stale_launch_recoveries_total counter",
@@ -471,6 +481,14 @@ export function formatPrometheusMetrics(
     `tcg_ops_rooms_pruned_total ${m.opsRoomsPruned}`,
     "# TYPE tcg_ops_series_pruned_total counter",
     `tcg_ops_series_pruned_total ${m.opsSeriesPruned}`,
+    "# TYPE tcg_ops_replays_pruned_total counter",
+    `tcg_ops_replays_pruned_total{kind="orphan"} ${m.opsReplaysPrunedOrphans}`,
+    `tcg_ops_replays_pruned_total{kind="expired"} ${m.opsReplaysPrunedExpired}`,
+    "# TYPE tcg_ops_prune_calls_total counter",
+    `tcg_ops_prune_calls_total{op="rooms"} ${roomMetrics.opsRoomPruneCalls}`,
+    `tcg_ops_prune_calls_total{op="replays"} ${replayMetrics.opsReplayPruneCalls}`,
+    "# TYPE tcg_ops_prune_cas_conflicts_total counter",
+    `tcg_ops_prune_cas_conflicts_total ${roomMetrics.opsRoomPruneCasSkips + replayMetrics.opsReplayPruneCasSkips}`,
     "# TYPE tcg_pack_cache_entries gauge",
     `tcg_pack_cache_entries ${c.packCacheCount}`,
     "# TYPE tcg_pack_cache_max gauge",

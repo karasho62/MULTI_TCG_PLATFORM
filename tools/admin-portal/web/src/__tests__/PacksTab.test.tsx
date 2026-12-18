@@ -390,4 +390,90 @@ describe("PacksTab accessibility, localization, and unmount recovery", () => {
       screen.getByText(UI_STRINGS["packs.zone.vis_owner_only"].ja),
     ).toBeInTheDocument();
   });
+
+  it("compares FormatPolicy banlists/limits and PresetDeckSpec card-count deltas across packs in en/ja/zh", async () => {
+    const user = userEvent.setup();
+    const packOne = makePackSummary({ packId: "demo-elements" });
+    const packTwo = makePackSummary({
+      packId: "demo-tactics",
+      name: { en: "Demo Tactics", ja: "デモ戦術", zh: "演示战术" },
+    });
+    const detailOne = makePackDetail(packOne);
+    detailOne.manifest.formats[0]!.banlist = { "CARD-OLD": 0 };
+    detailOne.manifest.presets[0]!.deck.sections = {
+      main: ["CARD-1", "CARD-1", "CARD-OLD"],
+    };
+
+    const detailTwo = makePackDetail(packTwo);
+    detailTwo.manifest.formats = [
+      {
+        ...detailOne.manifest.formats[0]!,
+        seatCount: 4,
+        banlist: { "CARD-NEW": 1 },
+        deckRules: {
+          sections: [
+            {
+              sectionId: "main",
+              label: { en: "Main Deck" },
+              minCards: 50,
+              maxCards: 60,
+              maxCopiesPerCard: 3,
+              allowedCardTypes: ["unit"],
+            },
+          ],
+        },
+      },
+      {
+        ...detailOne.manifest.formats[0]!,
+        formatId: "duo",
+      },
+    ];
+    detailTwo.manifest.presets[0]!.deck.sections = {
+      main: ["CARD-1", "CARD-1", "CARD-1", "CARD-2"],
+    };
+
+    vi.spyOn(studioApi, "getPackDetail").mockImplementation(async (packId) =>
+      packId === "demo-tactics" ? detailTwo : detailOne,
+    );
+
+    render(
+      <I18nProvider initialLocale="zh">
+        <PacksTab
+          packs={[packOne, packTwo]}
+          activePackId="demo-elements"
+          onSelectPack={vi.fn()}
+          onRefreshPacks={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    const compareSelect = await screen.findByLabelText(
+      UI_STRINGS["packs.compare.target_label"].zh,
+    );
+    await user.selectOptions(compareSelect, "demo-tactics");
+
+    const formatTable = await screen.findByRole("table", {
+      name: UI_STRINGS["packs.compare.format_table"].zh,
+    });
+    expect(formatTable).toHaveTextContent("standard");
+    expect(formatTable).toHaveTextContent("duo");
+    expect(formatTable).toHaveTextContent(
+      UI_STRINGS["packs.compare.prefix_added"].zh,
+    );
+    expect(formatTable).toHaveTextContent(
+      UI_STRINGS["packs.compare.prefix_changed"].zh,
+    );
+    expect(formatTable).toHaveTextContent("+CARD-NEW(1)");
+    expect(formatTable).toHaveTextContent("-CARD-OLD(0)");
+
+    const presetTable = screen.getByRole("table", {
+      name: UI_STRINGS["packs.compare.preset_table"].zh,
+    });
+    expect(presetTable).toHaveTextContent("starter-a / CARD-1");
+    expect(presetTable).toHaveTextContent("starter-a / CARD-2");
+    expect(presetTable).toHaveTextContent("starter-a / CARD-OLD");
+    expect(presetTable).toHaveTextContent(
+      UI_STRINGS["packs.compare.prefix_removed"].zh,
+    );
+  });
 });

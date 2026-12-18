@@ -541,4 +541,161 @@ describe("App accessibility, landmarks, modals, and locale switching", () => {
     expect(css).toContain(".dropzone:focus-within");
     expect(css).toContain("outline: 2px solid Highlight");
   });
+
+  it("opens offline OpenApiExplorerModal (filters, GET-only guard, text/plain metrics probe, two-step Escape) and preserves Settings draft on error", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(studioApi, "getDoctor").mockResolvedValue({
+      ...SAMPLE_DOCTOR,
+      runtime: {
+        mode: "container",
+        hasNpm: true,
+        hasPackageJson: true,
+        nonLoopbackBind: false,
+        hasAllowedHosts: false,
+        hasAllowedOrigins: false,
+        writableSettings: false,
+        writablePacksCount: 1,
+        readOnlyPacksCount: 0,
+      },
+    });
+    vi.spyOn(studioApi, "getOpenApiSpec").mockResolvedValue({
+      openapi: "3.1.0",
+      info: { title: "Pack Studio API", version: "1.0.0" },
+      paths: {
+        "/api/nakama/metrics": {
+          get: {
+            tags: ["Nakama"],
+            summary: "Prometheus metrics",
+            responses: { "200": { description: "OK" } },
+          },
+        },
+        "/api/nakama/ops/prune-rooms": {
+          post: {
+            tags: ["Nakama"],
+            summary: "Prune rooms",
+            requestBody: {
+              $ref: "#/components/schemas/PruneRoomsRequest",
+            },
+            responses: { "200": { description: "OK" } },
+          },
+        },
+      },
+      components: {
+        schemas: {
+          PruneRoomsRequest: { type: "object" },
+        },
+      },
+    });
+    const probeSpy = vi
+      .spyOn(studioApi, "readOnlyGetPreview")
+      .mockResolvedValue({
+        status: 200,
+        contentType: "text/plain; version=0.0.4",
+        format: "text",
+        data: "tcg_ops_prune_calls_total 3\n",
+        rawText: "tcg_ops_prune_calls_total 3\n",
+      });
+    vi.spyOn(studioApi, "updateSettings").mockRejectedValueOnce(
+      new StudioApiError({
+        status: 500,
+        code: "INTERNAL_ERROR",
+        message: "EACCES: read-only directory",
+      }),
+    );
+
+    renderApp("en");
+    await waitFor(() => {
+      expect(studioApi.listPacks).toHaveBeenCalled();
+    });
+
+    // Zero external CDN script/link tags
+    expect(document.querySelectorAll('script[src^="http"]')).toHaveLength(0);
+    expect(document.querySelectorAll('link[href^="http"]')).toHaveLength(0);
+
+    const apiBtn = within(screen.getByRole("banner")).getByRole("button", {
+      name: UI_STRINGS["app.openapi_button"].en,
+    });
+    await user.click(apiBtn);
+
+    const apiDialog = await screen.findByRole("dialog", {
+      name: UI_STRINGS["openapi.title"].en,
+    });
+    expect(document.querySelector("main#main-content")).toHaveAttribute(
+      "inert",
+    );
+
+    const searchInput = within(apiDialog).getByLabelText(
+      UI_STRINGS["openapi.search_label"].en,
+    ) as HTMLInputElement;
+    await user.type(searchInput, "metrics");
+    expect(searchInput.value).toBe("metrics");
+
+    await user.click(
+      within(apiDialog).getByRole("button", {
+        name: UI_STRINGS["openapi.probe_button"].en,
+      }),
+    );
+    await waitFor(() => {
+      expect(probeSpy).toHaveBeenCalledWith(
+        "/api/nakama/metrics",
+        expect.any(AbortSignal),
+      );
+    });
+    expect(
+      within(apiDialog).getByText(/tcg_ops_prune_calls_total 3/),
+    ).toBeInTheDocument();
+
+    // First Escape clears search box, keeping dialog open
+    await user.keyboard("{Escape}");
+    expect(searchInput.value).toBe("");
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    // Switch to POST route: no GET probe button and readOnlyGetPreview never called
+    await user.click(
+      within(apiDialog).getByRole("button", {
+        name: "/api/nakama/ops/prune-rooms",
+      }),
+    );
+    expect(
+      within(apiDialog).queryByRole("button", {
+        name: UI_STRINGS["openapi.probe_button"].en,
+      }),
+    ).not.toBeInTheDocument();
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+
+    // Second Escape closes OpenAPI modal and restores focus to API Docs trigger
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(apiBtn).toHaveFocus();
+
+    // Open Settings: writableSettings === false banner + unsaved draft preserved on EACCES
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["app.settings_button"].en,
+      }),
+    );
+    const settingsDialog = await screen.findByRole("dialog", {
+      name: UI_STRINGS["app.settings_modal.title"].en,
+    });
+    expect(
+      within(settingsDialog).getByText(
+        UI_STRINGS["app.settings_modal.readonly_hint"].en,
+      ),
+    ).toBeInTheDocument();
+
+    const godotInput = within(settingsDialog).getByLabelText(
+      UI_STRINGS["app.settings_modal.godot_dir"].en,
+    ) as HTMLInputElement;
+    await user.clear(godotInput);
+    await user.type(godotInput, "/custom/unsaved-path");
+    await user.click(
+      within(settingsDialog).getByRole("button", {
+        name: UI_STRINGS["app.settings_modal.save"].en,
+      }),
+    );
+    await within(settingsDialog).findByText(/\[INTERNAL_ERROR\]/);
+    expect(godotInput.value).toBe("/custom/unsaved-path");
+  });
 });

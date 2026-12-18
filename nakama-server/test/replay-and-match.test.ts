@@ -72,18 +72,24 @@ import {
   buildMatchReplayFrames,
   clearReplayCheckpointCacheForTests,
   deleteMatchReplay,
+  deleteMatchReplaysBatch,
   getMatchReplay,
   getRedactedMatchReplay,
   getReplayCheckpointCacheStats,
+  getReplayServiceMetrics,
   listUserReplays,
   listUserReplaysPage,
   pruneOrphanAndExpiredReplays,
+  resetReplayServiceMetricsForTests,
   saveMatchReplay,
 } from "../src/replay-service.js";
 import {
   createTeamSeries,
   getTeamSeries,
+  getRoomServiceMetrics,
   joinTeamSeries,
+  pruneStaleRoomsAndSeries,
+  resetRoomServiceMetricsForTests,
   type RoomMode,
   type PrivateRoomView,
   type TeamSeriesView,
@@ -7593,5 +7599,590 @@ describe("bot-first cooldown, reject backoff, and human disconnect pause", () =>
     } finally {
       Date.now = origNow;
     }
+  });
+
+  it("enforces Wave 14 series forfeit priority, series_board_abandoned/series_report_exhausted, finishedReason/boardTimeouts, direct-key delete, and detach CAS retry", () => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const { ember, tide } = demoDecks(h);
+    resetMatchRuntimeMetricsForTests();
+    resetRoomServiceMetricsForTests();
+    resetReplayServiceMetricsForTests();
+    const origNow = Date.now;
+    let fakeNow = 80_000_000;
+    Date.now = () => fakeNow;
+
+    try {
+      // 1. Series board must forfeit via waitingTimeoutMs even when emptyAbandonTimeoutMs is smaller
+      const series = createTeamSeries(h.nk, "w14-a1", {
+        packId: "demo-elements",
+        formatId: "demo-3on3",
+        boardCount: 2,
+      });
+      joinTeamSeries(h.nk, "w14-a2", {
+        seriesCode: series.seriesCode,
+        team: "A",
+        boardIndex: 1,
+        deck: ember,
+      });
+      joinTeamSeries(h.nk, "w14-b1", {
+        seriesCode: series.seriesCode,
+        team: "B",
+        boardIndex: 0,
+        deck: tide,
+      });
+      const launched = joinTeamSeries(h.nk, "w14-b2", {
+        seriesCode: series.seriesCode,
+        team: "B",
+        boardIndex: 1,
+        deck: tide,
+      });
+      const b0MatchId = launched.boards[0]!.matchId!;
+      const d0 = createMockDispatcher();
+      const ctx0 = createMockContext({ matchId: b0MatchId });
+      const init0 = matchInit(ctx0, logger, h.nk, {
+        packId: "demo-elements",
+        formatId: "demo-1v1",
+        roomCode: "",
+        roomMode: "multiplayer",
+        seriesCode: series.seriesCode,
+        boardIndex: 0,
+        hostUserId: "w14-a1",
+        randomSeed: "w14-b0",
+        waitingTimeoutMs: 5_000,
+        emptyAbandonTimeoutMs: 500,
+        seats: [
+          {
+            seatIndex: 0,
+            userId: "w14-a1",
+            displayName: "A0",
+            isBot: false,
+            deck: ember,
+          },
+          {
+            seatIndex: 1,
+            userId: "w14-b1",
+            displayName: "B0",
+            isBot: false,
+            deck: tide,
+          },
+        ],
+      });
+      const pA0 = createMockPresence("w14-a1", { sessionId: "w14-s-a0" });
+      matchJoin(ctx0, logger, h.nk, d0, 1, init0.state, [pA0]);
+      fakeNow += 600;
+      const mid0 = matchLoop(ctx0, logger, h.nk, d0, 2, init0.state, []);
+      assert.notEqual(mid0, null);
+      assert.equal(getMatchRuntimeMetrics().emptyAbandonedCloses, 0);
+
+      fakeNow += 4_500;
+      matchLoop(ctx0, logger, h.nk, d0, 3, init0.state, []);
+      matchTerminate(ctx0, logger, h.nk, d0, 4, init0.state, 0);
+      const status0 = JSON.parse(
+        rpcSeriesStatus(
+          createMockContext({ userId: "w14-a1" }),
+          logger,
+          h.nk,
+          JSON.stringify({ seriesCode: series.seriesCode }),
+        ) as string,
+      ) as { ok: boolean; value?: TeamSeriesView };
+      assert.equal(status0.ok, true);
+      assert.equal(status0.value?.boards[0]?.winnerTeam, "A");
+      assert.equal(
+        status0.value?.boards[0]?.finishedReason,
+        "waiting_timeout_forfeit",
+      );
+      assert.equal(
+        status0.value?.boardTimeouts?.["0"],
+        "waiting_timeout_forfeit",
+      );
+
+      // 2. Unjoined series board closing with gameOver === null emits series_board_abandoned once
+      const b1MatchId = launched.boards[1]!.matchId!;
+      const d1 = createMockDispatcher();
+      const ctx1 = createMockContext({ matchId: b1MatchId });
+      const init1 = matchInit(ctx1, logger, h.nk, {
+        packId: "demo-elements",
+        formatId: "demo-1v1",
+        roomCode: "",
+        roomMode: "multiplayer",
+        seriesCode: series.seriesCode,
+        boardIndex: 1,
+        hostUserId: "w14-a1",
+        randomSeed: "w14-b1-abandon",
+        waitingTimeoutMs: 1_000,
+        emptyAbandonTimeoutMs: 500,
+        seats: [
+          {
+            seatIndex: 0,
+            userId: "w14-a2",
+            displayName: "A1",
+            isBot: false,
+            deck: ember,
+          },
+          {
+            seatIndex: 1,
+            userId: "w14-b2",
+            displayName: "B1",
+            isBot: false,
+            deck: tide,
+          },
+        ],
+      });
+      const pA1 = createMockPresence("w14-a2", { sessionId: "w14-s-a1" });
+      const pB1 = createMockPresence("w14-b2", { sessionId: "w14-s-b1" });
+      matchJoin(ctx1, logger, h.nk, d1, 1, init1.state, [pA1, pB1]);
+      matchLeave(ctx1, logger, h.nk, d1, 2, init1.state, [pA1, pB1]);
+      fakeNow += 1_001;
+      const abandoned1 = matchLoop(ctx1, logger, h.nk, d1, 3, init1.state, []);
+      assert.equal(abandoned1, null);
+      matchTerminate(ctx1, logger, h.nk, d1, 4, init1.state, 0);
+      assert.equal(
+        logger.entries.filter((e) => e.args[0] === "series_board_abandoned")
+          .length,
+        1,
+      );
+
+      // 3. Persistent series report CAS conflict hits series_report_exhausted once, skips duplicate series_board_report_failed, and recovers finishedReason="clock_timeout:turn"
+      const series2 = createTeamSeries(h.nk, "w14-c1", {
+        packId: "demo-elements",
+        formatId: "demo-3on3",
+        boardCount: 2,
+      });
+      joinTeamSeries(h.nk, "w14-c2", {
+        seriesCode: series2.seriesCode,
+        team: "A",
+        boardIndex: 1,
+        deck: ember,
+      });
+      joinTeamSeries(h.nk, "w14-d1", {
+        seriesCode: series2.seriesCode,
+        team: "B",
+        boardIndex: 0,
+        deck: tide,
+      });
+      const launched2 = joinTeamSeries(h.nk, "w14-d2", {
+        seriesCode: series2.seriesCode,
+        team: "B",
+        boardIndex: 1,
+        deck: tide,
+      });
+      const m2Id = launched2.boards[0]!.matchId!;
+      const d2 = createMockDispatcher();
+      const ctx2 = createMockContext({ matchId: m2Id });
+      const init2 = matchInit(ctx2, logger, h.nk, {
+        packId: "demo-elements",
+        formatId: "demo-1v1",
+        roomCode: "",
+        roomMode: "multiplayer",
+        seriesCode: series2.seriesCode,
+        boardIndex: 0,
+        hostUserId: "w14-c1",
+        randomSeed: "w14-s2",
+        turnBudgetMs: 10_000,
+        closingMaxTicks: 500,
+        seats: [
+          {
+            seatIndex: 0,
+            userId: "w14-c1",
+            displayName: "C0",
+            isBot: false,
+            deck: ember,
+          },
+          {
+            seatIndex: 1,
+            userId: "w14-d1",
+            displayName: "D0",
+            isBot: false,
+            deck: tide,
+          },
+        ],
+      });
+      matchJoin(ctx2, logger, h.nk, d2, 1, init2.state, [
+        createMockPresence("w14-c1", { sessionId: "c-0" }),
+        createMockPresence("w14-d1", { sessionId: "d-0" }),
+      ]);
+      const origWrite = h.nk.storageWrite.bind(h.nk);
+      let blockSeriesWrite = true;
+      h.nk.storageWrite = (reqs) => {
+        if (
+          blockSeriesWrite &&
+          reqs.some((r) => r.collection === "tcg_team_series")
+        ) {
+          throw new Error("Storage write rejected: version check failed");
+        }
+        return origWrite(reqs);
+      };
+      try {
+        fakeNow += 10_500;
+        for (let tick = 0; tick < 120; tick++) {
+          matchLoop(ctx2, logger, h.nk, d2, tick + 2, init2.state, []);
+          if (getMatchRuntimeMetrics().seriesReportExhausted === 1) break;
+        }
+        // Extra ticks must not increment or double-log series_report_exhausted
+        matchLoop(ctx2, logger, h.nk, d2, 200, init2.state, []);
+        assert.equal(getMatchRuntimeMetrics().seriesReportExhausted, 1);
+        assert.equal(
+          logger.entries.filter((e) => e.args[0] === "series_report_exhausted")
+            .length,
+          1,
+        );
+        assert.equal(
+          logger.entries.some(
+            (e) => e.args[0] === "series_board_report_failed",
+          ),
+          false,
+        );
+        const healthSnap = JSON.parse(
+          rpcHealth(createMockContext(), logger, h.nk, "") as string,
+        ) as {
+          ok: boolean;
+          value?: { metrics?: { seriesReportExhausted?: number } };
+        };
+        assert.equal(healthSnap.value?.metrics?.seriesReportExhausted, 1);
+        const promText = rpcMetrics(
+          createMockContext(),
+          logger,
+          h.nk,
+          "",
+        ) as string;
+        assert.match(promText, /^tcg_series_report_exhausted_total 1$/m);
+
+        // Recover once writes resume using live matchSignal
+        blockSeriesWrite = false;
+        h.setMatchSignal(
+          m2Id,
+          () =>
+            matchSignal(ctx2, logger, h.nk, d2, 201, init2.state, "")!.data!,
+        );
+        const rec = JSON.parse(
+          rpcSeriesRecover(
+            createMockContext({ userId: "w14-c1" }),
+            logger,
+            h.nk,
+            JSON.stringify({ seriesCode: series2.seriesCode }),
+          ) as string,
+        ) as { ok: boolean; value?: TeamSeriesView };
+        assert.equal(rec.ok, true);
+        assert.equal(
+          rec.value?.boards[0]?.finishedReason,
+          "clock_timeout:turn",
+        );
+        assert.equal(rec.value?.boardTimeouts?.["0"], "clock_timeout:turn");
+      } finally {
+        h.nk.storageWrite = origWrite;
+        matchTerminate(ctx2, logger, h.nk, d2, 202, init2.state, 0);
+      }
+
+      // 4. deleteMatchReplay uses direct-key storageRead (0 storageList calls) and detachParticipantFromReplay retries CAS <= 4
+      const repDirect = buildRealDemoReplay(h, {
+        replayId: "rep-w14-direct",
+        recordedAtMs: 25_000,
+        matchId: "m-w14-direct",
+      });
+      saveMatchReplay(h.nk, repDirect, ["u-del-a", "u-del-b"]);
+      const origList = h.nk.storageList.bind(h.nk);
+      let listCalls = 0;
+      h.nk.storageList = (...args) => {
+        listCalls++;
+        return origList(...args);
+      };
+      try {
+        assert.equal(
+          deleteMatchReplay(h.nk, "u-del-a", "rep-w14-direct").deleted,
+          true,
+        );
+        assert.equal(listCalls, 0);
+      } finally {
+        h.nk.storageList = origList;
+      }
+
+      let detachConflicts = 0;
+      const origDelete = h.nk.storageDelete.bind(h.nk);
+      h.nk.storageDelete = (reqs) => {
+        if (
+          detachConflicts < 2 &&
+          reqs.some((r) => r.collection === "tcg_replays")
+        ) {
+          detachConflicts++;
+          throw new Error("Storage delete rejected: version check failed");
+        }
+        return origDelete(reqs);
+      };
+      try {
+        assert.equal(
+          deleteMatchReplay(h.nk, "u-del-b", "rep-w14-direct").deleted,
+          true,
+        );
+        assert.equal(detachConflicts, 2);
+        assert.equal(getMatchReplay(h.nk, "u-del-b", "rep-w14-direct"), null);
+      } finally {
+        h.nk.storageDelete = origDelete;
+      }
+    } finally {
+      Date.now = origNow;
+    }
+  });
+
+  it("validates Wave 14 multi-page r: rewind/anti-loop across rooms and replays, maxAgeMs: 0, ops Prometheus counters, and monotonic loop histogram", () => {
+    const hEmpty = createMockNakama({ includeDemoElements: false });
+    resetRoomServiceMetricsForTests();
+    resetReplayServiceMetricsForTests();
+    resetMatchRuntimeMetricsForTests();
+    const fakeNow = 90_000_000;
+
+    // 1. Empty collection & maxAgeMs: 0 edge cases
+    const empty0 = pruneOrphanAndExpiredReplays(hEmpty.nk, fakeNow, {});
+    assert.deepEqual(empty0, {
+      deletedOrphans: 0,
+      deletedExpired: 0,
+      deletedReplays: 0,
+      scanned: 0,
+    });
+    const emptyZeroAge = pruneOrphanAndExpiredReplays(hEmpty.nk, fakeNow, {
+      maxAgeMs: 0,
+    });
+    assert.equal(
+      emptyZeroAge.deletedReplays,
+      emptyZeroAge.deletedOrphans + emptyZeroAge.deletedExpired,
+    );
+
+    // 2. >100 orphan replays -> multi-page r: rewind and all-VERSION_CONFLICT anti-loop advance
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    for (let i = 0; i < 105; i++) {
+      h.nk.storageWrite([
+        {
+          collection: "tcg_replays",
+          key: `rep-w14-orphan-${String(i).padStart(3, "0")}`,
+          userId: "00000000-0000-0000-0000-000000000000",
+          value: { broken: true },
+        },
+      ]);
+    }
+    const p1 = JSON.parse(
+      rpcOpsPruneReplays(
+        createMockContext({ userId: "" }),
+        logger,
+        h.nk,
+        JSON.stringify({ maxDeletes: 2 }),
+      ) as string,
+    ) as {
+      ok: boolean;
+      value?: {
+        deletedOrphans: number;
+        deletedExpired: number;
+        deletedReplays: number;
+        cursor?: string;
+      };
+    };
+    assert.equal(p1.ok, true);
+    assert.equal(p1.value?.deletedOrphans, 2);
+    assert.equal(p1.value?.deletedReplays, 2);
+    assert.equal(p1.value?.cursor?.startsWith("r:"), true);
+
+    const p2 = JSON.parse(
+      rpcOpsPruneReplays(
+        createMockContext({ userId: "" }),
+        logger,
+        h.nk,
+        JSON.stringify({ maxDeletes: 2, cursor: p1.value!.cursor }),
+      ) as string,
+    ) as {
+      ok: boolean;
+      value?: { deletedOrphans: number; cursor?: string };
+    };
+    assert.equal(p2.ok, true);
+    assert.equal(p2.value?.deletedOrphans, 2);
+
+    // All-conflict on page 0 must advance cursor (not emit r:) and count CAS skips
+    const origDelete = h.nk.storageDelete.bind(h.nk);
+    h.nk.storageDelete = (reqs) => {
+      if (reqs.some((r) => r.collection === "tcg_replays")) {
+        throw new Error("Storage delete rejected: version check failed");
+      }
+      return origDelete(reqs);
+    };
+    try {
+      const antiLoop = pruneOrphanAndExpiredReplays(h.nk, fakeNow, {
+        maxDeletes: 2,
+      });
+      assert.equal(antiLoop.deletedReplays, 0);
+      assert.equal(antiLoop.cursor?.startsWith("r:"), false);
+      assert.equal(getReplayServiceMetrics().opsReplayPruneCasSkips >= 2, true);
+    } finally {
+      h.nk.storageDelete = origDelete;
+    }
+
+    // 3. pruneStaleRoomsAndSeries r: mid-page rewind & all-conflict anti-loop
+    for (let i = 0; i < 4; i++) {
+      h.nk.storageWrite([
+        {
+          collection: "tcg_rooms",
+          key: `ROOM${i}`,
+          userId: "00000000-0000-0000-0000-000000000000",
+          value: {
+            roomCode: `ROOM${i}`,
+            packId: "demo-elements",
+            formatId: "demo-1v1",
+            roomMode: "multiplayer",
+            hostUserId: "u0",
+            seats: [],
+            matchId: null,
+            createdAtMs: 1_000,
+          },
+        },
+      ]);
+    }
+    for (let i = 0; i < 3; i++) {
+      h.nk.storageWrite([
+        {
+          collection: "tcg_team_series",
+          key: `SER${i}`,
+          userId: "00000000-0000-0000-0000-000000000000",
+          value: {
+            seriesCode: `SER${i}`,
+            packId: "demo-elements",
+            formatId: "demo-3on3",
+            hostUserId: "u0",
+            boardCount: 2,
+            boards: [],
+            status: "recruiting",
+            scoreA: 0,
+            scoreB: 0,
+            winnerTeam: null,
+            createdAtMs: 1_000,
+          },
+        },
+      ]);
+    }
+    const rm1 = JSON.parse(
+      rpcOpsPruneRooms(
+        createMockContext({ userId: "" }),
+        logger,
+        h.nk,
+        JSON.stringify({
+          maxDeletes: 2,
+          finishedTtlMs: 0,
+          abandonedTtlMs: 0,
+        }),
+      ) as string,
+    ) as {
+      ok: boolean;
+      value?: {
+        deletedRooms: number;
+        deletedSeries: number;
+        roomCursor?: string;
+        seriesCursor?: string;
+      };
+    };
+    assert.equal(rm1.ok, true);
+    assert.equal(rm1.value?.deletedRooms, 2);
+    assert.equal(rm1.value?.roomCursor?.startsWith("r:"), true);
+
+    const rm2 = JSON.parse(
+      rpcOpsPruneRooms(
+        createMockContext({ userId: "" }),
+        logger,
+        h.nk,
+        JSON.stringify({
+          maxDeletes: 4,
+          finishedTtlMs: 0,
+          abandonedTtlMs: 0,
+          roomCursor: rm1.value!.roomCursor,
+        }),
+      ) as string,
+    ) as {
+      ok: boolean;
+      value?: {
+        deletedRooms: number;
+        deletedSeries: number;
+        seriesCursor?: string;
+      };
+    };
+    assert.equal(rm2.ok, true);
+    assert.equal(rm2.value?.deletedRooms, 2);
+    assert.equal(rm2.value?.deletedSeries, 2);
+    assert.equal(rm2.value?.seriesCursor?.startsWith("r:"), true);
+
+    // 4. Health & Prometheus audit: additive tcg_ops_* metrics + monotonic histogram
+    const health = JSON.parse(
+      rpcHealth(createMockContext(), logger, h.nk, "") as string,
+    ) as {
+      ok: boolean;
+      value?: {
+        metrics?: {
+          opsReplaysPrunedOrphans?: number;
+          opsReplaysPrunedExpired?: number;
+          opsReplayPruneCasSkips?: number;
+          seriesReportExhausted?: number;
+          matchLoopTotalMs: number;
+          matchLoopDurationBuckets: { sumSec: number };
+        };
+      };
+    };
+    assert.equal(health.ok, true);
+    assert.equal(health.value?.metrics?.opsReplaysPrunedOrphans, 4);
+    assert.equal(
+      (health.value?.metrics?.opsReplayPruneCasSkips ?? 0) >= 2,
+      true,
+    );
+    assert.equal(
+      health.value?.metrics?.matchLoopDurationBuckets.sumSec,
+      Number(
+        ((health.value?.metrics?.matchLoopTotalMs ?? 0) / 1000).toFixed(3),
+      ),
+    );
+
+    const prom = rpcMetrics(createMockContext(), logger, h.nk, "") as string;
+    assert.equal(!/\r/.test(prom), true);
+    assert.equal(prom.endsWith("\n"), true);
+    const typeHeaders = prom
+      .split("\n")
+      .filter((l) => l.startsWith("# TYPE "))
+      .map((l) => l.split(" ")[2]);
+    assert.equal(new Set(typeHeaders).size, typeHeaders.length);
+    for (const expectedMetric of [
+      'tcg_ops_replays_pruned_total{kind="orphan"} 4',
+      'tcg_ops_replays_pruned_total{kind="expired"} 0',
+      'tcg_ops_prune_calls_total{op="rooms"} 2',
+      'tcg_ops_prune_calls_total{op="replays"} 5',
+      "tcg_ops_prune_cas_conflicts_total ",
+      "tcg_series_report_exhausted_total ",
+    ]) {
+      assert.equal(prom.includes(expectedMetric), true, expectedMetric);
+    }
+    const expectedLe = [
+      "0.001",
+      "0.005",
+      "0.01",
+      "0.025",
+      "0.05",
+      "0.1",
+      "0.25",
+      "1",
+      "+Inf",
+    ];
+    const buckets: Array<{ le: string; val: number }> = [];
+    for (const line of prom.split("\n")) {
+      const m = line.match(
+        /^tcg_match_loop_duration_seconds_bucket\{le="([^"]+)"\} (\d+)$/,
+      );
+      if (m) buckets.push({ le: m[1]!, val: Number(m[2]) });
+    }
+    assert.deepEqual(
+      buckets.map((b) => b.le),
+      expectedLe,
+    );
+    for (let i = 1; i < buckets.length; i++) {
+      assert.equal(buckets[i]!.val >= buckets[i - 1]!.val, true);
+    }
+    const countLine = prom.match(
+      /^tcg_match_loop_duration_seconds_count (\d+)$/m,
+    );
+    assert.equal(buckets[buckets.length - 1]!.val, Number(countLine?.[1]));
+
+    void deleteMatchReplaysBatch;
+    void pruneStaleRoomsAndSeries;
   });
 });

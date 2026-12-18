@@ -1,12 +1,27 @@
 import {
   MAX_LEDGER_RECORDS,
-  STANDARD_PROJECTION_KEYS,
   AuthorityOwner,
   visibleTo,
   type AuthorityCheckpoint,
   type AuthorityConfig,
-  type ReplayActionRecord,
 } from "./authority.js";
+import {
+  expandReplayTimelineChunk,
+  zoneCompoundKey,
+  type ReplayCheckpoint,
+  type ReplayFrame,
+  type ReplayFrameDelta,
+  type ReplayTimelineChunk,
+  type ReplayZoneKey,
+} from "./replay-expand.js";
+export {
+  expandReplayTimelineChunk,
+  type ReplayCheckpoint,
+  type ReplayFrame,
+  type ReplayFrameDelta,
+  type ReplayTimelineChunk,
+  type ReplayZoneKey,
+};
 import {
   canonicalJson,
   clone,
@@ -21,14 +36,14 @@ import {
   isSafeNonNegativeInt,
 } from "./json.js";
 import type { GameModule } from "./game-module.js";
-import type {
-  BoardTopologySpec,
-  CombatSnapshotView,
-  LegalActionSet,
-  MatchEvent,
-  RecipientProjection,
-  ZoneOwnerScope,
-  ZoneStateView,
+import {
+  STANDARD_PROJECTION_KEYS,
+  type BoardTopologySpec,
+  type LegalActionSet,
+  type MatchEvent,
+  type RecipientProjection,
+  type ReplayActionRecord,
+  type ZoneStateView,
 } from "./topology.js";
 import {
   fail,
@@ -39,10 +54,8 @@ import {
   type MatchSeed,
   type Outcome,
   type SeatSeed,
-  type SeatStatus,
   type SeatViewer,
   type TeamConfig,
-  type TurnOwnership,
 } from "./types.js";
 
 export const MAX_REPLAY_ACTIONS = 10_000;
@@ -57,19 +70,6 @@ export type ReplayRecord = {
   seed: MatchSeed;
   actions: ReplayActionRecord[];
   gameOver: GameOverSummary | null;
-};
-
-export type ReplayFrame = {
-  stepIndex: number;
-  totalSteps: number;
-  action: ReplayActionRecord | null;
-  projection: RecipientProjection;
-};
-
-export type ReplayCheckpoint = {
-  readonly replayId: string;
-  readonly completedActions: number;
-  readonly revision: number;
 };
 
 type InternalReplayCheckpoint = {
@@ -124,47 +124,6 @@ export function disposeReplayCheckpoint(
   if (!checkpoint || !CHECKPOINT_STORE) return false;
   return CHECKPOINT_STORE.delete(checkpoint);
 }
-
-export type ReplayZoneKey = {
-  zoneId: string;
-  ownerScope: ZoneOwnerScope;
-  ownerSeat?: number;
-  teamId?: string;
-};
-
-export type ReplayFrameDelta = {
-  stepIndex: number;
-  totalSteps: number;
-  action: ReplayActionRecord | null;
-  revision: number;
-  turnNumber: number;
-  phase: string;
-  seatsChanged?: SeatStatus[];
-  teamsChanged?: TeamConfig[];
-  turn: TurnOwnership;
-  /** Zones replaced or added relative to the previous reconstructed frame in the chunk. */
-  changedZones: ZoneStateView[];
-  /** Compound zone keys removed relative to the previous reconstructed frame. */
-  removedZones?: ReplayZoneKey[];
-  combat: CombatSnapshotView | null;
-  trackPositions?: Record<string, Record<string, number>>;
-  recentEvents: MatchEvent[];
-  legalActions: LegalActionSet | null;
-  gameOver: GameOverSummary | null;
-  /** Non-standard custom projection properties carried across deltas. */
-  customFields?: Record<string, unknown>;
-};
-
-export type ReplayTimelineChunk = {
-  totalFrames: number;
-  startStep: number;
-  nextStartStep: number;
-  truncated: boolean;
-  topology?: BoardTopologySpec;
-  checkpoint?: ReplayCheckpoint;
-  frames: ReplayFrame[];
-  deltaFrames?: ReplayFrameDelta[];
-};
 
 export type BuildReplayTimelineParams<TState, TIntent> = {
   replay: ReplayRecord;
@@ -245,15 +204,6 @@ function validateReplayRecordEnvelope(
   return ok(true);
 }
 
-function zoneCompoundKey(z: {
-  zoneId: string;
-  ownerScope: ZoneOwnerScope;
-  ownerSeat?: number;
-  teamId?: string;
-}): string {
-  return `${z.zoneId}\0${z.ownerScope}\0${z.ownerSeat ?? ""}\0${z.teamId ?? ""}`;
-}
-
 function extractZoneKey(z: ZoneStateView): ReplayZoneKey {
   const key: ReplayZoneKey = {
     zoneId: z.zoneId,
@@ -286,7 +236,7 @@ function buildProjectionDelta(
     const k = zoneCompoundKey(z);
     currSeen[k] = true;
     const prevZone = prevMap[k];
-    if (!prevZone || canonicalJson(prevZone) !== canonicalJson(z)) {
+    if (!prevZone || !isDeepStrictEqual(prevZone, z)) {
       changedZones.push(z);
     }
   }
@@ -311,13 +261,10 @@ function buildProjectionDelta(
     legalActions: curr.legalActions,
     gameOver: curr.gameOver,
   };
-  if (canonicalJson(curr.seats) !== canonicalJson(prev.seats)) {
+  if (!isDeepStrictEqual(curr.seats, prev.seats)) {
     delta.seatsChanged = curr.seats;
   }
-  if (
-    curr.teams !== undefined &&
-    canonicalJson(curr.teams) !== canonicalJson(prev.teams)
-  ) {
+  if (curr.teams !== undefined && !isDeepStrictEqual(curr.teams, prev.teams)) {
     delta.teamsChanged = curr.teams;
   }
   if (removedZones.length > 0) {
@@ -329,144 +276,22 @@ function buildProjectionDelta(
   const currRec = curr as unknown as Record<string, unknown>;
   let customFields: Record<string, unknown> | null = null;
   for (const k in currRec) {
-    if (!hasOwn(currRec, k) || hasOwn(STANDARD_PROJECTION_KEYS, k)) continue;
-    if (!customFields) customFields = {};
-    if (k === "__proto__") {
-      Object.defineProperty(customFields, k, {
-        value: currRec[k],
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    } else {
-      customFields[k] = currRec[k];
+    if (
+      !hasOwn(currRec, k) ||
+      hasOwn(STANDARD_PROJECTION_KEYS, k) ||
+      k === "__proto__" ||
+      k === "constructor" ||
+      k === "prototype"
+    ) {
+      continue;
     }
+    if (!customFields) customFields = {};
+    customFields[k] = currRec[k];
   }
   if (customFields) {
     delta.customFields = customFields;
   }
   return delta;
-}
-
-/**
- * Reconstructs full `ReplayFrame[]` from an anchor `ReplayTimelineChunk` and any `deltaFrames`.
- */
-export function expandReplayTimelineChunk(
-  chunk: ReplayTimelineChunk,
-): ReplayFrame[] {
-  if (!Array.isArray(chunk.frames) || chunk.frames.length === 0) return [];
-  const out: ReplayFrame[] = [];
-  for (let i = 0; i < chunk.frames.length; i++) {
-    const f = chunk.frames[i]!;
-    let proj: RecipientProjection = clone(f.projection);
-    if (!hasOwn(proj, "topology") && chunk.topology !== undefined) {
-      const next: Record<string, unknown> = {
-        ...proj,
-        topology: clone(chunk.topology),
-      };
-      delete next.topologyOmitted;
-      proj = next as unknown as RecipientProjection;
-    }
-    out.push({
-      stepIndex: f.stepIndex,
-      totalSteps: f.totalSteps,
-      action: f.action ? clone(f.action) : null,
-      projection: proj,
-    });
-  }
-  if (!chunk.deltaFrames || chunk.deltaFrames.length === 0) return out;
-  let prevProj = out[out.length - 1]!.projection;
-  for (let i = 0; i < chunk.deltaFrames.length; i++) {
-    const d = chunk.deltaFrames[i]!;
-    const removed: Record<string, true> = Object.create(null);
-    if (d.removedZones) {
-      for (let r = 0; r < d.removedZones.length; r++) {
-        removed[zoneCompoundKey(d.removedZones[r]!)] = true;
-      }
-    }
-    const changedByKey: Record<string, ZoneStateView> = Object.create(null);
-    const changedSeen: Record<string, true> = Object.create(null);
-    for (let c = 0; c < d.changedZones.length; c++) {
-      const z = d.changedZones[c]!;
-      changedByKey[zoneCompoundKey(z)] = clone(z);
-    }
-    const zones: ZoneStateView[] = [];
-    for (let z = 0; z < prevProj.zones.length; z++) {
-      const existing = prevProj.zones[z]!;
-      const k = zoneCompoundKey(existing);
-      if (removed[k]) continue;
-      if (changedByKey[k]) {
-        zones.push(changedByKey[k]!);
-        changedSeen[k] = true;
-      } else {
-        zones.push(clone(existing));
-      }
-    }
-    for (let c = 0; c < d.changedZones.length; c++) {
-      const k = zoneCompoundKey(d.changedZones[c]!);
-      if (!changedSeen[k]) {
-        zones.push(changedByKey[k]!);
-        changedSeen[k] = true;
-      }
-    }
-    const nextProj: RecipientProjection = {
-      protocolVersion: prevProj.protocolVersion,
-      matchId: prevProj.matchId,
-      packId: prevProj.packId,
-      packVersion: prevProj.packVersion,
-      formatId: prevProj.formatId,
-      revision: d.revision,
-      turnNumber: d.turnNumber,
-      phase: d.phase,
-      viewer: clone(prevProj.viewer),
-      seats: d.seatsChanged ? clone(d.seatsChanged) : clone(prevProj.seats),
-      turn: clone(d.turn),
-      topology: hasOwn(prevProj, "topology")
-        ? clone(prevProj.topology)
-        : clone(chunk.topology!),
-      zones,
-      combat: d.combat ? clone(d.combat) : null,
-      recentEvents: clone(d.recentEvents),
-      legalActions: d.legalActions ? clone(d.legalActions) : null,
-      gameOver: d.gameOver ? clone(d.gameOver) : null,
-    };
-    if (prevProj.schema !== undefined) nextProj.schema = prevProj.schema;
-    if (d.teamsChanged !== undefined) {
-      nextProj.teams = clone(d.teamsChanged);
-    } else if (prevProj.teams !== undefined) {
-      nextProj.teams = clone(prevProj.teams);
-    }
-    if (d.trackPositions !== undefined) {
-      nextProj.trackPositions = clone(d.trackPositions);
-    }
-    if (d.customFields) {
-      const target = nextProj as unknown as Record<string, unknown>;
-      for (const k in d.customFields) {
-        if (!hasOwn(d.customFields, k) || hasOwn(STANDARD_PROJECTION_KEYS, k)) {
-          continue;
-        }
-        const v = clone(d.customFields[k]);
-        if (k === "__proto__") {
-          Object.defineProperty(target, k, {
-            value: v,
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
-        } else {
-          target[k] = v;
-        }
-      }
-    }
-    prevProj = nextProj;
-    out.push({
-      stepIndex: d.stepIndex,
-      totalSteps: d.totalSteps,
-      action: d.action ? clone(d.action) : null,
-      projection: nextProj,
-    });
-  }
-  return out;
 }
 
 /**
@@ -528,6 +353,13 @@ export function buildReplayTimelineChunk<TState, TIntent>(
       "INVALID_REPLAY_PARAMS",
       "maxBuildMs must be a non-negative number",
     );
+  }
+
+  if (
+    params.deltaEncode !== undefined &&
+    typeof params.deltaEncode !== "boolean"
+  ) {
+    return fail("INVALID_REPLAY_PARAMS", "deltaEncode must be a boolean");
   }
 
   const maxFrames = params.maxFrames ?? Number.POSITIVE_INFINITY;

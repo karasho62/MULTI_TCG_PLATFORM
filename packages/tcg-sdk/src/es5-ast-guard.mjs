@@ -278,8 +278,14 @@ function collectScopeDeclarations(statements, locals, reassigned) {
       default:
         break;
     }
-    for (const key of Object.keys(node)) {
-      if (key === "type" || key === "start" || key === "end" || key === "loc")
+    for (const key in node) {
+      if (
+        !Object.prototype.hasOwnProperty.call(node, key) ||
+        key === "type" ||
+        key === "start" ||
+        key === "end" ||
+        key === "loc"
+      )
         continue;
       const val = node[key];
       if (Array.isArray(val)) {
@@ -481,28 +487,39 @@ export function extractAstSnippet(source, node, snippetRadius) {
   return `${lead}${before}>>>${hit}<<<${after}${trail}`;
 }
 
-function formatAstError(label, message, node, source, snippetRadius) {
-  const loc = node.loc?.start
-    ? ` (line ${node.loc.start.line}:${node.loc.start.column + 1})`
-    : "";
+function buildAstDiagnostic(label, message, node, source, snippetRadius) {
+  const line = node.loc?.start ? node.loc.start.line : undefined;
+  const column = node.loc?.start ? node.loc.start.column + 1 : undefined;
+  const loc = line !== undefined ? ` (line ${line}:${column})` : "";
   const snippet = extractAstSnippet(source, node, snippetRadius);
   const near = snippet ? `; near "${snippet}"` : "";
-  return new Error(
-    `${label} ${message}${loc}; incompatible with Nakama Goja ES5${near}`,
-  );
+  const diagnostic = {
+    ok: false,
+    code: "ES5_STDLIB_FORBIDDEN",
+    message: `${label} ${message}${loc}; incompatible with Nakama Goja ES5${near}`,
+  };
+  if (line !== undefined) diagnostic.line = line;
+  if (column !== undefined) diagnostic.column = column;
+  if (snippet !== null) diagnostic.snippet = snippet;
+  return diagnostic;
+}
+
+class AstGuardViolation {
+  constructor(diagnostic) {
+    this.diagnostic = diagnostic;
+  }
 }
 
 /**
- * Walks the compiled ES5 AST and rejects unguarded ES6+ runtime globals,
- * static methods, prototype/instance methods, and non-ES5 RegExp flags
- * that fail under Nakama Goja ES5.
+ * Walks the compiled ES5 AST and returns a structured diagnostic result when
+ * unguarded ES6+ runtime globals, static methods, prototype/instance methods,
+ * or non-ES5 RegExp flags are found, without throwing on AST violations.
  *
  * @param {import("acorn").Program} ast
  * @param {{ readonly label?: string; readonly source?: string; readonly snippetRadius?: number }} [options]
- * @returns {void}
- * @throws {Error} When unguarded ES6+ runtime APIs or non-ES5 RegExp flags are found.
+ * @returns {{ ok: true } | { ok: false; code: "ES5_STDLIB_FORBIDDEN"; message: string; line?: number; column?: number; snippet?: string }}
  */
-export function validateEs5RuntimeStdlib(ast, options) {
+export function diagnoseEs5RuntimeStdlib(ast, options) {
   const label =
     options &&
     typeof options.label === "string" &&
@@ -513,7 +530,9 @@ export function validateEs5RuntimeStdlib(ast, options) {
     options && typeof options.source === "string" ? options.source : undefined;
   const snippetRadius = options?.snippetRadius;
   const failAst = (message, node) =>
-    formatAstError(label, message, node, source, snippetRadius);
+    new AstGuardViolation(
+      buildAstDiagnostic(label, message, node, source, snippetRadius),
+    );
 
   function createFunctionScope(statements, extraParams, parent) {
     const locals = new Set(extraParams);
@@ -541,8 +560,10 @@ export function validateEs5RuntimeStdlib(ast, options) {
   }
 
   function unionGuards(base, extra) {
-    if (extra.size === 0) return new Set(base);
-    return new Set([...base, ...extra]);
+    if (extra.size === 0) return base;
+    const next = new Set(base);
+    for (const item of extra) next.add(item);
+    return next;
   }
 
   function checkMemberNode(mem, scope, guards, isPredicate) {
@@ -821,7 +842,7 @@ export function validateEs5RuntimeStdlib(ast, options) {
   }
 
   function visitStatements(statements, scope, initialGuards) {
-    let activeGuards = new Set(initialGuards);
+    let activeGuards = initialGuards;
     for (const stmt of statements) {
       visitStatement(stmt, scope, activeGuards);
       if (stmt.type === "IfStatement") {
@@ -967,7 +988,32 @@ export function validateEs5RuntimeStdlib(ast, options) {
 
   const programStatements = ast.body;
   const rootScope = createFunctionScope(programStatements, [], null);
-  visitStatements(programStatements, rootScope, new Set());
+  try {
+    visitStatements(programStatements, rootScope, new Set());
+    return { ok: true };
+  } catch (err) {
+    if (err instanceof AstGuardViolation) {
+      return err.diagnostic;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Walks the compiled ES5 AST and rejects unguarded ES6+ runtime globals,
+ * static methods, prototype/instance methods, and non-ES5 RegExp flags
+ * that fail under Nakama Goja ES5.
+ *
+ * @param {import("acorn").Program} ast
+ * @param {{ readonly label?: string; readonly source?: string; readonly snippetRadius?: number }} [options]
+ * @returns {void}
+ * @throws {Error} When unguarded ES6+ runtime APIs or non-ES5 RegExp flags are found.
+ */
+export function validateEs5RuntimeStdlib(ast, options) {
+  const result = diagnoseEs5RuntimeStdlib(ast, options);
+  if (!result.ok) {
+    throw new Error(result.message);
+  }
 }
 
 /**
