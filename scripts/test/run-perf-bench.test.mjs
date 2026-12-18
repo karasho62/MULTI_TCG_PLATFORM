@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { parseBenchArgs, runBenchRunner } from "../run-perf-bench.mjs";
+
+const REPO_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../..",
+);
+const BENCH_SCRIPT = path.join(REPO_ROOT, "scripts", "run-perf-bench.mjs");
+
+test("run-perf-bench CLI handles --help, --skip, and rejects invalid flags/suites with exit 2", () => {
+  const help = spawnSync(process.execPath, [BENCH_SCRIPT, "--help"], {
+    encoding: "utf8",
+  });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /--suite/);
+
+  const skip = spawnSync(process.execPath, [BENCH_SCRIPT, "--skip", "--json"], {
+    encoding: "utf8",
+  });
+  assert.equal(skip.status, 0);
+  assert.equal(JSON.parse(skip.stdout).skipped, true);
+
+  const badFlag = spawnSync(process.execPath, [BENCH_SCRIPT, "--bogus"], {
+    encoding: "utf8",
+  });
+  assert.equal(badFlag.status, 2);
+
+  const badSuite = spawnSync(
+    process.execPath,
+    [BENCH_SCRIPT, "--suite", "unknown-pkg"],
+    { encoding: "utf8" },
+  );
+  assert.equal(badSuite.status, 2);
+});
+
+test("parseBenchArgs parses comma-separated suites and flags cleanly", () => {
+  const parsed = parseBenchArgs([
+    "--suite",
+    "platform-kernel,tcg-sdk",
+    "--filter",
+    "B1",
+    "--strict",
+    "--json",
+  ]);
+  assert.deepEqual(parsed.suites, ["platform-kernel", "tcg-sdk"]);
+  assert.equal(parsed.filter, "B1");
+  assert.equal(parsed.strict, true);
+  assert.equal(parsed.json, true);
+});
+
+test("runBenchRunner reports missing perf.bench.ts as skipped unless --require-all is set", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bench-runner-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(tmp, "node_modules", ".bin"), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmp, "node_modules", ".bin", "tsx"),
+    "#!/bin/sh\n",
+    {
+      mode: 0o755,
+    },
+  );
+
+  const skipped = runBenchRunner({ root: tmp, suites: ["platform-kernel"] });
+  assert.equal(skipped.ok, true);
+  assert.equal(skipped.suites[0].status, "skipped");
+
+  const required = runBenchRunner({
+    root: tmp,
+    suites: ["platform-kernel"],
+    requireAll: true,
+  });
+  assert.equal(required.ok, false);
+  assert.equal(required.suites[0].status, "fail");
+});

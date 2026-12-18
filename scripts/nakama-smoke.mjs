@@ -205,12 +205,43 @@ function assertHiddenHandsForSpectator(proj, contextLabel) {
   }
 }
 
+async function withStartupRetry(fn, label) {
+  let lastErr;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || err);
+      const retryable =
+        /request failed|HTTP 502|HTTP 503|\(502\)|\(503\)|fetch failed/i.test(
+          msg,
+        );
+      if (!retryable || attempt === 3) throw err;
+      console.warn(
+        `Retrying ${label} (attempt ${attempt}/3) after transient startup error: ${msg}`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+  throw lastErr;
+}
+
 async function main() {
-  const tokA = await authDevice(`smoke-user-a-${Date.now()}`);
-  const tokB = await authDevice(`smoke-user-b-${Date.now()}`);
+  const tokA = await withStartupRetry(
+    () => authDevice(`smoke-user-a-${Date.now()}`),
+    "authDevice(userA)",
+  );
+  const tokB = await withStartupRetry(
+    () => authDevice(`smoke-user-b-${Date.now()}`),
+    "authDevice(userB)",
+  );
 
   // 1. Health & dynamic pack list
-  const health = await rpc(tokA, "tcg_health");
+  const health = await withStartupRetry(
+    () => rpc(tokA, "tcg_health"),
+    "tcg_health",
+  );
   assert.equal(health.ok, true, JSON.stringify(health));
   assert.ok(health.value.packCount >= 1);
   console.log("✔ tcg_health:", health.value.packs.join(", "));
