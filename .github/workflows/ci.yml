@@ -150,6 +150,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: "npm"
       - name: Download Nakama runtime and staged packs
         uses: actions/download-artifact@v4
         with:
@@ -252,8 +253,9 @@ jobs:
             const rules = fs.readFileSync(rulesPath, "utf8").replaceAll("\"demo-elements\"", "\"synth-wave14\"");
             fs.writeFileSync(rulesPath, rules);
           '
-          node scripts/stage-packs.mjs --scan-dir /tmp/ci-scan-packs --out .local-packs
+          npm ci --ignore-scripts
           docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio build studio
+          node scripts/stage-packs.mjs --scan-dir /tmp/ci-scan-packs --out .local-packs
           docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio up -d --force-recreate --wait --wait-timeout 90 nakama
           NAKAMA_ADDR="$(docker compose -f docker-compose.yml -f docker-compose.nas.yml port nakama 7350 | head -n 1 | sed -e 's/^0\.0\.0\.0:/127.0.0.1:/' -e 's/^\[::\]:/127.0.0.1:/')"
           test -n "$NAKAMA_ADDR"
