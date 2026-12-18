@@ -247,24 +247,58 @@ func _make_card_panel(title: String) -> PanelContainer:
 	return p
 
 func bind_services(p_session: TcgSession, p_i18n: TcgI18n, p_assets: PackAssetLoader) -> void:
+	if session != null:
+		if session.authenticated.is_connected(_on_session_authenticated):
+			session.authenticated.disconnect(_on_session_authenticated)
+		if session.session_refreshed.is_connected(_on_session_refreshed):
+			session.session_refreshed.disconnect(_on_session_refreshed)
+		if session.socket_connected.is_connected(_on_socket_connected):
+			session.socket_connected.disconnect(_on_socket_connected)
+		if session.socket_disconnected.is_connected(_on_socket_disconnected):
+			session.socket_disconnected.disconnect(_on_socket_disconnected)
+		if session.auth_failed.is_connected(_on_auth_failed):
+			session.auth_failed.disconnect(_on_auth_failed)
+		if session.rpc_error.is_connected(_on_session_rpc_error):
+			session.rpc_error.disconnect(_on_session_rpc_error)
 	session = p_session
 	i18n = p_i18n
 	assets = p_assets
 	refresh_locale()
-	session.authenticated.connect(func(_uid: String, uname: String) -> void:
-		_status_label.text = "Connected as %s" % uname
-		_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
-		refresh_packs()
-	)
-	session.auth_failed.connect(func(reason: String) -> void:
-		_status_label.text = "Auth error: " + reason
-		_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK)
-	)
-	session.rpc_error.connect(func(rpc_id: String, msg: String) -> void:
-		_room_info_label.text = "[%s] %s" % [rpc_id, msg]
-		if rpc_id == "tcg_series_status":
-			_series_info_label.text = "[%s] %s — Join Team Series first if you are not yet a member." % [rpc_id, msg]
-	)
+	if session != null:
+		session.authenticated.connect(_on_session_authenticated)
+		session.session_refreshed.connect(_on_session_refreshed)
+		session.socket_connected.connect(_on_socket_connected)
+		session.socket_disconnected.connect(_on_socket_disconnected)
+		session.auth_failed.connect(_on_auth_failed)
+		session.rpc_error.connect(_on_session_rpc_error)
+
+func _on_session_authenticated(_uid: String, uname: String) -> void:
+	_status_label.text = "Connected as %s" % uname
+	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
+	refresh_packs()
+
+func _on_session_refreshed(_uid: String, uname: String) -> void:
+	_status_label.text = "Session refreshed (%s)" % (uname if uname != "" else "Connected")
+	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
+
+func _on_socket_connected() -> void:
+	var tag := session.username if session != null and session.username != "" else "Connected"
+	_status_label.text = "Connected as %s" % tag
+	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
+
+func _on_socket_disconnected() -> void:
+	var reconnecting := session != null and session.auto_reconnect
+	_status_label.text = "Reconnecting..." if reconnecting else "Disconnected"
+	_status_label.add_theme_color_override("font_color", Color("#fbbf24") if reconnecting else TcgThemeFactory.GLOW_ATTACK)
+
+func _on_auth_failed(reason: String) -> void:
+	_status_label.text = "Auth error: " + reason
+	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK)
+
+func _on_session_rpc_error(rpc_id: String, msg: String) -> void:
+	_room_info_label.text = "[%s] %s" % [rpc_id, msg]
+	if rpc_id == "tcg_series_status":
+		_series_info_label.text = "[%s] %s — Join Team Series first if you are not yet a member." % [rpc_id, msg]
 
 func _on_connect() -> void:
 	_status_label.text = "Connecting..."

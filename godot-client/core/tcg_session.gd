@@ -7,6 +7,7 @@ extends Node
 ## and live match WebSocket synchronization.
 
 signal authenticated(user_id: String, username: String)
+signal session_refreshed(user_id: String, username: String)
 signal auth_failed(reason: String)
 signal socket_connected
 signal socket_disconnected
@@ -49,6 +50,10 @@ var auto_reconnect: bool = true
 var max_reconnect_attempts: int = 5
 
 var _auth_attempt_id: int = 0
+var _refresh_in_flight: bool = false
+var _pending_rpcs: Array = []
+var _pending_ws_connect: bool = false
+var _request_executor: Callable = Callable()
 var _reconnect_attempts: int = 0
 var _reconnect_countdown: float = 0.0
 var _reconnect_scheduled: bool = false
@@ -78,9 +83,51 @@ func _load_or_create_device_id() -> String:
 		push_warning("Failed to save profile to %s (err=%d)" % [profile_path, err])
 	return fresh
 
+func _execute_http_request(
+	url: String,
+	headers: PackedStringArray,
+	method: HTTPClient.Method,
+	body: String,
+	on_complete: Callable
+) -> void:
+	if _request_executor.is_valid():
+		_request_executor.call(url, headers, method, body, on_complete)
+		return
+	var http := HTTPRequest.new()
+	http.timeout = http_timeout_sec
+	http.max_redirects = 0
+	add_child(http)
+	http.request_completed.connect(func(res: int, code: int, hdrs: PackedStringArray, raw: PackedByteArray) -> void:
+		http.queue_free()
+		on_complete.call(res, code, hdrs, raw)
+	)
+	var err := http.request(url, headers, method, body)
+	if err != OK:
+		http.queue_free()
+		on_complete.call(HTTPRequest.RESULT_REQUEST_FAILED, 0, PackedStringArray(), ("HTTP start error %d" % err).to_utf8_buffer())
+
+func _has_renewal_credentials() -> bool:
+	return refresh_token != "" or (device_id != "" and user_id != "")
+
+func has_active_session() -> bool:
+	return auth_token != "" or _has_renewal_credentials()
+
+func is_token_expiring_soon(skew_sec: int = 15) -> bool:
+	if auth_token == "":
+		return true
+	if auth_expires_at_unix <= 0:
+		return false
+	return int(Time.get_unix_time_from_system()) + maxi(0, skew_sec) >= auth_expires_at_unix
+
 func authenticate_device(endpoint: String, key: String, custom_device: String = "") -> void:
 	_auth_attempt_id += 1
 	var attempt_id := _auth_attempt_id
+	_refresh_in_flight = false
+	_pending_ws_connect = false
+	var stale_rpcs := _pending_rpcs.duplicate()
+	_pending_rpcs.clear()
+	for req in stale_rpcs:
+		rpc_error.emit(TcgUtils.as_string(req.get("rpc_id")), "Session replaced")
 	var target_url := endpoint.strip_edges().trim_suffix("/")
 	var target_key := key.strip_edges()
 	var target_device := custom_device.strip_edges() if custom_device.strip_edges() != "" else device_id
@@ -101,12 +148,7 @@ func authenticate_device(endpoint: String, key: String, custom_device: String = 
 		"Content-Type: application/json",
 	])
 	var body := JSON.stringify({"id": target_device})
-	var http := HTTPRequest.new()
-	http.timeout = http_timeout_sec
-	http.max_redirects = 0
-	add_child(http)
-	http.request_completed.connect(func(res: int, code: int, _hdrs: PackedStringArray, raw: PackedByteArray) -> void:
-		http.queue_free()
+	_execute_http_request(url, headers, HTTPClient.METHOD_POST, body, func(res: int, code: int, _hdrs: PackedStringArray, raw: PackedByteArray) -> void:
 		if attempt_id != _auth_attempt_id:
 			return
 		if res != HTTPRequest.RESULT_SUCCESS:
@@ -130,10 +172,113 @@ func authenticate_device(endpoint: String, key: String, custom_device: String = 
 		authenticated.emit(user_id, username)
 		connect_socket()
 	)
-	var err := http.request(url, headers, HTTPClient.METHOD_POST, body)
-	if err != OK:
-		http.queue_free()
-		auth_failed.emit("Request failed: %d" % err)
+
+func refresh_session() -> void:
+	if _refresh_in_flight:
+		return
+	if not _has_renewal_credentials():
+		_fail_refresh("Session expired")
+		return
+	_refresh_in_flight = true
+	var attempt_id := _auth_attempt_id
+	if refresh_token != "":
+		_refresh_via_token(attempt_id)
+	else:
+		_refresh_via_device(attempt_id)
+
+func _refresh_via_token(attempt_id: int) -> void:
+	var target_url := base_http_url.strip_edges().trim_suffix("/")
+	var url := "%s/v2/account/session/refresh" % target_url
+	var basic := Marshalls.utf8_to_base64("%s:" % server_key.strip_edges())
+	var headers := PackedStringArray([
+		"Authorization: Basic %s" % basic,
+		"Content-Type: application/json",
+	])
+	var body := JSON.stringify({"token": refresh_token})
+	_execute_http_request(url, headers, HTTPClient.METHOD_POST, body, func(res: int, code: int, _hdrs: PackedStringArray, raw: PackedByteArray) -> void:
+		if attempt_id != _auth_attempt_id:
+			return
+		var err_reason := ""
+		if res != HTTPRequest.RESULT_SUCCESS:
+			err_reason = "Network error %d" % res
+		elif code != 200:
+			err_reason = "HTTP %d: %s" % [code, raw.get_string_from_utf8()]
+		else:
+			var parsed := TcgUtils.as_dict(JSON.parse_string(raw.get_string_from_utf8()))
+			var token := TcgUtils.as_nonempty_string(parsed.get("token"))
+			if token != "":
+				_complete_refresh(attempt_id, token, TcgUtils.as_nonempty_string(parsed.get("refresh_token")))
+				return
+			err_reason = "Invalid refresh response"
+		refresh_token = ""
+		if device_id != "" and user_id != "":
+			_refresh_via_device(attempt_id)
+		else:
+			_fail_refresh(err_reason)
+	)
+
+func _refresh_via_device(attempt_id: int) -> void:
+	if device_id == "" or user_id == "":
+		_fail_refresh("Missing device credentials")
+		return
+	var target_url := base_http_url.strip_edges().trim_suffix("/")
+	var url := "%s/v2/account/authenticate/device?create=true" % target_url
+	var basic := Marshalls.utf8_to_base64("%s:" % server_key.strip_edges())
+	var headers := PackedStringArray([
+		"Authorization: Basic %s" % basic,
+		"Content-Type: application/json",
+	])
+	var body := JSON.stringify({"id": device_id})
+	_execute_http_request(url, headers, HTTPClient.METHOD_POST, body, func(res: int, code: int, _hdrs: PackedStringArray, raw: PackedByteArray) -> void:
+		if attempt_id != _auth_attempt_id:
+			return
+		if res != HTTPRequest.RESULT_SUCCESS:
+			_fail_refresh("Network error %d" % res)
+			return
+		var text := raw.get_string_from_utf8()
+		if code != 200:
+			_fail_refresh("HTTP %d: %s" % [code, text])
+			return
+		var parsed := TcgUtils.as_dict(JSON.parse_string(text))
+		var token := TcgUtils.as_nonempty_string(parsed.get("token"))
+		if token == "":
+			_fail_refresh("Invalid auth response")
+			return
+		_complete_refresh(attempt_id, token, TcgUtils.as_nonempty_string(parsed.get("refresh_token")))
+	)
+
+func _complete_refresh(attempt_id: int, token: String, next_refresh: String) -> void:
+	if attempt_id != _auth_attempt_id:
+		return
+	auth_token = token
+	if next_refresh != "":
+		refresh_token = next_refresh
+	_decode_jwt_identity(auth_token)
+	_refresh_in_flight = false
+	var queued := _pending_rpcs.duplicate()
+	_pending_rpcs.clear()
+	var want_ws := _pending_ws_connect
+	_pending_ws_connect = false
+	session_refreshed.emit(user_id, username)
+	if attempt_id != _auth_attempt_id:
+		return
+	for req in queued:
+		_dispatch_rpc(req["rpc_id"], req["payload"], req["callback"], TcgUtils.as_bool(req.get("retried")))
+	if want_ws and not _ws_connected and not _ws_connecting:
+		connect_socket()
+
+func _fail_refresh(reason: String) -> void:
+	_refresh_in_flight = false
+	auth_token = ""
+	var queued := _pending_rpcs.duplicate()
+	_pending_rpcs.clear()
+	var want_ws := _pending_ws_connect
+	_pending_ws_connect = false
+	auth_failed.emit(reason)
+	for req in queued:
+		rpc_error.emit(TcgUtils.as_string(req.get("rpc_id")), reason)
+	if want_ws:
+		ws_error.emit(ERR_UNAUTHORIZED, reason)
 
 func _decode_jwt_identity(token: String) -> void:
 	auth_expires_at_unix = 0
@@ -151,6 +296,10 @@ func _decode_jwt_identity(token: String) -> void:
 		auth_expires_at_unix = TcgUtils.as_int(claims.get("exp"))
 
 func call_rpc(rpc_id: String, payload: Dictionary, callback: Callable) -> void:
+	if (auth_token == "" or is_token_expiring_soon()) and _has_renewal_credentials():
+		_pending_rpcs.append({"rpc_id": rpc_id, "payload": payload, "callback": callback, "retried": false})
+		refresh_session()
+		return
 	if auth_token == "":
 		rpc_error.emit(rpc_id, "Not authenticated")
 		return
@@ -158,8 +307,11 @@ func call_rpc(rpc_id: String, payload: Dictionary, callback: Callable) -> void:
 		auth_token = ""
 		rpc_error.emit(rpc_id, "Session token expired")
 		return
+	_dispatch_rpc(rpc_id, payload, callback, false)
+
+func _dispatch_rpc(rpc_id: String, payload: Dictionary, callback: Callable, retried: bool) -> void:
 	var attempt_id := _auth_attempt_id
-	var target_url := base_http_url
+	var target_url := base_http_url.strip_edges().trim_suffix("/")
 	var token := auth_token
 	var url := "%s/v2/rpc/%s" % [target_url, rpc_id]
 	var headers := PackedStringArray([
@@ -167,19 +319,24 @@ func call_rpc(rpc_id: String, payload: Dictionary, callback: Callable) -> void:
 		"Content-Type: application/json",
 	])
 	var body := JSON.stringify(JSON.stringify(payload))
-	var http := HTTPRequest.new()
-	http.timeout = http_timeout_sec
-	http.max_redirects = 0
-	add_child(http)
-	http.request_completed.connect(func(res: int, code: int, _hdrs: PackedStringArray, raw: PackedByteArray) -> void:
-		http.queue_free()
-		if attempt_id != _auth_attempt_id or token != auth_token:
+	_execute_http_request(url, headers, HTTPClient.METHOD_POST, body, func(res: int, code: int, _hdrs: PackedStringArray, raw: PackedByteArray) -> void:
+		if attempt_id != _auth_attempt_id:
 			return
 		if res != HTTPRequest.RESULT_SUCCESS:
 			rpc_error.emit(rpc_id, "Network/timeout error %d" % res)
 			return
 		if code == 401:
-			auth_token = ""
+			if not retried and _has_renewal_credentials():
+				if token != auth_token and auth_token != "" and not is_token_expiring_soon():
+					_dispatch_rpc(rpc_id, payload, callback, true)
+					return
+				if auth_token == token:
+					auth_token = ""
+				_pending_rpcs.append({"rpc_id": rpc_id, "payload": payload, "callback": callback, "retried": true})
+				refresh_session()
+				return
+			if auth_token == token:
+				auth_token = ""
 		var text := raw.get_string_from_utf8()
 		if code != 200:
 			rpc_error.emit(rpc_id, "HTTP %d: %s" % [code, text])
@@ -195,10 +352,6 @@ func call_rpc(rpc_id: String, payload: Dictionary, callback: Callable) -> void:
 		elif callback.is_valid():
 			callback.call(inner.get("value"))
 	)
-	var err := http.request(url, headers, HTTPClient.METHOD_POST, body)
-	if err != OK:
-		http.queue_free()
-		rpc_error.emit(rpc_id, "HTTP start error %d" % err)
 
 func send_intent(expected_revision: int, intent: Dictionary, concede: bool = false) -> String:
 	if active_match_id == "" or (is_hotseat_mode and pending_hotseat_seat >= 0):
@@ -253,7 +406,8 @@ func _close_socket(intentional: bool) -> void:
 		_reconnect_attempts = 0
 
 func _can_reconnect() -> bool:
-	return (auto_reconnect and not _intentional_close and auth_token != ""
+	var has_creds := auth_token != "" or _has_renewal_credentials()
+	return (auto_reconnect and not _intentional_close and has_creds
 		and _reconnect_attempts < max_reconnect_attempts)
 
 func _schedule_reconnect() -> void:
@@ -262,8 +416,12 @@ func _schedule_reconnect() -> void:
 		_reconnect_countdown = minf(30.0, pow(2.0, _reconnect_attempts))
 
 func connect_socket() -> void:
-	if auth_token == "":
+	if auth_token == "" or is_token_expiring_soon():
+		if _has_renewal_credentials():
+			_pending_ws_connect = true
+			refresh_session()
 		return
+	_pending_ws_connect = false
 	_close_socket(false)
 	var ws_base: String
 	if base_http_url.begins_with("https://"):
@@ -340,6 +498,7 @@ func _process(delta: float) -> void:
 		if not _can_reconnect():
 			_reconnect_scheduled = false
 		elif _reconnect_countdown <= 0.0:
+			_reconnect_scheduled = false
 			_reconnect_attempts += 1
 			connect_socket()
 	if _ws.get_ready_state() != WebSocketPeer.STATE_CLOSED:

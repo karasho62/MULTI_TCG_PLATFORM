@@ -202,6 +202,16 @@ func setup(
 	_sleeve_overlay.visible = is_hidden
 	if is_hidden:
 		_art_rect.texture = null
+		_cost_label.text = ""
+		_seat_chip.text = ""
+		_title_label.text = ""
+		_body_label.text = ""
+		_stats_label.text = ""
+		_damage_badge.text = ""
+		_attach_label.text = ""
+		_attach_strip.visible = false
+		for c in _badges_box.get_children():
+			c.queue_free()
 		modulate = Color.WHITE
 		rotation_degrees = 0.0
 		_rest_applied = false
@@ -322,9 +332,11 @@ func setup(
 	var attachments := TcgUtils.as_array(entity.get("attachments", []))
 	if attachments.size() > 0:
 		var first_att := TcgUtils.as_dict(attachments[0])
-		if TcgUtils.is_entity_hidden(first_att):
-			first_att = {"cardId": "Hidden"}
-		var att_meta := _assets.get_card_meta(pack_id, TcgUtils.as_string(first_att.get("cardId", "")))
+		var att_text := "Face-Down Card"
+		if not TcgUtils.is_entity_hidden(first_att):
+			var att_id := TcgUtils.as_string(first_att.get("cardId", ""))
+			var att_meta := _assets.get_card_meta(pack_id, att_id)
+			att_text = _i18n.resolve_text(att_meta.get("name", att_id))
 		_attach_strip.visible = true
 		_attach_strip.add_theme_stylebox_override(
 			"panel",
@@ -336,7 +348,7 @@ func setup(
 				2,
 			),
 		)
-		_attach_label.text = ("⚡ " if has_link else "＋ ") + _i18n.resolve_text(att_meta.get("name", first_att.get("cardId", "")))
+		_attach_label.text = ("⚡ " if has_link else "＋ ") + att_text
 		if attachments.size() > 1:
 			_attach_label.text += " (+%d)" % (attachments.size() - 1)
 	else:

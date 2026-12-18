@@ -44,6 +44,7 @@ func _process(_delta: float) -> bool:
 	print("=== Multi-TCG Godot 4.3 Headless Test Suite ===")
 	_test_utils()
 	_test_session()
+	_test_session_renewal()
 	_test_art_paths()
 	_test_i18n()
 	_test_cosmetics()
@@ -57,6 +58,8 @@ func _process(_delta: float) -> bool:
 	_test_lobby(assets)
 	_test_deck_lab(assets)
 	_test_replay_player(assets)
+	_test_chunked_replay(assets)
+	_test_tabletop_waiting_status(assets)
 	_test_app_shell_boot()
 	_test_presentations(assets)
 	return false
@@ -64,6 +67,9 @@ func _process(_delta: float) -> bool:
 func _test_presentations(assets: PackAssetLoader) -> void:
 	await _test_field_rows(assets)
 	_test_team_fields(assets)
+	await _test_pr12_fixes(assets)
+	await _test_multi_resolution_layouts(assets)
+	_test_large_deck_lab_catalog()
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -86,9 +92,26 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 		quit(0)
 
 func _test_i18n() -> void:
+	var expected_locales: Array = ["en", "ja", "zh"]
+	expected_locales.sort()
 	for key in TcgI18n.UI_STRINGS:
-		for locale in ["en", "ja", "zh"]:
-			_assert(TcgUtils.as_nonempty_string(TcgI18n.UI_STRINGS[key].get(locale)).strip_edges() != "", "%s translation for %s" % [locale, key])
+		var entry: Dictionary = TcgI18n.UI_STRINGS[key]
+		var entry_locales := entry.keys()
+		entry_locales.sort()
+		_assert(entry_locales == expected_locales, "Exact en/ja/zh key parity for %s" % key)
+		for locale in expected_locales:
+			_assert(TcgUtils.as_nonempty_string(entry.get(locale)).strip_edges() != "", "%s translation for %s" % [locale, key])
+	for scene_key in [
+		"app.title", "nav.lobby", "nav.tabletop", "nav.deck_lab", "nav.replays", "nav.cosmetics",
+		"lobby.connect", "lobby.create_room", "lobby.join_room", "lobby.leave_room", "lobby.join_series",
+		"lobby.hotseat", "lobby.practice_bot", "lobby.spectate", "lobby.team_series",
+		"table.end_phase", "table.pass", "table.concede", "table.cancel", "table.rematch",
+		"table.auto_pay", "table.square_cards", "table.teammate_hand", "table.target_team",
+		"table.attack_shield_base", "table.inspector", "table.waiting_opponent", "art.local", "art.enlarge", "art.text",
+		"art.unavailable", "replay.play", "replay.pause", "replay.step_back", "replay.step_fwd",
+		"deck.save", "deck.delete", "deck.export", "deck.import", "deck.test_bot",
+	]:
+		_assert(TcgI18n.UI_STRINGS.has(scene_key), "UI_STRINGS contains referenced key %s" % scene_key)
 	var i18n := TcgI18n.new()
 	_assert(i18n.current_locale == "en", "Default locale must be English (en)")
 	_assert(i18n.tr_key("nav.deck_lab") == "Deck Lab", "EN nav.deck_lab text")
@@ -429,6 +452,7 @@ func _test_field_rows(assets: PackAssetLoader) -> void:
 	var locale := TcgI18n.new()
 	locale.set_locale("zh")
 	var prefs := CosmeticsManager.new()
+	prefs.settings_path = SETTINGS
 	prefs.sfx_muted = true
 	table.bind_services(service, locale, assets, prefs)
 	var cards := assets.list_cards("demo-elements")
@@ -491,7 +515,9 @@ func _test_team_fields(assets: PackAssetLoader) -> void:
 	var projection := _make_sample_projection("team_2v2", "demo-elements", cid)
 	var replay := ReplayPlayerScene.new()
 	root.add_child(replay)
-	replay.bind_services(null, TcgI18n.new(), assets, CosmeticsManager.new())
+	var replay_cos := CosmeticsManager.new()
+	replay_cos.settings_path = SETTINGS
+	replay.bind_services(null, TcgI18n.new(), assets, replay_cos)
 	var legacy := projection.duplicate(true)
 	projection.topology.cardZones = [
 		{"zoneId": "battlefield", "owner": "team", "anchor": "front_row", "visibility": "public", "label": {"en": "Center"}},
@@ -564,7 +590,9 @@ func _test_local_art(art_root: String) -> void:
 	var lab := DeckLabScene.new()
 	var desktop := _desktop(lab)
 	var locale := TcgI18n.new()
-	lab.bind_services(null, locale, assets, CosmeticsManager.new())
+	var lab_cos := CosmeticsManager.new()
+	lab_cos.settings_path = SETTINGS
+	lab.bind_services(null, locale, assets, lab_cos)
 	lab.load_pack("sample")
 	await process_frame
 	await process_frame
@@ -665,7 +693,9 @@ func _test_hidden_art(assets: PackAssetLoader) -> void:
 	var service := _session()
 	var table := TabletopScene.new()
 	var desktop := _desktop(table)
-	table.bind_services(service, TcgI18n.new(), assets, CosmeticsManager.new())
+	var hidden_cos := CosmeticsManager.new()
+	hidden_cos.settings_path = SETTINGS
+	table.bind_services(service, TcgI18n.new(), assets, hidden_cos)
 	var projection := _two_row_projection("a")
 	projection.packId = "sample"
 	projection.zones[2].entities[0].cardId = "b"
@@ -1183,7 +1213,15 @@ func _test_replay_player(assets: PackAssetLoader) -> void:
 		player._on_replay_selected(idx)
 		var request: Dictionary = service.requests.back()
 		_assert(player._viewer_opt.selected == 0 and request.id == "tcg_replay_frames"
-			and request.payload == {"replayId": player._replays[idx].replayId, "viewerSeat": -1},
+			and request.payload == {
+				"replayId": player._replays[idx].replayId,
+				"viewerKind": "spectator",
+				"viewerSeat": -1,
+				"startStep": 0,
+				"maxFrames": 50,
+				"includeLegalActions": false,
+				"compactTopology": true,
+			},
 			"P4 switches to spectator for replay " + player._replays[idx].replayId)
 	service.reply(-1, {"frames": null})
 	_assert(player._frames.is_empty() and "Replay error" in player._action_label.text, "Malformed frame response clears loading")
@@ -1224,6 +1262,8 @@ func _test_app_shell_boot() -> void:
 	_assert("Disconnected" in shell._conn_badge.text, "Disconnected badge")
 	shell.session.socket_connected.emit()
 	_assert("Connected" in shell._conn_badge.text, "Connected badge")
+	shell.session.session_refreshed.emit("u1", "Tester")
+	_assert("Tester" in shell._conn_badge.text and "Refreshed" in shell._conn_badge.text, "session_refreshed surfaces status in AppShell badge")
 	shell.session.auth_failed.emit("test")
 	_assert("Auth Failed" in shell._conn_badge.text, "Auth failure badge")
 	shell.cosmetics_scene._asset_root_edit.text = "  "
@@ -1433,5 +1473,654 @@ func _test_lobby(assets: PackAssetLoader) -> void:
 	lobby._packs_summary[1].formats[1].parallelBoards = 3
 	lobby._on_create_series()
 	_assert(service.requests.back().payload.formatId == "pair", "Stale pack index and unmatched count use first series format")
+	service.session_refreshed.emit("me", "RefreshedUser")
+	_assert("RefreshedUser" in lobby._status_label.text, "LobbyScene surfaces session_refreshed status")
+	service.socket_disconnected.emit()
+	_assert("Reconnecting" in lobby._status_label.text, "LobbyScene surfaces socket_disconnected reconnect status")
+	lobby.bind_services(service, TcgI18n.new(), assets)
+	_assert(service.session_refreshed.get_connections().size() == 1, "LobbyScene disconnects prior session handlers on rebind")
 	lobby.queue_free()
 	service.queue_free()
+
+func _make_test_jwt(uid: String, usn: String, exp_unix: int) -> String:
+	var header := Marshalls.utf8_to_base64(JSON.stringify({"alg": "HS256", "typ": "JWT"})).trim_suffix("=").replace("+", "-").replace("/", "_")
+	var claims := {"uid": uid, "usn": usn}
+	if exp_unix > 0:
+		claims["exp"] = exp_unix
+	var body := Marshalls.utf8_to_base64(JSON.stringify(claims)).trim_suffix("=").replace("+", "-").replace("/", "_")
+	return "%s.%s.sig" % [header, body]
+
+func _rpc_ok_raw(value: Variant) -> PackedByteArray:
+	return JSON.stringify({"payload": JSON.stringify({"ok": true, "value": value})}).to_utf8_buffer()
+
+func _test_session_renewal() -> void:
+	var now := int(Time.get_unix_time_from_system())
+	var s := TcgSession.new()
+	s.profile_path = PROFILE
+	s.base_http_url = "http://127.0.0.1:7350"
+	s.server_key = "defaultkey"
+	s.device_id = "dev-renew"
+	root.add_child(s)
+
+	# 1. is_token_expiring_soon checks
+	s.auth_token = ""
+	_assert(s.is_token_expiring_soon(), "Empty auth_token counts as expiring soon")
+	s.auth_token = "opaque-no-exp"
+	s.auth_expires_at_unix = 0
+	_assert(not s.is_token_expiring_soon(), "Token without exp claim does not trigger proactive refresh")
+	s.auth_token = _make_test_jwt("u-1", "P1", now + 5)
+	s._decode_jwt_identity(s.auth_token)
+	_assert(s.is_token_expiring_soon(15), "Token within 15s skew is expiring soon")
+	_assert(not s.is_token_expiring_soon(1), "Token outside 1s skew is not expiring soon")
+
+	# 2. Proactive refresh + concurrent RPC coalescing
+	var http_calls: Array = []
+	s._request_executor = func(url: String, headers: PackedStringArray, _method: int, body: String, cb: Callable) -> void:
+		http_calls.append({"url": url, "headers": headers, "body": body, "cb": cb})
+	s.refresh_token = "rt-1"
+	var sig_counts := {"authed": 0, "refreshed": 0}
+	s.authenticated.connect(func(_u: String, _n: String) -> void: sig_counts["authed"] += 1)
+	s.session_refreshed.connect(func(_u: String, _n: String) -> void: sig_counts["refreshed"] += 1)
+
+	var rpc_results: Array = []
+	s.call_rpc("tcg_list_packs", {"a": 1}, func(v: Variant) -> void: rpc_results.append(["r1", v]))
+	s.call_rpc("tcg_deck_list", {"b": 2}, func(v: Variant) -> void: rpc_results.append(["r2", v]))
+	_assert(http_calls.size() == 1 and http_calls[0]["url"].ends_with("/v2/account/session/refresh"),
+		"Concurrent RPCs with expiring token coalesce into one /v2/account/session/refresh request")
+	var fresh_jwt := _make_test_jwt("u-1", "P1", now + 3600)
+	http_calls[0]["cb"].call(HTTPRequest.RESULT_SUCCESS, 200, PackedStringArray(), JSON.stringify({"token": fresh_jwt, "refresh_token": "rt-2"}).to_utf8_buffer())
+	_assert(sig_counts["refreshed"] == 1 and sig_counts["authed"] == 0 and s.refresh_token == "rt-2", "session_refreshed emitted once without authenticated")
+	_assert(http_calls.size() == 3 and http_calls[1]["url"].ends_with("/v2/rpc/tcg_list_packs") and http_calls[2]["url"].ends_with("/v2/rpc/tcg_deck_list"),
+		"Both queued RPCs dispatch after single-flight refresh")
+	http_calls[1]["cb"].call(HTTPRequest.RESULT_SUCCESS, 200, PackedStringArray(), _rpc_ok_raw({"packs": []}))
+	http_calls[2]["cb"].call(HTTPRequest.RESULT_SUCCESS, 200, PackedStringArray(), _rpc_ok_raw({"decks": []}))
+	_assert(rpc_results.size() == 2, "Both coalesced RPC callbacks received results")
+
+	# 3. 401 retry once & stop after 1 retry
+	http_calls.clear()
+	rpc_results.clear()
+	var rpc_errs: Array = []
+	s.rpc_error.connect(func(id: String, msg: String) -> void: rpc_errs.append([id, msg]))
+	s.call_rpc("tcg_get_pack", {}, func(v: Variant) -> void: rpc_results.append(v))
+	_assert(http_calls.size() == 1, "Fresh token dispatches RPC directly")
+	http_calls[0]["cb"].call(HTTPRequest.RESULT_SUCCESS, 401, PackedStringArray(), "Unauthorized".to_utf8_buffer())
+	_assert(http_calls.size() == 2 and http_calls[1]["url"].ends_with("/v2/account/session/refresh"), "HTTP 401 triggers refresh")
+	var jwt3 := _make_test_jwt("u-1", "P1", now + 3600)
+	http_calls[1]["cb"].call(HTTPRequest.RESULT_SUCCESS, 200, PackedStringArray(), JSON.stringify({"token": jwt3, "refresh_token": "rt-3"}).to_utf8_buffer())
+	_assert(http_calls.size() == 3 and http_calls[2]["url"].ends_with("/v2/rpc/tcg_get_pack"), "HTTP 401 retries RPC once")
+	http_calls[2]["cb"].call(HTTPRequest.RESULT_SUCCESS, 200, PackedStringArray(), _rpc_ok_raw({"packId": "p1"}))
+	_assert(rpc_results.size() == 1 and rpc_results[0].get("packId") == "p1", "401 retry delivers value")
+
+	http_calls.clear()
+	s.call_rpc("tcg_get_pack", {}, func(_v: Variant) -> void: pass)
+	http_calls[0]["cb"].call(HTTPRequest.RESULT_SUCCESS, 401, PackedStringArray(), "Unauthorized".to_utf8_buffer())
+	http_calls[1]["cb"].call(HTTPRequest.RESULT_SUCCESS, 200, PackedStringArray(), JSON.stringify({"token": jwt3, "refresh_token": "rt-4"}).to_utf8_buffer())
+	http_calls[2]["cb"].call(HTTPRequest.RESULT_SUCCESS, 401, PackedStringArray(), "Still Unauthorized".to_utf8_buffer())
+	_assert(http_calls.size() == 3 and rpc_errs.size() == 1 and "401" in rpc_errs[0][1], "Second 401 fails without looping")
+
+	# 4. Refresh failure falls back to device auth in-place without resetting match
+	http_calls.clear()
+	s.active_match_id = "match-keep"
+	s.auth_token = ""
+	s.refresh_session()
+	_assert(http_calls.size() == 1 and http_calls[0]["url"].ends_with("/v2/account/session/refresh"), "Starts with session/refresh")
+	http_calls[0]["cb"].call(HTTPRequest.RESULT_SUCCESS, 401, PackedStringArray(), "Expired".to_utf8_buffer())
+	_assert(http_calls.size() == 2 and http_calls[1]["url"].ends_with("/v2/account/authenticate/device?create=true"),
+		"Falls back to device auth on refresh failure")
+	var jwt4 := _make_test_jwt("u-1", "P1", now + 3600)
+	http_calls[1]["cb"].call(HTTPRequest.RESULT_SUCCESS, 200, PackedStringArray(), JSON.stringify({"token": jwt4, "refresh_token": "rt-5"}).to_utf8_buffer())
+	_assert(s.active_match_id == "match-keep" and sig_counts["authed"] == 0 and sig_counts["refreshed"] == 4,
+		"In-place device fallback preserves match state and emits session_refreshed instead of authenticated")
+
+	# 5. WS reconnect & endpoint-switch cancellation
+	s.auth_token = ""
+	_assert(s._can_reconnect(), "_can_reconnect allows reconnect when renewal credentials exist")
+	s.connect_socket()
+	_assert(s._pending_ws_connect and http_calls.size() == 3, "connect_socket refreshes before opening WS when token empty/expiring")
+	s.authenticate_device("http://127.0.0.1:7351", "otherkey", "dev-other")
+	_assert(not s._pending_ws_connect and not s._refresh_in_flight, "Endpoint switch clears in-flight refresh")
+	var prev_token := s.auth_token
+	http_calls[2]["cb"].call(HTTPRequest.RESULT_SUCCESS, 200, PackedStringArray(), JSON.stringify({"token": jwt4}).to_utf8_buffer())
+	_assert(s.auth_token == prev_token, "Stale refresh ignored after endpoint switch")
+	s.free()
+
+func _test_chunked_replay(assets: PackAssetLoader) -> void:
+	var i18n := TcgI18n.new()
+	var cos := CosmeticsManager.new()
+	cos.settings_path = SETTINGS
+	var cid := str(assets.list_cards("demo-elements")[0]["cardId"])
+	var player := ReplayPlayerScene.new()
+	root.add_child(player)
+	var service := _session()
+	service.auth_token = "test"
+	player.bind_services(service, i18n, assets, cos)
+
+	var proj0 := _make_sample_projection("1v1", "demo-elements", cid)
+	var shared_topo: Dictionary = proj0["topology"].duplicate(true)
+	proj0.erase("topology")
+	var proj1 := _make_sample_projection("1v1", "demo-elements", cid)
+	proj1.erase("topology")
+	var proj2 := _make_sample_projection("1v1", "demo-elements", cid)
+	proj2.erase("topology")
+
+	player._replays = [{"replayId": "chunked-r", "seatCount": 4, "participants": ["u1", "u2"]}]
+	player._on_replay_selected(0)
+	_assert(player._viewer_opt.item_count == 5, "summary.seatCount preferred over participants.size()")
+	var req0: Dictionary = service.requests.back()
+	_assert(req0.payload.startStep == 0 and req0.payload.maxFrames == 50 and req0.payload.includeLegalActions == false and req0.payload.compactTopology == true,
+		"First chunk requests startStep=0, maxFrames=50, includeLegalActions=false, compactTopology=true")
+
+	service.reply(service.requests.size() - 1, {
+		"replayId": "chunked-r",
+		"seatCount": 2,
+		"totalFrames": 3,
+		"startStep": 0,
+		"nextStartStep": 2,
+		"truncated": true,
+		"topology": shared_topo,
+		"frames": [
+			{"stepIndex": 0, "action": null, "projection": proj0},
+			{"stepIndex": 1, "action": {"seatIndex": 0, "intent": {"kind": "end_turn"}}, "projection": proj1},
+		],
+	})
+	_assert("loading 2/3" in player._status_label.text, "Status label shows chunk loading progress while truncated")
+	_assert(player._frames.size() == 2 and player._frames[0].projection.get("topology") == shared_topo,
+		"Chunk 0 is immediately playable with chunk-level topology re-attached")
+	player.step_forward()
+	_assert(player._current_index == 1 and service.requests.back().payload.startStep == 2,
+		"Playable after chunk 0 while fetching nextStartStep=2")
+
+	var req_count_before_final := service.requests.size()
+	service.reply(req_count_before_final - 1, {
+		"replayId": "chunked-r",
+		"seatCount": 2,
+		"totalFrames": 3,
+		"startStep": 2,
+		"nextStartStep": 3,
+		"truncated": false,
+		"frames": [
+			{"stepIndex": 2, "action": {"seatIndex": 1, "intent": {"kind": "pass"}}, "projection": proj2},
+		],
+	})
+	_assert(player._frames.size() == 3 and player._current_index == 1 and player._frames[2].projection.get("topology") == shared_topo,
+		"Chunk 1 appends progressively without resetting current frame and re-attaches topology")
+	_assert(service.requests.size() == req_count_before_final,
+		"No extra tcg_replay_frames RPC queued after terminal chunk (truncated=false, nextStartStep=totalFrames)")
+	_assert("loading" not in player._status_label.text and player._status_label.text == "Step 1 / 2",
+		"Terminal chunk clears loading suffix from status label")
+
+	# Keyboard shortcuts & transport button ergonomics
+	var ev_right := InputEventKey.new()
+	ev_right.keycode = KEY_RIGHT
+	ev_right.pressed = true
+	player._unhandled_input(ev_right)
+	_assert(player._current_index == 2 and player._step_fwd_btn.disabled, "KEY_RIGHT steps forward and disables next at last frame")
+	var ev_home := InputEventKey.new()
+	ev_home.keycode = KEY_HOME
+	ev_home.pressed = true
+	player._unhandled_input(ev_home)
+	_assert(player._current_index == 0 and player._step_back_btn.disabled, "KEY_HOME rewinds to step 0 and disables back")
+	var ev_end := InputEventKey.new()
+	ev_end.keycode = KEY_END
+	ev_end.pressed = true
+	player._unhandled_input(ev_end)
+	_assert(player._current_index == 2, "KEY_END jumps to final step")
+	var ev_space := InputEventKey.new()
+	ev_space.keycode = KEY_SPACE
+	ev_space.pressed = true
+	player._unhandled_input(ev_space)
+	_assert(player._playing, "KEY_SPACE toggles replay playback")
+	player.pause_playback()
+
+	# Cancellation via _load_seq when switching perspective mid-chunk
+	player._on_replay_selected(0)
+	var stale_idx := service.requests.size() - 1
+	service.reply(stale_idx, {"seatCount": 2, "startStep": 0, "nextStartStep": 2, "truncated": true, "topology": shared_topo, "frames": [{"projection": proj0.duplicate(true)}]})
+	var stale_chunk2_idx := service.requests.size() - 1
+	player._viewer_opt.select(1)
+	player._viewer_opt.item_selected.emit(1)
+	service.reply(stale_chunk2_idx, {"seatCount": 2, "startStep": 2, "nextStartStep": 3, "truncated": false, "frames": [{"projection": proj1.duplicate(true)}, {"projection": proj2.duplicate(true)}]})
+	_assert(player._frames.is_empty(), "Stale chunk callback ignored after perspective switch (_load_seq)")
+
+	# textures_cleared signal connects/disconnects properly
+	var prior_assets := PackAssetLoader.new()
+	player.bind_services(service, i18n, prior_assets, cos)
+	_assert(prior_assets.textures_cleared.is_connected(player.refresh_locale), "ReplayPlayerScene connects textures_cleared")
+	player.bind_services(service, i18n, assets, cos)
+	_assert(not prior_assets.textures_cleared.is_connected(player.refresh_locale) and assets.textures_cleared.is_connected(player.refresh_locale),
+		"ReplayPlayerScene disconnects prior assets on rebind")
+	service.queue_free()
+	player.queue_free()
+
+func _test_tabletop_waiting_status(assets: PackAssetLoader) -> void:
+	var service := _session()
+	service.join_match("wait-m")
+	var table := TabletopScene.new()
+	root.add_child(table)
+	var i18n := TcgI18n.new()
+	var cos := CosmeticsManager.new()
+	cos.settings_path = SETTINGS
+	var prior_assets := PackAssetLoader.new()
+	table.bind_services(service, i18n, prior_assets, cos)
+	_assert(prior_assets.textures_cleared.is_connected(table.refresh_locale), "TabletopScene connects textures_cleared")
+	table.bind_services(service, i18n, assets, cos)
+	_assert(not prior_assets.textures_cleared.is_connected(table.refresh_locale) and assets.textures_cleared.is_connected(table.refresh_locale),
+		"TabletopScene disconnects prior assets on rebind")
+	var cid := str(assets.list_cards("demo-elements")[0]["cardId"])
+	var proj := _make_sample_projection("1v1", "demo-elements", cid)
+	table.apply_projection(proj)
+	_assert(table._wait_banner.visible and table._wait_label.text == i18n.tr_key("table.waiting_opponent"),
+		"TabletopScene shows waiting-for-opponent/bot banner when no prompt or actions")
+	i18n.set_locale("ja")
+	assets.textures_cleared.emit()
+	_assert(table._wait_label.text == i18n.tr_key("table.waiting_opponent"), "textures_cleared refreshes waiting status locale")
+	i18n.set_locale("en")
+	var with_act := proj.duplicate(true)
+	with_act["legalActions"] = {"actions": [{"intentKind": "pass"}]}
+	table.apply_projection(with_act)
+	_assert(not table._wait_banner.visible, "Waiting banner hides when actions exist")
+	var over := proj.duplicate(true)
+	over["gameOver"] = {"reason": "complete"}
+	table.apply_projection(over)
+	_assert(not table._wait_banner.visible, "Waiting banner hides on gameOver")
+	table.queue_free()
+	service.queue_free()
+
+func _test_pr12_fixes(assets: PackAssetLoader) -> void:
+	var cid := str(assets.list_cards("demo-elements")[0]["cardId"])
+	var i18n := TcgI18n.new()
+	var cos := CosmeticsManager.new()
+	cos.settings_path = SETTINGS
+
+	# 1. TcgUtils fixes: empty-string fallback, team-scoped owner_only, empty {} zone vs missing zoneId spec
+	var team_proj := {
+		"viewer": {"kind": "seat", "seatIndex": 0},
+		"seats": [
+			{"seatIndex": 0, "teamId": ""},
+			{"seatIndex": 1, "teamId": "team-a"},
+			{"seatIndex": 2, "teamId": "team-b"},
+		],
+		"teams": [
+			{"teamId": "team-a", "seats": [0, 1]},
+			{"teamId": "team-b", "seats": [2]},
+		],
+		"topology": {"cardZones": [{"visibility": "hidden"}]},
+	}
+	var synth_teams := TcgUtils.projection_teams({"seats": [{"seatIndex": 0, "teamId": ""}]})
+	_assert(synth_teams[0]["teamId"] == "seat-0", "Empty-string teamId falls back to seat-0")
+	_assert(not TcgUtils.is_zone_concealed(team_proj, {"zoneId": "shared-secret", "ownerScope": "team", "teamId": "team-a", "visibility": "owner_only"}),
+		"Team-scoped owner_only zone is visible to own team members")
+	_assert(TcgUtils.is_zone_concealed(team_proj, {"zoneId": "shared-secret", "ownerScope": "team", "teamId": "team-b", "visibility": "owner_only"}),
+		"Team-scoped owner_only zone is concealed from opposing team")
+	_assert(TcgUtils.is_zone_concealed(team_proj, {"zoneId": "hand", "ownerScope": "seat", "ownerSeat": 1, "teamId": "team-a", "visibility": "owner_only"}),
+		"Seat-scoped owner_only zone remains concealed from teammate")
+	_assert(not TcgUtils.is_zone_concealed(team_proj, {}),
+		"Empty {} zone does not match malformed spec missing zoneId")
+
+	# 2. PackAssetLoader JPEG standalone markers + 0xff fill bytes
+	var jpg_root := "user://jpg-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
+	var jpg_dir := ProjectSettings.globalize_path(jpg_root.path_join("jpack"))
+	DirAccess.make_dir_recursive_absolute(jpg_dir)
+	var img := Image.create(16, 16, false, Image.FORMAT_RGB8)
+	img.fill(Color.DARK_GREEN)
+	var base_jpg := img.save_jpg_to_buffer()
+	var comment := "MultiTCG.local-render.v1:test\n".to_utf8_buffer()
+	var jf := FileAccess.open(jpg_dir.path_join("marker.jpg"), FileAccess.WRITE)
+	jf.store_buffer(base_jpg.slice(0, 2))
+	jf.store_buffer(PackedByteArray([0xff, 0xff, 0xfe, 0, comment.size() + 2]))
+	jf.store_buffer(comment)
+	jf.store_buffer(base_jpg.slice(2))
+	jf.close()
+	var jloader := PackAssetLoader.new()
+	jloader.asset_root = jpg_root
+	jloader.register_client_pack({"manifest": {"packId": "jpack"}, "catalog": {"cards": {"m": {"cardId": "m", "artKey": "marker"}}}})
+	var jtex := jloader.get_card_texture("jpack", "m")
+	_assert(jtex != null and PackAssetLoader.is_text_render(jtex), "JPEG parser skips 0xff fill bytes to detect COM")
+	var standalone_path := jpg_dir.path_join("standalone.jpg")
+	var sf := FileAccess.open(standalone_path, FileAccess.WRITE)
+	sf.store_buffer(PackedByteArray([0xff, 0xd8, 0xff, 0x01, 0xff, 0xd0, 0xff, 0xd8, 0xff, 0xff, 0xfe, 0, comment.size() + 2]))
+	sf.store_buffer(comment)
+	sf.store_buffer(PackedByteArray([0xff, 0xd9]))
+	sf.close()
+	_assert(jloader._has_text_render_comment(standalone_path), "JPEG parser skips standalone markers 0x01 and 0xd0..0xd8 before COM")
+	var trunc_path := jpg_dir.path_join("trunc.jpg")
+	var tf := FileAccess.open(trunc_path, FileAccess.WRITE)
+	tf.store_buffer(PackedByteArray([0xff, 0xd8, 0xff, 0xff, 0xfe]))
+	tf.close()
+	_assert(not jloader._has_text_render_comment(trunc_path), "JPEG parser safely guards EOF after 0xff fill bytes")
+	DirAccess.remove_absolute(standalone_path)
+	DirAccess.remove_absolute(trunc_path)
+	DirAccess.remove_absolute(jpg_dir.path_join("marker.jpg"))
+	DirAccess.remove_absolute(jpg_dir)
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(jpg_root))
+
+	# 3. CardView hidden attachment & invisible label clear
+	var cv := CardView.new()
+	root.add_child(cv)
+	cv.setup("demo-elements", {"ref": {"entityId": "u1"}, "cardId": cid, "attachments": [{"hidden": true}]}, i18n, assets, cos)
+	_assert("Face-Down Card" in cv._attach_label.text, "Hidden attachment displays Face-Down Card directly")
+	cv.setup("demo-elements", {"ref": {"entityId": "u1"}, "hidden": true}, i18n, assets, cos)
+	_assert(cv._title_label.text == "" and cv._attach_label.text == "" and not cv._attach_strip.visible,
+		"Reusing CardView as hidden clears invisible label text")
+	cv.queue_free()
+
+	# 4. PromptOverlay deck search candidateMeta (with orientation: face_down) & InspectorPanel persistence + art dialog close
+	var overlay := PromptOverlay.new()
+	root.add_child(overlay)
+	var deck_proj := _make_sample_projection("1v1", "demo-elements", cid)
+	deck_proj["matchId"] = "m-1"
+	deck_proj["zones"].append({"zoneId": "deck", "ownerSeat": 0, "visibility": "hidden", "count": 2, "entities": []})
+	var search_prompt := {
+		"promptId": "deck-search",
+		"kind": "select_entities",
+		"label": {"en": "Search Deck"},
+		"min": 0,
+		"max": 1,
+		"candidateRefs": [{"entityId": "d-1"}],
+		"candidateMeta": {"d-1": {"cardId": cid, "zoneId": "deck", "ownerSeat": 0, "orientation": "face_down"}},
+	}
+	deck_proj["legalActions"] = {"prompt": search_prompt, "actions": []}
+	overlay.show_prompt(search_prompt, i18n, [], deck_proj, assets)
+	var deck_cb := overlay._options_box.get_child(0) as CheckBox
+	var cname := i18n.resolve_text(assets.get_card_meta("demo-elements", cid).get("name", cid))
+	_assert(cname in deck_cb.text, "PromptOverlay displays visible server candidateMeta for deck search even with orientation=face_down")
+	overlay.queue_free()
+
+	var shell := AppShell.new()
+	shell.settings_path_override = SETTINGS
+	shell.profile_path_override = PROFILE
+	var desktop := _desktop(shell)
+	shell.assets.register_client_pack(assets.get_pack("demo-elements"))
+	var insp := shell.tabletop_scene._inspector
+	shell._switch_page("tabletop")
+	shell.tabletop_scene.apply_projection(deck_proj)
+	await process_frame
+	insp.inspect_card("demo-elements", {"ref": {"entityId": "d-1"}, "cardId": cid}, assets.get_card_meta("demo-elements", cid))
+	_assert(insp._card_name.text == cname, "Inspector inspects deck search card")
+	insp.update_match_state(deck_proj, false, 0)
+	_assert(insp._card_name.text == cname, "Inspector preserves inspection for active prompt candidateMeta with same viewer & promptId")
+	var next_match_proj := deck_proj.duplicate(true)
+	next_match_proj["matchId"] = "m-2"
+	insp.update_match_state(next_match_proj, false, 0)
+	_assert(insp._card_name.text != cname, "Inspector clears inspection on matchId change")
+
+	var art_img := Image.create(20, 20, false, Image.FORMAT_RGB8)
+	var art_tex := ImageTexture.create_from_image(art_img)
+	insp._art_preview.texture = art_tex
+	insp._enlarge_art()
+	_assert(insp._art_dialog.visible and insp._large_art.texture == art_tex, "Enlarged art dialog opens")
+	insp.set_interaction_locked(true)
+	_assert(not insp._art_dialog.visible and insp._large_art.texture == null, "set_interaction_locked(true) closes art dialog and clears texture")
+	insp.set_interaction_locked(false)
+	insp._art_preview.texture = art_tex
+	insp._enlarge_art()
+	insp.hide()
+	_assert(not insp._art_dialog.visible and insp._large_art.texture == null, "Hiding InspectorPanel closes art dialog and clears texture (NOTIFICATION_VISIBILITY_CHANGED)")
+	insp.show()
+	insp._art_preview.texture = art_tex
+	insp._enlarge_art()
+	shell._switch_page("lobby")
+	_assert(not insp._art_dialog.visible and insp._large_art.texture == null, "AppShell._switch_page closes art dialog and clears texture")
+	desktop.queue_free()
+
+	# 5. CardTableSurface PR #12 fixes: shared band, null visibility/ownerScope, 4P FFA vertical fit, hand_panel visibility, teammate hand per-card + multi-mate + click, multi-action drop
+	var surface := CardTableSurface.new()
+	var s_desktop := _desktop(surface)
+	var ffa4 := {
+		"packId": "demo-elements",
+		"turnNumber": 1,
+		"phase": "main",
+		"revision": 1,
+		"viewer": {"kind": "seat", "seatIndex": 0},
+		"topology": {
+			"layoutMode": "ffa_ring",
+			"seatCount": 4,
+			"cardZones": [
+				{"zoneId": "", "anchor": "front_row"},
+				{"anchor": "front_row"},
+				{"zoneId": "secret", "anchor": "front_row", "visibility": "hidden"},
+				{"zoneId": "shared_row", "label": {"en": "Shared Row"}, "owner": "shared", "visibility": null, "anchor": "front_row"},
+				{"zoneId": "front", "label": {"en": "Front"}, "owner": "seat", "visibility": "public", "anchor": "front_row"},
+				{"zoneId": "back", "label": {"en": "Back"}, "owner": "seat", "visibility": "public", "anchor": "back_row"},
+			],
+		},
+		"seats": [{"seatIndex": 0}, {"seatIndex": 1}, {"seatIndex": 2}, {"seatIndex": 3}],
+		"teams": [
+			{"teamId": "seat-0", "seats": [0]},
+			{"teamId": "seat-1", "seats": [1]},
+			{"teamId": "seat-2", "seats": [2]},
+			{"teamId": "seat-3", "seats": [3]},
+		],
+		"zones": [
+			{"zoneId": "shared_row", "ownerScope": "shared", "visibility": null, "entities": [{"ref": {"entityId": "sh-1"}, "cardId": cid}]},
+			{"zoneId": "secret", "ownerScope": "seat", "ownerSeat": 0, "entities": [{"ref": {"entityId": "sec-1"}, "cardId": cid}]},
+			{"zoneId": "shields", "ownerSeat": 1, "count": 4, "entities": []},
+			{"zoneId": "front", "ownerScope": null, "ownerSeat": 0, "entities": [{"ref": {"entityId": "f-0"}, "cardId": cid}]},
+			{"zoneId": "back", "ownerSeat": 0, "entities": [{"ref": {"entityId": "b-0"}, "cardId": cid}]},
+			{"zoneId": "front", "ownerSeat": 1, "entities": [{"ref": {"entityId": "f-1"}, "cardId": cid}]},
+			{"zoneId": "back", "ownerSeat": 1, "entities": [{"ref": {"entityId": "b-1"}, "cardId": cid}]},
+			{"zoneId": "front", "ownerSeat": 2, "entities": [{"ref": {"entityId": "f-2"}, "cardId": cid}]},
+			{"zoneId": "back", "ownerSeat": 2, "entities": [{"ref": {"entityId": "b-2"}, "cardId": cid}]},
+			{"zoneId": "front", "ownerSeat": 3, "entities": [{"ref": {"entityId": "f-3"}, "cardId": cid}]},
+			{"zoneId": "back", "ownerSeat": 3, "entities": [{"ref": {"entityId": "b-3"}, "cardId": cid}]},
+			{"zoneId": "hand", "ownerSeat": 0, "count": 1, "entities": [{"ref": {"entityId": "h-0"}, "cardId": cid, "hidden": false}]},
+		],
+		"legalActions": {
+			"actions": [
+				{"intentKind": "pair_a", "sourceRef": {"entityId": "h-0"}, "validTargetRefs": [{"entityId": "f-0"}], "label": {"en": "Pair A"}},
+				{"intentKind": "pair_b", "sourceRef": {"entityId": "h-0"}, "validTargetRefs": [{"entityId": "f-0"}], "label": {"en": "Pair B"}},
+			],
+		},
+	}
+	surface.render_projection(ffa4, i18n, assets, cos, [], {}, false)
+	await process_frame
+	await process_frame
+	_assert(surface._shared_panel.visible and _card_by_id(surface, "sh-1") != null, "Shared public field row renders in dedicated shared band")
+	_assert(_card_by_id(surface, "sec-1") == null, "Non-public field spec filtered out")
+	_assert(surface._hand_panel.visible, "Hand panel visible for seat viewer")
+	_assert(_visible_labels(surface).any(func(lbl): return "Shields: 4" in lbl), "owner_seat resolves seat-keyed shields even when projection.teams present")
+	var all_fit_x := true
+	for card in _visible_cards(surface):
+		var rect := card.get_global_rect()
+		var parent := card.get_parent()
+		while parent is Control:
+			var pctrl := parent as Control
+			if pctrl.clip_contents:
+				var prect := pctrl.get_global_rect()
+				if rect.position.x < prect.position.x - 0.5 or rect.end.x > prect.end.x + 0.5:
+					all_fit_x = false
+			parent = parent.get_parent()
+		if rect.position.x < 0.0 or rect.end.x > s_desktop.size.x:
+			all_fit_x = false
+	_assert(all_fit_x, "4P FFA multi-row cards fit horizontally inside 1424x824 desktop bounds without clipping")
+
+	# Multi-action drop opens _action_bar instead of silently firing first
+	var drop_intents: Array = []
+	surface.action_triggered.connect(func(intent: Dictionary) -> void: drop_intents.append(intent))
+	var hand_cv := _card_by_id(surface, "h-0")
+	hand_cv.card_dropped_on_entity.emit({"entity": {"ref": {"entityId": "h-0"}}}, {"ref": {"entityId": "f-0"}})
+	_assert(drop_intents.is_empty() and surface._action_bar.visible and surface._action_bar.get_child_count() >= 2,
+		"Multi-action drag-drop opens _action_bar instead of firing first action")
+	(surface._action_bar.get_child(1) as Button).pressed.emit()
+	_assert(drop_intents.size() == 1 and drop_intents[0].get("kind") == "pair_b", "Choosing second drag-drop action submits pair_b")
+
+	# Spectator hides hand_panel
+	var spec_ffa := ffa4.duplicate(true)
+	spec_ffa["viewer"] = {"kind": "spectator"}
+	surface.render_projection(spec_ffa, i18n, assets, cos, [], {}, false)
+	_assert(not surface._hand_panel.visible, "hand_panel hidden for spectator")
+
+	# Teammate hand strip: hidden ents[0] + visible ents[1], multiple teammates preserving MateTitle, card_clicked connected
+	var mate_proj := _make_sample_projection("team_2v2", "demo-elements", cid)
+	mate_proj["seats"].append({"seatIndex": 4, "teamId": "team-a", "eliminated": false})
+	mate_proj["teams"][0]["seats"] = [0, 1, 4]
+	mate_proj["zones"][7] = {
+		"zoneId": "hand",
+		"ownerSeat": 1,
+		"count": 2,
+		"entities": [
+			{"ref": {"entityId": "mh-hid"}, "hidden": true},
+			{"ref": {"entityId": "mh-vis"}, "cardId": cid, "hidden": false},
+		],
+	}
+	mate_proj["zones"].append({
+		"zoneId": "hand",
+		"ownerSeat": 4,
+		"count": 1,
+		"entities": [{"ref": {"entityId": "mh-vis2"}, "cardId": cid, "hidden": false}],
+	})
+	var mate_clicks: Array = []
+	surface.entity_clicked.connect(func(e: Dictionary, _m: Dictionary) -> void: mate_clicks.append(e))
+	surface.render_projection(mate_proj, i18n, assets, cos, [], {}, false)
+	var mate_title := (surface._teammate_hand_panel.find_child("MateTitle", true, false) as Label).text
+	_assert(surface._teammate_hand_panel.visible and surface._teammate_hand_row.get_child_count() == 3,
+		"Teammate hand strip checks hiddenness per card rather than only ents[0]")
+	_assert("P2 — 2" in mate_title and "P5 — 1" in mate_title, "Multiple teammates do not overwrite MateTitle")
+	var vis_mate_cv := surface._teammate_hand_row.get_child(1) as CardView
+	vis_mate_cv.card_clicked.emit(vis_mate_cv.entity, vis_mate_cv.card_meta)
+	_assert(mate_clicks.size() == 1 and TcgUtils.ref_id(mate_clicks[0].get("ref")) == "mh-vis",
+		"Teammate hand CardView connects card_clicked")
+	s_desktop.queue_free()
+
+func _make_layout_projection(mode: String, seat_count: int, multi_row: bool, cid: String) -> Dictionary:
+	var seats := []
+	var teams := []
+	var zones := []
+	if mode == "team_2v2":
+		seats = [
+			{"seatIndex": 0, "teamId": "team-a"},
+			{"seatIndex": 1, "teamId": "team-a"},
+			{"seatIndex": 2, "teamId": "team-b"},
+			{"seatIndex": 3, "teamId": "team-b"},
+		]
+		teams = [
+			{"teamId": "team-a", "seats": [0, 1], "leaderSeat": 0},
+			{"teamId": "team-b", "seats": [2, 3], "leaderSeat": 2},
+		]
+	else:
+		for i in range(seat_count):
+			seats.append({"seatIndex": i, "teamId": "seat-%d" % i})
+			teams.append({"teamId": "seat-%d" % i, "seats": [i], "leaderSeat": i})
+	var card_zones := []
+	if multi_row:
+		card_zones = [
+			{"zoneId": "front", "label": {"en": "Front"}, "owner": "seat", "visibility": "public", "anchor": "front_row"},
+			{"zoneId": "back", "label": {"en": "Back"}, "owner": "seat", "visibility": "public", "anchor": "back_row"},
+		]
+		for i in range(seat_count):
+			zones.append({"zoneId": "front", "ownerScope": "seat", "ownerSeat": i, "entities": [{"ref": {"entityId": "f-%d" % i}, "cardId": cid}]})
+			zones.append({"zoneId": "back", "ownerScope": "seat", "ownerSeat": i, "entities": [{"ref": {"entityId": "b-%d" % i}, "cardId": cid}]})
+	else:
+		card_zones = [{"zoneId": "battle", "label": {"en": "Battle"}, "owner": "team" if mode == "team_2v2" else "seat", "visibility": "public", "anchor": "front_row"}]
+		for t in teams:
+			var tid: String = t["teamId"]
+			var owner_s: int = t["seats"][0]
+			zones.append({"zoneId": "battle", "teamId": tid, "ownerSeat": owner_s, "entities": [{"ref": {"entityId": "u-%s" % tid}, "cardId": cid}]})
+	zones.append({"zoneId": "hand", "ownerSeat": 0, "count": 2, "entities": [
+		{"ref": {"entityId": "h-0"}, "cardId": cid, "hidden": false},
+		{"ref": {"entityId": "h-1"}, "cardId": cid, "hidden": false},
+	]})
+	return {
+		"packId": "demo-elements",
+		"turnNumber": 1,
+		"phase": "main",
+		"revision": 1,
+		"viewer": {"kind": "seat", "seatIndex": 0},
+		"topology": {"layoutMode": mode, "seatCount": seat_count, "cardZones": card_zones},
+		"seats": seats,
+		"teams": teams,
+		"zones": zones,
+		"legalActions": {"actions": []},
+	}
+
+func _test_multi_resolution_layouts(assets: PackAssetLoader) -> void:
+	var cid := str(assets.list_cards("demo-elements")[0]["cardId"])
+	var i18n := TcgI18n.new()
+	var cos := CosmeticsManager.new()
+	cos.settings_path = SETTINGS
+	var resolutions := [Vector2i(1280, 720), Vector2i(1440, 900), Vector2i(1920, 1080)]
+	var configs := [
+		["1v1", 2, false],
+		["1v1", 2, true],
+		["team_2v2", 4, false],
+		["team_2v2", 4, true],
+		["ffa_ring", 3, false],
+		["ffa_ring", 3, true],
+		["ffa_ring", 4, false],
+		["ffa_ring", 4, true],
+	]
+	for res in resolutions:
+		var table := TabletopScene.new()
+		var desktop := SubViewport.new()
+		desktop.size = res
+		desktop.gui_embed_subwindows = true
+		root.add_child(desktop)
+		desktop.add_child(table)
+		table.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		var service := _session()
+		table.bind_services(service, i18n, assets, cos)
+		for cfg in configs:
+			var proj := _make_layout_projection(cfg[0], cfg[1], cfg[2], cid)
+			table.apply_projection(proj)
+			await process_frame
+			await process_frame
+			var cards := _visible_cards(table)
+			var no_x_clip := true
+			for card in cards:
+				var rect := card.get_global_rect()
+				if rect.position.x < 0.0 or rect.end.x > float(res.x):
+					no_x_clip = false
+					break
+				var parent := card.get_parent()
+				while parent is Control:
+					var pctrl := parent as Control
+					if pctrl.clip_contents:
+						var prect := pctrl.get_global_rect()
+						if rect.position.x < prect.position.x - 0.5 or rect.end.x > prect.end.x + 0.5:
+							no_x_clip = false
+							break
+					parent = parent.get_parent()
+				if not no_x_clip:
+					break
+			_assert(cards.size() >= 4 and no_x_clip,
+				"Layout %s (%dP, multi_row=%s) renders without horizontal clipping at %dx%d" % [cfg[0], cfg[1], str(cfg[2]), res.x, res.y])
+		desktop.queue_free()
+		service.queue_free()
+
+func _test_large_deck_lab_catalog() -> void:
+	var assets := PackAssetLoader.new()
+	var cards := {}
+	for i in range(1200):
+		var cid := "BIG-%04d" % i
+		cards[cid] = {
+			"cardId": cid,
+			"cardType": "unit" if i % 3 != 0 else "command",
+			"colors": ["red"] if i % 2 == 0 else ["blue"],
+			"name": {"en": "Card %d" % i, "ja": "カード%d" % i},
+			"traits": ["alpha" if i % 5 == 0 else "beta"],
+			"text": {"en": "Effect %d" % i},
+		}
+	assets.register_client_pack({
+		"manifest": {"packId": "big-pack", "formats": [{"formatId": "std", "name": {"en": "Std"}, "deckRules": {"sections": [{"sectionId": "main", "minCards": 1, "maxCards": 50}]}}]},
+		"catalog": {"cards": cards},
+	})
+	var lab := DeckLabScene.new()
+	root.add_child(lab)
+	var cos := CosmeticsManager.new()
+	cos.settings_path = SETTINGS
+	lab.bind_services(null, TcgI18n.new(), assets, cos)
+	lab.load_pack("big-pack")
+	_assert(lab._catalog_entries.size() == 1200 and lab._filtered_entries.size() == 1200 and lab._catalog_grid.get_child_count() == 40,
+		"DeckLab indexes 1200 cards cleanly and renders page 1 (40 cards)")
+	lab._next_btn.pressed.emit()
+	_assert(lab._catalog_page == 1 and lab._catalog_grid.get_child_count() == 40, "Pagination reuses cached filtered entries on 1200-card catalog")
+	lab._search_edit.text = "カード1199"
+	lab._reset_catalog()
+	_assert(lab._filtered_entries.size() == 1 and lab._filtered_entries[0]["cid"] == "BIG-1199",
+		"Pre-indexed search_blob matches JA name on 1200-card catalog")
+	lab._search_edit.text = ""
+	lab._type_opt.select(1) # command
+	lab._color_opt.select(2) # red
+	lab._reset_catalog()
+	_assert(lab._filtered_entries.size() == 200, "Combined type + color filter returns exact count (1200/6=200) on large catalog")
+	lab.queue_free()

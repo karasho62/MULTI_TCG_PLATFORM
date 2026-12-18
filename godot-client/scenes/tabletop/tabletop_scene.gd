@@ -19,6 +19,8 @@ var _arrow: TargetingArrow
 var _fx_bus: AnimationAudioBus
 var _series_banner: PanelContainer
 var _series_label: Label
+var _wait_banner: PanelContainer
+var _wait_label: Label
 var _last_projection: Dictionary = {}
 
 func _init() -> void:
@@ -49,6 +51,18 @@ func _build_ui() -> void:
 	_series_label.add_theme_color_override("font_color", Color("#fde68a"))
 	_series_banner.add_child(_series_label)
 	left_col.add_child(_series_banner)
+
+	_wait_banner = PanelContainer.new()
+	_wait_banner.visible = false
+	_wait_banner.add_theme_stylebox_override(
+		"panel",
+		TcgThemeFactory.make_panel_style(Color("#111b2e"), TcgThemeFactory.BORDER_SUBTLE, 6, 1, 6),
+	)
+	_wait_label = Label.new()
+	_wait_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_wait_label.add_theme_color_override("font_color", Color("#93c5fd"))
+	_wait_banner.add_child(_wait_label)
+	left_col.add_child(_wait_banner)
 
 	_surface = CardTableSurface.new()
 	_surface.entity_hovered.connect(_on_entity_hovered)
@@ -97,28 +111,82 @@ func bind_services(
 	p_assets: PackAssetLoader,
 	p_cosmetics: CosmeticsManager
 ) -> void:
+	if session != null:
+		if session.match_changed.is_connected(_on_session_match_changed):
+			session.match_changed.disconnect(_on_session_match_changed)
+		if session.hotseat_switch_pending.is_connected(_on_hotseat_switch_pending):
+			session.hotseat_switch_pending.disconnect(_on_hotseat_switch_pending)
+		if session.hotseat_seat_confirmed.is_connected(_on_hotseat_seat_confirmed):
+			session.hotseat_seat_confirmed.disconnect(_on_hotseat_seat_confirmed)
+		if session.ws_error.is_connected(_on_session_ws_error):
+			session.ws_error.disconnect(_on_session_ws_error)
+		if session.projection_received.is_connected(apply_projection):
+			session.projection_received.disconnect(apply_projection)
+		if session.clocks_received.is_connected(_on_clocks_received):
+			session.clocks_received.disconnect(_on_clocks_received)
+		if session.receipt_received.is_connected(_on_receipt):
+			session.receipt_received.disconnect(_on_receipt)
+		if session.replay_saved.is_connected(_on_replay_saved):
+			session.replay_saved.disconnect(_on_replay_saved)
+		if session.session_refreshed.is_connected(_on_session_refreshed):
+			session.session_refreshed.disconnect(_on_session_refreshed)
+		if session.socket_connected.is_connected(_on_socket_connected):
+			session.socket_connected.disconnect(_on_socket_connected)
+		if session.socket_disconnected.is_connected(_on_socket_disconnected):
+			session.socket_disconnected.disconnect(_on_socket_disconnected)
 	session = p_session
 	i18n = p_i18n
+	if assets and assets.textures_cleared.is_connected(refresh_locale):
+		assets.textures_cleared.disconnect(refresh_locale)
 	assets = p_assets
+	if assets:
+		assets.textures_cleared.connect(refresh_locale)
 	cosmetics = p_cosmetics
 	_fx_bus.cosmetics = cosmetics
 	_inspector.configure(i18n, assets, cosmetics)
 
-	session.match_changed.connect(func(_id: String, _spectate: bool, _hotseat: bool) -> void: reset_for_match())
-	session.hotseat_switch_pending.connect(_on_hotseat_switch_pending)
-	session.hotseat_seat_confirmed.connect(func(_seat: int) -> void: _set_locked(false))
-	session.ws_error.connect(func(code: int, message: String) -> void:
-		var msg := "[WS Error] %d: %s" % [code, message]
-		_inspector.append_log(msg)
-		_fx_bus.show_banner(msg, TcgThemeFactory.GLOW_ATTACK)
-	)
-	session.projection_received.connect(apply_projection)
-	session.clocks_received.connect(func(c: Dictionary) -> void: _inspector.update_clocks(c))
-	session.receipt_received.connect(_on_receipt)
-	session.replay_saved.connect(func(info: Dictionary) -> void:
-		_inspector.append_log("Replay saved: %s" % TcgUtils.as_string(info.get("replayId", "")))
-		_fx_bus.show_banner("MATCH FINISHED — REPLAY SAVED", TcgThemeFactory.GLOW_LINK)
-	)
+	if session != null:
+		session.match_changed.connect(_on_session_match_changed)
+		session.hotseat_switch_pending.connect(_on_hotseat_switch_pending)
+		session.hotseat_seat_confirmed.connect(_on_hotseat_seat_confirmed)
+		session.ws_error.connect(_on_session_ws_error)
+		session.projection_received.connect(apply_projection)
+		session.clocks_received.connect(_on_clocks_received)
+		session.receipt_received.connect(_on_receipt)
+		session.replay_saved.connect(_on_replay_saved)
+		session.session_refreshed.connect(_on_session_refreshed)
+		session.socket_connected.connect(_on_socket_connected)
+		session.socket_disconnected.connect(_on_socket_disconnected)
+
+func _on_session_refreshed(_uid: String, _uname: String) -> void:
+	_inspector.append_log("Session token refreshed")
+
+func _on_socket_connected() -> void:
+	_inspector.append_log("Socket connected")
+
+func _on_socket_disconnected() -> void:
+	var reconnecting := session != null and session.auto_reconnect
+	var msg := "Socket disconnected — reconnecting..." if reconnecting else "Socket disconnected"
+	_inspector.append_log(msg)
+	_fx_bus.show_banner(msg, Color("#fbbf24") if reconnecting else TcgThemeFactory.GLOW_ATTACK)
+
+func _on_session_match_changed(_id: String, _spectate: bool, _hotseat: bool) -> void:
+	reset_for_match()
+
+func _on_hotseat_seat_confirmed(_seat: int) -> void:
+	_set_locked(false)
+
+func _on_session_ws_error(code: int, message: String) -> void:
+	var msg := "[WS Error] %d: %s" % [code, message]
+	_inspector.append_log(msg)
+	_fx_bus.show_banner(msg, TcgThemeFactory.GLOW_ATTACK)
+
+func _on_clocks_received(c: Dictionary) -> void:
+	_inspector.update_clocks(c)
+
+func _on_replay_saved(info: Dictionary) -> void:
+	_inspector.append_log("Replay saved: %s" % TcgUtils.as_string(info.get("replayId", "")))
+	_fx_bus.show_banner("MATCH FINISHED — REPLAY SAVED", TcgThemeFactory.GLOW_LINK)
 
 func set_series_banner(text: String) -> void:
 	_series_label.text = text
@@ -135,6 +203,7 @@ func reset_for_match() -> void:
 	_prompt_overlay.show_prompt({}, i18n)
 	_set_locked(false)
 	set_series_banner("")
+	_wait_banner.visible = false
 
 func _on_hotseat_switch_pending(_target_seat: int) -> void:
 	_set_locked(true)
@@ -142,6 +211,7 @@ func _on_hotseat_switch_pending(_target_seat: int) -> void:
 	_inspector.clear_inspection()
 	_surface.clear_board()
 	_prompt_overlay.show_prompt({}, i18n)
+	_wait_banner.visible = false
 
 func apply_projection(projection: Dictionary) -> void:
 	if session != null and session.is_hotseat_mode and session.pending_hotseat_seat >= 0:
@@ -181,6 +251,21 @@ func _rerender() -> void:
 	)
 	var can_rematch := session != null and session.active_room_code != ""
 	_inspector.update_match_state(_last_projection, is_hotseat, hotseat_seat, can_rematch)
+	_update_waiting_banner()
+
+func _update_waiting_banner() -> void:
+	if _last_projection.is_empty():
+		_wait_banner.visible = false
+		return
+	var is_seat := TcgUtils.as_string(TcgUtils.as_dict(_last_projection.get("viewer")).get("kind")) == "seat"
+	var is_game_over := _last_projection.get("gameOver") is Dictionary
+	var legal := TcgUtils.as_dict(_last_projection.get("legalActions"))
+	var has_prompt := not TcgUtils.as_dict(legal.get("prompt")).is_empty()
+	var has_actions := not TcgUtils.as_array(legal.get("actions")).is_empty()
+	var waiting := is_seat and not is_game_over and not has_prompt and not has_actions
+	_wait_banner.visible = waiting
+	if waiting and i18n != null:
+		_wait_label.text = i18n.tr_key("table.waiting_opponent")
 
 func refresh_locale() -> void:
 	_inspector.refresh_locale()

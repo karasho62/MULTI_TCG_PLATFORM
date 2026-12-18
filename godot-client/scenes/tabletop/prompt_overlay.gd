@@ -168,13 +168,25 @@ func show_prompt(
 			var proj_hit := TcgUtils.find_projection_entity(projection, cand)
 			var zone_ent := TcgUtils.as_dict(proj_hit.get("entity", {}))
 
-			var card_id := TcgUtils.as_string(c_meta.get("cardId", zone_ent.get("cardId", "")))
-			var zone_id := TcgUtils.as_string(c_meta.get("zoneId", zone_ent.get("zoneId", proj_hit.get("zoneId", ""))))
-			var orientation := TcgUtils.as_string(c_meta.get("orientation", zone_ent.get("orientation", "")))
+			var meta_identifies_card := TcgUtils.as_nonempty_string(c_meta.get("cardId")) != "" or c_meta.has("label")
+			var has_visible_meta := meta_identifies_card and not TcgUtils.as_bool(c_meta.get("hidden"))
+			var concealed_attachment := TcgUtils.as_bool(proj_hit.get("isAttachment")) and TcgUtils.is_entity_hidden(zone_ent)
+			var hidden := TcgUtils.as_bool(c_meta.get("hidden")) or concealed_attachment or (not has_visible_meta and (TcgUtils.is_entity_hidden(c_meta) or TcgUtils.is_entity_hidden(zone_ent)))
+
+			var card_id := TcgUtils.as_nonempty_string(c_meta.get("cardId"))
+			if card_id == "":
+				card_id = TcgUtils.as_nonempty_string(zone_ent.get("cardId"))
+			var zone_id := TcgUtils.as_nonempty_string(c_meta.get("zoneId"))
+			if zone_id == "":
+				zone_id = TcgUtils.as_nonempty_string(zone_ent.get("zoneId"))
+			if zone_id == "":
+				zone_id = TcgUtils.as_nonempty_string(proj_hit.get("zoneId"))
+			var orientation := TcgUtils.as_nonempty_string(c_meta.get("orientation"))
+			if orientation == "":
+				orientation = TcgUtils.as_nonempty_string(zone_ent.get("orientation"))
 			var stats := TcgUtils.as_dict(c_meta.get("stats"))
 			if stats.is_empty():
 				stats = TcgUtils.as_dict(zone_ent.get("stats"))
-			var hidden := TcgUtils.is_entity_hidden(zone_ent) or TcgUtils.is_entity_hidden(c_meta)
 			if hidden:
 				card_id = ""
 				stats = {}
@@ -209,14 +221,18 @@ func show_prompt(
 			cb.set_meta("base_text", cb.text)
 			cb.disabled = not _allow_manual or _max_n <= 0
 			var captured_ref: Dictionary = cand
-			var hover_entity: Dictionary = zone_ent.duplicate() if not zone_ent.is_empty() else {
-				"ref": captured_ref,
-				"cardId": card_id,
-				"zoneId": zone_id,
-				"ownerSeat": TcgUtils.as_int(c_meta.get("ownerSeat", 0)),
-				"orientation": orientation,
-				"stats": stats,
-			}
+			var hover_entity: Dictionary
+			if not zone_ent.is_empty() and not TcgUtils.is_entity_hidden(zone_ent):
+				hover_entity = zone_ent.duplicate()
+			else:
+				hover_entity = {
+					"ref": captured_ref,
+					"cardId": card_id,
+					"zoneId": zone_id,
+					"ownerSeat": TcgUtils.as_int(c_meta.get("ownerSeat", 0)),
+					"orientation": "" if (not hidden and orientation == "face_down") else orientation,
+					"stats": stats,
+				}
 			var hover_meta: Dictionary = card_meta.duplicate() if not card_meta.is_empty() else {
 				"cardId": card_id,
 				"name": display_name,
