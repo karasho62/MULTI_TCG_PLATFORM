@@ -278,7 +278,8 @@ func _refresh_via_token(attempt_id: int) -> void:
 			err_reason = "Invalid refresh response"
 		if not transient:
 			refresh_token = ""
-		if device_id != "" and user_id != "":
+		var skip_device_fallback := (code == 429 or res == HTTPRequest.RESULT_TIMEOUT)
+		if not skip_device_fallback and device_id != "" and user_id != "":
 			_refresh_via_device(attempt_id)
 		else:
 			_fail_refresh(err_reason, transient, attempt_id)
@@ -703,11 +704,22 @@ func _handle_ws_frame(raw: String) -> void:
 	var parsed := TcgUtils.as_dict(JSON.parse_string(raw))
 	if parsed.get("error") is Dictionary:
 		var err_d: Dictionary = parsed["error"]
+		var err_code := TcgUtils.as_int(err_d.get("code"), -1)
+		var err_msg := TcgUtils.as_string(err_d.get("message"), "WebSocket error")
+		var lower_msg := err_msg.to_lower()
+		var unrecoverable_match := active_match_id != "" and (
+			"match not found" in lower_msg
+			or "match_gone" in lower_msg
+			or "match gone" in lower_msg
+			or "match_closing" in lower_msg
+			or (last_projection.is_empty() and ("not found" in lower_msg or err_code == 5))
+		)
 		if is_hotseat_mode and pending_hotseat_seat >= 0:
 			pending_hotseat_seat = -1
 			hotseat_seat_confirmed.emit(hotseat_view_seat)
-		ws_error.emit(TcgUtils.as_int(err_d.get("code"), -1),
-			TcgUtils.as_string(err_d.get("message"), "WebSocket error"))
+		ws_error.emit(err_code, err_msg)
+		if unrecoverable_match:
+			_reset_match()
 		return
 	if active_match_id == "" or not parsed.get("match_data") is Dictionary:
 		return

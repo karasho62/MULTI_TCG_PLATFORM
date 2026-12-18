@@ -249,12 +249,19 @@ export type LlmCardGenerationOutcome = {
   error?: string;
 };
 
+export type LlmRetryStats = {
+  attempts: number;
+  retriedRequests: number;
+  totalRetryDelayMs: number;
+};
+
 export type LlmGenerateResult = {
   packId: string;
   provider: LlmProviderKind;
   model: string;
   dryRun: boolean;
   outcomes: LlmCardGenerationOutcome[];
+  retryStats?: LlmRetryStats;
 };
 
 export type AgentBatchCardItem = {
@@ -390,6 +397,12 @@ export type DoctorPackCheck = {
 
 export type StudioRuntimeMode = "workspace" | "container";
 
+export type StudioCacheCounts = {
+  cardFiles: number;
+  catalogIndexes: number;
+  authoringStores: number;
+};
+
 export type StudioRuntimeInfo = {
   mode: StudioRuntimeMode;
   hasNpm: boolean;
@@ -400,6 +413,12 @@ export type StudioRuntimeInfo = {
   writableSettings: boolean;
   writablePacksCount: number;
   readOnlyPacksCount: number;
+  uptimeSec?: number;
+  rssBytes?: number;
+  activeSseStreams?: number;
+  activeJobs?: number;
+  historyJobs?: number;
+  cacheCounts?: StudioCacheCounts;
 };
 
 export type DoctorReport = {
@@ -517,6 +536,7 @@ export type StudioErrorCode =
   | "LLM_INVALID_JSON"
   | "LLM_NETWORK_ERROR"
   | "LLM_NOT_CONFIGURED"
+  | "LLM_RATE_LIMITED"
   | "LLM_TIMEOUT"
   | "LLM_UPSTREAM_ERROR"
   | "MANIFEST_NOT_FOUND"
@@ -540,6 +560,7 @@ export type StudioErrorCode =
   | "REQUEST_ABORTED"
   | "REVISION_CONFLICT"
   | "SHUTDOWN"
+  | "SSE_CLIENT_LIMIT"
   | "UNKNOWN_FORMAT"
   | "UNKNOWN_TASK"
   | "UNSAFE_COMMAND"

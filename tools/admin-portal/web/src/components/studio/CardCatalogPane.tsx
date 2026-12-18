@@ -138,6 +138,7 @@ export const CardCatalogPane = memo(function CardCatalogPane({
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const rowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
+  const pendingRowFocusRef = useRef(false);
   const [focusedCardId, setFocusedCardId] = useState<string | null>(null);
   const [pageInput, setPageInput] = useState(() => String(page + 1));
 
@@ -147,7 +148,14 @@ export const CardCatalogPane = memo(function CardCatalogPane({
 
   useEffect(() => {
     rowRefs.current.length = pagedCards.length;
-  }, [pagedCards.length]);
+    if (!loading && pendingRowFocusRef.current && pagedCards.length > 0) {
+      pendingRowFocusRef.current = false;
+      setFocusedCardId(pagedCards[0]!.card.cardId);
+      const firstRow = rowRefs.current[0];
+      firstRow?.focus();
+      firstRow?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [loading, pagedCards]);
 
   const commitPageJump = useCallback(() => {
     const trimmed = pageInput.trim();
@@ -198,11 +206,13 @@ export const CardCatalogPane = memo(function CardCatalogPane({
       }
       if (e.key === "PageDown" && page + 1 < totalPages) {
         e.preventDefault();
+        pendingRowFocusRef.current = true;
         onPageChange(page + 1);
         return;
       }
       if (e.key === "PageUp" && page > 0) {
         e.preventDefault();
+        pendingRowFocusRef.current = true;
         onPageChange(page - 1);
         return;
       }

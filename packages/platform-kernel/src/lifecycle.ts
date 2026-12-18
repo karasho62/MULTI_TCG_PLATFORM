@@ -159,11 +159,14 @@ export class LifecycleClockManager {
   setPhase(phase: RoomPhase, nowMs: number): void {
     const safeNow = this.settleElapsed(this.lastFacts, nowMs);
     this.phase = phase;
-    if (phase === "playing")
-      for (const seat of this.seats) {
-        if (!seat.connected && seat.reconnectDeadlineMs === null)
+    if (phase === "playing") {
+      for (let i = 0; i < this.seats.length; i++) {
+        const seat = this.seats[i]!;
+        if (!seat.connected && seat.reconnectDeadlineMs === null) {
           seat.reconnectDeadlineMs = safeNow + this.budgets.reconnectBudgetMs;
+        }
       }
+    }
   }
 
   getPhase(): RoomPhase {
@@ -192,7 +195,8 @@ export class LifecycleClockManager {
     const safeNow = this.settleElapsed(this.lastFacts, nowMs);
     if (facts.turnNumber !== this.lastTurnNumber) {
       this.lastTurnNumber = facts.turnNumber;
-      for (const s of this.seats) {
+      for (let i = 0; i < this.seats.length; i++) {
+        const s = this.seats[i]!;
         s.turnRemainingMs = this.budgets.turnBudgetMs;
         this.turnExpiredAtMs[s.seatIndex] =
           this.budgets.turnBudgetMs === 0 ? safeNow : null;
@@ -201,7 +205,8 @@ export class LifecycleClockManager {
     const decisionKey = decisionKeyFor(facts);
     if (decisionKey !== this.lastDecisionKey) {
       this.lastDecisionKey = decisionKey;
-      for (const seatIdx of facts.decisionSeats) {
+      for (let i = 0; i < facts.decisionSeats.length; i++) {
+        const seatIdx = facts.decisionSeats[i]!;
         const s = this.findSeat(seatIdx);
         if (s) {
           s.decisionRemainingMs = this.budgets.decisionBudgetMs;
@@ -216,11 +221,19 @@ export class LifecycleClockManager {
     if (this.lastFacts !== null && factsEqual(this.lastFacts, facts)) {
       return;
     }
-    this.lastFacts = {
-      ...facts,
-      decisionSeats: facts.decisionSeats.slice(),
+    const saved: ClockFacts = {
+      terminal: facts.terminal,
+      turnNumber: facts.turnNumber,
       turnOwnerSeats: facts.turnOwnerSeats.slice(),
+      decisionSeats: facts.decisionSeats.slice(),
+      turnClockRunning: facts.turnClockRunning,
+      decisionClockRunning: facts.decisionClockRunning,
     };
+    if (facts.decisionId !== undefined) saved.decisionId = facts.decisionId;
+    if (facts.eliminatedSeats !== undefined) {
+      saved.eliminatedSeats = facts.eliminatedSeats.slice();
+    }
+    this.lastFacts = saved;
   }
   private settleElapsed(facts: ClockFacts | null, nowMs: number): number {
     const prev = this.lastTickMs;
@@ -273,12 +286,14 @@ export class LifecycleClockManager {
       this.lastDecisionKey = decisionKey;
       const startMs = this.lastTickMs;
       if (this.budgets.turnBudgetMs === 0) {
-        for (const s of this.seats) {
+        for (let i = 0; i < this.seats.length; i++) {
+          const s = this.seats[i]!;
           this.turnExpiredAtMs[s.seatIndex] ??= startMs;
         }
       }
       if (this.budgets.decisionBudgetMs === 0) {
-        for (const idx of facts.decisionSeats) {
+        for (let i = 0; i < facts.decisionSeats.length; i++) {
+          const idx = facts.decisionSeats[i]!;
           this.decisionExpiredAtMs[idx] ??= startMs;
         }
       }
@@ -299,7 +314,8 @@ export class LifecycleClockManager {
 
     const expiries: ClockExpiry[] = [];
 
-    for (const s of this.seats) {
+    for (let i = 0; i < this.seats.length; i++) {
+      const s = this.seats[i]!;
       if (!s.connected && s.reconnectDeadlineMs !== null) {
         if (safeNow >= s.reconnectDeadlineMs) {
           expiries.push({
@@ -313,7 +329,8 @@ export class LifecycleClockManager {
 
     if (facts.decisionClockRunning && facts.decisionSeats.length > 0) {
       const seen: Record<number, boolean> = Object.create(null);
-      for (const idx of facts.decisionSeats) {
+      for (let i = 0; i < facts.decisionSeats.length; i++) {
+        const idx = facts.decisionSeats[i]!;
         if (seen[idx]) continue;
         seen[idx] = true;
         const s = this.findSeat(idx);
@@ -330,7 +347,8 @@ export class LifecycleClockManager {
       }
     } else if (facts.turnClockRunning && facts.turnOwnerSeats.length > 0) {
       const seen: Record<number, boolean> = Object.create(null);
-      for (const idx of facts.turnOwnerSeats) {
+      for (let i = 0; i < facts.turnOwnerSeats.length; i++) {
+        const idx = facts.turnOwnerSeats[i]!;
         if (seen[idx]) continue;
         seen[idx] = true;
         const s = this.findSeat(idx);
@@ -365,6 +383,17 @@ export class LifecycleClockManager {
     const safeNow = isFiniteNumber(nowMs)
       ? Math.max(this.lastTickMs, nowMs)
       : this.lastTickMs;
+    const seats: SeatClockState[] = new Array(this.seats.length);
+    for (let i = 0; i < this.seats.length; i++) {
+      const s = this.seats[i]!;
+      seats[i] = {
+        seatIndex: s.seatIndex,
+        connected: s.connected,
+        turnRemainingMs: s.turnRemainingMs,
+        decisionRemainingMs: s.decisionRemainingMs,
+        reconnectDeadlineMs: s.reconnectDeadlineMs,
+      };
+    }
     return {
       phase: this.phase,
       serverNowMs: safeNow,
@@ -373,7 +402,7 @@ export class LifecycleClockManager {
       decisionSeats: facts.decisionSeats.slice(),
       turnClockRunning: facts.turnClockRunning,
       decisionClockRunning: facts.decisionClockRunning,
-      seats: this.seats.map((s) => ({ ...s })),
+      seats,
     };
   }
 }

@@ -14,7 +14,12 @@ import type {
  */
 
 export function activeSeatsList(seats: readonly SeatStatus[]): SeatStatus[] {
-  return seats.filter((s) => !s.eliminated);
+  const out: SeatStatus[] = [];
+  for (let i = 0; i < seats.length; i++) {
+    const s = seats[i]!;
+    if (!s.eliminated) out.push(s);
+  }
+  return out;
 }
 
 export function teamOfSeat(
@@ -22,7 +27,11 @@ export function teamOfSeat(
   seatIndex: number,
 ): TeamConfig | undefined {
   if (!teams) return undefined;
-  for (const team of teams) if (team.seats.indexOf(seatIndex) >= 0) return team;
+  for (let i = 0; i < teams.length; i++) {
+    const team = teams[i]!;
+    if (team.seats.indexOf(seatIndex) >= 0) return team;
+  }
+  return undefined;
 }
 
 export function teammatesOfSeat(
@@ -270,15 +279,16 @@ export function validateSeatRing(
 ): Outcome<true, SeatRingErrorCode> {
   if (!seats.length) return fail("INVALID_SEAT_RING", "Empty ring");
   const assigned: Record<number, boolean> = Object.create(null);
-  for (const seat of seats) {
-    const id = seat.seatIndex;
+  for (let i = 0; i < seats.length; i++) {
+    const id = seats[i]!.seatIndex;
     if (!isSafeNonNegativeInt(id) || assigned[id] !== undefined)
       return fail("INVALID_SEAT_RING", "Invalid or duplicate seat");
     assigned[id] = false;
   }
   if (teams && teams.length > 0) {
     const seenTeamIds: Record<string, boolean> = Object.create(null);
-    for (const team of teams) {
+    for (let t = 0; t < teams.length; t++) {
+      const team = teams[t]!;
       if (
         typeof team.teamId !== "string" ||
         team.teamId.length === 0 ||
@@ -289,14 +299,15 @@ export function validateSeatRing(
       seenTeamIds[team.teamId] = true;
       if (team.seats.indexOf(team.leaderSeat) < 0)
         return fail("INVALID_SEAT_RING", "Team must include its leader");
-      for (const id of team.seats) {
+      for (let j = 0; j < team.seats.length; j++) {
+        const id = team.seats[j]!;
         if (!isSafeNonNegativeInt(id) || assigned[id] !== false)
           return fail("INVALID_SEAT_RING", "Unknown or repeated team seat");
         assigned[id] = true;
       }
     }
-    for (const seat of seats) {
-      if (assigned[seat.seatIndex] !== true) {
+    for (let i = 0; i < seats.length; i++) {
+      if (assigned[seats[i]!.seatIndex] !== true) {
         return fail(
           "INVALID_SEAT_RING",
           "All seats must be assigned to a team",

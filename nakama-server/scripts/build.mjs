@@ -55,6 +55,7 @@ var rpcDeckSave = function(ctx, logger, nk, payload) { return TcgPlatformHost.rp
 var rpcDeckList = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcDeckList(ctx, logger, nk, payload); };
 var rpcDeckDelete = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcDeckDelete(ctx, logger, nk, payload); };
 var rpcReplayList = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcReplayList(ctx, logger, nk, payload); };
+var rpcReplayDelete = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcReplayDelete(ctx, logger, nk, payload); };
 var rpcReplayGet = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcReplayGet(ctx, logger, nk, payload); };
 var rpcReplayFrames = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcReplayFrames(ctx, logger, nk, payload); };
 var matchmakerMatched = function(ctx, logger, nk, matches) { return TcgPlatformHost.matchmakerMatched(ctx, logger, nk, matches); };
@@ -82,6 +83,7 @@ var InitModule = function(ctx, logger, nk, initializer) {
   initializer.registerRpc("tcg_deck_list", rpcDeckList);
   initializer.registerRpc("tcg_deck_delete", rpcDeckDelete);
   initializer.registerRpc("tcg_replay_list", rpcReplayList);
+  initializer.registerRpc("tcg_replay_delete", rpcReplayDelete);
   initializer.registerRpc("tcg_replay_get", rpcReplayGet);
   initializer.registerRpc("tcg_replay_frames", rpcReplayFrames);
   initializer.registerMatchmakerMatched(matchmakerMatched);

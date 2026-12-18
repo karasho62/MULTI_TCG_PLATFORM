@@ -9,6 +9,7 @@ import {
   ok,
   orderedPriorityRing,
   PLATFORM_PROTOCOL_VERSION,
+  redactReplayRecord,
   type CardCatalog,
   type FormatPolicy,
   type GameModule,
@@ -529,6 +530,78 @@ await runPerfSuite("platform-kernel", [
           { skipClone: true, omitTopology: true, skipLegalActions: true },
         );
         assert.equal("topology" in proj, false);
+      }
+    },
+  },
+  {
+    id: "B1g",
+    name: "32-seat clock snapshot x5000 + 2v2 200-action redactReplayRecord x25",
+    softWarnMs: 60,
+    hardFailMs: 180,
+    fn() {
+      const clocks = new LifecycleClockManager(32, 0);
+      clocks.setPhase("playing", 0);
+      const facts = {
+        terminal: false,
+        turnNumber: 4,
+        turnOwnerSeats: [0],
+        decisionSeats: [],
+        turnClockRunning: true,
+        decisionClockRunning: false,
+      };
+      for (let i = 0; i < 5000; i++) {
+        const snap = clocks.snapshot(facts, i);
+        if (snap.seats.length !== 32) throw new Error("unexpected seats");
+      }
+      const teams: TeamConfig[] = [
+        { teamId: "a", seats: [0, 2], leaderSeat: 0 },
+        { teamId: "b", seats: [1, 3], leaderSeat: 1 },
+      ];
+      const replay: ReplayRecord = {
+        schema: "tcg-replay-1",
+        replayId: "b1g-rep",
+        packId: "p",
+        packVersion: "1.0.0",
+        formatId: "2v2",
+        recordedAtMs: 1,
+        seed: {
+          matchId: "m-b1g",
+          packId: "p",
+          packVersion: "1.0.0",
+          formatId: "2v2",
+          randomSeed: "secret",
+          seats: [0, 1, 2, 3].map((seatIndex) => ({
+            seatIndex,
+            playerId: `p${seatIndex}`,
+            deck: { sections: { main: ["C-1", "C-2", "C-3", "C-4"] } },
+          })),
+        },
+        actions: Array.from({ length: 200 }, (_, idx) => ({
+          revision: idx + 1,
+          seatIndex: idx % 4,
+          intent: { kind: "act", tag: `t${idx}` },
+          events: [
+            {
+              seq: idx + 1,
+              kind: "ev",
+              visibility:
+                idx % 2 === 0
+                  ? ({ kind: "public" } as const)
+                  : ({ kind: "team", teamId: "a" } as const),
+              payload: { idx },
+            },
+          ],
+          timestampMs: 10 + idx,
+        })),
+        gameOver: null,
+      };
+      for (let i = 0; i < 25; i++) {
+        const r = redactReplayRecord(
+          replay,
+          { kind: "seat", seatIndex: 2 },
+          teams,
+        );
+        if (r.seed.randomSeed !== "[REDACTED]") throw new Error("not redacted");
       }
     },
   },

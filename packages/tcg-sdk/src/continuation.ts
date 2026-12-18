@@ -452,4 +452,19 @@ export const fx = {
       ? { step: "if_truthy", binding, thenSteps, elseSteps }
       : { step: "if_truthy", binding, thenSteps };
   },
+  seq(
+    ...items: (EffectStep | readonly EffectStep[] | false | null | undefined)[]
+  ): EffectStep[] {
+    const out: EffectStep[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item) continue;
+      if (Array.isArray(item)) {
+        for (let j = 0; j < item.length; j++) out.push(item[j]!);
+      } else {
+        out.push(item as EffectStep);
+      }
+    }
+    return out;
+  },
 };

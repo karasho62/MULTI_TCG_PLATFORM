@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StudioApiError } from "../api.js";
 import { ErrorBanner } from "../components/ErrorBanner.js";
@@ -224,5 +224,36 @@ describe("ErrorBanner", () => {
     ).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <I18nProvider initialLocale="en">
+        <ErrorBanner
+          banner={{
+            kind: "error",
+            text: "rate limited",
+            error: new StudioApiError({
+              status: 429,
+              code: "LLM_RATE_LIMITED",
+              message: "rate limited",
+              details: [
+                { field: "retryAfterSec", code: "RETRY_AFTER", message: "5" },
+              ],
+            }),
+          }}
+          onDismiss={vi.fn()}
+          onOpenSettings={onOpenSettings}
+          onRetry={onRetry}
+        />
+      </I18nProvider>,
+    );
+
+    const rateAlert = screen.getByRole("alert");
+    expect(rateAlert).toHaveTextContent("[LLM_RATE_LIMITED]");
+    expect(rateAlert).toHaveTextContent("Rate limited; retry after 5s.");
+    expect(
+      within(rateAlert).queryByRole("button", { name: "Open Settings" }),
+    ).not.toBeInTheDocument();
+    await user.click(within(rateAlert).getByRole("button", { name: "Retry" }));
+    expect(onRetry).toHaveBeenCalledTimes(2);
   });
 });

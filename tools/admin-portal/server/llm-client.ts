@@ -10,10 +10,16 @@ import {
   readBoundedResponseText,
   sanitizeErrorText,
 } from "./command-utils.js";
-import type { LlmProviderConfig } from "./studio-types.js";
+import type { LlmProviderConfig, LlmRetryStats } from "./studio-types.js";
 import { resolveEffectiveLlmApiKey } from "./workspace-registry.js";
 
 const LLM_TIMEOUT_MS = 30_000;
+const LLM_MAX_RETRIES = 2;
+const LLM_RETRY_BASE_MS = 500;
+const LLM_MAX_RETRY_AFTER_MS = 5_000;
+const MAX_SCRIPT_SNIPPET_CHARS = 65_536;
+const MAX_NOTES_CHARS = 8_192;
+const MAX_UNPARSED_CLAUSES = 64;
 
 export type LlmRuleGenerationOutput = {
   engineMode: "declarative" | "script" | "hybrid";
@@ -21,6 +27,7 @@ export type LlmRuleGenerationOutput = {
   scriptSnippet?: string;
   unparsedClauses: string[];
   notes?: string;
+  retryStats?: LlmRetryStats;
 };
 
 export type LlmGenerateRequest = {
@@ -62,7 +69,10 @@ function buildUserPrompt(req: LlmGenerateRequest): string {
   return parts.join("\n\n");
 }
 
-function extractJsonObject(rawText: string): Record<string, unknown> {
+function extractJsonObject(
+  rawText: string,
+  secrets: ReadonlyArray<string | undefined> = [],
+): Record<string, unknown> {
   const trimmed = rawText.trim();
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fenced && fenced[1] ? fenced[1].trim() : trimmed;
@@ -77,10 +87,11 @@ function extractJsonObject(rawText: string): Record<string, unknown> {
     }
     return parsed as Record<string, unknown>;
   } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
     throw new StudioError(
       502,
       "LLM_INVALID_JSON",
-      `LLM response was not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+      `LLM response was not valid JSON: ${sanitizeErrorText(rawMsg, secrets).slice(0, 300)}`,
     );
   }
 }
@@ -107,7 +118,9 @@ function normalizeLlmOutput(
       : null;
 
   const unparsedClauses = Array.isArray(obj.unparsedClauses)
-    ? obj.unparsedClauses.filter((c): c is string => typeof c === "string")
+    ? obj.unparsedClauses
+        .filter((c): c is string => typeof c === "string")
+        .slice(0, MAX_UNPARSED_CLAUSES)
     : [];
 
   const result: LlmRuleGenerationOutput = {
@@ -119,10 +132,20 @@ function normalizeLlmOutput(
     typeof obj.scriptSnippet === "string" &&
     obj.scriptSnippet.trim() !== ""
   ) {
+    if (obj.scriptSnippet.length > MAX_SCRIPT_SNIPPET_CHARS) {
+      throw new StudioError(
+        502,
+        "LLM_INVALID_JSON",
+        `LLM scriptSnippet exceeds maximum ${MAX_SCRIPT_SNIPPET_CHARS} character limit`,
+      );
+    }
     result.scriptSnippet = obj.scriptSnippet;
   }
   if (typeof obj.notes === "string" && obj.notes.trim() !== "") {
-    result.notes = obj.notes;
+    result.notes =
+      obj.notes.length > MAX_NOTES_CHARS
+        ? obj.notes.slice(0, MAX_NOTES_CHARS)
+        : obj.notes;
   }
   if (
     result.declarativeSpec === null &&
@@ -135,57 +158,184 @@ function normalizeLlmOutput(
   return result;
 }
 
+function parseRetryAfterMs(rawHeader: string | null): number | null {
+  if (!rawHeader) return null;
+  const trimmed = rawHeader.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    return Number.parseInt(trimmed, 10) * 1000;
+  }
+  const parsedAt = Date.parse(trimmed);
+  if (!Number.isFinite(parsedAt)) return null;
+  return Math.max(0, parsedAt - Date.now());
+}
+
+async function sleepWithAbort(
+  delayMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) {
+    throw new StudioError(408, "LLM_ABORTED", "LLM API request aborted");
+  }
+  if (delayMs <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, delayMs);
+    const onAbort = () => {
+      cleanup();
+      reject(new StudioError(408, "LLM_ABORTED", "LLM API request aborted"));
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function throwUpstreamLlmError(
+  providerLabel: string,
+  res: Response,
+  text: string,
+  apiKey: string,
+): never {
+  const snippet = sanitizeErrorText(text, [apiKey]).slice(0, 400);
+  if (res.status === 429) {
+    const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+    const retryAfterSec =
+      retryAfterMs !== null
+        ? Math.max(0, Math.ceil(retryAfterMs / 1000))
+        : null;
+    const details =
+      retryAfterSec !== null
+        ? [
+            {
+              field: "retryAfterSec",
+              code: "RETRY_AFTER",
+              message: String(retryAfterSec),
+            },
+          ]
+        : undefined;
+    const headers =
+      retryAfterSec !== null && retryAfterMs! <= LLM_MAX_RETRY_AFTER_MS
+        ? { "Retry-After": String(retryAfterSec) }
+        : undefined;
+    throw new StudioError(
+      429,
+      "LLM_RATE_LIMITED",
+      `${providerLabel} API rate limit exceeded (HTTP 429): ${snippet}`,
+      details,
+      headers,
+    );
+  }
+  throw new StudioError(
+    502,
+    "LLM_UPSTREAM_ERROR",
+    `${providerLabel} API error (HTTP ${res.status}): ${snippet}`,
+  );
+}
+
 async function fetchLlmText(
   url: string,
   init: RequestInit,
   apiKey: string,
   signal?: AbortSignal,
-): Promise<{ res: Response; text: string }> {
-  const timeoutSignal = AbortSignal.timeout(LLM_TIMEOUT_MS);
-  const combinedSignal = signal
-    ? AbortSignal.any([timeoutSignal, signal])
-    : timeoutSignal;
-  try {
-    const res = await fetch(url, {
-      ...init,
-      signal: combinedSignal,
-    });
-    const text = await readBoundedResponseText(res, 4 * 1024 * 1024);
-    return { res, text };
-  } catch (err) {
-    if (err instanceof StudioError) {
-      if (err.code === "UPSTREAM_TIMEOUT") {
+): Promise<{ res: Response; text: string; retryStats: LlmRetryStats }> {
+  let attempts = 0;
+  let retriedRequests = 0;
+  let totalRetryDelayMs = 0;
+
+  for (let attempt = 0; attempt <= LLM_MAX_RETRIES; attempt++) {
+    if (signal?.aborted) {
+      throw new StudioError(408, "LLM_ABORTED", "LLM API request aborted");
+    }
+    attempts++;
+    const timeoutSignal = AbortSignal.timeout(LLM_TIMEOUT_MS);
+    const combinedSignal = signal
+      ? AbortSignal.any([timeoutSignal, signal])
+      : timeoutSignal;
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(url, {
+        ...init,
+        signal: combinedSignal,
+      });
+      text = await readBoundedResponseText(res, 4 * 1024 * 1024);
+    } catch (err) {
+      if (err instanceof StudioError) {
+        if (err.code === "UPSTREAM_TIMEOUT") {
+          throw new StudioError(
+            504,
+            "LLM_TIMEOUT",
+            `LLM API request timed out after ${LLM_TIMEOUT_MS}ms`,
+          );
+        }
+        if (err.code === "REQUEST_ABORTED") {
+          throw new StudioError(408, "LLM_ABORTED", "LLM API request aborted");
+        }
+        throw err;
+      }
+      if (signal?.aborted) {
+        throw new StudioError(408, "LLM_ABORTED", "LLM API request aborted");
+      }
+      if (
+        err instanceof Error &&
+        (err.name === "TimeoutError" || err.name === "AbortError")
+      ) {
         throw new StudioError(
           504,
           "LLM_TIMEOUT",
           `LLM API request timed out after ${LLM_TIMEOUT_MS}ms`,
         );
       }
-      if (err.code === "REQUEST_ABORTED") {
-        throw new StudioError(408, "LLM_ABORTED", "LLM API request aborted");
-      }
-      throw err;
-    }
-    if (signal?.aborted) {
-      throw new StudioError(408, "LLM_ABORTED", "LLM API request aborted");
-    }
-    if (
-      err instanceof Error &&
-      (err.name === "TimeoutError" || err.name === "AbortError")
-    ) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
       throw new StudioError(
-        504,
-        "LLM_TIMEOUT",
-        `LLM API request timed out after ${LLM_TIMEOUT_MS}ms`,
+        502,
+        "LLM_NETWORK_ERROR",
+        `LLM API request failed: ${sanitizeErrorText(rawMsg, [apiKey])}`,
       );
     }
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    throw new StudioError(
-      502,
-      "LLM_NETWORK_ERROR",
-      `LLM API request failed: ${sanitizeErrorText(rawMsg, [apiKey])}`,
-    );
+
+    if (
+      (res.status === 429 || res.status === 503) &&
+      attempt < LLM_MAX_RETRIES
+    ) {
+      const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+      if (retryAfterMs !== null && retryAfterMs > LLM_MAX_RETRY_AFTER_MS) {
+        return {
+          res,
+          text,
+          retryStats: { attempts, retriedRequests, totalRetryDelayMs },
+        };
+      }
+      const delayMs =
+        retryAfterMs !== null
+          ? retryAfterMs
+          : Math.min(
+              LLM_MAX_RETRY_AFTER_MS,
+              LLM_RETRY_BASE_MS * (1 << attempt),
+            );
+      retriedRequests++;
+      totalRetryDelayMs += delayMs;
+      await sleepWithAbort(delayMs, signal);
+      continue;
+    }
+
+    return {
+      res,
+      text,
+      retryStats: { attempts, retriedRequests, totalRetryDelayMs },
+    };
   }
+
+  throw new StudioError(
+    502,
+    "LLM_UPSTREAM_ERROR",
+    "LLM retry loop exited unexpectedly",
+  );
 }
 
 export async function generateCardRulesWithLlm(
@@ -223,7 +373,7 @@ export async function generateCardRulesWithLlm(
     const endpoint = baseUrl.endsWith("/chat/completions")
       ? baseUrl
       : `${baseUrl}/chat/completions`;
-    const { res, text } = await fetchLlmText(
+    const { res, text, retryStats } = await fetchLlmText(
       endpoint,
       {
         method: "POST",
@@ -245,11 +395,7 @@ export async function generateCardRulesWithLlm(
       req.signal,
     );
     if (!res.ok) {
-      throw new StudioError(
-        502,
-        "LLM_UPSTREAM_ERROR",
-        `OpenAI-compatible API error (HTTP ${res.status}): ${sanitizeErrorText(text, [apiKey]).slice(0, 400)}`,
-      );
+      throwUpstreamLlmError("OpenAI-compatible", res, text, apiKey);
     }
     const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {
       choices?: Array<{ message?: { content?: string } }>;
@@ -262,13 +408,16 @@ export async function generateCardRulesWithLlm(
         "LLM provider returned no message content",
       );
     }
-    return normalizeLlmOutput(extractJsonObject(content));
+    return {
+      ...normalizeLlmOutput(extractJsonObject(content, [apiKey])),
+      retryStats,
+    };
   }
 
   if (req.config.provider === "gemini") {
     const root = baseUrl || "https://generativelanguage.googleapis.com/v1beta";
     const endpoint = `${root}/models/${encodeURIComponent(model)}:generateContent`;
-    const { res, text } = await fetchLlmText(
+    const { res, text, retryStats } = await fetchLlmText(
       endpoint,
       {
         method: "POST",
@@ -289,11 +438,7 @@ export async function generateCardRulesWithLlm(
       req.signal,
     );
     if (!res.ok) {
-      throw new StudioError(
-        502,
-        "LLM_UPSTREAM_ERROR",
-        `Gemini API error (HTTP ${res.status}): ${sanitizeErrorText(text, [apiKey]).slice(0, 400)}`,
-      );
+      throwUpstreamLlmError("Gemini", res, text, apiKey);
     }
     const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {
       candidates?: Array<{
@@ -308,7 +453,10 @@ export async function generateCardRulesWithLlm(
         "Gemini provider returned no candidate text",
       );
     }
-    return normalizeLlmOutput(extractJsonObject(content));
+    return {
+      ...normalizeLlmOutput(extractJsonObject(content, [apiKey])),
+      retryStats,
+    };
   }
 
   if (req.config.provider !== "anthropic") {
@@ -323,7 +471,7 @@ export async function generateCardRulesWithLlm(
   const endpoint = baseUrl.endsWith("/messages")
     ? baseUrl
     : `${baseUrl}/messages`;
-  const { res, text } = await fetchLlmText(
+  const { res, text, retryStats } = await fetchLlmText(
     endpoint,
     {
       method: "POST",
@@ -344,11 +492,7 @@ export async function generateCardRulesWithLlm(
     req.signal,
   );
   if (!res.ok) {
-    throw new StudioError(
-      502,
-      "LLM_UPSTREAM_ERROR",
-      `Anthropic API error (HTTP ${res.status}): ${sanitizeErrorText(text, [apiKey]).slice(0, 400)}`,
-    );
+    throwUpstreamLlmError("Anthropic", res, text, apiKey);
   }
   const payload = parseUpstreamJson(text, "LLM_INVALID_JSON") as {
     content?: Array<{ type?: string; text?: string }>;
@@ -361,5 +505,8 @@ export async function generateCardRulesWithLlm(
       "Anthropic provider returned no text block",
     );
   }
-  return normalizeLlmOutput(extractJsonObject(textBlock));
+  return {
+    ...normalizeLlmOutput(extractJsonObject(textBlock, [apiKey])),
+    retryStats,
+  };
 }

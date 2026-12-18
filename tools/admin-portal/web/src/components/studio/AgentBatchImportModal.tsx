@@ -1,4 +1,11 @@
-import { memo, useMemo, useRef, useState, type RefObject } from "react";
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 import type {
   AgentBatchSummary,
@@ -52,6 +59,12 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const selectRef = useRef<HTMLSelectElement | null>(null);
   const [forceLargePreview, setForceLargePreview] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setForceLargePreview(false);
+    }
+  }, [open]);
 
   useDialogFocus({
     open,
@@ -242,6 +255,11 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
               : t("studio.import_modal.preview_invalid", {
                   error: importPreview.error,
                 })}
+            {!allCardsLoaded && importPreview.valid && (
+              <div className="muted" style={{ marginTop: 4 }}>
+                {t("studio.import_modal.partial_page_hint")}
+              </div>
+            )}
           </div>
         )}
         <div className="row-between">

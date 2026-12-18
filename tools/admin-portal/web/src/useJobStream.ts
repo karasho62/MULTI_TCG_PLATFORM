@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type UIEvent } from "react";
 import type { JobRecord } from "../../server/studio-types.js";
 import { LogRingBuffer, subscribeToJobStream } from "./api.js";
+import { useI18n } from "./i18n.js";
 
 /**
  * Streams job stdout/stderr via SSE into an O(1) bounded LogRingBuffer with
@@ -16,6 +17,9 @@ export function useJobStream(options: {
   onError?: (err: Error) => void;
 }) {
   const { job, onDone, onError } = options;
+  const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const activeJobId = job?.jobId ?? null;
   const initialStatus = job?.status ?? null;
   const initialOutput = job?.output ?? "";
@@ -50,6 +54,7 @@ export function useJobStream(options: {
   const [reconnectingAttempt, setReconnectingAttempt] = useState(0);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [isAtBottom, setIsAtBottom] = useState(true);
+  const [isTruncated, setIsTruncated] = useState(false);
   const [announcement, setAnnouncement] = useState("");
   const [reconnectToken, setReconnectToken] = useState(0);
 
@@ -64,6 +69,7 @@ export function useJobStream(options: {
       doneFiredRef.current = false;
       ringRef.current.reset("");
       setOutput("");
+      setIsTruncated(false);
       setStatus(null);
       setAnnouncement("");
       return;
@@ -81,6 +87,7 @@ export function useJobStream(options: {
       doneFiredRef.current = !isRunning;
       ringRef.current.reset(initialOutputRef.current);
       setOutput(ringRef.current.render());
+      setIsTruncated(ringRef.current.isTruncated());
       isPinnedRef.current = true;
       setIsAtBottom(true);
     } else if (isNewSession && isManualReconnect) {
@@ -95,17 +102,20 @@ export function useJobStream(options: {
         if (nextOut.length > curOut.length) {
           ringRef.current.reset(nextOut);
           setOutput(ringRef.current.render());
+          setIsTruncated(ringRef.current.isTruncated());
         }
       } else if (nextOut) {
         if (nextOut.startsWith(curOut) && nextOut.length > curOut.length) {
           ringRef.current.push(nextOut.slice(curOut.length));
           setOutput(ringRef.current.render());
+          setIsTruncated(ringRef.current.isTruncated());
         } else if (
           nextOut.endsWith("\n[cancelled]\n") &&
           !curOut.endsWith("\n[cancelled]\n")
         ) {
           ringRef.current.push("\n[cancelled]\n");
           setOutput(ringRef.current.render());
+          setIsTruncated(ringRef.current.isTruncated());
         }
       }
       const nextStatus = initialStatusRef.current ?? "failed";
@@ -113,7 +123,11 @@ export function useJobStream(options: {
         exitCodeRef.current ?? (nextStatus === "succeeded" ? 0 : 1);
       setStatus(nextStatus);
       setAnnouncement(
-        `${jobLabelRef.current} ${nextStatus} (exit ${exitCode}).`,
+        tRef.current("common.stream.done_announce", {
+          label: jobLabelRef.current,
+          status: nextStatus,
+          code: exitCode,
+        }),
       );
       onDoneRef.current?.({
         jobId: activeJobId,
@@ -127,6 +141,7 @@ export function useJobStream(options: {
     ) {
       ringRef.current.reset(initialOutputRef.current);
       setOutput(ringRef.current.render());
+      setIsTruncated(ringRef.current.isTruncated());
     }
     setStatus(initialStatusRef.current);
 
@@ -134,7 +149,9 @@ export function useJobStream(options: {
       return;
     }
     const activeLabel = jobLabelRef.current;
-    setAnnouncement(`${activeLabel} started.`);
+    setAnnouncement(
+      tRef.current("common.stream.started", { label: activeLabel }),
+    );
 
     const resumeOffset = isManualReconnect ? lastOffsetRef.current : 0;
     const unsub = subscribeToJobStream(
@@ -143,7 +160,10 @@ export function useJobStream(options: {
         onReconnecting: (attempt) => {
           setReconnectingAttempt(attempt);
           setAnnouncement(
-            `${jobLabelRef.current} stream disconnected; reconnecting (attempt ${attempt}).`,
+            tRef.current("common.stream.reconnecting_announce", {
+              label: jobLabelRef.current,
+              attempt,
+            }),
           );
         },
         onSnapshot: (snap) => {
@@ -160,6 +180,7 @@ export function useJobStream(options: {
             ringRef.current.reset(snap.output);
           }
           setOutput(ringRef.current.render());
+          setIsTruncated(ringRef.current.isTruncated());
           setStatus(snap.status);
         },
         onChunk: (chunk, offset) => {
@@ -171,12 +192,16 @@ export function useJobStream(options: {
               : lastOffsetRef.current + chunk.length;
           ringRef.current.push(chunk);
           setOutput(ringRef.current.render());
+          setIsTruncated(ringRef.current.isTruncated());
         },
         onError: (err) => {
           setReconnectingAttempt(0);
           setStreamError(err.message);
           setAnnouncement(
-            `${jobLabelRef.current} stream error: ${err.message}`,
+            tRef.current("common.stream.error_announce", {
+              label: jobLabelRef.current,
+              message: err.message,
+            }),
           );
           onErrorRef.current?.(err);
         },
@@ -187,7 +212,11 @@ export function useJobStream(options: {
           setStreamError(null);
           setStatus(done.status);
           setAnnouncement(
-            `${jobLabelRef.current} ${done.status} (exit ${done.exitCode}).`,
+            tRef.current("common.stream.done_announce", {
+              label: jobLabelRef.current,
+              status: done.status,
+              code: done.exitCode,
+            }),
           );
           onDoneRef.current?.({
             jobId: activeJobId,
@@ -238,10 +267,16 @@ export function useJobStream(options: {
       if (nextOutput !== undefined) {
         ringRef.current.reset(nextOutput);
         setOutput(ringRef.current.render());
+        setIsTruncated(ringRef.current.isTruncated());
       }
-      setAnnouncement(`${jobLabel} ${nextStatus}.`);
+      setAnnouncement(
+        tRef.current("common.stream.manual_announce", {
+          label: jobLabelRef.current,
+          status: nextStatus,
+        }),
+      );
     },
-    [jobLabel],
+    [],
   );
 
   return {
@@ -250,6 +285,7 @@ export function useJobStream(options: {
     reconnectingAttempt,
     streamError,
     isAtBottom,
+    isTruncated,
     announcement,
     scrollRef,
     handleScroll,

@@ -119,11 +119,17 @@ func show_prompt(
 	if not same:
 		_selection_edited = false
 		_scroll.scroll_vertical = 0
+	var was_visible := visible
+	var focus_idx_before := -1
+	if was_visible and is_inside_tree():
+		var vp0 := get_viewport()
+		var owner0 := vp0.gui_get_focus_owner() if vp0 != null else null
+		if owner0 != null and is_instance_valid(owner0) and is_ancestor_of(owner0):
+			focus_idx_before = maxi(0, owner0.get_index()) if _options_box.is_ancestor_of(owner0) else -2
 	for c in _options_box.get_children():
 		_options_box.remove_child(c)
 		c.queue_free()
 
-	var was_visible := visible
 	if prompt.is_empty():
 		_title.text = ""
 		_hint_label.text = ""
@@ -276,10 +282,30 @@ func show_prompt(
 		_submit_btn.visible = true
 		_sync_checkboxes()
 		_update_submit_state()
-	_scroll.custom_minimum_size.y = minf(220, 44 * _options_box.get_child_count())
+	var vp_h := get_viewport().get_visible_rect().size.y if get_viewport() != null else 900.0
+	var max_scroll_h := minf(220.0, maxf(96.0, vp_h * 0.35))
+	_scroll.custom_minimum_size.y = minf(max_scroll_h, 44.0 * _options_box.get_child_count())
 	_sync_focus_trap()
 	if not same and is_inside_tree():
 		call_deferred("_focus_default_control", pid)
+	elif same and focus_idx_before >= 0 and is_inside_tree():
+		call_deferred("_restore_option_focus", pid, focus_idx_before)
+
+func _restore_option_focus(expected_pid: String, opt_idx: int) -> void:
+	if not visible or not is_inside_tree() or not is_visible_in_tree():
+		return
+	if TcgUtils.as_nonempty_string(_prompt.get("promptId")) != expected_pid:
+		return
+	var focusables := _collect_focusables()
+	if focusables.is_empty():
+		return
+	var opts := _options_box.get_children()
+	if opt_idx >= 0 and opt_idx < opts.size():
+		var ctrl := opts[opt_idx] as Control
+		if ctrl != null and ctrl.visible and ctrl.focus_mode != Control.FOCUS_NONE and not (ctrl is BaseButton and (ctrl as BaseButton).disabled):
+			ctrl.grab_focus()
+			return
+	focusables[0].grab_focus()
 
 func _collect_focusables() -> Array[Control]:
 	var out: Array[Control] = []

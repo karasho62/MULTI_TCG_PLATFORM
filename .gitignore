@@ -12,10 +12,13 @@ dist/
 build/
 *.tsbuildinfo
 
-# Local Mounted External Packs & Art Assets (never committed to core repo)
+# Local Mounted External Packs, Backups & Art Assets (never committed to core repo)
 .local-packs/
 local-packs/
 assets-local/
+backups/
+*.dump
+*.dump.sha256
 .studio.local.json
 tools/admin-portal/.studio.local.json
 

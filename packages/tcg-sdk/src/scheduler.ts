@@ -500,10 +500,17 @@ export function settleTriggerQueue(
       pending &&
       pending.batchId === top.batchId &&
       pending.seatIndex === chosenSeat &&
-      pending.triggerIds.length === candidates.length &&
-      candidates.every((item, i) => pending.triggerIds[i] === item.id)
-    )
-      return null;
+      pending.triggerIds.length === candidates.length
+    ) {
+      let samePending = true;
+      for (let i = 0; i < candidates.length; i++) {
+        if (pending.triggerIds[i] !== candidates[i]!.id) {
+          samePending = false;
+          break;
+        }
+      }
+      if (samePending) return null;
+    }
     const triggerIds = new Array<string>(candidates.length);
     for (let i = 0; i < candidates.length; i++) {
       triggerIds[i] = candidates[i]!.id;

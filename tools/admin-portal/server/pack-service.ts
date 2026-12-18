@@ -32,6 +32,7 @@ import {
   packMutex,
   packLockKey,
   resolveInsideDir,
+  resolveInsideDirReal,
   withReadOnlyPackGuard,
 } from "./command-utils.js";
 import type {
@@ -398,6 +399,7 @@ export async function updatePackBoard(
     withReadOnlyPackGuard(pack.packId, () => {
       atomicWriteFileSync(boardPath, JSON.stringify(nextBoard, null, 2) + "\n");
     });
+    clearDistFreshnessCache(pack.packDir);
     return getPackDetail(pack, registry);
   });
 }
@@ -467,6 +469,34 @@ const MAX_CARD_FILE_CACHE = 64;
 const cardFileCache = new Map<string, CachedCardFile>();
 const MAX_CATALOG_INDEX_CACHE = 16;
 const catalogIndexCache = new Map<string, CatalogIndexEntry>();
+const DIST_FRESHNESS_TTL_MS = 2_000;
+const MAX_DIST_FRESHNESS_CACHE = 32;
+const distFreshnessCache = new Map<
+  string,
+  {
+    manifestSig: string;
+    checkedAtMs: number;
+    result: { hasDist: boolean; distFreshness: DistFreshness };
+  }
+>();
+
+export function getPackCacheStats(): {
+  cardFiles: number;
+  catalogIndexes: number;
+} {
+  return {
+    cardFiles: cardFileCache.size,
+    catalogIndexes: catalogIndexCache.size,
+  };
+}
+
+export function clearDistFreshnessCache(packDir?: string): void {
+  if (packDir) {
+    distFreshnessCache.delete(packLockKey(packDir));
+  } else {
+    distFreshnessCache.clear();
+  }
+}
 
 function statSignature(filePath: string): string {
   try {
@@ -754,6 +784,17 @@ function getOrBuildCatalogIndex(pack: DiscoveredPack): CatalogIndexEntry {
     if (oldestKey !== undefined) catalogIndexCache.delete(oldestKey);
   }
   return entry;
+}
+
+export function getPackCatalogSignature(pack: DiscoveredPack): string {
+  const entry = getOrBuildCatalogIndex(pack);
+  return crypto
+    .createHash("sha256")
+    .update(entry.manifestSig)
+    .update("\0")
+    .update(entry.fileSigs.join("|"))
+    .digest("hex")
+    .slice(0, 16);
 }
 
 function getCachedPackCatalog(
@@ -1050,92 +1091,133 @@ export function computeDistFreshness(
   pack: DiscoveredPack,
   manifest: PackManifest,
 ): { hasDist: boolean; distFreshness: DistFreshness } {
-  const distMtimes: Array<number | null> = DIST_REQUIRED_FILES.map((file) => {
-    try {
-      return fs.statSync(resolveInsideDir(pack.packDir, "dist", file)).mtimeMs;
-    } catch {
-      return null;
-    }
-  });
-  const presentMtimes = distMtimes.filter((m): m is number => m !== null);
-  if (presentMtimes.length === 0) {
-    return { hasDist: false, distFreshness: "missing" };
-  }
-  if (presentMtimes.length < DIST_REQUIRED_FILES.length) {
-    return { hasDist: true, distFreshness: "stale" };
-  }
-  const distTime = Math.min(...presentMtimes);
-  const directPaths = [
+  const cacheKey = packLockKey(pack.packDir);
+  const directInputPaths = [
     pack.manifestPath,
     resolveInsideDir(pack.packDir, manifest.boardFile),
     resolveInsideDir(pack.packDir, manifest.rulesEntry),
     ...manifest.cardFiles.map((f) => resolveInsideDir(pack.packDir, f)),
   ];
-  if (getLatestMtimeMs(directPaths) > distTime) {
-    return { hasDist: true, distFreshness: "stale" };
+  const distPaths = DIST_REQUIRED_FILES.map((file) =>
+    resolveInsideDir(pack.packDir, "dist", file),
+  );
+  let srcSig = "missing";
+  try {
+    srcSig = statSignature(resolveInsideDir(pack.packDir, "src"));
+  } catch {
+    srcSig = "missing";
   }
-  const visited = new Set<string>();
-  function isDirTreeNewerThan(dirPath: string): boolean {
-    let stat: fs.Stats | undefined;
+  const cacheSig = [
+    ...directInputPaths.map(statSignature),
+    ...distPaths.map(statSignature),
+    srcSig,
+  ].join("|");
+  const nowMs = Date.now();
+  const cached = distFreshnessCache.get(cacheKey);
+  if (
+    cached &&
+    cached.manifestSig === cacheSig &&
+    nowMs - cached.checkedAtMs < DIST_FRESHNESS_TTL_MS
+  ) {
+    distFreshnessCache.delete(cacheKey);
+    distFreshnessCache.set(cacheKey, cached);
+    return { ...cached.result };
+  }
+
+  const distMtimes: Array<number | null> = distPaths.map((p) => {
     try {
-      stat = fs.statSync(dirPath, { throwIfNoEntry: false });
+      return fs.statSync(p).mtimeMs;
     } catch {
-      return false;
+      return null;
     }
-    if (stat?.isFile()) return stat.mtimeMs > distTime;
-    if (!stat?.isDirectory()) return false;
-    const real = fs.realpathSync(dirPath);
-    if (visited.has(real)) return false;
-    visited.add(real);
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dirPath, { withFileTypes: true });
-    } catch {
-      return false;
-    }
-    for (const entry of entries) {
-      if (entry.name === "node_modules" || entry.name === "dist") continue;
-      let childPath: string;
-      if (entry.isSymbolicLink()) {
+  });
+  const presentMtimes = distMtimes.filter((m): m is number => m !== null);
+  let result: { hasDist: boolean; distFreshness: DistFreshness };
+  if (presentMtimes.length === 0) {
+    result = { hasDist: false, distFreshness: "missing" };
+  } else if (presentMtimes.length < DIST_REQUIRED_FILES.length) {
+    result = { hasDist: true, distFreshness: "stale" };
+  } else {
+    const distTime = Math.min(...presentMtimes);
+    if (getLatestMtimeMs(directInputPaths) > distTime) {
+      result = { hasDist: true, distFreshness: "stale" };
+    } else {
+      const visited = new Set<string>();
+      function isDirTreeNewerThan(dirPath: string): boolean {
+        let stat: fs.Stats | undefined;
         try {
-          childPath = resolveInsideDir(
-            pack.packDir,
-            path.relative(pack.packDir, path.join(dirPath, entry.name)),
-          );
-        } catch (err) {
-          if (err instanceof StudioError && err.code === "PATH_TRAVERSAL") {
-            continue;
+          stat = fs.statSync(dirPath, { throwIfNoEntry: false });
+        } catch {
+          return false;
+        }
+        if (stat?.isFile()) return stat.mtimeMs > distTime;
+        if (!stat?.isDirectory()) return false;
+        const real = fs.realpathSync(dirPath);
+        if (visited.has(real)) return false;
+        visited.add(real);
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(dirPath, { withFileTypes: true });
+        } catch {
+          return false;
+        }
+        for (const entry of entries) {
+          if (entry.name === "node_modules" || entry.name === "dist") continue;
+          let childPath: string;
+          if (entry.isSymbolicLink()) {
+            try {
+              childPath = resolveInsideDir(
+                pack.packDir,
+                path.relative(pack.packDir, path.join(dirPath, entry.name)),
+              );
+            } catch (err) {
+              if (err instanceof StudioError && err.code === "PATH_TRAVERSAL") {
+                continue;
+              }
+              throw err;
+            }
+          } else {
+            childPath = path.join(dirPath, entry.name);
           }
+          if (entry.isDirectory() || entry.isSymbolicLink()) {
+            if (isDirTreeNewerThan(childPath)) return true;
+          } else if (entry.isFile()) {
+            try {
+              if (fs.statSync(childPath).mtimeMs > distTime) return true;
+            } catch {
+              // ignore missing file
+            }
+          }
+        }
+        return false;
+      }
+      let srcRoot: string | null = null;
+      try {
+        srcRoot = resolveInsideDir(pack.packDir, "src");
+      } catch (err) {
+        if (!(err instanceof StudioError && err.code === "PATH_TRAVERSAL")) {
           throw err;
         }
-      } else {
-        childPath = path.join(dirPath, entry.name);
       }
-      if (entry.isDirectory() || entry.isSymbolicLink()) {
-        if (isDirTreeNewerThan(childPath)) return true;
-      } else if (entry.isFile()) {
-        try {
-          if (fs.statSync(childPath).mtimeMs > distTime) return true;
-        } catch {
-          // ignore missing file
-        }
-      }
-    }
-    return false;
-  }
-  let srcRoot: string | null = null;
-  try {
-    srcRoot = resolveInsideDir(pack.packDir, "src");
-  } catch (err) {
-    if (!(err instanceof StudioError && err.code === "PATH_TRAVERSAL")) {
-      throw err;
+      const stale = srcRoot !== null && isDirTreeNewerThan(srcRoot);
+      result = {
+        hasDist: true,
+        distFreshness: stale ? "stale" : "fresh",
+      };
     }
   }
-  const stale = srcRoot !== null && isDirTreeNewerThan(srcRoot);
-  return {
-    hasDist: true,
-    distFreshness: stale ? "stale" : "fresh",
-  };
+
+  distFreshnessCache.delete(cacheKey);
+  distFreshnessCache.set(cacheKey, {
+    manifestSig: cacheSig,
+    checkedAtMs: nowMs,
+    result,
+  });
+  if (distFreshnessCache.size > MAX_DIST_FRESHNESS_CACHE) {
+    const oldestKey = distFreshnessCache.keys().next().value;
+    if (oldestKey !== undefined) distFreshnessCache.delete(oldestKey);
+  }
+  return { ...result };
 }
 
 export function buildPackSummary(
@@ -1732,6 +1814,7 @@ export async function updatePackManifest(
       );
     });
     catalogIndexCache.delete(packLockKey(pack.packDir));
+    clearDistFreshnessCache(pack.packDir);
     return getPackDetail(pack, registry);
   });
 }
@@ -1983,6 +2066,7 @@ export async function updatePackCard(
 
       const nextDigest = computeCardSourceDigest(updated);
       const cacheKey = packLockKey(pack.packDir);
+      clearDistFreshnessCache(pack.packDir);
       try {
         const st = fs.statSync(writePath);
         const nextDigests = cached.digests ? cached.digests.slice() : undefined;
@@ -2197,6 +2281,9 @@ export function resolveCardArtFile(
   };
 
   // Explicit relative artKey inside namespaceDir (e.g. "SET01/CARD-001")
+  if (artKey.includes("..") || artKey.includes("\\") || artKey.includes("\0")) {
+    return null;
+  }
   if (artKey.includes("/")) {
     tryPush(namespaceDir, artKey);
   }
@@ -2232,25 +2319,29 @@ export function resolveCardArtFile(
   }
 
   for (const { rootDir, candidate: base } of candidateBases) {
-    const safeFile = (file: string) => {
+    const safeFile = (file: string): string | null => {
       try {
-        return isRegularFile(
-          resolveInsideDir(rootDir, path.relative(rootDir, file)),
+        if (!isRegularFile(file)) return null;
+        const resolved = resolveInsideDirReal(
+          rootDir,
+          path.relative(rootDir, file),
         );
+        return isRegularFile(resolved) ? file : null;
       } catch {
-        return false;
+        return null;
       }
     };
     const lower = base.toLowerCase();
     for (const item of IMAGE_EXTENSIONS) {
-      if (lower.endsWith(item.ext) && safeFile(base)) {
-        return { filePath: base, mimeType: item.mime };
+      const resolved = lower.endsWith(item.ext) ? safeFile(base) : null;
+      if (resolved) {
+        return { filePath: resolved, mimeType: item.mime };
       }
     }
     for (const item of IMAGE_EXTENSIONS) {
-      const full = `${base}${item.ext}`;
-      if (safeFile(full)) {
-        return { filePath: full, mimeType: item.mime };
+      const resolved = safeFile(`${base}${item.ext}`);
+      if (resolved) {
+        return { filePath: resolved, mimeType: item.mime };
       }
     }
   }

@@ -352,4 +352,64 @@ describe("App accessibility, landmarks, modals, and locale switching", () => {
       consoleErr.mockRestore();
     }
   });
+
+  it("hides decorative brand mark, guards settings double-submit, and restores focus on modal banner dismiss", async () => {
+    const user = userEvent.setup();
+    let resolveSave!: (value: PublicStudioSettings) => void;
+    const updateSpy = vi
+      .spyOn(studioApi, "updateSettings")
+      .mockImplementationOnce(
+        () =>
+          new Promise<PublicStudioSettings>((res) => {
+            resolveSave = res;
+          }),
+      )
+      .mockRejectedValueOnce(
+        new StudioApiError({
+          status: 400,
+          code: "INVALID_URL",
+          message: "Bad endpoint URL",
+        }),
+      );
+
+    renderApp("en");
+
+    const brandMark = await screen.findByText("M");
+    expect(brandMark).toHaveAttribute("aria-hidden", "true");
+
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["app.settings_button"].en,
+      }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    const saveBtn = within(dialog).getByRole("button", {
+      name: UI_STRINGS["app.settings_modal.save"].en,
+    });
+
+    // Double submit while saving triggers only 1 updateSettings call
+    await user.click(saveBtn);
+    await user.click(saveBtn);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveSave(SAMPLE_SETTINGS);
+      await Promise.resolve();
+    });
+
+    // Error on second save -> Dismiss restores focus to settings input
+    await user.click(saveBtn);
+    const modalAlert = await within(dialog).findByRole("alert");
+    expect(modalAlert).toHaveTextContent("[INVALID_URL]");
+    await user.click(
+      within(modalAlert).getByRole("button", {
+        name: UI_STRINGS["common.dismiss"].en,
+      }),
+    );
+    expect(
+      within(dialog).getByLabelText(
+        UI_STRINGS["app.settings_modal.godot_dir"].en,
+      ),
+    ).toHaveFocus();
+  });
 });

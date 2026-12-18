@@ -12,6 +12,7 @@ import {
 import { SDK_API_VERSION } from "@tcg/sdk";
 import {
   MAX_CACHED_PACKS,
+  MAX_CLIENT_PACK_BYTES,
   clearPackCacheForTests,
   getClientPackRpcResponse,
   getFormatOrThrow,
@@ -681,6 +682,49 @@ describe("pack boundaries", () => {
     assert.throws(
       () => loadPack(hErr.nk, "bad-sub"),
       (e: Error) => e.message.startsWith("INVALID_PACK_MODULE"),
+    );
+
+    // 4. Eager format validation + per-manifest cache when skippedCount > 0 + version-aware reload + MAX_CLIENT_PACK_BYTES
+    clearPackCacheForTests();
+    const hMulti = createMockNakama({ includeDemoElements: false });
+    const loggerMulti = createMockLogger();
+    const pGood = makeVirtualPackFixture({ packId: "good-m" });
+    const pBadFmt = makeVirtualPackFixture({ packId: "bad-fmt" });
+    (pBadFmt.manifest.formats[0] as { seatCount: number }).seatCount = 0;
+    hMulti.registerVirtualPack(pGood);
+    hMulti.registerVirtualPack(pBadFmt);
+
+    const rep1 = listInstalledPacksReport(hMulti.nk, loggerMulti);
+    assert.equal(rep1.skippedCount, 1);
+    assert.deepEqual(
+      rep1.packs.map((p) => p.packId),
+      ["good-m"],
+    );
+    const readsAfter1 = hMulti.fileReadCalls.length;
+    const rep2 = listInstalledPacksReport(hMulti.nk, loggerMulti);
+    assert.equal(rep2.skippedCount, 1);
+    // Reads index.json + both manifest raw texts; good-m hits manifestSummaryCache without re-parsing
+    assert.equal(hMulti.fileReadCalls.length - readsAfter1, 3);
+
+    // Upgrade good-m from 1.2.3 -> 1.2.4 on disk; listInstalledPacksReport invalidates stale packCache
+    const loadedV1 = loadPack(hMulti.nk, "good-m", "1.2.3");
+    assert.equal(loadedV1.manifest.packVersion, "1.2.3");
+    pGood.manifest.packVersion = "1.2.4";
+    hMulti.registerVirtualPack(pGood);
+    listInstalledPacksReport(hMulti.nk, loggerMulti);
+    const loadedV2 = loadPack(hMulti.nk, "good-m", "1.2.4");
+    assert.equal(loadedV2.manifest.packVersion, "1.2.4");
+
+    // Reject oversized client-pack.json
+    const hHuge = createMockNakama({ includeDemoElements: false });
+    hHuge.registerVirtualPack(makeVirtualPackFixture({ packId: "huge-c" }));
+    hHuge.setFile(
+      "packs/huge-c/client-pack.json",
+      `{"pad":"${"x".repeat(MAX_CLIENT_PACK_BYTES)}"}`,
+    );
+    assert.throws(
+      () => loadPack(hHuge.nk, "huge-c"),
+      (e: Error) => e.message.startsWith("INVALID_PACK_CLIENT"),
     );
   });
 });

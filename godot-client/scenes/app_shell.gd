@@ -251,6 +251,7 @@ func _wire_signals() -> void:
 	session.rpc_error.connect(func(id: String, msg: String):
 		if id == "tcg_room_create":
 			_launch_in_flight = false
+			_launch_session = null
 		_show_error("[%s] %s" % [id, msg])
 	)
 	session.ws_error.connect(func(code: int, msg: String): _show_error("[%d] %s" % [code, msg]))
@@ -306,6 +307,7 @@ func _wire_signals() -> void:
 			if token != _launch_token:
 				return
 			_launch_in_flight = false
+			_launch_session = null
 			if epoch != _launch_epoch or session != captured_session:
 				return
 			var mid := TcgUtils.as_nonempty_string(TcgUtils.as_dict(val).get("matchId"))
@@ -324,6 +326,8 @@ func _wire_signals() -> void:
 
 func _input(event: InputEvent) -> void:
 	if not is_visible_in_tree():
+		return
+	if deck_lab_scene != null and ((deck_lab_scene._json_dialog != null and deck_lab_scene._json_dialog.visible) or (deck_lab_scene._delete_dialog != null and deck_lab_scene._delete_dialog.visible)):
 		return
 	if _error_bar.visible and event.is_action_pressed("ui_cancel") and not event.is_echo():
 		_dismiss_error_bar()
@@ -375,6 +379,7 @@ func _switch_page(page_id: String, force_focus: bool = false) -> void:
 	_active_page_id = page_id
 	_launch_epoch += 1
 	_launch_in_flight = false
+	_launch_session = null
 	_pre_error_focus = null
 	_error_bar.hide()
 	var vp := get_viewport()

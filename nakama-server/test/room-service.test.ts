@@ -2,16 +2,20 @@ import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { clearPackCacheForTests, loadPack } from "../src/pack-registry.js";
 import {
+  STALE_LAUNCH_TTL_MS,
   createPrivateRoom,
   createTeamSeries,
   getPrivateRoom,
   getPrivateRoomForViewer,
+  getRoomServiceMetrics,
   getTeamSeriesForViewer,
   getTeamSeries,
   joinPrivateRoom,
   joinTeamSeries,
+  recoverTeamSeries,
   rematchPrivateRoom,
   reportTeamSeriesBoardResult,
+  resetRoomServiceMetricsForTests,
 } from "../src/room-service.js";
 import { createMockNakama } from "./mock-nakama.js";
 
@@ -1424,7 +1428,7 @@ describe("room and series safeguards", () => {
       () =>
         reportTeamSeriesBoardResult(
           nk,
-          s3.seriesCode,
+          seriesCodeForRetry(s3.seriesCode),
           1,
           { reason: "ko", winningSeats: [0], losingSeats: [1] },
           s3Running.boards[1]!.matchId!,
@@ -1433,4 +1437,139 @@ describe("room and series safeguards", () => {
     );
     nk.storageWrite = origWrite;
   });
+
+  it("recovers stale launching rooms/series past STALE_LAUNCH_TTL_MS, relaunches vanished series boards, and counts CAS retries", () => {
+    resetRoomServiceMetricsForTests();
+    const h = createMockNakama();
+    const nk = h.nk;
+
+    // 1. Private room stale launching recovery in rematchPrivateRoom & joinPrivateRoom
+    const room = createPrivateRoom(nk, "h1", "Host", {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+    });
+    const launched = joinPrivateRoom(nk, "g1", "Guest", {
+      roomCode: room.roomCode,
+    });
+    assert.equal(launched.launchState, "launched");
+
+    const rKey = Array.from(h.storage.keys()).find((k) =>
+      k.endsWith(`::tcg_rooms::${room.roomCode}`),
+    )!;
+    const rVal = h.storage.get(rKey)!.value as {
+      launchState?: string;
+      launchingAtMs?: number;
+      matchId: string | null;
+    };
+    const origNow = Date.now;
+    let fakeNow = 10_000_000;
+    Date.now = () => fakeNow;
+    try {
+      rVal.launchState = "launching";
+      rVal.launchingAtMs = fakeNow - 2_000;
+      // Active < 15s launch still rejects rematch
+      assert.throws(
+        () => rematchPrivateRoom(nk, "h1", room.roomCode),
+        /REMATCH_IN_PROGRESS/,
+      );
+
+      // Aged past STALE_LAUNCH_TTL_MS recovers cleanly
+      fakeNow += STALE_LAUNCH_TTL_MS + 500;
+      const rematched = rematchPrivateRoom(nk, "h1", room.roomCode);
+      assert.equal(rematched.launchState, "launched");
+      assert.notEqual(rematched.matchId, launched.matchId);
+
+      // Stale joinPrivateRoom recovery when matchId is null
+      rVal.matchId = null;
+      rVal.launchState = "launching";
+      rVal.launchingAtMs = fakeNow - STALE_LAUNCH_TTL_MS - 100;
+      const recoveredJoin = joinPrivateRoom(nk, "g1", "Guest", {
+        roomCode: room.roomCode,
+      });
+      assert.equal(recoveredJoin.launchState, "launched");
+      assert.ok(recoveredJoin.matchId);
+    } finally {
+      Date.now = origNow;
+    }
+
+    // 2. Team series stale launching recovery & post-restart recoverTeamSeries
+    const s = createTeamSeries(nk, "sa0", {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      boardCount: 2,
+    });
+    joinTeamSeries(nk, "sb0", {
+      seriesCode: s.seriesCode,
+      team: "B",
+      boardIndex: 0,
+    });
+    joinTeamSeries(nk, "sa1", {
+      seriesCode: s.seriesCode,
+      team: "A",
+      boardIndex: 1,
+    });
+    const origMatchCreate = nk.matchCreate;
+    nk.matchCreate = (name, params) => {
+      const id = origMatchCreate(name, params);
+      h.setMatchSignal(id, () =>
+        JSON.stringify({ revision: 0, gameOver: null }),
+      );
+      return id;
+    };
+    const running = joinTeamSeries(nk, "sb1", {
+      seriesCode: s.seriesCode,
+      team: "B",
+      boardIndex: 1,
+    });
+    assert.equal(running.status, "running");
+
+    // Finish board 0, then simulate container restart wiping board 1's match signal
+    reportTeamSeriesBoardResult(
+      nk,
+      s.seriesCode,
+      0,
+      { reason: "ko", winningSeats: [0], losingSeats: [1] },
+      running.boards[0]!.matchId!,
+    );
+    h.setMatchSignal(running.boards[1]!.matchId!, () => {
+      throw new Error("Match not found");
+    });
+
+    const recoveredSeries = recoverTeamSeries(nk, "sa1", s.seriesCode);
+    assert.equal(recoveredSeries.status, "running");
+    assert.equal(recoveredSeries.scoreA, 1);
+    assert.equal(
+      recoveredSeries.boards[0]?.matchId,
+      running.boards[0]?.matchId,
+    );
+    assert.notEqual(
+      recoveredSeries.boards[1]?.matchId,
+      running.boards[1]?.matchId,
+    );
+
+    // 3. Verify CAS retry counter tracks contention
+    const beforeMetrics = getRoomServiceMetrics().casRetries;
+    const origWrite = nk.storageWrite;
+    let conflicts = 4;
+    nk.storageWrite = (writes) => {
+      if (conflicts > 0) {
+        conflicts--;
+        throw new Error("version check failed");
+      }
+      return origWrite(writes);
+    };
+    reportTeamSeriesBoardResult(
+      nk,
+      s.seriesCode,
+      1,
+      { reason: "ko", winningSeats: [0], losingSeats: [1] },
+      recoveredSeries.boards[1]!.matchId!,
+    );
+    nk.storageWrite = origWrite;
+    assert.equal(getRoomServiceMetrics().casRetries - beforeMetrics, 4);
+  });
 });
+
+function seriesCodeForRetry(code: string): string {
+  return code;
+}

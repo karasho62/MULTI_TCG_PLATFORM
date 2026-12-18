@@ -131,15 +131,25 @@ func _run_suite() -> void:
 	var replay_events: Array = []
 	session.replay_saved.connect(func(info: Dictionary) -> void: replay_events.append(info))
 
-	# 1. Authenticate & connect WebSocket
+	# 1. Authenticate & connect WebSocket via LobbyScene preset / key-toggle flow
 	var auth_err := {"msg": ""}
 	session.auth_failed.connect(func(reason: String) -> void: auth_err["msg"] = reason)
 	session.ws_error.connect(func(code: int, message: String) -> void:
 		if auth_err["msg"] == "":
 			auth_err["msg"] = "WS %d: %s" % [code, message]
 	)
+	var lobby := shell.lobby_scene
+	var preset_id := "localhost" if TcgUtils.is_loopback_url(http_url) else "remote"
+	lobby._select_preset_id(preset_id)
+	lobby._endpoint_edit.text = http_url
+	lobby._key_edit.text = server_key
+	_assert(lobby._key_edit.secret, "LobbyScene defaults Server Key masked in live E2E")
+	lobby._toggle_key_btn.button_pressed = true
+	_assert(not lobby._key_edit.secret, "LobbyScene reveals Server Key when toggle enabled")
+	lobby._toggle_key_btn.button_pressed = false
 	var dev_id := "godot-live-e2e-%d" % Time.get_unix_time_from_system()
-	session.authenticate_device(http_url, server_key, dev_id)
+	session.device_id = dev_id
+	lobby._on_connect()
 	var authed := await _wait_until(func() -> bool:
 		return (session.auth_token != "" and session._ws_connected) or auth_err["msg"] != ""
 	, 10.0)
@@ -231,6 +241,26 @@ func _run_suite() -> void:
 				break
 	_assert(found_saved, "Saved deck appears in tcg_deck_list")
 
+	# Verify live tcg_deck_delete on a secondary temporary deck cleanly
+	var temp_json := JSON.stringify({
+		"packId": primary_pid,
+		"formatId": solo_format_id,
+		"name": "Live E2E Delete Me",
+		"sections": preset0_deck.get("sections", {}),
+	})
+	_assert(shell.deck_lab_scene.import_deck_json(temp_json), "Imported temporary deck for live deletion check")
+	shell.deck_lab_scene.save_current_deck()
+	var temp_saved := await _wait_until(func() -> bool:
+		return shell.deck_lab_scene._deck_id != "" and shell.deck_lab_scene._deck_id != saved_deck_id
+	, 8.0)
+	var temp_deck_id := shell.deck_lab_scene._deck_id
+	_assert(temp_saved, "Saved temporary deck (%s) prior to tcg_deck_delete" % temp_deck_id)
+	shell.deck_lab_scene.delete_current_deck()
+	var deleted_ok := await _wait_until(func() -> bool:
+		return shell.deck_lab_scene._deck_id == ""
+	, 8.0)
+	_assert(deleted_ok, "DeckLabScene deleted temporary deck via tcg_deck_delete")
+
 	# 4. Live 1v1 Bot Match + PromptOverlay + _action_bar + End Turn + Bot Turn + Concede + Replay Saved
 	shell._switch_page("tabletop")
 	var tabletop := shell.tabletop_scene
@@ -309,6 +339,9 @@ func _run_suite() -> void:
 			_assert(end_acted, "End turn / Bot response advanced match state for '%s' (turn=%d, rev=%d)" % [pid, int(tabletop._last_projection.get("turnNumber", 1)), int(tabletop._last_projection.get("revision", 0))])
 
 		if not replay_saved_ok:
+			var bot_room_code := str((bot_room_res["value"] as Dictionary).get("roomCode", ""))
+			if bot_room_code != "":
+				session.active_room_code = bot_room_code
 			var pre_replay_count := replay_events.size()
 			tabletop._on_concede()
 			var got_replay := await _wait_until(func() -> bool:
@@ -316,6 +349,12 @@ func _run_suite() -> void:
 			, 8.0)
 			_assert(got_replay, "Concede persisted live match replay for '%s'" % pid)
 			replay_saved_ok = got_replay
+			if bot_room_code != "" and tabletop._inspector._rematch_btn.visible and not tabletop._inspector._rematch_btn.disabled:
+				tabletop._inspector._rematch_btn.pressed.emit()
+				var rematched := await _wait_until(func() -> bool:
+					return session.active_match_id != "" and session.active_match_id != bot_match_id
+				, 10.0)
+				_assert(rematched, "InspectorPanel Rematch launched new live match (%s -> %s)" % [bot_match_id, session.active_match_id])
 		session.leave_match()
 
 	# Verify candidateMeta label formatting & _action_bar multi-action/targeted flow on TabletopScene using real discovered catalog card

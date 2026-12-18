@@ -27,12 +27,14 @@ import {
   clearPackCacheForTests,
   getFormatOrThrow,
   getPackCacheStats,
+  listInstalledPacksReport,
   loadPack,
 } from "../src/pack-registry.js";
 import {
   buildMatchReplayFrames,
   clearReplayCheckpointCacheForTests,
   getRedactedMatchReplay,
+  listUserReplaysPage,
   saveMatchReplay,
 } from "../src/replay-service.js";
 import {
@@ -702,6 +704,175 @@ async function main() {
             throw new Error(
               `Unexpected packCache stats: ${JSON.stringify(st)}`,
             );
+          }
+        };
+      })(),
+    },
+    {
+      id: "B5h",
+      name: "4P duplicate-seat projection memo + uncached OP_SYNC flood",
+      softWarnMs: 40,
+      hardFailMs: 160,
+      warmupRuns: 1,
+      samples: 5,
+      fn: () => {
+        const logger = createMockLogger();
+        const d = createMockDispatcher();
+        const matchId = "bench-dup-sync.test";
+        const ctx = createMockContext({ matchId });
+        const init = matchInit(ctx, logger, hDemo.nk, {
+          packId: "demo-elements",
+          formatId: "demo-ffa",
+          roomCode: "BH5H",
+          roomMode: "multiplayer",
+          hostUserId: "u0",
+          randomSeed: "b5h-seed",
+          seats: [0, 1, 2, 3].map((i) => ({
+            seatIndex: i,
+            userId: `u${i}`,
+            displayName: `P${i}`,
+            isBot: false,
+            deck: i % 2 === 0 ? ember : tide,
+          })),
+        });
+        const origNow = Date.now;
+        Date.now = () => 6_000_000;
+        try {
+          const primary = [0, 1, 2, 3].map((i) =>
+            createMockPresence(`u${i}`, { sessionId: `b5h-a-${i}` }),
+          );
+          const dupes = [0, 1, 2, 3].map((i) =>
+            createMockPresence(`u${i}`, { sessionId: `b5h-b-${i}` }),
+          );
+          matchJoin(ctx, logger, hDemo.nk, d, 1, init.state, [
+            ...primary,
+            ...dupes,
+          ]);
+          const firstProj = JSON.parse(
+            d.messages.find((m) => m.opCode === OP_PROJECTION)!.rawData!,
+          ) as {
+            legalActions?: { prompt?: { promptId: string } | null } | null;
+          };
+          let rev = 0;
+          if (firstProj.legalActions?.prompt) {
+            matchLoop(ctx, logger, hDemo.nk, d, 2, init.state, [
+              createMatchMessage(primary[0]!, OP_INTENT, {
+                protocolVersion: PLATFORM_PROTOCOL_VERSION,
+                matchId,
+                requestId: "b5h-dir",
+                expectedRevision: rev++,
+                intent: {
+                  kind: "prompt_response",
+                  promptId: firstProj.legalActions.prompt.promptId,
+                  optionId: "clockwise",
+                },
+              }),
+            ]);
+          }
+          for (let tick = 0; tick < 20; tick++) {
+            d.clear();
+            matchLoop(ctx, logger, hDemo.nk, d, tick + 3, init.state, [
+              createMatchMessage(primary[tick % 4]!, OP_INTENT, {
+                protocolVersion: PLATFORM_PROTOCOL_VERSION,
+                matchId,
+                requestId: `b5h-t-${tick}`,
+                expectedRevision: rev++,
+                intent: { kind: "end_turn" },
+              }),
+            ]);
+          }
+          d.clear();
+          const flood = Array.from({ length: 100 }, () =>
+            createMatchMessage(dupes[0]!, OP_SYNC, {
+              protocolVersion: PLATFORM_PROTOCOL_VERSION,
+              matchId,
+              omitTopology: false,
+            }),
+          );
+          matchLoop(ctx, logger, hDemo.nk, d, 30, init.state, flood);
+          if (d.byOpCode(OP_PROJECTION).length > MAX_SYNC_PER_SEC) {
+            throw new Error("Uncached cold-resync OP_SYNC bypassed throttle");
+          }
+        } finally {
+          Date.now = origNow;
+          matchTerminate(ctx, logger, hDemo.nk, d, 99, init.state, 0);
+        }
+      },
+    },
+    {
+      id: "B5i",
+      name: "listUserReplaysPage(packId) under 90 mixed-pack replays",
+      softWarnMs: 2,
+      hardFailMs: 10,
+      fn: (() => {
+        const hMix = createMockNakama({ includeDemoElements: false });
+        for (let i = 0; i < 90; i++) {
+          const pid = i % 9 === 0 ? "target-pack" : `noise-pack-${i % 4}`;
+          saveMatchReplay(
+            hMix.nk,
+            {
+              ...replay500,
+              replayId: `b5i-${i}`,
+              packId: pid,
+              recordedAtMs: 50_000 + i,
+              actions: [],
+              gameOver: { reason: "ko", winningSeats: [0], losingSeats: [1] },
+            },
+            ["u-rep"],
+          );
+        }
+        return () => {
+          const origList = hMix.nk.storageList;
+          let calls = 0;
+          hMix.nk.storageList = (...args) => {
+            calls++;
+            return origList(...args);
+          };
+          try {
+            const page = listUserReplaysPage(hMix.nk, "u-rep", {
+              packId: "target-pack",
+              limit: 50,
+            });
+            if (page.replays.length !== 10 || calls > 2) {
+              throw new Error(
+                `Unexpected B5i result: len=${page.replays.length}, calls=${calls}`,
+              );
+            }
+          } finally {
+            hMix.nk.storageList = origList;
+          }
+        };
+      })(),
+    },
+    {
+      id: "B5j",
+      name: "listInstalledPacksReport (16 healthy + 1 invalid) x50",
+      softWarnMs: 10,
+      hardFailMs: 40,
+      fn: (() => {
+        const hMixed = createMockNakama({ includeDemoElements: false });
+        for (let i = 0; i < 16; i++) {
+          register2kSyntheticPack(hMixed, `m-pack-${i}`, 20);
+        }
+        const badEntry = {
+          packId: "broken-pack",
+          packVersion: "1.0.0",
+          manifestPath: "packs/broken-pack/manifest.json",
+          rulesPath: "packs/broken-pack/rules.es5.js",
+        };
+        const idx = JSON.parse(hMixed.nk.fileRead("packs/index.json")) as {
+          packs: unknown[];
+        };
+        idx.packs.push(badEntry);
+        hMixed.setFile("packs/index.json", JSON.stringify(idx));
+        hMixed.setFile("packs/broken-pack/manifest.json", "{broken");
+        const log = createMockLogger();
+        return () => {
+          for (let i = 0; i < 50; i++) {
+            const rep = listInstalledPacksReport(hMixed.nk, log);
+            if (rep.packs.length !== 16 || rep.skippedCount !== 1) {
+              throw new Error(`Unexpected B5j report: ${JSON.stringify(rep)}`);
+            }
           }
         };
       })(),

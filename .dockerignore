@@ -5,6 +5,9 @@ node_modules
 .local-packs
 local-packs
 assets-local
+backups
+*.dump
+*.dump.sha256
 .env
 .env.*
 !.env.nas.example

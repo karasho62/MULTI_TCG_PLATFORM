@@ -1,7 +1,8 @@
-import { memo } from "react";
+import { memo, useState } from "react";
 import type { JobRecord } from "../../../../server/studio-types.js";
 import { useI18n } from "../../i18n.js";
 import { useJobStream } from "../../useJobStream.js";
+import { StreamConsoleHeader } from "../StreamConsoleHeader.js";
 
 type Props = {
   job: JobRecord;
@@ -32,6 +33,7 @@ export const HookJobConsole = memo(function HookJobConsole({
     reconnectingAttempt,
     streamError,
     isAtBottom,
+    isTruncated,
     announcement,
     scrollRef,
     handleScroll,
@@ -44,6 +46,7 @@ export const HookJobConsole = memo(function HookJobConsole({
   });
 
   const { t } = useI18n();
+  const [localNotice, setLocalNotice] = useState("");
   const displayStatus = status ?? job.status;
 
   return (
@@ -52,47 +55,24 @@ export const HookJobConsole = memo(function HookJobConsole({
         <div className="row" style={{ gap: 6 }}>
           <h4 style={{ margin: 0, fontSize: 12 }}>{job.label}</h4>
           <span className="mono">{displayStatus}</span>
-          {reconnectingAttempt > 0 && (
-            <span className="pill warn">
-              {t("common.stream.reconnecting", {
-                attempt: reconnectingAttempt,
-              })}
-            </span>
-          )}
-          {streamError && (
-            <button type="button" className="sm" onClick={reconnect}>
-              {t("common.stream.reconnect")}
-            </button>
-          )}
-          {!isAtBottom && output && (
-            <button
-              type="button"
-              className="sm ghost"
-              onClick={() => {
-                jumpToLatest();
-                scrollRef.current?.focus();
-              }}
-            >
-              {t("common.stream.jump_latest")}
-            </button>
-          )}
         </div>
-        {displayStatus === "running" && (
-          <button
-            type="button"
-            className="sm danger"
-            aria-disabled={cancelingHook}
-            onClick={() => {
-              if (cancelingHook) return;
-              onCancelHook();
-              scrollRef.current?.focus();
-            }}
-          >
-            {cancelingHook
-              ? t("common.canceling")
-              : t("studio.hook.cancel_btn")}
-          </button>
-        )}
+        <StreamConsoleHeader
+          displayStatus={displayStatus}
+          cancelingJob={cancelingHook}
+          canCancel
+          reconnectingAttempt={reconnectingAttempt}
+          streamError={streamError}
+          isAtBottom={isAtBottom}
+          isTruncated={isTruncated}
+          output={output}
+          scrollRef={scrollRef}
+          cancelLabel={t("studio.hook.cancel_btn")}
+          onCancelJob={onCancelHook}
+          onReconnect={reconnect}
+          onJumpToLatest={jumpToLatest}
+          onClipboardError={(msg) => setLocalNotice(msg)}
+          onAnnounce={(msg) => setLocalNotice(msg)}
+        />
       </div>
       <div
         className="sr-only"
@@ -100,7 +80,7 @@ export const HookJobConsole = memo(function HookJobConsole({
         aria-live="polite"
         aria-atomic="true"
       >
-        {announcement}
+        {localNotice || announcement}
       </div>
       <div
         className="console"

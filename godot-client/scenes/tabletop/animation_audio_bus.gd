@@ -5,6 +5,7 @@ extends Control
 ## lightweight procedural tabletop SFX with mute toggle.
 
 const MAX_BANNER_QUEUE := 6
+const MAX_SFX_PLAYERS := 3
 
 var cosmetics: CosmeticsManager:
 	set(val):
@@ -17,6 +18,8 @@ var _banner_tween: Tween
 var _banner: PanelContainer
 var _banner_label: Label
 var _sfx_player: AudioStreamPlayer
+var _sfx_pool: Array[AudioStreamPlayer] = []
+var _sfx_cursor: int = 0
 var _banner_queue: Array[Dictionary] = []
 var _banner_active: bool = false
 
@@ -42,8 +45,11 @@ func _init() -> void:
 	_banner.add_child(_banner_label)
 	add_child(_banner)
 
-	_sfx_player = AudioStreamPlayer.new()
-	add_child(_sfx_player)
+	for _i in range(MAX_SFX_PLAYERS):
+		var player := AudioStreamPlayer.new()
+		add_child(player)
+		_sfx_pool.append(player)
+	_sfx_player = _sfx_pool[0]
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_EXIT_TREE:
@@ -72,6 +78,10 @@ func _on_cosmetics_changed() -> void:
 
 func show_banner(text: String, accent: Color = TcgThemeFactory.BORDER_ACCENT) -> void:
 	if is_inside_tree() and _banner_active:
+		if _banner_label != null and _banner_label.text == text and _banner_queue.is_empty():
+			return
+		if not _banner_queue.is_empty() and TcgUtils.as_string(_banner_queue.back().get("text", "")) == text:
+			return
 		if _banner_queue.size() < MAX_BANNER_QUEUE:
 			_banner_queue.append({"text": text, "accent": accent})
 		return
@@ -117,15 +127,23 @@ func _on_banner_finished() -> void:
 func play_tone(freq_hz: float = 520.0, duration_sec: float = 0.07) -> void:
 	if cosmetics != null and cosmetics.sfx_muted:
 		return
-	if not is_inside_tree() or DisplayServer.get_name() == "headless":
+	if not is_inside_tree() or DisplayServer.get_name() == "headless" or _sfx_pool.is_empty():
 		return
+	var player: AudioStreamPlayer = null
+	for candidate in _sfx_pool:
+		if not candidate.playing:
+			player = candidate
+			break
+	if player == null:
+		player = _sfx_pool[_sfx_cursor % _sfx_pool.size()]
+		_sfx_cursor = (_sfx_cursor + 1) % _sfx_pool.size()
 	var gen := AudioStreamGenerator.new()
 	gen.mix_rate = 22050.0
 	gen.buffer_length = duration_sec + 0.05
-	_sfx_player.stream = gen
-	_sfx_player.volume_db = -14.0
-	_sfx_player.play()
-	var pb := _sfx_player.get_stream_playback() as AudioStreamGeneratorPlayback
+	player.stream = gen
+	player.volume_db = -14.0
+	player.play()
+	var pb := player.get_stream_playback() as AudioStreamGeneratorPlayback
 	if pb == null:
 		return
 	var frames := int(gen.mix_rate * duration_sec)

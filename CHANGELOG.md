@@ -4,7 +4,11 @@ All notable changes to the Multi-TCG Platform Engine (`MULTI_TCG_PLATFORM`) are 
 
 The format follows Conventional Releases while keeping repository history 100% IP-free.
 
-## [Unreleased] — Wave 9
+## [Unreleased] — Wave 10
+
+- **Infra, TLS Proxy, Backup CLI, CI & Docs**: Added `docker-compose.tls.yml` (`profiles: ["tls"]`, port `7443`, `:ro` certs, WebSocket `3600s` + gzip), `scripts/nas-backup.mjs` (`backup`/`restore`/`list`/`prune --keep`, `0o600` `.dump` + `.sha256` inside gitignored/dockerignored `backups/`, Nakama stop/start + `verify-deploy` hook, + `scripts/test/nas-backup.test.mjs`), `stage-packs.mjs` `--scan-dir` deterministic pack discovery, `verify-deploy.mjs` `--health-only` / `--expect-packs` / `--expect-zero-skipped`, `check-ip-hygiene.mjs` RFC1918/CGNAT private IPv4 guard, `docker-compose.nas.yml` `STUDIO_EXTERNAL_PACKS_ROOT=none` + `STUDIO_PORT` allowlist note, CI TLS/backup smoke checks, `ADR-0005`, and updated `README.md`/`CONTEXT.md` (including Godot `E2E_TIMEOUT_SCALE` & `LobbyScene` env prefill docs).
+
+## [0.2.2] — Wave 9 (PR [#31](https://github.com/karasho62/MULTI_TCG_PLATFORM/pull/31))
 
 - **Infra, Docker NAS & CI**: Added `.dockerignore`, `.env.nas.example`, `docker-compose.nas.yml` (fail-closed `${VAR:?...}` guards, `pack-stager` init, `studio` profile with `init: true`, resource limits, and log rotation), `tools/admin-portal/Dockerfile` (multi-stage `node:22-alpine` + `USER node`), `scripts/verify-deploy.mjs` (+ `scripts/test/verify-deploy.test.mjs`), `stage-packs.mjs` `REQUIRED_FILES` filtering + `0o755`/`0o644` permission normalization, `godot-runner.mjs` URL normalization/credential rejection, `run-perf-bench.mjs` `p50Ms`/`medianMs` text normalization, `check-ip-hygiene.mjs` strict internal Compose `http://nakama:7349` / `http://nakama:7350` / `http://nakama:7351` allowlist, CI NAS overlay validation & Studio container smoke, and `ADR-0004`.
 
@@ -19,10 +23,12 @@ The format follows Conventional Releases while keeping repository history 100% I
 ## [0.2.0] — Waves 1–7
 
 ### Wave 7 (PR [#26](https://github.com/karasho62/MULTI_TCG_PLATFORM/pull/26))
+
 - **Kernel & SDK**: Added `ReplayCheckpoint` snapshots, `canonicalJson` fast paths, clock fact structures, batched continuous/scheduler passes, compact `client-pack.json`, `maxSdkVersion` compatibility bounds, and `perf.bench.ts` suites.
 - **Nakama Server**: Partitioned deck storage, lazy `client-pack.json` loading, `OP_SYNC` `sinceRevision`/`omitTopology` negotiation, CAS room launch cleanup, and server latency/size benchmarks.
 - **Pack Studio**: Added 20k catalog/drafts indexing, paginated `/drafts`, resumable SSE job streams, memoized Studio panes, deque `LogRingBuffer`, SSE exponential backoff, and roving tabindex accessibility.
 - **Godot Client & CI**: Hardened session/JWT/asset loading, 720p layout & focus/reduced-motion polish (`1336` headless assertions), added `scripts/check-ip-hygiene.mjs` + `scripts/run-perf-bench.mjs` + `scripts/test/*`, and moved CI to a 3-job parallel/artifact-backed DAG (`fast-checks`, `godot-headless`, `live-docker-e2e`).
 
 ### Wave 6 (PR [#24](https://github.com/karasho62/MULTI_TCG_PLATFORM/pull/24))
+
 - Hardened kernel validation/authority/seat-ring/replay/clocks, SDK continuous layers/RNG/scheduler/pack-builder, Nakama match/room/replay/deck services, Pack Studio validation/redaction/a11y dialogs, and full 183-key `EN`/`JA`/`ZH` Godot i18n with JWT renewal and bot-first opening sync.

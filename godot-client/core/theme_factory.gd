@@ -16,6 +16,15 @@ const GLOW_LINK := Color("#f59e0b")
 const GLOW_ATTACK := Color("#ef4444")
 const GLOW_SHIELD := Color("#38bdf8")
 
+static var ui_scale: float = 1.0
+
+static func scaled_font(base_size: int) -> int:
+	return maxi(10, int(round(float(base_size) * clampf(ui_scale, 0.85, 2.0))))
+
+static func contrast_text_for_bg(bg: Color) -> Color:
+	var luminance := 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b
+	return Color("#0f1726") if luminance > 0.45 else Color.WHITE
+
 const FACTION_COLORS: Dictionary = {
 	"blue": Color("#1d4ed8"),
 	"azure": Color("#0284c7"),

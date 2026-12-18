@@ -1,8 +1,9 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
-import type {
-  DeckSubmission,
-  FormatPolicy,
-  PresetDeckSpec,
+import {
+  resolveLocalizedText,
+  type DeckSubmission,
+  type FormatPolicy,
+  type PresetDeckSpec,
 } from "@tcg/platform-kernel";
 import type {
   JobRecord,
@@ -13,6 +14,7 @@ import { isAbortError, studioApi } from "../api.js";
 import { useI18n } from "../i18n.js";
 import { useJobStream } from "../useJobStream.js";
 import { ErrorBanner, type BannerState } from "./ErrorBanner.js";
+import { StreamConsoleHeader } from "./StreamConsoleHeader.js";
 
 function focusTextareaSafely(id: string) {
   const el = document.getElementById(id);
@@ -59,6 +61,7 @@ type PackJobConsoleProps = {
     exitCode: number;
   }) => void;
   onStreamError: (err: Error) => void;
+  onClipboardError: (msg: string) => void;
 };
 
 const PackJobConsole = memo(function PackJobConsole({
@@ -67,6 +70,7 @@ const PackJobConsole = memo(function PackJobConsole({
   onCancelJob,
   onJobDone,
   onStreamError,
+  onClipboardError,
 }: PackJobConsoleProps) {
   const {
     output,
@@ -74,6 +78,7 @@ const PackJobConsole = memo(function PackJobConsole({
     reconnectingAttempt,
     streamError,
     isAtBottom,
+    isTruncated,
     announcement,
     scrollRef,
     handleScroll,
@@ -86,6 +91,7 @@ const PackJobConsole = memo(function PackJobConsole({
   });
 
   const { t } = useI18n();
+  const [copyAnnouncement, setCopyAnnouncement] = useState("");
   const displayStatus = status ?? job.status;
 
   return (
@@ -98,44 +104,22 @@ const PackJobConsole = memo(function PackJobConsole({
           <span className="mono">{job.label}</span>
         </div>
         <div className="row">
-          {displayStatus === "running" && (
-            <button
-              type="button"
-              className="sm danger"
-              aria-disabled={cancelingJob}
-              onClick={() => {
-                if (cancelingJob) return;
-                onCancelJob();
-                scrollRef.current?.focus();
-              }}
-            >
-              {cancelingJob ? t("common.canceling") : t("common.cancel_job")}
-            </button>
-          )}
-          {reconnectingAttempt > 0 && (
-            <span className="pill warn">
-              {t("common.stream.reconnecting", {
-                attempt: reconnectingAttempt,
-              })}
-            </span>
-          )}
-          {streamError && (
-            <button type="button" className="sm" onClick={reconnect}>
-              {t("common.stream.reconnect")}
-            </button>
-          )}
-          {!isAtBottom && output && (
-            <button
-              type="button"
-              className="sm ghost"
-              onClick={() => {
-                jumpToLatest();
-                scrollRef.current?.focus();
-              }}
-            >
-              {t("common.stream.jump_latest")}
-            </button>
-          )}
+          <StreamConsoleHeader
+            displayStatus={displayStatus}
+            cancelingJob={cancelingJob}
+            canCancel
+            reconnectingAttempt={reconnectingAttempt}
+            streamError={streamError}
+            isAtBottom={isAtBottom}
+            isTruncated={isTruncated}
+            output={output}
+            scrollRef={scrollRef}
+            onCancelJob={onCancelJob}
+            onReconnect={reconnect}
+            onJumpToLatest={jumpToLatest}
+            onClipboardError={onClipboardError}
+            onAnnounce={setCopyAnnouncement}
+          />
           <span
             className={`pill ${
               displayStatus === "succeeded"
@@ -155,7 +139,7 @@ const PackJobConsole = memo(function PackJobConsole({
         aria-live="polite"
         aria-atomic="true"
       >
-        {announcement}
+        {copyAnnouncement || announcement}
       </div>
       <div
         className="console"
@@ -163,7 +147,7 @@ const PackJobConsole = memo(function PackJobConsole({
         onScroll={handleScroll}
         role="log"
         tabIndex={output ? 0 : -1}
-        aria-label="Pack Job Output"
+        aria-label={t("packs.job_output_aria")}
         aria-live="off"
         aria-busy={displayStatus === "running"}
       >
@@ -180,7 +164,7 @@ export function PacksTab({
   onRefreshPacks,
   onOpenSettings,
 }: Props) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [saving, setSaving] = useState(false);
   const [validating, setValidating] = useState(false);
   const [startingJob, setStartingJob] = useState(false);
@@ -202,6 +186,9 @@ export function PacksTab({
     errors: Array<{ code: string; message: string; path?: string }>;
   } | null>(null);
   const [message, setMessage] = useState<BannerState | null>(null);
+  const [errorRetry, setErrorRetry] = useState<(() => void) | null>(null);
+  const [retryPackId, setRetryPackId] = useState<string | null>(null);
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [activeJob, setActiveJob] = useState<JobRecord | null>(null);
   const [focusedPackId, setFocusedPackId] = useState<string | null>(
@@ -210,6 +197,10 @@ export function PacksTab({
   const [focusedPresetKey, setFocusedPresetKey] = useState<string | null>(null);
   const packRowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
   const presetRowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
+
+  useEffect(() => {
+    packRowRefs.current.length = packs.length;
+  }, [packs.length]);
 
   const mountedRef = useRef(true);
   const loadAbortRef = useRef<AbortController | null>(null);
@@ -232,6 +223,8 @@ export function PacksTab({
       gen !== loadGenRef.current ||
       activePackRef.current !== packId;
     setMessage(null);
+    setErrorRetry(null);
+    setRetryPackId(null);
     setValidateResult(null);
     setLoadingDetail(true);
     try {
@@ -240,6 +233,8 @@ export function PacksTab({
       setDetail(d);
     } catch (err) {
       if (stale() || isAbortError(err)) return;
+      setErrorRetry(() => () => void loadDetail(packId));
+      setRetryPackId(packId);
       setMessage({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
@@ -274,6 +269,8 @@ export function PacksTab({
     setBoardJson("");
     setValidateResult(null);
     setMessage(null);
+    setErrorRetry(null);
+    setRetryPackId(null);
     setActiveJob(null);
     if (activePackId) void loadDetail(activePackId);
     return () => {
@@ -322,18 +319,23 @@ export function PacksTab({
     const stale = () =>
       gen !== jobGenRef.current || activePackRef.current !== activePackId;
     setMessage(null);
+    setErrorRetry(null);
+    setRetryPackId(null);
     setStartingJob(true);
     try {
       const job = await studioApi.runDoctorTask(task, packId);
       if (stale()) return;
       setActiveJob(job);
     } catch (err) {
-      if (!stale())
+      if (!stale()) {
+        setErrorRetry(() => () => void runPackJob(task, packId));
+        setRetryPackId(packId ?? activePackId ?? null);
         setMessage({
           kind: "error",
           text: err instanceof Error ? err.message : String(err),
           error: err,
         });
+      }
     } finally {
       if (mountedRef.current && gen === jobGenRef.current)
         setStartingJob(false);
@@ -449,6 +451,9 @@ export function PacksTab({
         kind: "ok",
         text: `Saved format '${edited.formatId}' to manifest.json and re-validated all presets.`,
       });
+      setStatusAnnouncement(
+        t("packs.announced.saved_format", { formatId: edited.formatId }),
+      );
       onRefreshPacks();
     } catch (err) {
       if (mountedRef.current && activePackRef.current === targetPackId) {
@@ -457,6 +462,8 @@ export function PacksTab({
           setFieldErrors((prev) => ({ ...prev, formatJson: msg }));
           focusTextareaSafely("pack-format-json");
         }
+        setErrorRetry(() => () => void handleSaveFormat());
+        setRetryPackId(targetPackId);
         setMessage({
           kind: "error",
           text: msg,
@@ -560,6 +567,12 @@ export function PacksTab({
       );
       if (!mountedRef.current || activePackRef.current !== targetPackId) return;
       setValidateResult(res);
+      setStatusAnnouncement(
+        t("packs.announced.validated_presets", {
+          legal: res.legal ? 1 : 0,
+          total: 1,
+        }),
+      );
     } catch (err) {
       if (mountedRef.current && activePackRef.current === targetPackId) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -567,6 +580,8 @@ export function PacksTab({
           setFieldErrors((prev) => ({ ...prev, presetJson: msg }));
           focusTextareaSafely("pack-preset-json");
         }
+        setErrorRetry(() => () => void handleValidateEditedPreset());
+        setRetryPackId(targetPackId);
         setMessage({
           kind: "error",
           text: msg,
@@ -601,6 +616,7 @@ export function PacksTab({
         kind: "ok",
         text: `Saved board topology (${updated.board.cardZones.length} zones) to ${updated.manifest.boardFile}.`,
       });
+      setStatusAnnouncement(t("packs.announced.saved_board"));
       onRefreshPacks();
     } catch (err) {
       if (mountedRef.current && activePackRef.current === targetPackId) {
@@ -609,6 +625,8 @@ export function PacksTab({
           setFieldErrors((prev) => ({ ...prev, boardJson: msg }));
           focusTextareaSafely("pack-board-json");
         }
+        setErrorRetry(() => () => void handleSaveBoard());
+        setRetryPackId(targetPackId);
         setMessage({
           kind: "error",
           text: msg,
@@ -655,15 +673,58 @@ export function PacksTab({
         ? `${detail.presetValidations[0].presetId}:${detail.presetValidations[0].formatId}`
         : null;
 
+  const handleTrustFromBanner = async (targetPackId: string) => {
+    if (trustingPackId !== null) return;
+    setTrustingPackId(targetPackId);
+    try {
+      await studioApi.setPackTrust(targetPackId, true);
+      if (mountedRef.current) {
+        setMessage(null);
+        setErrorRetry(null);
+        setRetryPackId(null);
+        onRefreshPacks();
+        if (activePackRef.current) void loadDetail(activePackRef.current);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setMessage({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+          error: err,
+        });
+      }
+    } finally {
+      if (mountedRef.current) setTrustingPackId(null);
+    }
+  };
+
   return (
     <div className="stack">
+      <div
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {statusAnnouncement}
+      </div>
       {message && (
         <ErrorBanner
           banner={message}
-          onDismiss={() => setMessage(null)}
+          onDismiss={() => {
+            setMessage(null);
+            setErrorRetry(null);
+            setRetryPackId(null);
+          }}
           onRetry={
-            message.kind === "error" && activePackId && !detail
+            errorRetry ??
+            (message.kind === "error" && activePackId && !detail
               ? () => void loadDetail(activePackId)
+              : undefined)
+          }
+          onTrustPack={
+            retryPackId
+              ? () => void handleTrustFromBanner(retryPackId)
               : undefined
           }
           onOpenSettings={onOpenSettings}
@@ -737,13 +798,15 @@ export function PacksTab({
                     if (nextIdx >= 0 && packs[nextIdx]) {
                       e.preventDefault();
                       setFocusedPackId(packs[nextIdx]!.packId);
-                      packRowRefs.current[nextIdx]?.focus();
+                      const rowEl = packRowRefs.current[nextIdx];
+                      rowEl?.focus();
+                      rowEl?.scrollIntoView?.({ block: "nearest" });
                     }
                   }}
                 >
                   <td>
                     <div style={{ fontWeight: 650 }}>
-                      {p.name.en}{" "}
+                      {resolveLocalizedText(p.name, locale)}{" "}
                       <span className="muted mono">({p.packId})</span>
                     </div>
                     <div className="muted mono">v{p.packVersion}</div>
@@ -934,6 +997,11 @@ export function PacksTab({
             onCancelJob={() => void handleCancelPackJob()}
             onJobDone={handlePackJobDone}
             onStreamError={handlePackStreamError}
+            onClipboardError={(msg) => {
+              setErrorRetry(null);
+              setRetryPackId(null);
+              setMessage({ kind: "error", text: msg });
+            }}
           />
         )}
       </div>

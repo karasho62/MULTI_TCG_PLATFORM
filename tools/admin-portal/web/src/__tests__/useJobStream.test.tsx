@@ -41,6 +41,7 @@ function JobStreamHarness({
     reconnectingAttempt,
     streamError,
     isAtBottom,
+    isTruncated,
     announcement,
     scrollRef,
     handleScroll,
@@ -59,6 +60,7 @@ function JobStreamHarness({
       <div data-testid="reconnect-attempt">{reconnectingAttempt}</div>
       <div data-testid="stream-error">{streamError ?? ""}</div>
       <div data-testid="at-bottom">{String(isAtBottom)}</div>
+      <div data-testid="is-truncated">{String(isTruncated)}</div>
       <div data-testid="announcement" role="status">
         {announcement}
       </div>
@@ -305,6 +307,14 @@ describe("useJobStream", () => {
 
     rerender(<JobStreamHarness job={makeJob({ jobId: "job-101" })} />);
     expect(screen.getByTestId("console").textContent).toBe("");
+    expect(screen.getByTestId("is-truncated")).toHaveTextContent("false");
     expect(MockEventSource.instances[2]!.url).toBe("/api/jobs/job-101/stream");
+
+    const esNew = MockEventSource.instances[2]!;
+    act(() => {
+      esNew.emit("chunk", { chunk: "x\n".repeat(2_050), offset: 4100 });
+      vi.advanceTimersByTime(60);
+    });
+    expect(screen.getByTestId("is-truncated")).toHaveTextContent("true");
   });
 });

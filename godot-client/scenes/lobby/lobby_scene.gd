@@ -47,6 +47,7 @@ var _key_edit: LineEdit
 var _toggle_key_btn: Button
 var _connect_btn: Button
 var _syncing_preset: bool = false
+var _room_req_in_flight: bool = false
 var _status_label: Label
 var _pack_opt: OptionButton
 var _format_opt: OptionButton
@@ -103,6 +104,7 @@ func _build_ui() -> void:
 	_endpoint_edit.placeholder_text = "Nakama Endpoint URL"
 	TcgThemeFactory.style_input(_endpoint_edit)
 	_endpoint_edit.text_submitted.connect(func(_t: String) -> void: _on_connect())
+	_endpoint_edit.focus_exited.connect(_on_endpoint_focus_exited)
 	v1.add_child(_endpoint_edit)
 
 	var key_row := HBoxContainer.new()
@@ -389,7 +391,7 @@ func _update_room_info_label() -> void:
 			args.append_array(_room_info_args)
 			_room_info_label.text = _tr("lobby.room_waiting_fmt", "%s\nRoom Code: %s\nSeats: %d/%d ready") % args
 		"rpc_error":
-			_room_info_label.text = "[%s] %s" % _room_info_args
+			_room_info_label.text = _tr("lobby.err_rpc_prefix", "Server error [%s]: %s") % _room_info_args
 		_:
 			_room_info_label.text = ""
 
@@ -473,6 +475,12 @@ func refresh_locale() -> void:
 		_series_code_edit.placeholder_text = i18n.tr_key("lobby.series_code_placeholder")
 		_refresh_preset_locales()
 		_refresh_toggle_key_label()
+		if _endpoint_preset_opt != null:
+			_endpoint_preset_opt.tooltip_text = i18n.tr_key("lobby.endpoint_placeholder")
+		if _pack_opt != null:
+			_pack_opt.tooltip_text = i18n.tr_key("lobby.col_server")
+		if _format_opt != null:
+			_format_opt.tooltip_text = i18n.tr_key("lobby.col_server")
 		_refresh_series_selectors()
 		_update_status_label()
 		_update_room_info_label()
@@ -586,10 +594,23 @@ func _refresh_preset_locales() -> void:
 		var pid := str(_endpoint_preset_opt.get_item_metadata(i))
 		_endpoint_preset_opt.set_item_text(i, _tr("lobby.preset_" + pid, "Preset: " + pid.capitalize()))
 
+func _on_endpoint_focus_exited() -> void:
+	if cosmetics == null or _endpoint_preset_opt == null:
+		return
+	var norm_url := TcgSession._normalize_http_endpoint(_endpoint_edit.text)
+	if norm_url == "":
+		return
+	var sel_idx := _endpoint_preset_opt.selected
+	var preset := str(_endpoint_preset_opt.get_item_metadata(sel_idx)) if sel_idx >= 0 else "custom"
+	if preset == "remote" or preset == "custom":
+		_endpoint_edit.text = norm_url
+		cosmetics.set_connection(preset, norm_url)
+
 func _refresh_toggle_key_label() -> void:
 	if _toggle_key_btn == null:
 		return
 	_toggle_key_btn.text = _tr("lobby.hide_key", "Hide") if _toggle_key_btn.button_pressed else _tr("lobby.show_key", "Show")
+	_toggle_key_btn.tooltip_text = _toggle_key_btn.text
 
 static func _summarize_auth_error(reason: String) -> String:
 	var out := ""
@@ -644,6 +665,7 @@ func _on_auth_failed(reason: String) -> void:
 
 func _on_session_rpc_error(rpc_id: String, msg: String) -> void:
 	if rpc_id in ["tcg_room_create", "tcg_room_join", "tcg_room_status", "tcg_room_leave", "tcg_room_rematch"]:
+		_room_req_in_flight = false
 		_room_info_state = "rpc_error"
 		_room_info_args = [rpc_id, msg]
 		_update_room_info_label()
@@ -800,15 +822,20 @@ func _on_join_room() -> void:
 		_request_room("tcg_room_join", req, "multiplayer", code)
 
 func _request_room(rpc: String, req: Dictionary, mode: String, code: String) -> void:
+	if _room_req_in_flight:
+		return
 	cancel_room_polling()
+	_room_req_in_flight = true
 	var token := _room_poll_token
 	session.call_rpc(rpc, req, func(val: Variant) -> void:
 		if token == _room_poll_token:
+			_room_req_in_flight = false
 			_handle_room_response(val, mode, code)
 	)
 
 func cancel_room_polling() -> void:
 	_room_poll_timer.stop()
+	_room_req_in_flight = false
 	if _waiting_room_code != "":
 		_room_info_state = ""
 		_room_info_args = []

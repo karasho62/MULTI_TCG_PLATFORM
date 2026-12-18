@@ -50,6 +50,9 @@ jobs:
         env:
           POSTGRES_PASSWORD: ci-synthetic-db-password
           NAKAMA_BIND_HOST: "127.0.0.1"
+          NAKAMA_TLS_BIND_HOST: "127.0.0.1"
+          NAKAMA_HTTPS_PORT: "7443"
+          NAKAMA_TLS_CERT_DIR: /tmp/ci-tls
           NAKAMA_SERVER_KEY: ci-synthetic-server-key
           NAKAMA_SESSION_ENCRYPTION_KEY: ci-synthetic-session-enc-key-32ch
           NAKAMA_SESSION_REFRESH_KEY: ci-synthetic-refresh-enc-key-32ch
@@ -61,7 +64,7 @@ jobs:
           node --check scripts/*.mjs scripts/test/*.mjs
           npm run test:scripts
           docker compose config --quiet
-          docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile stage --profile studio config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile stage --profile studio --profile tls config --quiet
       - name: Run performance benchmark gates
         run: PERF_BUDGET_MULTIPLIER=1.5 node scripts/run-perf-bench.mjs --require-all
       - name: Upload Nakama runtime and staged packs
@@ -187,6 +190,34 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio build studio
           docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio up -d --no-deps --wait --wait-timeout 60 studio
           STUDIO_URL="http://127.0.0.1:${STUDIO_PORT}" node scripts/verify-deploy.mjs --skip-nakama-smoke --json
+          node scripts/verify-deploy.mjs --health-only --expect-packs 1 --expect-zero-skipped --json
+      - name: Exercise TLS proxy and NAS backup/restore smoke
+        env:
+          COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          POSTGRES_PASSWORD: ci-synthetic-db-password
+          NAKAMA_BIND_HOST: "127.0.0.1"
+          NAKAMA_TLS_BIND_HOST: "127.0.0.1"
+          NAKAMA_HTTPS_PORT: "7443"
+          NAKAMA_TLS_CERT_DIR: /tmp/ci-tls
+          NAKAMA_SERVER_KEY: ci-synthetic-server-key
+          NAKAMA_SESSION_ENCRYPTION_KEY: ci-synthetic-session-enc-key-32ch
+          NAKAMA_SESSION_REFRESH_KEY: ci-synthetic-refresh-enc-key-32ch
+          NAKAMA_CONSOLE_USER: ci-ops-admin
+          NAKAMA_CONSOLE_PASSWORD: ci-synthetic-console-password
+          NAKAMA_CONSOLE_SIGNING_KEY: ci-synthetic-signing-key-32ch
+          NAKAMA_HTTP_KEY: ci-synthetic-http-key
+        run: |
+          mkdir -p /tmp/ci-tls
+          openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+            -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" \
+            -keyout /tmp/ci-tls/key.pem -out /tmp/ci-tls/cert.pem
+          chmod 644 /tmp/ci-tls/cert.pem /tmp/ci-tls/key.pem
+          docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile tls up -d --no-deps --wait --wait-timeout 60 tls-proxy
+          NODE_EXTRA_CA_CERTS=/tmp/ci-tls/cert.pem NAKAMA_HTTP_URL="https://127.0.0.1:${NAKAMA_HTTPS_PORT}" node scripts/verify-deploy.mjs --health-only --expect-packs 1 --expect-zero-skipped --json
+          DUMP_PATH="$(node scripts/nas-backup.mjs backup --json | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); console.log(d.dumpPath)")"
+          node scripts/nas-backup.mjs list --json
+          NODE_EXTRA_CA_CERTS=/tmp/ci-tls/cert.pem NAKAMA_HTTP_URL="https://127.0.0.1:${NAKAMA_HTTPS_PORT}" node scripts/nas-backup.mjs restore --file "$DUMP_PATH" --expect-packs 1 --json
+          rm -rf backups /tmp/ci-tls
       - name: Collect Docker and Godot failure diagnostics
         if: failure()
         env:
@@ -220,6 +251,9 @@ jobs:
           COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
           POSTGRES_PASSWORD: ci-synthetic-db-password
           NAKAMA_BIND_HOST: "127.0.0.1"
+          NAKAMA_TLS_BIND_HOST: "127.0.0.1"
+          NAKAMA_HTTPS_PORT: "7443"
+          NAKAMA_TLS_CERT_DIR: /tmp/ci-tls
           NAKAMA_SERVER_KEY: ci-synthetic-server-key
           NAKAMA_SESSION_ENCRYPTION_KEY: ci-synthetic-session-enc-key-32ch
           NAKAMA_SESSION_REFRESH_KEY: ci-synthetic-refresh-enc-key-32ch
@@ -227,4 +261,4 @@ jobs:
           NAKAMA_CONSOLE_PASSWORD: ci-synthetic-console-password
           NAKAMA_CONSOLE_SIGNING_KEY: ci-synthetic-signing-key-32ch
           NAKAMA_HTTP_KEY: ci-synthetic-http-key
-        run: docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio --profile stage down -v --remove-orphans
+        run: docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile studio --profile stage --profile tls down -v --remove-orphans

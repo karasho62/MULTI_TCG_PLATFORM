@@ -49,6 +49,30 @@ const URL_SKIP_PREFIXES = [
 ];
 const URL_SKIP_FILES = new Set(["package-lock.json"]);
 
+const PRIVATE_IPV4_RE =
+  /(?:^|[^0-9.])((?:192\.168|10\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){2})(?=\.(?!\d)|[^0-9.]|$)/g;
+
+function isPrivateIpGuardTarget(rel) {
+  const base = path.basename(rel);
+  return (
+    rel.endsWith(".md") ||
+    /^docker-compose[^/]*\.ya?ml$/i.test(base) ||
+    /^\.env(?:\.[^/]+)?\.example$/i.test(base) ||
+    rel === "tools/admin-portal/Dockerfile" ||
+    rel.startsWith(".github/")
+  );
+}
+
+export function extractPrivateIpv4Literals(text) {
+  const found = [];
+  PRIVATE_IPV4_RE.lastIndex = 0;
+  let match;
+  while ((match = PRIVATE_IPV4_RE.exec(text)) !== null) {
+    found.push(match[1]);
+  }
+  return found;
+}
+
 const ALLOWED_URL_HOSTS = new Set([
   "localhost",
   "127.0.0.1",
@@ -653,6 +677,16 @@ export function runHygieneCheck(options = {}) {
           check: "blocklist-hash",
           file: rel,
           detail: `Matched salted hygiene digest ${digest}`,
+        });
+      }
+    }
+
+    if (isPrivateIpGuardTarget(rel)) {
+      for (const ip of extractPrivateIpv4Literals(text)) {
+        violations.push({
+          check: "private-ip",
+          file: rel,
+          detail: `Disallowed RFC1918/CGNAT private IPv4 literal: ${ip}`,
         });
       }
     }

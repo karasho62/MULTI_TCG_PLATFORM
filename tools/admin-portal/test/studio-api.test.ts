@@ -45,6 +45,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
+import zlib from "node:zlib";
 import { computeCardSourceDigest } from "@tcg/platform-kernel";
 import { createStudioApp, type StudioAppHandle } from "../server/index.js";
 import type {
@@ -5117,6 +5118,14 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     const npmItem = containerDoc.data.checks.find((c) => c.id === "npm");
     assert.ok(npmItem);
     assert.notEqual(npmItem.status, "error");
+    const dockerItem = containerDoc.data.checks.find((c) => c.id === "docker");
+    if (dockerItem && dockerItem.value === "Skipped (container mode)") {
+      assert.equal(dockerItem.status, "ok");
+    }
+    const godotItem = containerDoc.data.checks.find((c) => c.id === "godot");
+    if (godotItem && godotItem.value === "Skipped (container mode)") {
+      assert.equal(godotItem.status, "ok");
+    }
 
     const blockedTask = await fetchJson<{ error: { code: string } }>(
       containerStarted.url,
@@ -5342,5 +5351,611 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
         fs.chmodSync(f, 0o644);
       }
     }
+  });
+
+  test("Wave 10 HTTP gzip, 304 Not Modified ETag, IPv6/port/origin & path hardening", async (t) => {
+    const gzPackDir = path.join(tmpRoot, "w10-gz-pack");
+    const manyCards = Array.from({ length: 80 }, (_, idx) => ({
+      cardId: `GZ-${String(idx + 1).padStart(3, "0")}`,
+      setId: "SET01",
+      cardType: "unit",
+      colors: ["red"],
+      cost: 2,
+      name: { en: `Compression Unit ${idx + 1}` },
+      text: { en: `Effect text payload padding number ${idx + 1} for gzip.` },
+      stats: { attack: 2000, hp: 2000 },
+      traits: ["Wave10"],
+      keywords: ["Rush"],
+      extra: {},
+    }));
+    fs.mkdirSync(path.join(gzPackDir, "cards"), { recursive: true });
+    fs.writeFileSync(
+      path.join(gzPackDir, "manifest.json"),
+      JSON.stringify(
+        {
+          schema: "tcg-pack-manifest-1",
+          packId: "fixture-gz",
+          packVersion: "0.1.0",
+          engineCompat: {
+            protocolVersion: "tcg-platform-v1",
+            minSdkVersion: "1.0.0",
+          },
+          name: { en: "Compression Fixture" },
+          description: { en: "Compression fixture pack" },
+          locales: ["en"],
+          defaultLocale: "en",
+          cardFiles: ["cards/set-a.json"],
+          boardFile: "board.json",
+          rulesEntry: "src/index.ts",
+          formats: [
+            {
+              formatId: "std-1v1",
+              name: { en: "Std" },
+              seatCount: 2,
+              turnSchedule: "alternating_seat",
+              roomKind: "single_table",
+              params: { startingShields: 4 },
+              deckRules: {
+                sections: [
+                  {
+                    sectionId: "main",
+                    label: { en: "Main" },
+                    minCards: 1,
+                    maxCards: 60,
+                    maxCopiesPerCard: 4,
+                  },
+                ],
+                banlist: [],
+              },
+              presets: [],
+            },
+          ],
+          presets: [],
+        },
+        null,
+        2,
+      ),
+    );
+    fs.writeFileSync(
+      path.join(gzPackDir, "board.json"),
+      JSON.stringify({
+        layoutMode: "1v1",
+        cardZones: [
+          {
+            zoneId: "hand",
+            label: { en: "Hand" },
+            owner: "seat",
+            visibility: "owner_only",
+            kind: "fan",
+            anchor: "hand",
+          },
+        ],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(gzPackDir, "cards", "set-a.json"),
+      JSON.stringify(manyCards),
+    );
+
+    const mountGz = await fetchJson(baseUrl, "/api/packs/mount", {
+      method: "POST",
+      body: JSON.stringify({ path: gzPackDir }),
+    });
+    assert.equal(mountGz.status, 201);
+    t.after(async () => {
+      await fetchJson(baseUrl, "/api/packs/unmount", {
+        method: "POST",
+        body: JSON.stringify({ path: gzPackDir }),
+      });
+    });
+
+    const rawBinGet = (
+      targetUrl: string,
+      headers: Record<string, string> = {},
+    ) =>
+      new Promise<{
+        status: number;
+        headers: http.IncomingHttpHeaders;
+        body: Buffer;
+      }>((resolve, reject) => {
+        http
+          .get(targetUrl, { headers }, (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (d: Buffer) => chunks.push(d));
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks),
+              }),
+            );
+          })
+          .on("error", reject);
+      });
+
+    // 1. JSON gzip (>= 4 KB) + uncompressed tiny /api/health
+    const cardsGzRes = await rawBinGet(
+      `${baseUrl}/api/packs/fixture-gz/cards`,
+      { "Accept-Encoding": "gzip" },
+    );
+    assert.equal(cardsGzRes.status, 200);
+    assert.equal(cardsGzRes.headers["content-encoding"], "gzip");
+    assert.match(String(cardsGzRes.headers.vary ?? ""), /Accept-Encoding/i);
+    assert.ok(cardsGzRes.headers.etag);
+    const decodedCards = JSON.parse(
+      zlib.gunzipSync(cardsGzRes.body).toString("utf8"),
+    ) as { total: number };
+    assert.equal(decodedCards.total, 80);
+
+    const healthTiny = await rawBinGet(`${baseUrl}/api/health`, {
+      "Accept-Encoding": "gzip",
+    });
+    assert.equal(healthTiny.status, 200);
+    assert.equal(healthTiny.headers["content-encoding"], undefined);
+
+    // 2. Conditional 304 on /cards and /drafts + ETag bump on mutation
+    const cards304 = await rawBinGet(`${baseUrl}/api/packs/fixture-gz/cards`, {
+      "Accept-Encoding": "gzip",
+      "If-None-Match": String(cardsGzRes.headers.etag),
+    });
+    assert.equal(cards304.status, 304);
+    assert.equal(cards304.body.length, 0);
+
+    const drafts200 = await rawBinGet(
+      `${baseUrl}/api/packs/fixture-gz/drafts?limit=10`,
+      { "Accept-Encoding": "gzip" },
+    );
+    assert.equal(drafts200.status, 200);
+    const draftsEtag1 = String(drafts200.headers.etag ?? "");
+    assert.ok(draftsEtag1.startsWith('W/"drafts-'));
+    const drafts304 = await rawBinGet(
+      `${baseUrl}/api/packs/fixture-gz/drafts?limit=10`,
+      { "If-None-Match": draftsEtag1 },
+    );
+    assert.equal(drafts304.status, 304);
+
+    await fetchJson(baseUrl, "/api/packs/fixture-gz/drafts/GZ-001", {
+      method: "PUT",
+      body: JSON.stringify({ reviewNotes: "etag-refresh" }),
+    });
+    const draftsAfterMut = await rawBinGet(
+      `${baseUrl}/api/packs/fixture-gz/drafts?limit=10`,
+      { "If-None-Match": draftsEtag1 },
+    );
+    assert.equal(draftsAfterMut.status, 200);
+    assert.notEqual(String(draftsAfterMut.headers.etag), draftsEtag1);
+
+    // 3. Static gzip (>= 4 KB) + 304 + NUL guard + GET /art 304
+    const staticDir = path.join(tmpRoot, "w10-static-dist");
+    fs.mkdirSync(staticDir, { recursive: true });
+    const largeJs = `/* w10 */\n` + "console.log('gzip');\n".repeat(300);
+    fs.writeFileSync(path.join(staticDir, "index.html"), "<html></html>");
+    fs.writeFileSync(path.join(staticDir, "bundle.js"), largeJs);
+    const staticApp = createStudioApp({
+      platformRoot,
+      externalPacksRoot: externalRoot,
+      settingsFile: path.join(tmpRoot, ".studio.w10-static.json"),
+      webDistDir: staticDir,
+      allowedHosts: ["::1", "example.com"],
+    });
+    const staticAddr = await staticApp.start(0, "[::1]");
+    t.after(async () => {
+      await staticApp.close();
+    });
+
+    const jsGz = await rawBinGet(`${staticAddr.url}/bundle.js`, {
+      "Accept-Encoding": "gzip",
+    });
+    assert.equal(jsGz.status, 200);
+    assert.equal(jsGz.headers["content-encoding"], "gzip");
+    assert.equal(zlib.gunzipSync(jsGz.body).toString("utf8"), largeJs);
+    const js304 = await rawBinGet(`${staticAddr.url}/bundle.js`, {
+      "Accept-Encoding": "gzip",
+      "If-None-Match": String(jsGz.headers.etag),
+    });
+    assert.equal(js304.status, 304);
+
+    // NUL byte rejected even on non-/api/ path, leading-zero port rejected, duplicate Origin rejected
+    const nullStatic = await rawBinGet(`${staticAddr.url}/%00secret`);
+    assert.equal(nullStatic.status, 400);
+
+    const leadZeroRes = await rawBinGet(staticAddr.url, {
+      Host: `localhost:0${staticAddr.port}`,
+    });
+    assert.equal(leadZeroRes.status, 403);
+    const leadZeroBody = JSON.parse(leadZeroRes.body.toString("utf8")) as {
+      error: { code?: string };
+    };
+    assert.equal(leadZeroBody.error.code, "INVALID_HOST");
+
+    // Raw socket check for duplicate Origin headers
+    const dupOriginStatus = await new Promise<number>((resolve, reject) => {
+      const sock = http.request(
+        `${staticAddr.url}/api/settings`,
+        {
+          method: "PUT",
+          headers: {
+            Host: "example.com",
+            Origin: ["http://127.0.0.1", "https://evil.example"],
+            "Content-Type": "application/json",
+            "Content-Length": "2",
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        },
+      );
+      sock.on("error", reject);
+      sock.end("{}");
+    });
+    assert.equal(dupOriginStatus, 403);
+
+    // Artwork 304 Not Modified
+    const artNsDir = path.join(tmpRoot, "w10-art-assets", "fixture-gz");
+    fs.mkdirSync(artNsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(artNsDir, "GZ-001.png"),
+      Buffer.from([137, 80, 78, 71]),
+    );
+    const origAssetDir = (
+      await fetchJson<{ godotAssetDir: string }>(baseUrl, "/api/settings")
+    ).data.godotAssetDir;
+    await fetchJson(baseUrl, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        godotAssetDir: path.join(tmpRoot, "w10-art-assets"),
+      }),
+    });
+    t.after(async () => {
+      await fetchJson(baseUrl, "/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ godotAssetDir: origAssetDir }),
+      });
+    });
+    const art200 = await rawBinGet(
+      `${baseUrl}/api/packs/fixture-gz/art/GZ-001`,
+    );
+    assert.equal(art200.status, 200);
+    const art304 = await rawBinGet(
+      `${baseUrl}/api/packs/fixture-gz/art/GZ-001`,
+      {
+        "If-None-Match": String(art200.headers.etag),
+      },
+    );
+    assert.equal(art304.status, 304);
+  });
+
+  test("Wave 10 llm-client 429 bounded retry, RETRY_AFTER details, field bounds & secret redaction", async (t) => {
+    let serverMode:
+      | "retry-then-ok"
+      | "always-429"
+      | "huge-retry-after"
+      | "slow-429"
+      | "oversized-snippet" = "retry-then-ok";
+    let callCount = 0;
+
+    const mockServer = http.createServer((req, res) => {
+      req.resume();
+      callCount++;
+      if (serverMode === "retry-then-ok" && callCount === 1) {
+        res.writeHead(429, {
+          "Content-Type": "application/json",
+          "Retry-After": "0",
+        });
+        res.end(JSON.stringify({ error: "burst" }));
+        return;
+      }
+      if (serverMode === "retry-then-ok") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    engineMode: "declarative",
+                    declarativeSpec: { trigger: "onPlay" },
+                    unparsedClauses: [],
+                    notes: "ok after retry",
+                  }),
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (serverMode === "always-429" || serverMode === "slow-429") {
+        res.writeHead(429, {
+          "Content-Type": "application/json",
+          "Retry-After": "1",
+        });
+        res.end(
+          JSON.stringify({
+            error: "rate limit with secret test-key-secret-429",
+          }),
+        );
+        return;
+      }
+      if (serverMode === "huge-retry-after") {
+        res.writeHead(429, {
+          "Content-Type": "application/json",
+          "Retry-After": "60",
+        });
+        res.end(JSON.stringify({ error: "long cooldown" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  engineMode: "script",
+                  declarativeSpec: null,
+                  scriptSnippet: "x".repeat(70_000),
+                }),
+              },
+            },
+          ],
+        }),
+      );
+    });
+
+    await new Promise<void>((resolve) =>
+      mockServer.listen(0, "127.0.0.1", resolve),
+    );
+    const mockPort = (mockServer.address() as AddressInfo).port;
+    t.after(async () => {
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    });
+
+    const manifest = readPackManifest(
+      app.registry.getDiscoveredPack("fixture-core"),
+    );
+    const board = {
+      layoutMode: "1v1" as const,
+      cardZones: [
+        {
+          zoneId: "hand",
+          label: { en: "Hand" },
+          owner: "seat" as const,
+          visibility: "owner_only" as const,
+          kind: "fan" as const,
+          anchor: "hand" as const,
+        },
+      ],
+    };
+    const sampleCard = findPackCardMetadata(
+      app.registry.getDiscoveredPack("fixture-core"),
+      manifest,
+      "FX-001",
+    )!;
+    const baseCfg = {
+      provider: "openai-compatible" as const,
+      baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+      model: "test-model",
+      apiKey: "test-key-secret-429",
+    };
+
+    // 1. 429 (Retry-After: 0) -> 200 succeeds with retryStats
+    callCount = 0;
+    serverMode = "retry-then-ok";
+    const retriedOk = await generateCardRulesWithLlm({
+      config: baseCfg,
+      manifest,
+      board,
+      card: sampleCard,
+    });
+    assert.equal(retriedOk.retryStats?.attempts, 2);
+    assert.equal(retriedOk.retryStats?.retriedRequests, 1);
+
+    // 2. Always 429 -> 429 LLM_RATE_LIMITED + Retry-After header + RETRY_AFTER details via HTTP route
+    await fetchJson(baseUrl, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ llm: baseCfg }),
+    });
+    callCount = 0;
+    serverMode = "always-429";
+    const route429Res = await fetch(
+      `${baseUrl}/api/packs/fixture-core/authoring/llm-generate`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cardIds: ["FX-001"], dryRun: true }),
+      },
+    );
+    assert.equal(route429Res.status, 429);
+    assert.equal(route429Res.headers.get("retry-after"), "1");
+    const route429Data = (await route429Res.json()) as {
+      error: {
+        code: string;
+        message: string;
+        details?: Array<{ field?: string; code?: string; message: string }>;
+      };
+    };
+    assert.equal(route429Data.error.code, "LLM_RATE_LIMITED");
+    assert.deepEqual(route429Data.error.details, [
+      { field: "retryAfterSec", code: "RETRY_AFTER", message: "1" },
+    ]);
+    assert.equal(
+      route429Data.error.message.includes("test-key-secret-429"),
+      false,
+    );
+
+    // 3. Retry-After > 5s fails fast without sleeping 60s
+    callCount = 0;
+    serverMode = "huge-retry-after";
+    const t0 = Date.now();
+    await assert.rejects(
+      generateCardRulesWithLlm({
+        config: baseCfg,
+        manifest,
+        board,
+        card: sampleCard,
+      }),
+      { statusCode: 429, code: "LLM_RATE_LIMITED" },
+    );
+    assert.ok(Date.now() - t0 < 1500);
+    assert.equal(callCount, 1);
+
+    // 4. AbortSignal mid-backoff cancels with 408 LLM_ABORTED
+    callCount = 0;
+    serverMode = "slow-429";
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 80);
+    await assert.rejects(
+      generateCardRulesWithLlm({
+        config: baseCfg,
+        manifest,
+        board,
+        card: sampleCard,
+        signal: ac.signal,
+      }),
+      { statusCode: 408, code: "LLM_ABORTED" },
+    );
+
+    // 5. Oversized scriptSnippet rejected + sanitizeErrorText masks JSON & query secrets + fast-fail Content-Length
+    serverMode = "oversized-snippet";
+    await assert.rejects(
+      generateCardRulesWithLlm({
+        config: baseCfg,
+        manifest,
+        board,
+        card: sampleCard,
+      }),
+      { statusCode: 502, code: "LLM_INVALID_JSON" },
+    );
+    const cleaned = sanitizeErrorText(
+      '{"apiKey":"sec-1"} http://127.0.0.1/rpc?http_key=sec-2&ok=1',
+    );
+    assert.equal(cleaned.includes("sec-1"), false);
+    assert.equal(cleaned.includes("sec-2"), false);
+
+    const oversizedHeaderRes = new Response("small", {
+      headers: { "Content-Length": String(10 * 1024 * 1024) },
+    });
+    await assert.rejects(readBoundedResponseText(oversizedHeaderRes, 1024), {
+      code: "UPSTREAM_TOO_LARGE",
+    });
+  });
+
+  test("Wave 10 staleCardIds cache coherence, DoctorReport.runtime telemetry & SSE client cap / shutdown drain", async (t) => {
+    // 1. staleCardIds cache updates incrementally on draft repair
+    const pack = app.registry.getDiscoveredPack("fixture-core");
+    await upsertCardDraft(pack, "FX-001", {
+      status: "needs_review",
+      scriptSnippet: "export const w10 = true;",
+    });
+    await updatePackCard(pack, "FX-001", { cost: 9 });
+    const staleBefore = await fetchJson<{
+      filteredTotal: number;
+      cards: DraftCardView[];
+    }>(baseUrl, "/api/packs/fixture-core/drafts?flag=stale");
+    assert.equal(staleBefore.status, 200);
+    assert.ok(staleBefore.data.cards.some((c) => c.card.cardId === "FX-001"));
+
+    await fetchJson(baseUrl, "/api/packs/fixture-core/drafts/FX-001", {
+      method: "PUT",
+      body: JSON.stringify({ acknowledgeSourceChange: true }),
+    });
+    const staleAfter = await fetchJson<{
+      filteredTotal: number;
+      cards: DraftCardView[];
+    }>(baseUrl, "/api/packs/fixture-core/drafts?flag=stale");
+    assert.equal(staleAfter.status, 200);
+    assert.equal(
+      staleAfter.data.cards.some((c) => c.card.cardId === "FX-001"),
+      false,
+    );
+    await updatePackCard(pack, "FX-001", { cost: 2 });
+
+    // 2. SSE shutdown drain & MAX_SSE_CLIENTS cap + DoctorReport.runtime telemetry
+    const sseApp = createStudioApp({
+      platformRoot,
+      externalPacksRoot: externalRoot,
+      settingsFile: path.join(tmpRoot, ".studio.w10-sse.json"),
+    });
+    const sseStarted = await sseApp.start(0, "127.0.0.1");
+    t.after(async () => {
+      await sseApp.close();
+    });
+
+    const job = sseApp.jobManager.startJob({
+      task: "test:sleep",
+      label: "Long running test job",
+      executable: process.execPath,
+      args: ["-e", "setInterval(() => {}, 1000)"],
+      cwd: platformRoot,
+      timeoutMs: 30_000,
+    });
+
+    const openSseClient = () =>
+      new Promise<{
+        req: http.ClientRequest;
+        res: http.IncomingMessage;
+        getText: () => string;
+        closed: Promise<void>;
+      }>((resolve, reject) => {
+        let text = "";
+        let resolveClosed!: () => void;
+        const closed = new Promise<void>((r) => {
+          resolveClosed = r;
+        });
+        const req = http.get(
+          `${sseStarted.url}/api/jobs/${job.jobId}/stream`,
+          (res) => {
+            res.on("data", (d: Buffer) => {
+              text += d.toString("utf8");
+            });
+            res.on("end", resolveClosed);
+            res.on("close", resolveClosed);
+            if (res.statusCode === 200) {
+              resolve({ req, res, getText: () => text, closed });
+            } else {
+              reject(new Error(`Unexpected SSE status ${res.statusCode}`));
+            }
+          },
+        );
+        req.on("error", reject);
+      });
+
+    const c1 = await openSseClient();
+    const docWhileSse = await fetchJson<DoctorReport>(
+      sseStarted.url,
+      "/api/doctor",
+    );
+    assert.equal(docWhileSse.status, 200);
+    assert.equal(typeof docWhileSse.data.runtime?.uptimeSec, "number");
+    assert.ok((docWhileSse.data.runtime?.rssBytes ?? 0) > 0);
+    assert.equal(docWhileSse.data.runtime?.activeSseStreams, 1);
+    assert.equal(docWhileSse.data.runtime?.activeJobs, 1);
+    assert.ok((docWhileSse.data.runtime?.historyJobs ?? 0) >= 1);
+    assert.equal(
+      typeof docWhileSse.data.runtime?.cacheCounts?.cardFiles,
+      "number",
+    );
+
+    // Open up to 32 total streams, verify 33rd returns 503 SSE_CLIENT_LIMIT
+    const extraClients = await Promise.all(
+      Array.from({ length: 31 }, () => openSseClient()),
+    );
+    const overCap = await fetchJson<{ error: { code: string } }>(
+      sseStarted.url,
+      `/api/jobs/${job.jobId}/stream`,
+    );
+    assert.equal(overCap.status, 503);
+    assert.equal(overCap.data.error.code, "SSE_CLIENT_LIMIT");
+
+    // Drain cleanly on app.close() -> clients receive terminal event: done (reason: shutdown)
+    const closeStart = Date.now();
+    await sseApp.close();
+    await c1.closed;
+    await Promise.all(extraClients.map((c) => c.closed));
+    assert.match(c1.getText(), /event: done/);
+    assert.match(c1.getText(), /"reason":"shutdown"/);
+    assert.ok(Date.now() - closeStart < 1500);
   });
 });

@@ -71,7 +71,7 @@ button {
     border-color 0.12s ease;
 }
 
-button:hover:not(:disabled) {
+button:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--surface-3);
   border-color: var(--border-strong);
 }
@@ -213,7 +213,7 @@ button.ghost {
   border-color: transparent;
 }
 
-button.ghost:hover:not(:disabled) {
+button.ghost:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--surface-2);
 }
 
@@ -294,7 +294,7 @@ textarea.code {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: linear-gradient(135deg, #0ea5e9, #6366f1);
+  background: linear-gradient(135deg, #0369a1, #4338ca);
   color: #fff;
   font-size: 12px;
   font-weight: 800;
@@ -385,6 +385,11 @@ textarea.code {
 .mono {
   font-family: var(--mono);
   font-size: 12px;
+}
+
+.row .mono,
+.panel .mono {
+  overflow-wrap: anywhere;
 }
 
 .row {
@@ -522,6 +527,8 @@ th.mono {
 
 .table-wrap {
   overflow-x: auto;
+  max-width: 100%;
+  overscroll-behavior-x: contain;
 }
 
 table {
@@ -572,6 +579,7 @@ tr.selected td:first-child {
   color: #cbd5e1;
   max-height: 300px;
   overflow: auto;
+  overscroll-behavior: contain;
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -596,8 +604,9 @@ tr.selected td:first-child {
   align-items: start;
 }
 
-@media (max-width: 720px) {
+@media (max-width: 768px) {
   .topbar {
+    position: static;
     padding: 10px 12px;
     gap: 8px;
   }
@@ -631,6 +640,12 @@ tr.selected td:first-child {
 
   .card-preview-layout {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 420px) {
+  .brand {
+    white-space: normal;
   }
 }
 
@@ -817,8 +832,18 @@ tr.selected td:first-child {
 .card-list-scroll {
   max-height: 620px;
   overflow: auto;
+  overscroll-behavior: contain;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+}
+
+.studio-runtime-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
 }
 
 @media (prefers-reduced-motion: reduce) {

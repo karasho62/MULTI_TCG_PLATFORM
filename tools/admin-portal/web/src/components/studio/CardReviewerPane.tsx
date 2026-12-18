@@ -81,8 +81,7 @@ const PendingProposalsList = memo(function PendingProposalsList({
   return (
     <div className="proposal-box stack" style={{ gap: 8 }}>
       <strong style={{ color: "var(--warn)" }}>
-        Pending Proposals ({proposals.length}) &mdash; Protected by
-        manualOverrides
+        {t("studio.reviewer.pending_title", { count: proposals.length })}
       </strong>
       {formattedProposals.map(({ prop, proposedSpecJson }, idx) => (
         <div key={idx} className="panel stack" style={{ padding: 10, gap: 6 }}>
@@ -100,7 +99,7 @@ const PendingProposalsList = memo(function PendingProposalsList({
                   if (!disabled) onResolve(idx, "accept");
                 }}
               >
-                Accept Proposal
+                {t("studio.reviewer.accept")}
               </button>
               <button
                 type="button"
@@ -111,7 +110,7 @@ const PendingProposalsList = memo(function PendingProposalsList({
                   if (!disabled) onResolve(idx, "dismiss");
                 }}
               >
-                Dismiss
+                {t("studio.reviewer.dismiss")}
               </button>
             </div>
           </div>
@@ -211,6 +210,7 @@ type Props = {
   hasAnyCards: boolean;
   trusted: boolean;
   writable?: boolean;
+  hasUnsavedChanges?: boolean;
   busy: boolean;
   previewLocale: LocaleCode;
   onPreviewLocaleChange: (locale: LocaleCode) => void;
@@ -265,6 +265,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
   hasAnyCards,
   trusted,
   writable = true,
+  hasUnsavedChanges = false,
   busy,
   previewLocale,
   onPreviewLocaleChange,
@@ -391,6 +392,11 @@ export const CardReviewerPane = memo(function CardReviewerPane({
           <div className="row" style={{ marginTop: 4 }}>
             <span className="pill">{activeCardView.card.setId}</span>
             <span className="pill">{activeCardView.card.cardType}</span>
+            {hasUnsavedChanges && (
+              <span className="pill warn">
+                {t("studio.reviewer.unsaved_badge")}
+              </span>
+            )}
             <span
               className={`pill ${activeCardView.staleDigest ? "warn" : "ok"}`}
             >
@@ -463,7 +469,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
               if (!busy && trusted) onRunCardTest();
             }}
           >
-            Run Card Test
+            {t("studio.reviewer.run_test")}
           </button>
         </div>
       </div>
@@ -533,7 +539,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
         <div className="stack" style={{ gap: 8 }}>
           <div className="row-between">
             <strong style={{ fontSize: 12.5 }}>
-              EN / JA / ZH Localization
+              {t("studio.reviewer.loc_title")}
             </strong>
             <button
               type="button"
@@ -544,12 +550,14 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                 if (writable && !busy && !packMismatch) onSaveLocalization();
               }}
             >
-              Save Card Text
+              {t("studio.reviewer.save_text")}
             </button>
           </div>
           <div className="grid-3" style={{ gap: 6 }}>
             <div className="field">
-              <label htmlFor="card-loc-name-en">Name (EN)</label>
+              <label htmlFor="card-loc-name-en">
+                {t("studio.reviewer.name_en")}
+              </label>
               <input
                 ref={locNameEnRef}
                 id="card-loc-name-en"
@@ -569,7 +577,9 @@ export const CardReviewerPane = memo(function CardReviewerPane({
               )}
             </div>
             <div className="field">
-              <label htmlFor="card-loc-name-ja">Name (JA)</label>
+              <label htmlFor="card-loc-name-ja">
+                {t("studio.reviewer.name_ja")}
+              </label>
               <input
                 id="card-loc-name-ja"
                 type="text"
@@ -579,7 +589,9 @@ export const CardReviewerPane = memo(function CardReviewerPane({
               />
             </div>
             <div className="field">
-              <label htmlFor="card-loc-name-zh">Name (ZH)</label>
+              <label htmlFor="card-loc-name-zh">
+                {t("studio.reviewer.name_zh")}
+              </label>
               <input
                 id="card-loc-name-zh"
                 type="text"
@@ -590,7 +602,9 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             </div>
           </div>
           <div className="field">
-            <label htmlFor="card-loc-text-en">Printed Text (EN)</label>
+            <label htmlFor="card-loc-text-en">
+              {t("studio.reviewer.text_en")}
+            </label>
             <textarea
               id="card-loc-text-en"
               rows={2}
@@ -601,7 +615,9 @@ export const CardReviewerPane = memo(function CardReviewerPane({
           </div>
           <div className="grid-2" style={{ gap: 6 }}>
             <div className="field">
-              <label htmlFor="card-loc-text-ja">Text (JA)</label>
+              <label htmlFor="card-loc-text-ja">
+                {t("studio.reviewer.text_ja")}
+              </label>
               <textarea
                 id="card-loc-text-ja"
                 rows={2}
@@ -611,7 +627,9 @@ export const CardReviewerPane = memo(function CardReviewerPane({
               />
             </div>
             <div className="field">
-              <label htmlFor="card-loc-text-zh">Text (ZH)</label>
+              <label htmlFor="card-loc-text-zh">
+                {t("studio.reviewer.text_zh")}
+              </label>
               <textarea
                 id="card-loc-text-zh"
                 rows={2}
@@ -643,7 +661,9 @@ export const CardReviewerPane = memo(function CardReviewerPane({
       <div className="stack" style={{ gap: 8 }}>
         <div className="row-between">
           <div className="row" style={{ gap: 10 }}>
-            <strong style={{ fontSize: 13 }}>Hybrid Rules Authoring</strong>
+            <strong style={{ fontSize: 13 }}>
+              {t("studio.reviewer.hybrid_title")}
+            </strong>
             {activeCardView.staleDigest && (
               <label className="row" style={{ gap: 4, fontSize: 12 }}>
                 <input
@@ -652,7 +672,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                   checked={ackSourceChange}
                   onChange={(e) => onAckSourceChange(e.target.checked)}
                 />
-                Acknowledge Source Change
+                {t("studio.reviewer.ack_source")}
               </label>
             )}
           </div>
@@ -678,7 +698,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                 }
               }}
             >
-              Compile Card
+              {t("studio.reviewer.compile_card")}
             </button>
             <button
               type="button"
@@ -691,7 +711,7 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                 }
               }}
             >
-              LLM Draft Card
+              {t("studio.reviewer.llm_draft_card")}
             </button>
             <button
               type="button"
@@ -702,14 +722,16 @@ export const CardReviewerPane = memo(function CardReviewerPane({
                 if (writable && !busy && !packMismatch) onSaveDraft();
               }}
             >
-              Save Draft
+              {t("studio.reviewer.save_draft")}
             </button>
           </div>
         </div>
 
         <div className="grid-2">
           <div className="field">
-            <label htmlFor="card-draft-status">Review Status</label>
+            <label htmlFor="card-draft-status">
+              {t("studio.reviewer.review_status")}
+            </label>
             <select
               id="card-draft-status"
               value={draftStatus}
@@ -726,7 +748,9 @@ export const CardReviewerPane = memo(function CardReviewerPane({
             </select>
           </div>
           <div className="field">
-            <label htmlFor="card-engine-mode">Engine Mode</label>
+            <label htmlFor="card-engine-mode">
+              {t("studio.reviewer.engine_mode")}
+            </label>
             <select
               id="card-engine-mode"
               value={engineMode}
@@ -774,7 +798,9 @@ export const CardReviewerPane = memo(function CardReviewerPane({
         </div>
 
         <div className="field">
-          <label htmlFor="card-declarative-spec">Declarative Spec (JSON)</label>
+          <label htmlFor="card-declarative-spec">
+            {t("studio.reviewer.spec_json")}
+          </label>
           <textarea
             ref={specJsonRef}
             id="card-declarative-spec"
@@ -797,13 +823,13 @@ export const CardReviewerPane = memo(function CardReviewerPane({
 
         <div className="field">
           <label htmlFor="card-script-snippet">
-            TypeScript Script Escape Hatch
+            {t("studio.reviewer.script_hatch")}
           </label>
           <textarea
             id="card-script-snippet"
             className="code"
             rows={5}
-            placeholder="// Optional custom TypeScript handler snippet when declarativeSpec is insufficient"
+            placeholder={t("studio.reviewer.script_placeholder")}
             value={scriptSnippet}
             readOnly={!writable || busy}
             onChange={(e) => onScriptSnippetChange(e.target.value)}
@@ -811,26 +837,30 @@ export const CardReviewerPane = memo(function CardReviewerPane({
         </div>
 
         <div className="field">
-          <label htmlFor="card-review-notes">Review Notes</label>
+          <label htmlFor="card-review-notes">
+            {t("studio.reviewer.review_notes")}
+          </label>
           <input
             id="card-review-notes"
             type="text"
             value={reviewNotes}
             readOnly={!writable || busy}
             onChange={(e) => onReviewNotesChange(e.target.value)}
-            placeholder="Edge-case timing notes, QA status, etc."
+            placeholder={t("studio.reviewer.review_notes_placeholder")}
           />
         </div>
       </div>
 
       {llmPreview && (
         <div className="stack" style={{ gap: 4 }}>
-          <strong style={{ fontSize: 12.5 }}>LLM Dry-Run Preview</strong>
+          <strong style={{ fontSize: 12.5 }}>
+            {t("studio.reviewer.llm_preview_title")}
+          </strong>
           <div
             className="console"
             tabIndex={0}
             role="region"
-            aria-label="LLM Dry-Run Preview"
+            aria-label={t("studio.reviewer.llm_preview_title")}
           >
             {llmPreview}
           </div>
