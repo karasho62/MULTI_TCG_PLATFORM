@@ -9,6 +9,7 @@ import {
   type ReplayRecord,
 } from "@tcg/platform-kernel";
 import {
+  escapePromLabelValue,
   matchmakerMatched,
   rpcDeckDelete,
   rpcDeckList,
@@ -16,6 +17,8 @@ import {
   rpcGetPack,
   rpcHealth,
   rpcListPacks,
+  rpcMetrics,
+  rpcOpsPruneRooms,
   rpcReplayDelete,
   rpcReplayFrames,
   rpcReplayGet,
@@ -6527,5 +6530,303 @@ describe("bot-first cooldown, reject backoff, and human disconnect pause", () =>
     } finally {
       Date.now = origNow;
     }
+  });
+
+  it("filters replays by outcome/date with legacy & hotseat guards, exports Prometheus tcg_metrics, prunes stale rooms, and enforces RPC authz/cursor guards", () => {
+    clearPackCacheForTests();
+    clearReplayCheckpointCacheForTests();
+    const h = createMockNakama();
+    const logger = createMockLogger();
+
+    const callRpc = <T>(
+      fn: nkruntime.RpcFunction,
+      userId: string,
+      payload: unknown,
+    ) =>
+      JSON.parse(
+        fn(
+          createMockContext({ userId }),
+          logger,
+          h.nk,
+          JSON.stringify(payload),
+        ) as string,
+      ) as { ok: boolean; value?: T; error?: string };
+
+    // 1. Replay outcome + sinceMs/untilMs filtering across 1v1, simultaneous win, bot loss, draw, hotseat, non-terminal, and legacy summaries
+    const rawBase = buildRealDemoReplay(h, {
+      replayId: "rep-out-win",
+      recordedAtMs: 10_000,
+      matchId: "m-out-win",
+    });
+    const base = {
+      ...rawBase,
+      seed: {
+        ...rawBase.seed,
+        seats: [
+          { ...rawBase.seed.seats[0]!, seatIndex: 0, playerId: "u-out" },
+          { ...rawBase.seed.seats[1]!, seatIndex: 1, playerId: "u-opp" },
+        ],
+      },
+    };
+    saveMatchReplay(
+      h.nk,
+      {
+        ...base,
+        replayId: "rep-out-win",
+        recordedAtMs: 10_000,
+        gameOver: { reason: "ko", winningSeats: [0], losingSeats: [1] },
+      },
+      ["u-out", "u-opp"],
+    );
+    saveMatchReplay(
+      h.nk,
+      {
+        ...base,
+        replayId: "rep-out-botloss",
+        recordedAtMs: 20_000,
+        seed: {
+          ...base.seed,
+          seats: [
+            { ...base.seed.seats[0]!, seatIndex: 0, playerId: "u-out" },
+            { ...base.seed.seats[1]!, seatIndex: 1, playerId: "bot-seat-1" },
+          ],
+        },
+        gameOver: { reason: "ko", winningSeats: [1], losingSeats: [0] },
+      },
+      ["u-out", "bot-seat-1"],
+    );
+    saveMatchReplay(
+      h.nk,
+      {
+        ...base,
+        replayId: "rep-out-draw",
+        recordedAtMs: 30_000,
+        gameOver: { reason: "draw", winningSeats: [], losingSeats: [0, 1] },
+      },
+      ["u-out", "u-opp"],
+    );
+    saveMatchReplay(
+      h.nk,
+      {
+        ...base,
+        replayId: "rep-out-both",
+        recordedAtMs: 40_000,
+        gameOver: { reason: "tie", winningSeats: [0, 1], losingSeats: [] },
+      },
+      ["u-out", "u-opp"],
+    );
+    saveMatchReplay(
+      h.nk,
+      {
+        ...base,
+        replayId: "rep-out-hotseat",
+        recordedAtMs: 50_000,
+        seed: {
+          ...base.seed,
+          seats: [
+            {
+              ...base.seed.seats[0]!,
+              seatIndex: 0,
+              playerId: "hotseat-seat-0",
+            },
+            {
+              ...base.seed.seats[1]!,
+              seatIndex: 1,
+              playerId: "hotseat-seat-1",
+            },
+          ],
+        },
+        gameOver: { reason: "ko", winningSeats: [0], losingSeats: [1] },
+      },
+      ["u-out"],
+    );
+    saveMatchReplay(
+      h.nk,
+      {
+        ...base,
+        replayId: "rep-out-nonterm",
+        recordedAtMs: 60_000,
+        gameOver: null,
+      },
+      ["u-out", "u-opp"],
+    );
+    // Legacy summary missing winningUsers & isDraw -> falls back to REPLAY_COLLECTION when outcome filter requested
+    saveMatchReplay(
+      h.nk,
+      {
+        ...base,
+        replayId: "rep-out-legacy",
+        recordedAtMs: 70_000,
+        gameOver: { reason: "ko", winningSeats: [0], losingSeats: [1] },
+      },
+      ["u-out", "u-opp"],
+    );
+    for (const [k, row] of h.storage.entries()) {
+      if (k.includes("rep-out-legacy") && k.includes("::tcg_user_replays::")) {
+        const val = row.value as Record<string, unknown>;
+        delete val.winningUsers;
+        delete val.isDraw;
+      }
+    }
+
+    const wins = callRpc<{ replays: Array<{ replayId: string }> }>(
+      rpcReplayList,
+      "u-out",
+      { outcome: "win" },
+    );
+    assert.deepEqual(
+      wins.value?.replays.map((r) => r.replayId),
+      ["rep-out-legacy", "rep-out-both", "rep-out-win"],
+    );
+    const losses = callRpc<{ replays: Array<{ replayId: string }> }>(
+      rpcReplayList,
+      "u-out",
+      { outcome: "loss" },
+    );
+    assert.deepEqual(
+      losses.value?.replays.map((r) => r.replayId),
+      ["rep-out-botloss"],
+    );
+    const draws = callRpc<{ replays: Array<{ replayId: string }> }>(
+      rpcReplayList,
+      "u-out",
+      { outcome: "draw" },
+    );
+    assert.deepEqual(
+      draws.value?.replays.map((r) => r.replayId),
+      ["rep-out-draw"],
+    );
+    const ranged = callRpc<{
+      replays: Array<{ replayId: string }>;
+      cursor?: string;
+    }>(rpcReplayList, "u-out", { sinceMs: 20_000, untilMs: 40_000 });
+    assert.deepEqual(
+      ranged.value?.replays.map((r) => r.replayId),
+      ["rep-out-both", "rep-out-draw", "rep-out-botloss"],
+    );
+    assert.equal(ranged.value?.cursor, undefined);
+
+    assert.equal(
+      callRpc(rpcReplayList, "u-out", { outcome: "invalid" }).error,
+      "INVALID_OUTCOME",
+    );
+    assert.equal(
+      callRpc(rpcReplayList, "u-out", { sinceMs: -1 }).error,
+      "INVALID_SINCE_MS",
+    );
+    assert.equal(
+      callRpc(rpcReplayList, "u-out", { untilMs: -5 }).error,
+      "INVALID_UNTIL_MS",
+    );
+    assert.equal(
+      callRpc(rpcReplayList, "u-out", { sinceMs: 50, untilMs: 10 }).error,
+      "INVALID_SINCE_MS",
+    );
+    assert.equal(
+      callRpc(rpcReplayList, "u-out", { cursor: "   " }).error,
+      "INVALID_CURSOR",
+    );
+
+    // 2. escapePromLabelValue vectors + tcg_metrics Prometheus 0.0.4 output
+    assert.equal(escapePromLabelValue("demo-elements"), "demo-elements");
+    assert.equal(escapePromLabelValue('a\\b"c\nd'), 'a\\\\b\\"c\\nd');
+    assert.equal(escapePromLabelValue("line1\r\nline2"), "line1\\nline2");
+    assert.equal(escapePromLabelValue('pack"\\'), 'pack\\"\\\\');
+
+    loadPack(h.nk, "demo-elements");
+    const promText = rpcMetrics(
+      createMockContext(),
+      logger,
+      h.nk,
+      "",
+    ) as string;
+    assert.match(promText, /^# TYPE tcg_active_matches gauge/m);
+    assert.match(promText, /^# TYPE tcg_matches_initialized_total counter/m);
+    assert.match(promText, /^tcg_pack_loaded\{pack_id="demo-elements"\} 1/m);
+    assert.equal(promText.endsWith("\n"), true);
+
+    // 3. tcg_ops_prune_rooms RPC validation & execution
+    assert.equal(
+      callRpc(rpcOpsPruneRooms, "ops", { maxDeletes: 101 }).error,
+      "INVALID_MAX_DELETES",
+    );
+    assert.equal(
+      callRpc(rpcOpsPruneRooms, "ops", { roomCursor: "   " }).error,
+      "INVALID_ROOM_CURSOR",
+    );
+    const pruneOk = callRpc<{
+      deletedRooms: number;
+      deletedSeries: number;
+      scanned: number;
+    }>(rpcOpsPruneRooms, "ops", { maxDeletes: 10 });
+    assert.equal(pruneOk.ok, true);
+    assert.equal(pruneOk.value?.deletedRooms, 0);
+
+    // 4. RPC authz & cross-user isolation guards
+    const botRoom = callRpc<{ roomCode: string }>(rpcRoomCreate, "auth-host", {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      roomMode: "bot",
+    });
+    assert.equal(
+      callRpc(rpcRoomRematch, "outsider", { roomCode: botRoom.value!.roomCode })
+        .error,
+      "NOT_ROOM_MEMBER",
+    );
+    assert.equal(
+      callRpc(rpcRoomJoin, "outsider", { roomCode: botRoom.value!.roomCode })
+        .error,
+      "ROOM_ALREADY_STARTED",
+    );
+    assert.equal(
+      callRpc(rpcRoomJoin, "outsider", { roomCode: "R".repeat(257) }).error,
+      "INVALID_ROOM_CODE",
+    );
+
+    const sCreated = callRpc<{ seriesCode: string }>(rpcSeriesCreate, "s-own", {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      boardCount: 2,
+    });
+    assert.equal(
+      callRpc(rpcSeriesRecover, "outsider", {
+        seriesCode: sCreated.value!.seriesCode,
+      }).error,
+      "SERIES_ALREADY_STARTED",
+    );
+    assert.equal(
+      callRpc(rpcSeriesRecover, "s-own", { seriesCode: "NOPE99" }).error,
+      "SERIES_NOT_FOUND",
+    );
+    assert.equal(
+      callRpc(rpcSeriesRecover, "s-own", { seriesCode: "   " }).error,
+      "INVALID_SERIES_CODE",
+    );
+
+    // Cross-user replay delete & read isolation
+    const batchCross = callRpc<{ deletedIds: string[]; missingIds: string[] }>(
+      rpcReplayDelete,
+      "u-opp",
+      { replayIds: ["rep-out-win", "rep-out-hotseat"] },
+    );
+    assert.deepEqual(batchCross.value?.deletedIds, ["rep-out-win"]);
+    assert.deepEqual(batchCross.value?.missingIds, ["rep-out-hotseat"]);
+    assert.equal(
+      callRpc<{ deleted?: boolean }>(rpcReplayDelete, "u-opp", {
+        replayId: "rep-out-hotseat",
+      }).value?.deleted,
+      false,
+    );
+    assert.equal(
+      callRpc(rpcReplayGet, "u-opp", { replayId: "rep-out-hotseat" }).error,
+      "REPLAY_NOT_FOUND",
+    );
+    assert.equal(
+      callRpc(rpcReplayFrames, "u-opp", {
+        replayId: "rep-out-hotseat",
+        viewerKind: "spectator",
+      }).error,
+      "REPLAY_NOT_FOUND",
+    );
   });
 });

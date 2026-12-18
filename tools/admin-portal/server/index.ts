@@ -42,14 +42,19 @@ import {
   runDoctorTask,
 } from "./doctor-service.js";
 import {
+  clearNakamaReadCache,
   createNakamaRoom,
   deleteNakamaReplay,
+  deleteNakamaReplaysBatch,
+  getNakamaMetrics,
   getNakamaPack,
   getNakamaReplay,
   getNakamaRoomStatus,
   getNakamaSeriesStatus,
   getNakamaStatus,
   listNakamaReplays,
+  pruneNakamaRooms,
+  recoverNakamaSeries,
 } from "./nakama-ops-service.js";
 import {
   filterPackCardLazyEntries,
@@ -66,7 +71,10 @@ import {
 import type {
   AgentBatchImportEntry,
   ApiErrorBody,
+  NakamaPruneRoomsOptions,
+  NakamaReplayOutcome,
   ReviewStatus,
+  StudioErrorCode,
 } from "./studio-types.js";
 import {
   WorkspaceRegistry,
@@ -257,6 +265,32 @@ const STATIC_MIME_TYPES: Record<string, string> = {
   ".ico": "image/x-icon",
   ".woff2": "font/woff2",
 };
+
+function parseOptionalReplayTimestampParam(
+  raw: string | null,
+  field: "sinceMs" | "untilMs",
+  errorCode: Extract<StudioErrorCode, "INVALID_SINCE_MS" | "INVALID_UNTIL_MS">,
+): number | undefined {
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "") return undefined;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new StudioError(
+      400,
+      errorCode,
+      `${field} must be a non-negative integer`,
+    );
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new StudioError(
+      400,
+      errorCode,
+      `${field} must be a non-negative integer`,
+    );
+  }
+  return parsed;
+}
 
 function validateCardIdArray(val: unknown): string[] {
   if (!Array.isArray(val) || !val.every((id) => typeof id === "string")) {
@@ -744,6 +778,7 @@ export function createStudioApp(
       const updated = registry.updateSettings(
         body as Parameters<WorkspaceRegistry["updateSettings"]>[0],
       );
+      clearNakamaReadCache();
       await replyJson(200, updated);
       return;
     }
@@ -1716,6 +1751,27 @@ export function createStudioApp(
       return;
     }
 
+    if (method === "GET" && pathname === "/api/nakama/metrics") {
+      const body = await getNakamaMetrics(registry);
+      res.writeHead(200, {
+        "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Content-Length": String(Buffer.byteLength(body, "utf8")),
+      });
+      res.end(body);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/nakama/ops/prune-rooms") {
+      const body = await readJsonBody(req);
+      const result = await pruneNakamaRooms(
+        registry,
+        body as NakamaPruneRoomsOptions,
+      );
+      await replyJson(200, result);
+      return;
+    }
+
     if (
       method === "GET" &&
       segments.length === 4 &&
@@ -1753,6 +1809,21 @@ export function createStudioApp(
     }
 
     if (
+      method === "POST" &&
+      segments.length === 5 &&
+      segments[0] === "api" &&
+      segments[1] === "nakama" &&
+      segments[2] === "series" &&
+      segments[4] === "recover"
+    ) {
+      await readJsonBody(req);
+      const code = decodeSegment(segments[3]!);
+      const series = await recoverNakamaSeries(registry, code);
+      await replyJson(200, series);
+      return;
+    }
+
+    if (
       method === "GET" &&
       segments.length === 4 &&
       segments[0] === "api" &&
@@ -1768,11 +1839,36 @@ export function createStudioApp(
     if (method === "GET" && pathname === "/api/nakama/replays") {
       const packId = url.searchParams.get("packId") ?? undefined;
       const formatId = url.searchParams.get("formatId") ?? undefined;
+      const outcomeRaw = url.searchParams.get("outcome");
+      const outcome =
+        outcomeRaw !== null && outcomeRaw.trim() !== ""
+          ? (outcomeRaw.trim() as NakamaReplayOutcome)
+          : undefined;
+      const sinceMs = parseOptionalReplayTimestampParam(
+        url.searchParams.get("sinceMs"),
+        "sinceMs",
+        "INVALID_SINCE_MS",
+      );
+      const untilMs = parseOptionalReplayTimestampParam(
+        url.searchParams.get("untilMs"),
+        "untilMs",
+        "INVALID_UNTIL_MS",
+      );
       const list = await listNakamaReplays(registry, {
         ...(packId !== undefined ? { packId } : {}),
         ...(formatId !== undefined ? { formatId } : {}),
+        ...(outcome !== undefined ? { outcome } : {}),
+        ...(sinceMs !== undefined ? { sinceMs } : {}),
+        ...(untilMs !== undefined ? { untilMs } : {}),
       });
       await replyJson(200, list);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/nakama/replays/batch-delete") {
+      const body = await readJsonBody(req);
+      const result = await deleteNakamaReplaysBatch(registry, body.replayIds);
+      await replyJson(200, result);
       return;
     }
 

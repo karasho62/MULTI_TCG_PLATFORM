@@ -85,6 +85,7 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 	await _test_wave9_remote_ux_and_a11y(assets)
 	await _test_wave10_polish_and_resilience(assets)
 	await _test_wave11_ops_replay_and_a11y(assets)
+	await _test_wave12_series_batch_and_polish(assets)
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -129,6 +130,28 @@ func _test_i18n() -> void:
 		"deck.save", "deck.delete", "deck.export", "deck.import", "deck.test_bot",
 	]:
 		_assert(TcgI18n.UI_STRINGS.has(scene_key), "UI_STRINGS contains referenced key %s" % scene_key)
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	_assert(i18n.current_locale == "en", "Default locale must be English (en)")
 	_assert(i18n.tr_key("nav.deck_lab") == "Deck Lab", "EN nav.deck_lab text")
@@ -180,6 +203,28 @@ func _test_pack_asset_loader() -> PackAssetLoader:
 	return loader
 
 func _test_card_view(assets: PackAssetLoader) -> void:
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var cos := CosmeticsManager.new()
 	cos.settings_path = SETTINGS
@@ -323,6 +368,28 @@ func _make_sample_projection(layout_mode: String, pack_id: String, card_id: Stri
 	}
 
 func _test_table_surface_topologies(assets: PackAssetLoader) -> void:
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var cos := CosmeticsManager.new()
 	cos.settings_path = SETTINGS
@@ -789,6 +856,28 @@ func _test_hidden_art(assets: PackAssetLoader) -> void:
 	service.queue_free()
 
 func _test_prompt_overlay(assets: PackAssetLoader) -> void:
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var cards := assets.list_cards("demo-elements")
 	var cid1 := str(cards[0]["cardId"])
@@ -894,6 +983,28 @@ func _test_prompt_overlay(assets: PackAssetLoader) -> void:
 	overlay.queue_free()
 
 func _test_table_surface_interactions(assets: PackAssetLoader) -> void:
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var cos := CosmeticsManager.new()
 	cos.settings_path = SETTINGS
@@ -1020,6 +1131,28 @@ func _test_table_surface_interactions(assets: PackAssetLoader) -> void:
 	surface.queue_free()
 
 func _test_inspector_multi_target(assets: PackAssetLoader) -> void:
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var cos := CosmeticsManager.new()
 	cos.settings_path = SETTINGS
@@ -1085,6 +1218,28 @@ func _test_inspector_multi_target(assets: PackAssetLoader) -> void:
 	insp.queue_free()
 
 func _test_deck_lab(assets: PackAssetLoader) -> void:
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var cos := CosmeticsManager.new()
 	cos.settings_path = SETTINGS
@@ -1183,6 +1338,28 @@ func _test_deck_lab(assets: PackAssetLoader) -> void:
 	lab.queue_free()
 
 func _test_replay_player(assets: PackAssetLoader) -> void:
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var cos := CosmeticsManager.new()
 	cos.settings_path = SETTINGS
@@ -1407,6 +1584,28 @@ func _test_table_prompts(assets: PackAssetLoader) -> void:
 	service.join_match("test")
 	var table := TabletopScene.new()
 	root.add_child(table)
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var prefs := CosmeticsManager.new()
 	prefs.settings_path = SETTINGS
@@ -1627,6 +1826,28 @@ func _test_session_renewal() -> void:
 	s.free()
 
 func _test_chunked_replay(assets: PackAssetLoader) -> void:
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var cos := CosmeticsManager.new()
 	cos.settings_path = SETTINGS
@@ -1739,6 +1960,28 @@ func _test_tabletop_waiting_status(assets: PackAssetLoader) -> void:
 	service.join_match("wait-m")
 	var table := TabletopScene.new()
 	root.add_child(table)
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var cos := CosmeticsManager.new()
 	cos.settings_path = SETTINGS
@@ -1770,6 +2013,28 @@ func _test_tabletop_waiting_status(assets: PackAssetLoader) -> void:
 
 func _test_pr12_fixes(assets: PackAssetLoader) -> void:
 	var cid := str(assets.list_cards("demo-elements")[0]["cardId"])
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var cos := CosmeticsManager.new()
 	cos.settings_path = SETTINGS
@@ -2077,6 +2342,28 @@ func _make_layout_projection(mode: String, seat_count: int, multi_row: bool, cid
 
 func _test_multi_resolution_layouts(assets: PackAssetLoader) -> void:
 	var cid := str(assets.list_cards("demo-elements")[0]["cardId"])
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var cos := CosmeticsManager.new()
 	cos.settings_path = SETTINGS
@@ -2491,6 +2778,28 @@ func _test_wave3_ux_and_stress(assets: PackAssetLoader) -> void:
 		}
 	assets.register_client_pack(w3_pack)
 
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var cos := CosmeticsManager.new()
 	cos.settings_path = SETTINGS
@@ -3508,6 +3817,28 @@ func _test_wave8_a11y_topology_and_motion(assets: PackAssetLoader) -> void:
 
 	# 2. SubViewport UX tests: PromptOverlay ui_cancel & focus restore, TableSurface ui_cancel & ref_key retention
 	var vp := _make_vp(1280, 720)
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var cos := CosmeticsManager.new()
 	cos.settings_path = SETTINGS
@@ -3761,6 +4092,28 @@ func _make_vp8l_webp_bytes(w: int, h: int) -> PackedByteArray:
 
 func _test_wave9_remote_ux_and_a11y(assets: PackAssetLoader) -> void:
 	var cid: String = assets.list_cards("demo-elements")[0].cardId
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var nonce := "%d_%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	var w9_settings := "user://w9_settings_%s.cfg" % nonce
@@ -4099,6 +4452,28 @@ func _test_wave9_remote_ux_and_a11y(assets: PackAssetLoader) -> void:
 
 func _test_wave10_polish_and_resilience(assets: PackAssetLoader) -> void:
 	var cid: String = assets.list_cards("demo-elements")[0].cardId
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	var nonce := "%d_%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	var w10_settings := "user://w10_settings_%s.cfg" % nonce
@@ -4341,6 +4716,28 @@ func _test_wave11_ops_replay_and_a11y(assets: PackAssetLoader) -> void:
 	root.add_child(vp)
 
 	var cs := CosmeticsScene.new()
+	var key_rx := RegEx.new()
+	key_rx.compile("(?:tr_key|_tr)\\(\"([a-z0-9_]+\\.[a-z0-9_]+)\"(?:\\)|,)")
+	var scan_dirs: Array[String] = ["res://scenes"]
+	while not scan_dirs.is_empty():
+		var dir_path: String = scan_dirs.pop_back()
+		var d := DirAccess.open(dir_path)
+		if d == null:
+			continue
+		d.list_dir_begin()
+		var fn := d.get_next()
+		while fn != "":
+			if not fn.begins_with("."):
+				var full := dir_path.path_join(fn)
+				if d.current_is_dir():
+					scan_dirs.append(full)
+				elif fn.ends_with(".gd"):
+					var src := FileAccess.get_file_as_string(full)
+					for m in key_rx.search_all(src):
+						var found_k := m.get_string(1)
+						_assert(TcgI18n.UI_STRINGS.has(found_k), "UI_STRINGS has key %s referenced in %s" % [found_k, full])
+			fn = d.get_next()
+		d.list_dir_end()
 	var i18n := TcgI18n.new()
 	vp.add_child(cs)
 	cs.bind_services(cos_reload, assets, i18n)
@@ -4655,5 +5052,178 @@ func _test_wave11_ops_replay_and_a11y(assets: PackAssetLoader) -> void:
 	vp.queue_free()
 	await process_frame
 	for path in [w11_settings, w11_profile]:
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+func _test_wave12_series_batch_and_polish(_assets: PackAssetLoader) -> void:
+	var w12_settings := "user://w12-settings-%d.cfg" % Time.get_ticks_usec()
+	var w12_profile := "user://w12-profile-%d.cfg" % Time.get_ticks_usec()
+	var vp := SubViewport.new()
+	vp.size = Vector2i(1280, 760)
+	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	root.add_child(vp)
+
+	var shell := AppShell.new()
+	shell.settings_path_override = w12_settings
+	shell.profile_path_override = w12_profile
+	vp.add_child(shell)
+	await process_frame
+
+	var i18n := shell.i18n
+	var cos := shell.cosmetics
+
+	# 1. LobbyScene tcg_series_recover + focus restore + _leave_room_btn focus/Esc safety
+	var lobby := shell.lobby_scene
+	var lob_sess := _session()
+	lob_sess.auth_token = "tok"
+	lobby.bind_services(lob_sess, i18n, shell.assets, cos)
+	_assert(lobby._recover_series_btn.disabled, "Recover Series stays disabled when series code is empty")
+	lobby._series_code_edit.text = "REC123"
+	lobby._series_code_edit.text_changed.emit("REC123")
+	_assert(not lobby._recover_series_btn.disabled, "Recover Series enables when series code is entered")
+
+	lobby._recover_series_btn.grab_focus()
+	lobby._on_recover_series()
+	_assert(lob_sess.requests.size() == 1 and str(lob_sess.requests[0].get("id")) == "tcg_series_recover"
+		and (lob_sess.requests[0].get("payload") as Dictionary).get("seriesCode") == "REC123",
+		"Recover Series dispatches tcg_series_recover with { seriesCode: 'REC123' }")
+	lob_sess.reply(0, {
+		"seriesCode": "REC123", "status": "completed", "boardCount": 2, "scoreA": 2, "scoreB": 0,
+		"boards": [{"boardIndex": 0, "teamAUserId": "u1", "teamBUserId": "u2", "winnerTeam": "A", "matchId": "m-done"}],
+	})
+	await process_frame
+	_assert(lobby._recover_series_btn.disabled and vp.gui_get_focus_owner() != null and vp.gui_get_focus_owner() != lobby._recover_series_btn,
+		"Completed Recover Series response disables button and restores focus onto board action or Inspect")
+
+	lob_sess.rpc_error.emit("tcg_series_recover", "SERIES_NOT_FOUND")
+	_assert(not lobby._recover_in_flight and "SERIES_NOT_FOUND" in lobby._series_info_label.text,
+		"tcg_series_recover rpc_error resets in-flight guard and surfaces error in _series_info_label")
+
+	lobby._waiting_room_code = "WAIT99"
+	lobby._leave_room_btn.show()
+	lobby._leave_room_btn.grab_focus()
+	lobby._leave_room_btn.pressed.emit()
+	_assert(lobby._waiting_room_code == "" and vp.gui_get_focus_owner() == lobby._room_code_edit,
+		"Leaving waiting room moves keyboard focus off hidden _leave_room_btn onto _room_code_edit")
+	lob_sess.queue_free()
+
+	# 2. ReplayPlayerScene SELECT_MULTI batch delete + outcome filter + focus restore
+	shell._switch_page("replays")
+	var rp := shell.replay_scene
+	var rp_sess := _session()
+	rp_sess.auth_token = "tok"
+	rp.bind_services(rp_sess, i18n, shell.assets, cos)
+	rp.refresh_replays()
+	await process_frame
+	_assert(rp._outcome_filter_opt.selected == 0 and (rp_sess.requests[0].get("payload") as Dictionary).is_empty(),
+		"ReplayPlayerScene defaults outcome filter to All Outcomes without sending outcome key")
+	rp_sess.reply(0, {"replays": [
+		{"replayId": "r1", "packId": "p1", "formatId": "std", "actionCount": 5},
+		{"replayId": "r2", "packId": "p1", "formatId": "std", "actionCount": 5},
+		{"replayId": "r3", "packId": "p1", "formatId": "std", "actionCount": 5},
+		{"replayId": "r4", "packId": "p1", "formatId": "std", "actionCount": 5},
+	]})
+	_assert(rp._replay_list.select_mode == ItemList.SELECT_MULTI and rp._replay_list.item_count == 4,
+		"ReplayPlayerScene enables ItemList.SELECT_MULTI")
+
+	var win_idx := -1
+	for oi in range(rp._outcome_filter_opt.item_count):
+		if str(rp._outcome_filter_opt.get_item_metadata(oi)) == "win":
+			win_idx = oi
+			break
+	_assert(win_idx > 0, "ReplayPlayerScene exposes win outcome filter")
+	rp._outcome_filter_opt.select(win_idx)
+	rp._outcome_filter_opt.item_selected.emit(win_idx)
+	await process_frame
+	_assert((rp_sess.requests.back().get("payload") as Dictionary).get("outcome") == "win",
+		"Selecting Wins outcome filter passes { outcome: 'win' } to tcg_replay_list")
+	rp_sess.reply(rp_sess.requests.size() - 1, {"replays": [
+		{"replayId": "r1", "packId": "p1", "formatId": "std", "actionCount": 5},
+		{"replayId": "r2", "packId": "p1", "formatId": "std", "actionCount": 5},
+		{"replayId": "r3", "packId": "p1", "formatId": "std", "actionCount": 5},
+		{"replayId": "r4", "packId": "p1", "formatId": "std", "actionCount": 5},
+	]})
+
+	var reqs_before_sel := rp_sess.requests.size()
+	rp._replay_list.select(0)
+	rp._replay_list.select(1, false)
+	rp._replay_list.multi_selected.emit(1, true)
+	rp._replay_list.select(2, false)
+	rp._replay_list.multi_selected.emit(2, true)
+	_assert(rp_sess.requests.size() == reqs_before_sel and rp._delete_replay_btn.text == (i18n.tr_key("replay.delete_batch_fmt") % 3),
+		"Multi-selecting 3 replays updates batch delete button without fetching replay frames")
+
+	rp._prompt_delete_replay()
+	_assert(rp._delete_dialog.visible, "Batch delete opens ConfirmationDialog")
+	var req_before_batch := rp_sess.requests.size()
+	rp._delete_dialog.hide()
+	rp._delete_dialog.confirmed.emit()
+	_assert(rp_sess.requests.size() == req_before_batch + 1
+		and (rp_sess.requests.back().get("payload") as Dictionary).get("replayIds") == ["r1", "r2", "r3"],
+		"Batch delete dispatches tcg_replay_delete with { replayIds: [...] }")
+	rp_sess.reply(rp_sess.requests.size() - 1, {"deletedIds": ["r1", "r2"], "missingIds": ["r3"]})
+	await process_frame
+	_assert(rp._replays.size() == 2 and rp._action_state == "batch_deleted"
+		and vp.gui_get_focus_owner() != null and not rp._delete_replay_btn.disabled,
+		"Batch delete removes deletedIds, retains missingIds, and updates focus/button cleanly")
+
+	# Guard > 25 batch selection
+	var many_replays: Array = []
+	for mi in range(26):
+		many_replays.append({"replayId": "rm-%d" % mi, "packId": "p1", "formatId": "std", "actionCount": 2})
+	rp._replays = many_replays
+	rp._rebuild_replay_list()
+	for mi in range(26):
+		rp._replay_list.select(mi, mi == 0)
+	var req_before_cap := rp_sess.requests.size()
+	rp._prompt_delete_replay()
+	_assert(rp_sess.requests.size() == req_before_cap and rp._action_state == "batch_limit" and not rp._delete_dialog.visible,
+		"Batch delete blocks > 25 selections locally with batch_limit status")
+	rp_sess.queue_free()
+
+	# 3. AnimationAudioBus gain math, contextual cues, ENTER_TREE reconnect + TabletopScene live contrast/disconnect
+	_assert(is_equal_approx(AnimationAudioBus.compute_tone_volume_db(100), -14.0)
+		and AnimationAudioBus.compute_tone_volume_db(50) < -19.0,
+		"AnimationAudioBus compute_tone_volume_db scales decibels across 1..100%")
+	var tbl := shell.tabletop_scene
+	tbl._fx_bus.cue_count = 0
+	cos.set_sfx_muted(false)
+	cos.set_sfx_volume(50)
+	tbl._fx_bus.play_turn_chime()
+	tbl._fx_bus.play_attack_cue()
+	tbl._fx_bus.play_prompt_cue()
+	_assert(tbl._fx_bus.cue_count == 3 and str(tbl._fx_bus.last_cue.get("kind")) == "prompt",
+		"AnimationAudioBus records distinct contextual cues in headless telemetry")
+	cos.set_sfx_muted(true)
+	tbl._fx_bus.play_turn_chime()
+	_assert(tbl._fx_bus.cue_count == 3 and not tbl._fx_bus.should_play_tone(),
+		"Muted state suppresses contextual audio cues")
+	cos.set_sfx_muted(false)
+	cos.set_sfx_volume(100)
+
+	var bus_parent := tbl._fx_bus.get_parent()
+	bus_parent.remove_child(tbl._fx_bus)
+	_assert(not cos.cosmetics_changed.is_connected(tbl._fx_bus._on_cosmetics_changed),
+		"AnimationAudioBus disconnects cosmetics_changed on EXIT_TREE")
+	bus_parent.add_child(tbl._fx_bus)
+	_assert(cos.cosmetics_changed.is_connected(tbl._fx_bus._on_cosmetics_changed),
+		"AnimationAudioBus reconnects cosmetics_changed on ENTER_TREE")
+
+	tbl._arrow.begin_arrow(Vector2(10, 10))
+	tbl._last_intent_rev = 4
+	tbl._last_intent_key = "cached"
+	tbl._on_socket_disconnected()
+	_assert(not tbl._arrow.active and tbl._last_intent_rev == -1 and tbl._last_intent_key == "",
+		"TabletopScene._on_socket_disconnected clears stuck arrow and intent deduplication state")
+
+	tbl._arrow.begin_arrow(Vector2(20, 20))
+	var esc_cancel := InputEventAction.new(); esc_cancel.action = "ui_cancel"; esc_cancel.pressed = true
+	tbl._input(esc_cancel)
+	_assert(not tbl._arrow.active, "TabletopScene._input cancels active targeting arrow on ui_cancel")
+
+	vp.remove_child(shell); shell.queue_free()
+	vp.queue_free()
+	await process_frame
+	for path in [w12_settings, w12_profile]:
 		if FileAccess.file_exists(path):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))

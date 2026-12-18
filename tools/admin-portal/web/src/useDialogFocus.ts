@@ -65,6 +65,7 @@ export function useDialogFocus(options: {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (dialogStack[dialogStack.length - 1] !== token) return;
       if (e.key === "Escape") {
+        if (e.defaultPrevented) return;
         onEscapeRef.current?.();
         return;
       }

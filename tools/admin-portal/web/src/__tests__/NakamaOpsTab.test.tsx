@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { NakamaStatusReport } from "../../../server/studio-types.js";
 import { StudioApiError, studioApi } from "../api.js";
@@ -343,4 +349,203 @@ describe("NakamaOpsTab", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("row", { name: /rep-2/ })).toHaveFocus();
   });
+
+  it("renders runtime metrics/caches strip, supports Recover Series, outcome/time filters, and <=25 batch replay delete", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(studioApi, "getNakamaStatus").mockResolvedValue(
+      makeOnlineStatus({
+        caches: {
+          packCacheCount: 2,
+          packCacheMax: 16,
+          packCacheEvictions: 0,
+          checkpointCacheCount: 3,
+          checkpointCacheMax: 64,
+        },
+        metrics: {
+          activeMatches: 2,
+          syncRateLimited: 2,
+          matchesInitialized: 14,
+          matchesCompleted: 12,
+          matchLoopMaxMs: 8.5,
+          waitingTimeoutForfeits: 1,
+          replaySaveFailures: 0,
+          seriesReportFailures: 0,
+          casRetries: 3,
+          staleLaunchRecoveries: 1,
+          seriesRestartRecoveries: 2,
+          packCacheHits: 40,
+          packCacheMisses: 2,
+          packs: { "demo-elements": { loaded: true, loadCount: 1 } },
+        },
+      }),
+    );
+
+    const manyReplays = Array.from({ length: 26 }, (_, i) => ({
+      replayId: `rep-${String(i + 1).padStart(2, "0")}`,
+      packId: "demo-elements",
+      formatId: "standard",
+      actionCount: i + 1,
+    }));
+    const listReplaysSpy = vi
+      .spyOn(studioApi, "listNakamaReplays")
+      .mockResolvedValue({ replays: manyReplays });
+    const recoverSeriesSpy = vi
+      .spyOn(studioApi, "recoverNakamaSeries")
+      .mockResolvedValue({ seriesCode: "SER-100", status: "recovered" });
+    const batchDeleteSpy = vi
+      .spyOn(studioApi, "deleteNakamaReplaysBatch")
+      .mockResolvedValue({
+        deletedIds: ["rep-01", "rep-02"],
+        missingIds: [],
+      });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <NakamaOpsTab onStatusUpdated={vi.fn()} />
+      </I18nProvider>,
+    );
+
+    // 1. Runtime metrics strip displays Wave 12 telemetry & cache counters
+    const metricsRegion = await screen.findByRole("region", {
+      name: UI_STRINGS["nakama.metrics.strip_aria"].en,
+    });
+    expect(metricsRegion).toHaveTextContent("Active Matches: 2");
+    expect(metricsRegion).toHaveTextContent("Matches: 14 init / 12 done");
+    expect(metricsRegion).toHaveTextContent("Loop Max: 8.5 ms");
+    expect(metricsRegion).toHaveTextContent("Forfeits: 1");
+    expect(metricsRegion).toHaveTextContent("Recoveries: 1 launch / 2 restart");
+    expect(metricsRegion).toHaveTextContent("Pack Cache H/M: 40/2");
+    expect(metricsRegion).toHaveTextContent("Packs Cached: 2/16 (evict 0)");
+    expect(metricsRegion).toHaveTextContent("Checkpoints: 3/64");
+
+    // 2. Recover Series invokes POST /api/nakama/series/:code/recover
+    const seriesInput = screen.getByLabelText(
+      UI_STRINGS["nakama.inspector.series_aria"].en,
+    );
+    fireEvent.change(seriesInput, { target: { value: "SER-100" } });
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["nakama.inspector.recover_series"].en,
+      }),
+    );
+    await waitFor(() => {
+      expect(recoverSeriesSpy).toHaveBeenCalledWith(
+        "SER-100",
+        expect.any(AbortSignal),
+      );
+    });
+    expect(screen.getByText(/"status": "recovered"/)).toBeInTheDocument();
+
+    // 3. Outcome & since/until filters + invalid range guard + Reset
+    const outcomeSelect = screen.getByLabelText(
+      UI_STRINGS["nakama.replays.filter_outcome_aria"].en,
+    );
+    await user.selectOptions(outcomeSelect, "win");
+    expect(listReplaysSpy).toHaveBeenLastCalledWith(
+      { outcome: "win" },
+      expect.any(AbortSignal),
+    );
+
+    const sinceInput = screen.getByLabelText(
+      UI_STRINGS["nakama.replays.filter_since_aria"].en,
+    );
+    const untilInput = screen.getByLabelText(
+      UI_STRINGS["nakama.replays.filter_until_aria"].en,
+    );
+    fireEvent.change(sinceInput, { target: { value: "2026-01-01T00:00" } });
+    fireEvent.change(untilInput, { target: { value: "2026-01-02T00:00" } });
+    expect(listReplaysSpy).toHaveBeenLastCalledWith(
+      {
+        outcome: "win",
+        sinceMs: Date.parse("2026-01-01T00:00"),
+        untilMs: Date.parse("2026-01-02T00:00"),
+      },
+      expect.any(AbortSignal),
+    );
+
+    const callsBeforeInvalid = listReplaysSpy.mock.calls.length;
+    fireEvent.change(sinceInput, { target: { value: "2026-01-03T00:00" } });
+    expect(
+      screen.getByText(UI_STRINGS["nakama.replays.invalid_time_range"].en),
+    ).toBeInTheDocument();
+    expect(listReplaysSpy).toHaveBeenCalledTimes(callsBeforeInvalid);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["nakama.replays.reset_filters"].en,
+      }),
+    );
+    expect(listReplaysSpy).toHaveBeenLastCalledWith(
+      {},
+      expect.any(AbortSignal),
+    );
+
+    // 4. Multi-select <= 25 cap enforcement + batch delete alertdialog
+    await user.click(
+      screen.getByRole("button", {
+        name: "Select Visible (max 25)",
+      }),
+    );
+    expect(screen.getByText("25 / 25 selected")).toBeInTheDocument();
+    expect(
+      screen.getByText("Max 25 replays per batch delete reached."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", {
+        name: "Select replay rep-26 for batch delete",
+      }),
+    ).toBeDisabled();
+
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["nakama.replays.clear_selection"].en,
+      }),
+    );
+    expect(screen.getByText("0 / 25 selected")).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "Select replay rep-01 for batch delete",
+      }),
+    );
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "Select replay rep-02 for batch delete",
+      }),
+    );
+    const batchBtn = screen.getByRole("button", {
+      name: "Delete Selected (2)",
+    });
+    await user.click(batchBtn);
+    const alertDialog = screen.getByRole("alertdialog");
+    expect(alertDialog).toHaveTextContent(
+      "Permanently delete 2 selected replay(s)?",
+    );
+
+    // Escape closes alertdialog and restores focus to Delete Selected button
+    fireEvent.keyDown(alertDialog, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(batchBtn).toHaveFocus();
+
+    // Confirm Batch Delete invokes API and removes selected rows
+    await user.click(batchBtn);
+    await user.click(
+      within(screen.getByRole("alertdialog")).getByRole("button", {
+        name: UI_STRINGS["nakama.replays.batch_delete_confirm_btn"].en,
+      }),
+    );
+    await waitFor(() => {
+      expect(batchDeleteSpy).toHaveBeenCalledWith(
+        ["rep-01", "rep-02"],
+        expect.any(AbortSignal),
+      );
+    });
+    expect(
+      screen.queryByRole("row", { name: /rep-01/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("row", { name: /rep-02/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("0 / 25 selected")).toBeInTheDocument();
+  }, 15_000);
 });

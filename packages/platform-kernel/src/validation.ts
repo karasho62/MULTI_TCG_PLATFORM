@@ -1,4 +1,3 @@
-import { utf8ByteLength } from "./facilities.js";
 import {
   decodeBoundedJson,
   validateBoundedJsonValue,
@@ -53,12 +52,21 @@ export function parseWireIntentEnvelope(
     }
     obj = decoded.value;
   } else {
-    const res = validateBoundedJsonValue(raw);
+    const res = validateBoundedJsonValue(
+      raw,
+      undefined,
+      undefined,
+      MAX_INPUT_BYTES,
+    );
     if (!res.ok) {
-      return { ok: false, code: res.code, message: "Invalid JSON envelope" };
-    }
-    if (utf8ByteLength(JSON.stringify(raw) ?? "") > MAX_INPUT_BYTES) {
-      return { ok: false, code: "INPUT_LIMIT", message: "Envelope too large" };
+      return {
+        ok: false,
+        code: res.code,
+        message:
+          res.code === "INPUT_LIMIT"
+            ? "Envelope too large"
+            : "Invalid JSON envelope",
+      };
     }
   }
   if (!isPlainObject(obj)) {
@@ -143,6 +151,7 @@ export function validateDeckAgainstFormat(
   }
   const rules = format.deckRules;
   const globalColors: Record<string, true> = Object.create(null);
+  let colorCount = 0;
   let colorSection = rules.sections[0]?.sectionId;
   for (let s = 0; s < rules.sections.length; s++) {
     if (rules.sections[s]!.sectionId === "main") {
@@ -243,13 +252,15 @@ export function validateDeckAgainstFormat(
       if (spec.sectionId === colorSection) {
         for (let c = 0; c < meta.colors.length; c++) {
           const color = meta.colors[c]!;
-          if (color !== "colorless") globalColors[color] = true;
+          if (color !== "colorless" && !globalColors[color]) {
+            globalColors[color] = true;
+            colorCount++;
+          }
         }
       }
     }
   }
 
-  const colorCount = Object.keys(globalColors).length;
   if (rules.minColors !== undefined && colorCount < rules.minColors) {
     return fail(
       "COLOR_COUNT_INVALID",

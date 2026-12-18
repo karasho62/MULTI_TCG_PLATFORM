@@ -8,6 +8,15 @@ BACKUP_DIR="${BACKUP_DIR:-backups}"
 KEEP="${KEEP:-7}"
 MAX_AGE_HOURS="${MAX_AGE_HOURS:-26}"
 EXPECT_PACKS="${EXPECT_PACKS:-1}"
+if [ -z "${NAKAMA_HTTP_URL:-}" ]; then
+  NAKAMA_HTTP_URL="http://nakama:7350"
+fi
+STUDIO_URL="${STUDIO_URL:-}"
+COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-}"
+VERIFY_RETRY_ATTEMPTS="${VERIFY_RETRY_ATTEMPTS:-12}"
+VERIFY_RETRY_DELAY_SEC="${VERIFY_RETRY_DELAY_SEC:-2}"
+LOCK_FILE="${LOCK_FILE:-/tmp/tcg-nas-backup.lock}"
+FLOCK_BIN="${FLOCK_BIN:-flock}"
 
 if [ -L "$ENV_FILE" ] || [ ! -f "$ENV_FILE" ]; then
   echo "NAS_BACKUP_SH_ERROR: env file missing or symlink: $ENV_FILE" >&2
@@ -19,22 +28,129 @@ if [ -L "$BACKUP_DIR" ]; then
   exit 2
 fi
 
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -p|--project)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "NAS_BACKUP_SH_ERROR: $1 requires a project name" >&2
+        exit 2
+      fi
+      COMPOSE_PROJECT_NAME="$2"
+      shift 2
+      ;;
+    --project=*)
+      COMPOSE_PROJECT_NAME="${1#--project=}"
+      if [ -z "$COMPOSE_PROJECT_NAME" ]; then
+        echo "NAS_BACKUP_SH_ERROR: --project requires a project name" >&2
+        exit 2
+      fi
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
 SUBCOMMAND="${1:-}"
 if [ -z "$SUBCOMMAND" ]; then
-  echo "Usage: [ENV_FILE=.env.nas] sh scripts/nas-backup.sh <backup|restore <dump>|list|prune [keep]|verify|reload-nakama>" >&2
+  echo "Usage: [ENV_FILE=.env.nas] [COMPOSE_PROJECT_NAME=multi-tcg] sh scripts/nas-backup.sh [--project <name>] <backup|cron-backup [keep]|restore <dump>|list|prune [keep]|verify|reload-nakama>" >&2
   exit 2
 fi
 shift
 
 compose_cmd() {
-  docker compose --env-file "$ENV_FILE" -f docker-compose.yml -f docker-compose.nas.yml "$@"
+  if [ -n "$COMPOSE_PROJECT_NAME" ]; then
+    docker compose -p "$COMPOSE_PROJECT_NAME" --env-file "$ENV_FILE" -f docker-compose.yml -f docker-compose.nas.yml "$@"
+  else
+    docker compose --env-file "$ENV_FILE" -f docker-compose.yml -f docker-compose.nas.yml "$@"
+  fi
+}
+
+ensure_live_service() {
+  SERVICE_NAME="$1"
+  SERVICE_CID="$(compose_cmd ps -q "$SERVICE_NAME" 2>/dev/null || true)"
+  if [ -z "$SERVICE_CID" ]; then
+    echo "NAS_BACKUP_SH_ERROR: service '$SERVICE_NAME' is not running in this Compose project (COMPOSE_PROJECT_NAME='${COMPOSE_PROJECT_NAME:-default}'). Pass --project <name> or set COMPOSE_PROJECT_NAME in $ENV_FILE." >&2
+    exit 1
+  fi
+}
+
+run_verify_runner() {
+  INCLUDE_BACKUP_AGE="${1:-1}"
+  set -- --profile ops run --rm -e "NAKAMA_HTTP_URL=$NAKAMA_HTTP_URL"
+  if [ -n "$STUDIO_URL" ]; then
+    set -- "$@" -e "STUDIO_URL=$STUDIO_URL"
+  fi
+  set -- "$@" verify-runner --env-file "$ENV_FILE" --health-only --expect-packs "$EXPECT_PACKS" --expect-zero-skipped
+  if [ "$INCLUDE_BACKUP_AGE" = "1" ]; then
+    set -- "$@" --max-backup-age-hours "$MAX_AGE_HOURS"
+  fi
+  compose_cmd "$@" --json
+}
+
+wait_verify_runner() {
+  INCLUDE_BACKUP_AGE="${1:-1}"
+  ATTEMPT=0
+  while [ "$ATTEMPT" -lt "$VERIFY_RETRY_ATTEMPTS" ]; do
+    ATTEMPT=$((ATTEMPT + 1))
+    if run_verify_runner "$INCLUDE_BACKUP_AGE"; then
+      return 0
+    fi
+    if [ "$ATTEMPT" -lt "$VERIFY_RETRY_ATTEMPTS" ] && [ "$VERIFY_RETRY_DELAY_SEC" -gt 0 ]; then
+      sleep "$VERIFY_RETRY_DELAY_SEC"
+    fi
+  done
+  echo "NAS_BACKUP_SH_ERROR: verify-runner failed after $VERIFY_RETRY_ATTEMPTS attempts" >&2
+  return 1
+}
+
+do_backup() {
+  ensure_live_service postgres
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR"
+  compose_cmd --profile backup run --rm backup-runner
+}
+
+do_prune() {
+  KEEP_COUNT="${1:-$KEEP}"
+  case "$KEEP_COUNT" in
+    ''|*[!0-9]*|0)
+      echo "NAS_BACKUP_SH_ERROR: keep count must be a positive integer >= 1" >&2
+      exit 2
+      ;;
+  esac
+  if [ ! -d "$BACKUP_DIR" ]; then
+    return 0
+  fi
+  set -- "$BACKUP_DIR"/*.dump
+  [ -e "$1" ] || return 0
+  ls -1t "$@" | awk -v keep="$KEEP_COUNT" 'NR > keep' | while IFS= read -r old_dump; do
+    [ -f "$old_dump" ] || continue
+    rm -f -- "$old_dump" "${old_dump}.sha256"
+  done
 }
 
 case "$SUBCOMMAND" in
   backup)
-    mkdir -p "$BACKUP_DIR"
-    chmod 700 "$BACKUP_DIR"
-    compose_cmd --profile backup run --rm backup-runner
+    do_backup
+    ;;
+  cron-backup)
+    KEEP_ARG="${1:-$KEEP}"
+    if [ "${CRON_BACKUP_LOCKED:-0}" != "1" ] && command -v "$FLOCK_BIN" >/dev/null 2>&1; then
+      if [ -L "$LOCK_FILE" ]; then
+        echo "NAS_BACKUP_SH_ERROR: lock file must not be a symlink: $LOCK_FILE" >&2
+        exit 2
+      fi
+      CRON_BACKUP_LOCKED=1 export CRON_BACKUP_LOCKED
+      if [ -n "$COMPOSE_PROJECT_NAME" ]; then
+        exec "$FLOCK_BIN" -n "$LOCK_FILE" /bin/sh "$0" --project "$COMPOSE_PROJECT_NAME" cron-backup "$KEEP_ARG"
+      else
+        exec "$FLOCK_BIN" -n "$LOCK_FILE" /bin/sh "$0" cron-backup "$KEEP_ARG"
+      fi
+    fi
+    do_backup
+    do_prune "$KEEP_ARG"
     ;;
   list)
     if [ ! -d "$BACKUP_DIR" ]; then
@@ -44,22 +160,7 @@ case "$SUBCOMMAND" in
     ls -lt "$BACKUP_DIR"/*.dump 2>/dev/null || echo "No backups found in $BACKUP_DIR"
     ;;
   prune)
-    KEEP_COUNT="${1:-$KEEP}"
-    case "$KEEP_COUNT" in
-      ''|*[!0-9]*|0)
-        echo "NAS_BACKUP_SH_ERROR: keep count must be a positive integer >= 1" >&2
-        exit 2
-        ;;
-    esac
-    if [ ! -d "$BACKUP_DIR" ]; then
-      exit 0
-    fi
-    set -- "$BACKUP_DIR"/*.dump
-    [ -e "$1" ] || exit 0
-    ls -1t "$@" | awk -v keep="$KEEP_COUNT" 'NR > keep' | while IFS= read -r old_dump; do
-      [ -f "$old_dump" ] || continue
-      rm -f -- "$old_dump" "${old_dump}.sha256"
-    done
+    do_prune "${1:-$KEEP}"
     ;;
   restore)
     TARGET="${1:-}"
@@ -71,6 +172,8 @@ case "$SUBCOMMAND" in
       echo "NAS_BACKUP_SH_ERROR: missing or symlinked checksum file: ${TARGET}.sha256" >&2
       exit 2
     fi
+    ensure_live_service postgres
+    ensure_live_service nakama
     TARGET_DIR="$(dirname "$TARGET")"
     TARGET_BASE="$(basename "$TARGET")"
     (cd "$TARGET_DIR" && sha256sum -c "${TARGET_BASE}.sha256")
@@ -82,26 +185,16 @@ case "$SUBCOMMAND" in
     if [ "$RESTORE_EXIT" -ne 0 ]; then
       exit "$RESTORE_EXIT"
     fi
-    ATTEMPT=0
-    while [ "$ATTEMPT" -lt 12 ]; do
-      ATTEMPT=$((ATTEMPT + 1))
-      if compose_cmd --profile ops run --rm verify-runner \
-        --env-file "$ENV_FILE" --health-only --expect-packs "$EXPECT_PACKS" --expect-zero-skipped --max-backup-age-hours "$MAX_AGE_HOURS" --json; then
-        exit 0
-      fi
-      sleep 2
-    done
-    echo "NAS_BACKUP_SH_ERROR: post-restore verify-runner failed after 12 attempts" >&2
-    exit 1
+    wait_verify_runner 1 || exit 1
     ;;
   verify)
-    compose_cmd --profile ops run --rm verify-runner \
-      --env-file "$ENV_FILE" --health-only --expect-packs "$EXPECT_PACKS" --expect-zero-skipped --max-backup-age-hours "$MAX_AGE_HOURS" --json
+    ensure_live_service nakama
+    run_verify_runner 1
     ;;
   reload-nakama)
+    ensure_live_service nakama
     compose_cmd restart nakama
-    compose_cmd --profile ops run --rm verify-runner \
-      --env-file "$ENV_FILE" --health-only --expect-packs "$EXPECT_PACKS" --expect-zero-skipped --json
+    wait_verify_runner 0 || exit 1
     ;;
   *)
     echo "NAS_BACKUP_SH_ERROR: unknown subcommand '$SUBCOMMAND'" >&2

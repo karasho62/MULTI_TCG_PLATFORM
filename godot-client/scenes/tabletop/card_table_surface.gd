@@ -259,7 +259,13 @@ func render_projection(
 	var rev := TcgUtils.as_int(projection.get("revision"), -1)
 	var mid := TcgUtils.as_string(projection.get("matchId", ""))
 	var viewer := TcgUtils.as_dict(projection.get("viewer"))
-	var viewer_key := "%s:%s:%d" % [TcgUtils.as_string(viewer.get("kind", "")), str(viewer.get("seatIndex", "")), spectator_focus_seat]
+	var viewer_key := "%s:%s:%d:%d:%d" % [
+		TcgUtils.as_string(viewer.get("kind", "")),
+		str(viewer.get("seatIndex", "")),
+		spectator_focus_seat,
+		1 if TcgThemeFactory.high_contrast else 0,
+		int(round(TcgThemeFactory.ui_scale * 100.0)),
+	]
 	var same_rev_sync := (
 		not prompt_active
 		and not _prompt_active

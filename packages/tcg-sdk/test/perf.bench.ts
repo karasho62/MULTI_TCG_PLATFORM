@@ -15,6 +15,7 @@ import {
   enqueueTriggerBatch,
   fx,
   getIndexedStatModifier,
+  mergeContinuousContributions,
   pushContinuationFrame,
   resumeContinuation,
   resumeContinuationStack,
@@ -22,6 +23,7 @@ import {
   suggestResourcePayment,
   upsertModifiersBatch,
   validateResourcePayment,
+  type ContinuousContribution,
   type StatModifier,
 } from "../src/index.js";
 import { buildGamePack } from "../src/pack-builder.js";
@@ -406,6 +408,107 @@ export async function runSdkBenchmarks(): Promise<{
           },
           checkInvariant: () =>
             totalOps === 4800 ? null : `expected 4800 ops, got ${totalOps}`,
+        },
+        multiplier,
+      ),
+    );
+  }
+
+  if (matchesFilter("B2g")) {
+    const seats = [0, 1, 2, 3].map((seatIndex) => ({
+      seatIndex,
+      eliminated: false,
+      playerId: `p${seatIndex}`,
+    }));
+    const contributions: ContinuousContribution[] = [
+      {
+        statDeltas: { ap: 2, hp: 1 },
+        keywords: [{ keyword: "guard" }],
+        costDelta: -1,
+      },
+      {
+        statDeltas: { ap: 1 },
+        keywords: [{ keyword: "rush" }, { keyword: "guard" }],
+        costDelta: 0,
+      },
+      {
+        statDeltas: { hp: 3, shield: 1 },
+        keywords: [{ keyword: "pierce", value: 2 }],
+        costDelta: 1,
+      },
+    ];
+    const childSteps = fx.seq(
+      fx.chooseOption("m", 0, { en: "M" }, [{ id: "go", label: { en: "Go" } }]),
+      fx.when("m", [fx.op("leaf")]),
+    );
+    let pid = 0;
+    let drainedCount = 0;
+    let mergedAp = 0;
+    cases.push(
+      await measureBenchCase(
+        {
+          id: "B2g",
+          label:
+            "Combined TriggerScheduler + ContinuationStack + Continuous merge",
+          softWarnMs: 40,
+          hardFailMs: 100,
+          run: () => {
+            drainedCount = 0;
+            mergedAp = 0;
+            const q = createTriggerQueue(["burst", "ordinary"]);
+            const obs = Array.from({ length: 200 }, (_, idx) => ({
+              dedupKey: `g-${idx}`,
+              tier: idx % 3 === 0 ? "burst" : "ordinary",
+              controllerSeat: idx % 4,
+              sourceRef: { entityId: `u-${idx}`, generation: 0 },
+              cardId: "C1",
+              abilityId: "ab",
+            }));
+            enqueueTriggerBatch(q, "g-batch", obs);
+            const stack = createContinuationStack();
+            const ctx = {
+              state: { n: 0 },
+              allocatePromptId: () => `bg-${++pid}`,
+              executeOp: (st: { n: number }) => {
+                st.n++;
+                return true;
+              },
+            };
+            let settled = settleTriggerQueue(q, seats, 0);
+            while (settled || q.pendingOrder) {
+              if (!settled && q.pendingOrder) {
+                settled = chooseTriggerOrder(q, q.pendingOrder.triggerIds[0]!);
+              }
+              if (!settled) break;
+              pushContinuationFrame(stack, {
+                frameId: settled.id,
+                sourceRef: settled.sourceRef,
+                controllerSeat: settled.controllerSeat,
+                cardId: settled.cardId,
+                abilityId: settled.abilityId,
+                steps: childSteps,
+              });
+              let step = advanceContinuationStack(stack, ctx, 200);
+              while (!step.done) {
+                if (
+                  !step.prompt ||
+                  !resumeContinuationStack(stack, step.prompt.promptId, "go")
+                ) {
+                  throw new Error("B2g stack resume failed");
+                }
+                step = advanceContinuationStack(stack, ctx, 200);
+              }
+              const merged = mergeContinuousContributions(contributions);
+              mergedAp = merged.statDeltas.ap ?? 0;
+              completeRunningTrigger(q);
+              drainedCount++;
+              settled = settleTriggerQueue(q, seats, 0);
+            }
+          },
+          checkInvariant: () =>
+            drainedCount === 200 && mergedAp === 3
+              ? null
+              : `expected 200 triggers & ap=3, got ${drainedCount} / ${mergedAp}`,
         },
         multiplier,
       ),

@@ -554,7 +554,15 @@ export function resumeContinuation(
     }
     value = refs;
   }
-  const shouldAbort = canceled && frame.waitingAbortOnCancel === true;
+  const declinedByEmpty =
+    !canceled &&
+    Array.isArray(answer) &&
+    answer.length === 0 &&
+    prompt.cancelable === true &&
+    ((prompt.kind === "select_entities" && prompt.min > 0) ||
+      (prompt.kind === "pay_cost" && prompt.amount > 0));
+  const shouldAbort =
+    (canceled || declinedByEmpty) && frame.waitingAbortOnCancel === true;
   if (frame.waitingBind !== null) frame.bindings[frame.waitingBind] = value;
   frame.waitingPrompt = null;
   frame.waitingBind = null;

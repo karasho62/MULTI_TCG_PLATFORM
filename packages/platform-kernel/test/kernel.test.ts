@@ -15,7 +15,9 @@ import {
   redactReplayRecord,
   validateParsedJsonBounds,
   chooseDefaultBotAction,
+  MAX_INPUT_BYTES,
   MAX_REJECTED_LEDGER_RECORDS,
+  utf8ByteLength,
   type DiagnosticError,
   type KernelErrorCode,
   type ReplayFrame,
@@ -4121,4 +4123,82 @@ test("Wave 11: validation closes NaN banlist/maxCopiesPerCard bypass and bounds 
   class CustomObj {}
   assert.equal(isPlainObject(new CustomObj()), false);
   assert.equal(isPlainObject(vm.runInNewContext("new Date()")), false);
+});
+
+test("Wave 12: pre-parsed envelope UTF-8 byte estimator parity at MAX_INPUT_BYTES and computeCardSourceDigest extra handling", () => {
+  const sampleTexts = [
+    "ascii-payload",
+    'quoted-"\\-\n-\t-\u0001-ok',
+    "日本語と中文テスト",
+    "emoji-\u{1F680}-pair",
+  ];
+  for (const text of sampleTexts) {
+    const obj: Record<string, unknown> = {
+      protocolVersion: PLATFORM_PROTOCOL_VERSION,
+      matchId: "m-byte",
+      requestId: "r-byte",
+      expectedRevision: 0,
+      intent: {
+        kind: "note",
+        text,
+        dropped: undefined,
+        nums: [0, -0, 42, 3.5],
+      },
+    };
+    const exactBytes = utf8ByteLength(JSON.stringify(obj));
+    assert.ok(exactBytes < MAX_INPUT_BYTES);
+    assert.equal(parseWireIntentEnvelope(obj).ok, true);
+    assert.equal(
+      validateBoundedJsonValue(obj, undefined, undefined, exactBytes).ok,
+      true,
+    );
+    assert.deepEqual(
+      validateBoundedJsonValue(obj, undefined, undefined, exactBytes - 1),
+      { ok: false, code: "INPUT_LIMIT" },
+    );
+  }
+
+  // Exact 131,072 B pass vs 131,073 B INPUT_LIMIT on pre-parsed object
+  const baseEnv = {
+    protocolVersion: PLATFORM_PROTOCOL_VERSION,
+    matchId: "m-cap",
+    requestId: "r-cap",
+    expectedRevision: 1,
+    intent: { kind: "pad", data: "" },
+  };
+  const overhead = utf8ByteLength(JSON.stringify(baseEnv));
+  baseEnv.intent.data = "a".repeat(MAX_INPUT_BYTES - overhead);
+  assert.equal(utf8ByteLength(JSON.stringify(baseEnv)), MAX_INPUT_BYTES);
+  assert.equal(parseWireIntentEnvelope(baseEnv).ok, true);
+  baseEnv.intent.data = "a".repeat(MAX_INPUT_BYTES - overhead + 1);
+  const overRes = parseWireIntentEnvelope(baseEnv);
+  assert.equal(overRes.ok, false);
+  if (!overRes.ok) assert.equal(overRes.code, "INPUT_LIMIT");
+
+  // computeCardSourceDigest without extra vs __proto__/sourceDigest extras
+  const minCard = {
+    cardId: "M-1",
+    setId: "S1",
+    name: { en: "Min" },
+    cardType: "unit",
+    colors: ["red"],
+    stats: { ap: 2, hp: 2 },
+    traits: [],
+    keywords: [],
+  };
+  const d1 = computeCardSourceDigest(minCard);
+  const extraProto: Record<string, unknown> = { sourceDigest: "ignored" };
+  Object.defineProperty(extraProto, "__proto__", {
+    value: { tag: 1 },
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+  const d2 = computeCardSourceDigest({
+    ...minCard,
+    extra: { sourceDigest: "x" },
+  });
+  const d3 = computeCardSourceDigest({ ...minCard, extra: extraProto });
+  assert.equal(d1, d2);
+  assert.notEqual(d3, d1);
 });

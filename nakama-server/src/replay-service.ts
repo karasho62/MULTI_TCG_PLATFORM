@@ -115,6 +115,8 @@ function storeCachedCheckpoint(
   checkpointCache[cacheKey] = { cacheKey, checkpoint };
 }
 
+export type ReplayOutcome = "win" | "loss" | "draw";
+
 export type ReplaySummary = {
   replayId: string;
   packId: string;
@@ -125,6 +127,9 @@ export type ReplaySummary = {
   actionCount: number;
   participants: string[];
   gameOver: ReplayRecord["gameOver"];
+  winningUsers?: string[];
+  isDraw?: boolean;
+  isHotseat?: boolean;
 };
 
 export function saveMatchReplay(
@@ -148,6 +153,34 @@ export function saveMatchReplay(
   const safeRecordedAtMs = isFiniteNumber(replay.recordedAtMs)
     ? Math.min(max, Math.max(0, Math.floor(replay.recordedAtMs)))
     : 0;
+  const hasTerminal =
+    isPlainObject(replay.gameOver) &&
+    Array.isArray(replay.gameOver.winningSeats);
+  let outcomeFields:
+    | { winningUsers: string[]; isDraw: boolean; isHotseat?: boolean }
+    | undefined;
+  if (hasTerminal && replay.gameOver) {
+    const winningSeats = replay.gameOver.winningSeats;
+    const isDraw = winningSeats.length === 0;
+    const isHotseat =
+      replay.seed.seats.length > 0 &&
+      replay.seed.seats.every((s) => s.playerId.indexOf("hotseat-seat-") === 0);
+    const winningUsers: string[] = [];
+    for (let i = 0; i < replay.seed.seats.length; i++) {
+      const s = replay.seed.seats[i]!;
+      if (
+        winningSeats.indexOf(s.seatIndex) >= 0 &&
+        winningUsers.indexOf(s.playerId) < 0
+      ) {
+        winningUsers.push(s.playerId);
+      }
+    }
+    outcomeFields = {
+      winningUsers,
+      isDraw,
+      ...(isHotseat ? { isHotseat: true } : {}),
+    };
+  }
   const summary: ReplaySummary = {
     replayId: replay.replayId,
     packId: replay.packId,
@@ -158,6 +191,7 @@ export function saveMatchReplay(
     actionCount: replay.actions.length,
     participants: participantUserIds.slice(),
     gameOver: replay.gameOver,
+    ...(outcomeFields ?? {}),
   };
 
   if (
@@ -398,7 +432,64 @@ type ReplayOptions = {
   cursor?: string;
   packId?: string;
   formatId?: string;
+  outcome?: ReplayOutcome;
+  sinceMs?: number;
+  untilMs?: number;
 };
+
+export function classifyReplayOutcome(
+  seats: ReadonlyArray<{ seatIndex: number; playerId: string }>,
+  gameOver: ReplayRecord["gameOver"],
+  userId: string,
+): ReplayOutcome | null {
+  if (!isPlainObject(gameOver) || !Array.isArray(gameOver.winningSeats)) {
+    return null;
+  }
+  if (gameOver.winningSeats.length === 0) {
+    return "draw";
+  }
+  let userSeated = false;
+  let userWon = false;
+  for (let i = 0; i < seats.length; i++) {
+    const seat = seats[i]!;
+    if (seat.playerId !== userId) continue;
+    userSeated = true;
+    if (gameOver.winningSeats.indexOf(seat.seatIndex) >= 0) {
+      userWon = true;
+    }
+  }
+  if (!userSeated) {
+    return null;
+  }
+  return userWon ? "win" : "loss";
+}
+
+function classifySummaryOutcome(
+  nk: nkruntime.Nakama,
+  userId: string,
+  sum: ReplaySummary,
+): ReplayOutcome | null {
+  if (
+    !isPlainObject(sum.gameOver) ||
+    !Array.isArray(sum.gameOver.winningSeats)
+  ) {
+    return null;
+  }
+  if (sum.isDraw === true || sum.gameOver.winningSeats.length === 0) {
+    return "draw";
+  }
+  if (sum.isHotseat === true) {
+    return null;
+  }
+  if (Array.isArray(sum.winningUsers)) {
+    return sum.winningUsers.indexOf(userId) >= 0 ? "win" : "loss";
+  }
+  const full = getMatchReplay(nk, userId, sum.replayId);
+  if (!full || !Array.isArray(full.seed?.seats)) {
+    return null;
+  }
+  return classifyReplayOutcome(full.seed.seats, sum.gameOver, userId);
+}
 
 export function listUserReplays(
   nk: nkruntime.Nakama,
@@ -411,15 +502,50 @@ export function listUserReplays(
 export function listUserReplaysPage(
   nk: nkruntime.Nakama,
   userId: string,
-  { limit = 50, cursor, packId, formatId }: ReplayOptions = {},
+  {
+    limit = 50,
+    cursor,
+    packId,
+    formatId,
+    outcome,
+    sinceMs,
+    untilMs,
+  }: ReplayOptions = {},
 ): { replays: ReplaySummary[]; cursor?: string } {
+  if (
+    outcome !== undefined &&
+    outcome !== "win" &&
+    outcome !== "loss" &&
+    outcome !== "draw"
+  ) {
+    throw new Error("INVALID_OUTCOME");
+  }
+  if (sinceMs !== undefined && !isSafeNonNegativeInt(sinceMs)) {
+    throw new Error("INVALID_SINCE_MS");
+  }
+  if (untilMs !== undefined && !isSafeNonNegativeInt(untilMs)) {
+    throw new Error("INVALID_UNTIL_MS");
+  }
+  if (sinceMs !== undefined && untilMs !== undefined && sinceMs > untilMs) {
+    throw new Error("INVALID_SINCE_MS");
+  }
   const safeLimit = Math.max(1, Math.min(100, Math.floor(limit))) || 50;
-  const hasFilter = packId !== undefined || formatId !== undefined;
+  const hasFilter =
+    packId !== undefined ||
+    formatId !== undefined ||
+    outcome !== undefined ||
+    sinceMs !== undefined ||
+    untilMs !== undefined;
   const out: ReplaySummary[] = [];
   let cur = cursor;
   let nextCursor: string | undefined;
   const maxScans = hasFilter ? 20 : 1;
-  for (let scan = 0; scan < maxScans && out.length < safeLimit; scan++) {
+  let reachedSinceCutoff = false;
+  for (
+    let scan = 0;
+    scan < maxScans && out.length < safeLimit && !reachedSinceCutoff;
+    scan++
+  ) {
     const prevCur = cur;
     const batchSize = Math.min(100, safeLimit - out.length);
     const rows = nk.storageList(
@@ -439,12 +565,31 @@ export function listUserReplaysPage(
         continue;
       }
       const sum = r.value as ReplaySummary;
+      const recordedAtMs = isFiniteNumber(sum.recordedAtMs)
+        ? sum.recordedAtMs
+        : 0;
+      if (untilMs !== undefined && recordedAtMs > untilMs) continue;
+      if (sinceMs !== undefined && recordedAtMs < sinceMs) {
+        if (/^\d{13}__/.test(r.key)) {
+          reachedSinceCutoff = true;
+          break;
+        }
+        continue;
+      }
       if (packId !== undefined && sum.packId !== packId) continue;
       if (formatId !== undefined && sum.formatId !== formatId) continue;
+      if (
+        outcome !== undefined &&
+        classifySummaryOutcome(nk, userId, sum) !== outcome
+      ) {
+        continue;
+      }
       out.push(sum);
     }
     const rawNext =
-      rows.cursor && rows.cursor !== prevCur ? rows.cursor : undefined;
+      !reachedSinceCutoff && rows.cursor && rows.cursor !== prevCur
+        ? rows.cursor
+        : undefined;
     nextCursor = rawNext;
     if (!rawNext || !hasFilter) break;
     cur = rawNext;

@@ -406,6 +406,36 @@ const UI_STRINGS = {
     ja: "展開",
     zh: "展开",
   },
+  "common.json.search_placeholder": {
+    en: "Search JSON...",
+    ja: "JSON を検索...",
+    zh: "搜索 JSON...",
+  },
+  "common.json.search_aria": {
+    en: "Search JSON preview",
+    ja: "JSON プレビューを検索",
+    zh: "搜索 JSON 预览",
+  },
+  "common.json.prev_match": {
+    en: "Prev",
+    ja: "前へ",
+    zh: "上一个",
+  },
+  "common.json.next_match": {
+    en: "Next",
+    ja: "次へ",
+    zh: "下一个",
+  },
+  "common.json.match_count": {
+    en: "{current} of {total}",
+    ja: "{current} / {total} 件",
+    zh: "第 {current} / {total} 项",
+  },
+  "common.json.no_matches": {
+    en: "0 matches",
+    ja: "0 件一致",
+    zh: "0 个匹配",
+  },
   "doctor.title": {
     en: "Platform Upgrade & Health Doctor",
     ja: "プラットフォーム診断・アップグレード検査",
@@ -1342,6 +1372,161 @@ const UI_STRINGS = {
     ja: "リプレイ {replayId} を削除しました。",
     zh: "已删除录像 {replayId}。",
   },
+  "nakama.metrics.strip_aria": {
+    en: "Nakama runtime metrics and caches",
+    ja: "Nakama ランタイムメトリクス・キャッシュ",
+    zh: "Nakama 运行时指标与缓存",
+  },
+  "nakama.metrics.active_matches": {
+    en: "Active Matches: {count}",
+    ja: "稼働マッチ: {count}",
+    zh: "进行中对局: {count}",
+  },
+  "nakama.metrics.initialized_completed": {
+    en: "Matches: {init} init / {done} done",
+    ja: "マッチ: {init} 開始 / {done} 完了",
+    zh: "对局: {init} 初始化 / {done} 已完成",
+  },
+  "nakama.metrics.loop_max": {
+    en: "Loop Max: {ms} ms",
+    ja: "ループ最大: {ms} ms",
+    zh: "循环峰值: {ms} ms",
+  },
+  "nakama.metrics.timeouts_retries": {
+    en: "Forfeits: {forfeits} · CAS Retries: {cas} · Rate-Limited: {rateLimited} · Persist Errs: {failures}",
+    ja: "不戦敗: {forfeits} · CAS再試行: {cas} · 制限: {rateLimited} · 保存エラー: {failures}",
+    zh: "超时判负: {forfeits} · CAS 重试: {cas} · 限流: {rateLimited} · 写入错误: {failures}",
+  },
+  "nakama.metrics.recoveries": {
+    en: "Recoveries: {launch} launch / {restart} restart",
+    ja: "復旧: {launch} 起動 / {restart} 再開",
+    zh: "恢复次数: {launch} 启动 / {restart} 重启",
+  },
+  "nakama.metrics.cache_hits_misses": {
+    en: "Pack Cache H/M: {hits}/{misses}",
+    ja: "パックキャッシュ H/M: {hits}/{misses}",
+    zh: "卡包缓存 命中/未中: {hits}/{misses}",
+  },
+  "nakama.metrics.pack_cache": {
+    en: "Packs Cached: {count}/{max} (evict {evictions})",
+    ja: "キャッシュ済パック: {count}/{max} (退避 {evictions})",
+    zh: "卡包缓存: {count}/{max} (淘汰 {evictions})",
+  },
+  "nakama.metrics.checkpoint_cache": {
+    en: "Checkpoints: {count}/{max}",
+    ja: "チェックポイント: {count}/{max}",
+    zh: "检查点缓存: {count}/{max}",
+  },
+  "nakama.inspector.recover_series": {
+    en: "Recover Series",
+    ja: "シリーズを復旧",
+    zh: "恢复系列赛",
+  },
+  "nakama.announced.recovered_series": {
+    en: "Recovered series {code}.",
+    ja: "シリーズ {code} を復旧しました。",
+    zh: "已恢复系列赛 {code}。",
+  },
+  "nakama.replays.filter_outcome_aria": {
+    en: "Filter replays by outcome",
+    ja: "勝敗結果でリプレイを絞り込む",
+    zh: "按胜负结果筛选录像",
+  },
+  "nakama.replays.all_outcomes": {
+    en: "All Outcomes",
+    ja: "すべての結果",
+    zh: "全部结果",
+  },
+  "nakama.replays.outcome_win": {
+    en: "Win",
+    ja: "勝利",
+    zh: "胜利",
+  },
+  "nakama.replays.outcome_loss": {
+    en: "Loss",
+    ja: "敗北",
+    zh: "失败",
+  },
+  "nakama.replays.outcome_draw": {
+    en: "Draw",
+    ja: "引き分け",
+    zh: "平局",
+  },
+  "nakama.replays.filter_since_aria": {
+    en: "Filter replays since timestamp",
+    ja: "開始日時でリプレイを絞り込む",
+    zh: "按起始时间筛选录像",
+  },
+  "nakama.replays.filter_until_aria": {
+    en: "Filter replays until timestamp",
+    ja: "終了日時でリプレイを絞り込む",
+    zh: "按截止时间筛选录像",
+  },
+  "nakama.replays.since_label": {
+    en: "Since",
+    ja: "開始",
+    zh: "起始",
+  },
+  "nakama.replays.until_label": {
+    en: "Until",
+    ja: "終了",
+    zh: "截止",
+  },
+  "nakama.replays.invalid_time_range": {
+    en: "Invalid time range: Since must be before or equal to Until.",
+    ja: "時間範囲が不正です: 開始日時は終了日時以前である必要があります。",
+    zh: "时间范围无效: 起始时间必须早于或等于截止时间。",
+  },
+  "nakama.replays.select_row_aria": {
+    en: "Select replay {replayId} for batch delete",
+    ja: "一括削除用にリプレイ {replayId} を選択",
+    zh: "选择录像 {replayId} 用于批量删除",
+  },
+  "nakama.replays.select_visible": {
+    en: "Select Visible (max {max})",
+    ja: "表示中を選択 (最大 {max})",
+    zh: "选择当前可见 (最多 {max})",
+  },
+  "nakama.replays.clear_selection": {
+    en: "Clear Selection",
+    ja: "選択をクリア",
+    zh: "清空选择",
+  },
+  "nakama.replays.selected_count": {
+    en: "{count} / {max} selected",
+    ja: "{count} / {max} 件選択",
+    zh: "已选 {count} / {max}",
+  },
+  "nakama.replays.batch_limit_hint": {
+    en: "Max {max} replays per batch delete reached.",
+    ja: "一括削除の上限 ({max}件) に達しました。",
+    zh: "已达单次批量删除上限 ({max} 条)。",
+  },
+  "nakama.replays.batch_delete_btn": {
+    en: "Delete Selected ({count})",
+    ja: "選択を削除 ({count})",
+    zh: "删除所选 ({count})",
+  },
+  "nakama.replays.batch_delete_aria": {
+    en: "Confirm deleting {count} selected replays",
+    ja: "選択した {count} 件のリプレイ削除の確認",
+    zh: "确认删除所选的 {count} 条录像",
+  },
+  "nakama.replays.batch_delete_confirm": {
+    en: "Permanently delete {count} selected replay(s)? This cannot be undone.",
+    ja: "選択した {count} 件のリプレイを完全に削除しますか？この操作は取り消せません。",
+    zh: "确定永久删除所选的 {count} 条录像吗？此操作无法撤销。",
+  },
+  "nakama.replays.batch_delete_confirm_btn": {
+    en: "Confirm Batch Delete",
+    ja: "一括削除を実行",
+    zh: "确认批量删除",
+  },
+  "nakama.announced.replays_batch_deleted": {
+    en: "Deleted {deleted} replay(s) ({missing} already missing).",
+    ja: "{deleted} 件のリプレイを削除しました（{missing} 件は既に存在しません）。",
+    zh: "已删除 {deleted} 条录像（{missing} 条已不存在）。",
+  },
   "studio.attention_filters": {
     en: "Quick Attention Filters",
     ja: "クイック注目フィルタ",
@@ -2142,6 +2327,116 @@ const UI_STRINGS = {
     ja: "プレビューは現在のページのみ検査します。全体のロック保護はサーバー側インポート時に検証されます。",
     zh: "预览仅检查当前列表页；完整的锁定字段保护会在服务端导入时严格校验。",
   },
+  "studio.reviewer.review_diff_btn": {
+    en: "Review Unsaved Diff",
+    ja: "未保存差分を確認",
+    zh: "查看未保存差异",
+  },
+  "studio.reviewer.diff_region_aria": {
+    en: "Unsaved card changes diff",
+    ja: "未保存のカード変更差分",
+    zh: "未保存的卡牌改动差异",
+  },
+  "studio.reviewer.diff_empty": {
+    en: "No unsaved field differences.",
+    ja: "未保存の変更差分はありません。",
+    zh: "没有未保存的字段差异。",
+  },
+  "studio.reviewer.diff_saved_label": {
+    en: "Saved",
+    ja: "保存済み",
+    zh: "已保存",
+  },
+  "studio.reviewer.diff_unsaved_label": {
+    en: "Unsaved",
+    ja: "未保存",
+    zh: "未保存",
+  },
+  "studio.reviewer.reset_to_saved_btn": {
+    en: "Reset to Saved",
+    ja: "保存済みへ戻す",
+    zh: "重置为已保存",
+  },
+  "studio.reviewer.undo_reset_btn": {
+    en: "Undo Reset",
+    ja: "リセットを元に戻す",
+    zh: "撤销重置",
+  },
+  "studio.reviewer.announced_reset": {
+    en: "Reset card edits to saved baseline.",
+    ja: "カードの編集内容を保存済み状態に戻しました。",
+    zh: "已将卡牌编辑重置为已保存基线。",
+  },
+  "studio.reviewer.announced_undo_reset": {
+    en: "Restored unsaved card edits.",
+    ja: "未保存のカード編集内容を復元しました。",
+    zh: "已恢复未保存的卡牌编辑。",
+  },
+  "studio.reviewer.diff_field.name_en": {
+    en: "Name (EN)",
+    ja: "名前 (EN)",
+    zh: "名称 (EN)",
+  },
+  "studio.reviewer.diff_field.name_ja": {
+    en: "Name (JA)",
+    ja: "名前 (JA)",
+    zh: "名称 (JA)",
+  },
+  "studio.reviewer.diff_field.name_zh": {
+    en: "Name (ZH)",
+    ja: "名前 (ZH)",
+    zh: "名称 (ZH)",
+  },
+  "studio.reviewer.diff_field.text_en": {
+    en: "Text (EN)",
+    ja: "テキスト (EN)",
+    zh: "文本 (EN)",
+  },
+  "studio.reviewer.diff_field.text_ja": {
+    en: "Text (JA)",
+    ja: "テキスト (JA)",
+    zh: "文本 (JA)",
+  },
+  "studio.reviewer.diff_field.text_zh": {
+    en: "Text (ZH)",
+    ja: "テキスト (ZH)",
+    zh: "文本 (ZH)",
+  },
+  "studio.reviewer.diff_field.status": {
+    en: "Review Status",
+    ja: "レビューステータス",
+    zh: "审核状态",
+  },
+  "studio.reviewer.diff_field.engine_mode": {
+    en: "Engine Mode",
+    ja: "エンジンモード",
+    zh: "引擎模式",
+  },
+  "studio.reviewer.diff_field.spec_json": {
+    en: "Declarative Spec JSON",
+    ja: "宣言的スペック JSON",
+    zh: "声明式规格 JSON",
+  },
+  "studio.reviewer.diff_field.script_snippet": {
+    en: "Script Hatch",
+    ja: "スクリプト補足",
+    zh: "脚本补充",
+  },
+  "studio.reviewer.diff_field.review_notes": {
+    en: "Review Notes",
+    ja: "レビューメモ",
+    zh: "审核备注",
+  },
+  "studio.reviewer.diff_field.locked_fields": {
+    en: "Locked Fields",
+    ja: "ロック項目",
+    zh: "锁定字段",
+  },
+  "studio.reviewer.diff_field.ack_source": {
+    en: "Acknowledge Source Digest",
+    ja: "ソースダイジェスト確認",
+    zh: "确认源码摘要变更",
+  },
 } as const satisfies Record<string, Record<LocaleCode, string>>;
 
 export type UiMessageKey = keyof typeof UI_STRINGS;
@@ -2302,6 +2597,11 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     ja: "パックマニフェストJSONの検証に失敗しました。",
     zh: "卡包清单 JSON 校验失败。",
   },
+  INVALID_OUTCOME: {
+    en: "Replay outcome filter must be win, loss, or draw.",
+    ja: "リプレイ勝敗フィルタは win / loss / draw のいずれかを指定してください。",
+    zh: "录像胜负筛选必须为 win、loss 或 draw。",
+  },
   INVALID_PACK_ID: {
     en: "Pack ID format is invalid.",
     ja: "パックIDの形式が不正です。",
@@ -2321,6 +2621,11 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     en: "Replay ID format is invalid.",
     ja: "リプレイIDの形式が不正です。",
     zh: "回放 ID 格式无效。",
+  },
+  INVALID_REPLAY_IDS: {
+    en: "Batch delete requires 1 to 25 valid replay IDs.",
+    ja: "一括削除には有効なリプレイIDを 1〜25 件指定してください。",
+    zh: "批量删除需要 1 到 25 个有效的录像 ID。",
   },
   INVALID_RESPONSE: {
     en: "Studio server returned malformed JSON.",
@@ -2342,6 +2647,11 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     ja: "セットIDの形式が不正です。",
     zh: "系列 ID 格式无效。",
   },
+  INVALID_SINCE_MS: {
+    en: "Since timestamp must be a valid non-negative integer and <= Until.",
+    ja: "開始タイムスタンプは 0 以上の整数かつ終了日時以前である必要があります。",
+    zh: "起始时间戳必须为有效的非负整数且不晚于截止时间。",
+  },
   INVALID_STUDIO_CONFIG: {
     en: "Pack studio.config.json failed validation.",
     ja: "studio.config.json の検証に失敗しました。",
@@ -2356,6 +2666,11 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     en: "Configured endpoint URL is invalid.",
     ja: "設定されたエンドポイントURLが不正です。",
     zh: "配置的端点 URL 无效。",
+  },
+  INVALID_UNTIL_MS: {
+    en: "Until timestamp must be a valid non-negative integer and >= Since.",
+    ja: "終了タイムスタンプは 0 以上の整数かつ開始日時以降である必要があります。",
+    zh: "截止时间戳必须为有效的非负整数且不早于起始时间。",
   },
   JOB_CONCURRENCY_LIMIT: {
     en: "Maximum concurrent background jobs reached. Retry after one finishes.",
@@ -2526,6 +2841,16 @@ const ERROR_MESSAGES: Record<WebErrorCode, Record<LocaleCode, string>> = {
     en: "Draft revision conflict. Reload latest drafts before saving.",
     ja: "下書きのリビジョン競合が発生しました。最新の下書きを再読込してください。",
     zh: "草稿版本冲突，请先重新加载最新草稿再保存。",
+  },
+  SERIES_ALREADY_STARTED: {
+    en: "Series next match has already started or series has finished.",
+    ja: "シリーズの次戦は既に開始されているか、シリーズが終了しています。",
+    zh: "系列赛下一局已开始或系列赛已结束。",
+  },
+  SERIES_NOT_FOUND: {
+    en: "Requested series code was not found.",
+    ja: "指定されたシリーズコードが見つかりません。",
+    zh: "未找到指定的系列赛代码。",
   },
   SHUTDOWN: {
     en: "Studio server is shutting down.",

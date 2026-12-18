@@ -1908,3 +1908,115 @@ test("Wave 11: cloneDemoState shallow COW isolates nested zones, units, modifier
     assert.equal(JSON.stringify(f.state), snapshotBefore);
   }
 });
+
+test("Wave 12: multi-seed ES5-blanked VM cross-realm parity across 1v1, 2v2, 3P FFA, and 4P FFA", () => {
+  const code = fs.readFileSync(path.join(DIR, "dist/rules.es5.js"), "utf8");
+  const vmMod = { exports: {} as { default: typeof rules } };
+  const sandbox: Record<string, unknown> = {
+    module: vmMod,
+    exports: vmMod.exports,
+    sdk: createRuntimeSdk(),
+    Set: undefined,
+    Map: undefined,
+    WeakMap: undefined,
+    WeakSet: undefined,
+    Promise: undefined,
+    Symbol: undefined,
+    globalThis: undefined,
+  };
+  vm.runInNewContext(
+    "Set=undefined;Map=undefined;WeakMap=undefined;WeakSet=undefined;Promise=undefined;Symbol=undefined;" +
+      "Object.assign=undefined;Object.entries=undefined;Object.values=undefined;Array.from=undefined;" +
+      "Math.trunc=undefined;Number.isInteger=undefined;Number.isFinite=undefined;Number.isNaN=undefined;\n" +
+      code,
+    sandbox,
+  );
+  const es5Pack = vmMod.exports.default;
+
+  const matrix = [
+    { mode: "1v1", count: 2, randomSeed: "vm-w12-1v1-a" },
+    { mode: "2v2", count: 4, randomSeed: "vm-w12-2v2-a" },
+    { mode: "ffa", count: 3, randomSeed: "vm-w12-3p-a" },
+    { mode: "ffa", count: 4, randomSeed: "vm-w12-4p-b" },
+  ] as const;
+
+  for (const entry of matrix) {
+    const format = manifest.formats.find(
+      (f) => f.formatId === "demo-" + entry.mode,
+    )!;
+    const seats = Array.from({ length: entry.count }, (_, seatIndex) => ({
+      seatIndex,
+      playerId: "bot-" + seatIndex,
+      deck: manifest.presets[seatIndex % 2]!.deck,
+    }));
+    const seed = {
+      matchId: `m-${entry.randomSeed}`,
+      packId: manifest.packId,
+      packVersion: manifest.packVersion,
+      formatId: format.formatId,
+      randomSeed: entry.randomSeed,
+      seats,
+    };
+    const membership = seats.map((s) => ({
+      seatIndex: s.seatIndex,
+      userId: s.playerId,
+    }));
+    const tsAuth = unwrap(
+      AuthorityOwner.create({
+        module: rules,
+        seed,
+        format,
+        catalog,
+        membership,
+      }),
+    );
+    const es5Auth = unwrap(
+      AuthorityOwner.create({
+        module: es5Pack,
+        seed,
+        format,
+        catalog,
+        membership,
+      }),
+    );
+
+    let steps = 0;
+    while (!tsAuth.getGameOver() && steps < 1000) {
+      let acted = false;
+      for (const s of seats) {
+        const proj = tsAuth.project({ kind: "seat", seatIndex: s.seatIndex });
+        if (
+          !proj.legalActions ||
+          (!proj.legalActions.prompt && proj.legalActions.actions.length === 0)
+        ) {
+          continue;
+        }
+        const decision = chooseDefaultBotAction(
+          proj,
+          proj.legalActions,
+          `${entry.randomSeed}-${s.seatIndex}:${steps}`,
+        );
+        if (!decision) continue;
+        const env = {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION as "tcg-platform-v1",
+          matchId: seed.matchId,
+          requestId: `req-${entry.randomSeed}-${steps}`,
+          expectedRevision: tsAuth.getRevision(),
+          intent: decision.intent,
+        };
+        const nowMs = 2000 + steps;
+        const rTs = tsAuth.dispatch(`bot-${s.seatIndex}`, env, nowMs);
+        const rEs5 = es5Auth.dispatch(`bot-${s.seatIndex}`, env, nowMs);
+        assert.equal(rTs.receipt.result, "accepted");
+        assert.equal(rEs5.receipt.result, "accepted");
+        assert.deepEqual(rEs5.events, rTs.events);
+        acted = true;
+        break;
+      }
+      assert.ok(acted, `Stuck in ${entry.randomSeed} at step ${steps}`);
+      steps++;
+    }
+    assert.ok(tsAuth.getGameOver() !== null);
+    assert.deepEqual(es5Auth.getGameOver(), tsAuth.getGameOver());
+  }
+});

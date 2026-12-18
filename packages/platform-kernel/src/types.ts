@@ -120,11 +120,27 @@ export type CardMetadata = {
  * Strips `extra.sourceDigest` so storing the digest inside `extra` is idempotent.
  */
 export function computeCardSourceDigest(card: CardMetadata): string {
-  const extraRaw = card.extra ?? {};
   const extra: Record<string, unknown> = {};
-  for (const k of Object.keys(extraRaw)) {
-    if (k === "sourceDigest") continue;
-    extra[k] = extraRaw[k];
+  if (card.extra) {
+    for (const k in card.extra) {
+      if (
+        !Object.prototype.hasOwnProperty.call(card.extra, k) ||
+        k === "sourceDigest"
+      ) {
+        continue;
+      }
+      const v = card.extra[k];
+      if (k === "__proto__") {
+        Object.defineProperty(extra, k, {
+          value: v,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        extra[k] = v;
+      }
+    }
   }
   return contentDigest({
     cardId: card.cardId,

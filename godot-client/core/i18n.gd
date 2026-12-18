@@ -250,6 +250,16 @@ const UI_STRINGS: Dictionary = {
 	"replay.delete_not_owned": {"en": "Cannot delete replay (not found or not owned)", "ja": "リプレイを削除できません（見つからないか権限がありません）", "zh": "无法删除回放（不存在或无权限）"},
 	"table.spectator_view": {"en": "Board View", "ja": "視点席", "zh": "观战视角"},
 	"table.view_seat_fmt": {"en": "Seat P%d", "ja": "P%d 視点", "zh": "座位 P%d"},
+	"lobby.recover_series": {"en": "Recover Series", "ja": "団体戦を復旧", "zh": "恢复团体赛"},
+	"lobby.recover_series_hint": {"en": "Re-launch stalled series boards or finalize completed ones", "ja": "停止した対局卓の再開や完了処理を復旧します", "zh": "恢复卡住的对局桌或结算已完成对局"},
+	"replay.delete_batch_fmt": {"en": "Delete %d Replays", "ja": "%d件のリプレイを削除", "zh": "删除 %d 条回放"},
+	"replay.confirm_delete_batch_body": {"en": "Permanently delete %d selected replays?", "ja": "選択した %d 件のリプレイを完全に削除しますか？", "zh": "确定永久删除已选的 %d 条回放？"},
+	"replay.batch_limit": {"en": "Select up to 25 replays per batch delete", "ja": "一括削除は最大25件まで選択できます", "zh": "单次批量删除最多选择 25 条回放"},
+	"replay.batch_deleted_fmt": {"en": "Deleted %d replays (%d skipped)", "ja": "%d件削除しました（スキップ %d件）", "zh": "已删除 %d 条回放（跳过 %d 条）"},
+	"replay.outcome_all": {"en": "All Outcomes", "ja": "すべての結果", "zh": "全部胜负"},
+	"replay.outcome_win": {"en": "Wins", "ja": "勝利", "zh": "胜场"},
+	"replay.outcome_loss": {"en": "Losses", "ja": "敗北", "zh": "败场"},
+	"replay.outcome_draw": {"en": "Draws", "ja": "引き分け", "zh": "平局"},
 }
 
 func set_locale(locale: String) -> void:

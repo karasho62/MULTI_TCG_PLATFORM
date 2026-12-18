@@ -23,7 +23,9 @@ import { getLlmRuntimeStats } from "./llm-client.js";
 import {
   computeDistFreshness,
   getDirectoryContentSha256,
+  getDirectoryStageSha256,
   getDistContentSha256,
+  getDistStageSha256,
   getPackCacheStats,
   readPackManifest,
 } from "./pack-service.js";
@@ -331,13 +333,24 @@ function inspectPackStaging(
     if (hasDist) {
       let matches = false;
       if (stagedMeta.contentSha256) {
-        const distSha256 = getDistContentSha256(packDir);
-        const stagedSha256 = getDirectoryContentSha256(dir);
-        matches =
-          distSha256 !== null &&
-          stagedSha256 !== null &&
-          distSha256 === stagedMeta.contentSha256 &&
-          stagedSha256 === stagedMeta.contentSha256;
+        const distStageSha = getDistStageSha256(packDir);
+        const stagedStageSha = getDirectoryStageSha256(dir);
+        if (
+          distStageSha !== null &&
+          stagedStageSha !== null &&
+          distStageSha === stagedMeta.contentSha256 &&
+          stagedStageSha === stagedMeta.contentSha256
+        ) {
+          matches = true;
+        } else {
+          const distSha256 = getDistContentSha256(packDir);
+          const stagedSha256 = getDirectoryContentSha256(dir);
+          matches =
+            distSha256 !== null &&
+            stagedSha256 !== null &&
+            distSha256 === stagedMeta.contentSha256 &&
+            stagedSha256 === stagedMeta.contentSha256;
+        }
       } else {
         matches = ["manifest.json", "rules.es5.js"].every((name) =>
           fileDigestsMatch(
@@ -744,11 +757,15 @@ export async function runDoctorReport(
     },
     llmStats: getLlmRuntimeStats(),
   };
+  const insecureNonLoopback =
+    nonLoopbackBind && !Boolean(process.env.STUDIO_ALLOWED_HOSTS?.trim());
   checks.push({
     id: "studio-runtime",
     label: "Pack Studio Runtime",
     status:
-      isContainer || readOnlyPacksCount > 0 || !writableSettings
+      (!isContainer && readOnlyPacksCount > 0) ||
+      !writableSettings ||
+      insecureNonLoopback
         ? "warn"
         : "ok",
     value: isContainer

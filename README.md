@@ -50,24 +50,29 @@ npm run studio
 ### NAS / Docker-Only Deployment (Ubuntu 24.04, Zero Host Node.js)
 
 ```bash
-cp .env.nas.example .env.nas && chmod 600 .env.nas   # replace all placeholders
+cp .env.nas.example .env.nas && chmod 600 .env.nas   # set COMPOSE_PROJECT_NAME, HOST_UID/HOST_GID, and secrets
+# One-time Wave 10 -> Wave 11+ upgrade reclaim if prior root `pack-stager` runs left root-owned artifacts:
+sudo chown -R "$(id -u):$(id -g)" node_modules .local-packs nakama-server/dist packs/demo-elements/dist packages/*/dist
 # Optional multi-pack staging: set TCG_EXTERNAL_PACKS_MOUNT & TCG_PACKS=/packs-in/<pack>/dist,... (or TCG_PACKS_SCAN_DIR=/packs-in) in .env.nas
 # Build Studio before `pack-stager` so container dist timestamps stay older than `.local-packs/`
 docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml --profile studio build studio
 docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml --profile stage run --rm pack-stager
 docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml up -d --wait
-# After in-place bundle/pack restaging on an already-running stack, restart `nakama` to reload Goja memory:
+# After in-place bundle/pack restaging on an already-running stack, restart `nakama` (or use `reload-nakama`):
 docker compose --env-file .env.nas -f docker-compose.yml -f docker-compose.nas.yml restart nakama
-# Optional loopback-bound Pack Studio UI: add `--profile studio` (if STUDIO_PORT != 4173, include 127.0.0.1:<STUDIO_PORT> in STUDIO_ALLOWED_HOSTS)
+# Optional loopback-bound Pack Studio UI: add `--profile studio` (`docker-compose.nas.yml` appends internal `studio:4173,studio` to STUDIO_ALLOWED_HOSTS for `verify-runner`/`tls-proxy`; when STUDIO_PORT != 4173 or TLS_ENABLE_STUDIO=1, set STUDIO_ALLOWED_HOSTS & STUDIO_ALLOWED_ORIGINS)
 # Optional TLS/WSS proxy (port 7443): add `-f docker-compose.tls.yml --profile tls` (requires NAKAMA_TLS_CERT_DIR with cert.pem + key.pem; set TLS_ENABLE_STUDIO=1 for `/studio/` subpath proxying)
 # When NAKAMA_BIND_HOST is non-loopback in .env.nas, verify-deploy.mjs auto-derives http://<NAKAMA_BIND_HOST>:<NAKAMA_HTTP_PORT> unless NAKAMA_HTTP_URL is set explicitly (e.g. for TLS).
 NAKAMA_HTTP_URL="https://example.com:7443" NAKAMA_SERVER_KEY="<runtime-key>" node scripts/verify-deploy.mjs --env-file .env.nas --health-only --expect-packs 1 --expect-zero-skipped --max-backup-age-hours 26
-# Docker-only NAS host helpers (zero host Node.js, zero Docker socket mounts):
+# Docker-only NAS host helpers (zero host Node.js, zero Docker socket mounts; pass `--project <name>` or set COMPOSE_PROJECT_NAME):
 sh scripts/nas-backup.sh backup
+sh scripts/nas-backup.sh cron-backup
 sh scripts/nas-backup.sh verify
 sh scripts/nas-backup.sh restore backups/<archive>.dump
 sh scripts/nas-backup.sh reload-nakama
 ```
+
+For turnkey Ubuntu 24.04 systemd `.service`/`.timer` units, `crontab` entries, and loopback-only Prometheus scraping (`:9100/metrics` + Pack Studio `/api/nakama/metrics`), see [Ubuntu 24.04 NAS Ops Guide](docs/ops/systemd-and-cron.md).
 
 ## Ports & Environment
 
@@ -75,22 +80,25 @@ sh scripts/nas-backup.sh reload-nakama
 | ------------------------------------------------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Nakama gRPC                                       | `7349`       | `NAKAMA_BIND_HOST` (`127.0.0.1` in NAS overlay), `NAKAMA_GRPC_PORT`                                                                                                                                                                                                                                                        |
 | Nakama HTTP / WebSocket                           | `7350`       | `NAKAMA_BIND_HOST`, `NAKAMA_HTTP_PORT`, `NAKAMA_HTTP_URL`, `NAKAMA_SERVER_KEY`, `NAKAMA_HTTP_TIMEOUT_MS`, `NAKAMA_WS_TIMEOUT_MS`, `E2E_TIMEOUT_SCALE` (also prefills Godot `LobbyScene` `[connection]` presets)                                                                                                            |
+| Nakama Prometheus Metrics (loopback-only)         | `9100`       | `NAKAMA_METRICS_PORT` (`127.0.0.1` only in `docker-compose.nas.yml`), plus `/v2/rpc/tcg_metrics?unwrap`                                                                                                                                                                                                                    |
 | Nakama TLS / WSS Proxy (`docker-compose.tls.yml`) | `7443`       | `NAKAMA_TLS_BIND_HOST`, `NAKAMA_HTTPS_PORT`, `NAKAMA_TLS_CERT_DIR` (`cert.pem`, `key.pem`), `TLS_ENABLE_STUDIO` (`/studio/` subpath opt-in)                                                                                                                                                                                |
 | Nakama Console                                    | `7351`       | `NAKAMA_BIND_HOST` (`127.0.0.1` in NAS overlay), `NAKAMA_CONSOLE_PORT`, `NAKAMA_CONSOLE_URL`, `NAKAMA_CONSOLE_USER`, `NAKAMA_CONSOLE_PASSWORD`                                                                                                                                                                             |
 | Pack Studio Server & Web UI                       | `4173`       | `STUDIO_PORT`, `STUDIO_BIND_HOST`, `STUDIO_ALLOWED_HOSTS`, `STUDIO_ALLOWED_ORIGINS`, `STUDIO_SETTINGS_FILE`, `STUDIO_NAKAMA_FROM_ENV`, `STUDIO_PLATFORM_ROOT`, `STUDIO_EXTERNAL_PACKS_ROOT`, `STUDIO_GODOT_ASSET_DIR`, `STUDIO_LLM_PROVIDER`, `STUDIO_LLM_BASE_URL`, `STUDIO_LLM_MODEL`, `STUDIO_LLM_API_KEY`, `GODOT_BIN` |
+| NAS Compose & `pack-stager` Overlay               | —            | `COMPOSE_PROJECT_NAME`, `HOST_UID`, `HOST_GID`, `PACK_STAGER_FORCE_INSTALL`, `TCG_EXTERNAL_PACKS_MOUNT`, `TCG_PACKS`, `TCG_PACKS_SCAN_DIR`, `BACKUP_DIR`, `KEEP`, `EXPECT_PACKS`, `MAX_AGE_HOURS`                                                                                                                          |
 
 ## CI Pipeline
 
 `.github/workflows/ci.yml` executes a 3-job DAG on pull requests and `main` pushes:
 
-1. **`fast-checks`**: formatting (`npm run format:check`), IP hygiene & link/commit/API-compat/private-IP gates (`scripts/check-ip-hygiene.mjs`), workspace typecheck/tests/builds (`npm run ci:fast`), staged pack schema validation (`--check-stage-schema .local-packs`), `< 1.5 MB` Nakama ES5 bundle check, script unit tests (`npm run test:scripts`), base + NAS + TLS Docker Compose validation (`docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile stage --profile studio --profile tls config --quiet`), and performance benchmark gates (`scripts/run-perf-bench.mjs --require-all`).
+1. **`fast-checks`**: formatting (`npm run format:check`), IP hygiene & link/commit/API-compat/private-IP gates (`scripts/check-ip-hygiene.mjs`), workspace typecheck/tests/builds (`npm run ci:fast`), staged pack schema validation (`--check-stage-schema .local-packs`), `< 1.5 MB` Nakama ES5 bundle check, shell syntax + script unit tests (`sh -n scripts/nas-backup.sh`, `npm run test:scripts`), base + NAS + TLS Docker Compose validation (`docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile stage --profile studio --profile tls --profile backup --profile ops config --quiet`), and performance benchmark gates (`scripts/run-perf-bench.mjs --require-all`).
 2. **`godot-headless`** (downloads built runtime artifact from `fast-checks`): headless Godot 4.3 unit, i18n, and presentation suite (`npm run test:godot`).
-3. **`live-docker-e2e`** (runs after `fast-checks` and `godot-headless`): isolated Postgres + Nakama 3.34 container stack with ephemeral host port resolution, `npm run test:nakama-smoke`, `npm run test:godot-live`, containerized NAS Studio verification (`scripts/verify-deploy.mjs --skip-nakama-smoke` + `--health-only --expect-packs 1 --expect-zero-skipped`), and TLS proxy (`7443`) + `scripts/nas-backup.mjs` backup/restore smoke.
+3. **`live-docker-e2e`** (runs after `fast-checks` and `godot-headless`): isolated Postgres + Nakama 3.34 container stack with ephemeral host port resolution, `npm run test:nakama-smoke`, `npm run test:godot-live`, containerized NAS Studio verification (`scripts/verify-deploy.mjs --skip-nakama-smoke` + `--health-only --expect-packs 1 --expect-zero-skipped`), `TLS_ENABLE_STUDIO=1` `/studio/` redirect/gzip/SSE-route + `7443` `verify-deploy.mjs` smoke, `scripts/nas-backup.mjs` backup/restore smoke, and per-service + `ci-diagnostics/` failure artifact collection.
 
 ## Documentation
 
 - [Domain Glossary (`CONTEXT.md`)](CONTEXT.md)
 - [Changelog (`CHANGELOG.md`)](CHANGELOG.md)
+- [Ubuntu 24.04 NAS Ops: Systemd, Cron & Loopback Telemetry](docs/ops/systemd-and-cron.md)
 - [ADR-0001: IP-Free Pack Studio, Hybrid Card Authoring, and Runtime Upgrade Contracts](docs/adr/0001-pack-studio-and-upgrade-contracts.md)
 - [ADR-0002: Bounded Replay Chunking, Delta Projections, and Payload Budgets](docs/adr/0002-bounded-replay-chunking-and-payload-budgets.md)
 - [ADR-0003: Room Lifecycle CAS Launch and Clock State Machine](docs/adr/0003-room-lifecycle-cas-and-clock-state-machine.md)

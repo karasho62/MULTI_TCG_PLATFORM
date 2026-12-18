@@ -764,4 +764,98 @@ describe("CardStudioTab Accessibility & Wave 9 UX", () => {
     });
     expect(batchVerifySpy.mock.calls[0]![1].cardIds).toHaveLength(600);
   });
+
+  it("supports Review Unsaved Diff, Reset to Saved, Undo Reset, and IME-safe Ctrl/Cmd+S + Alt+Shift+R shortcuts", async () => {
+    const user = userEvent.setup();
+    const summary = makePackSummary({ writable: true });
+    const initialView = makeCardView("CARD-001");
+    stubStudioApis(summary, [initialView]);
+    const updateCardSpy = vi.spyOn(studioApi, "updateCard").mockResolvedValue({
+      card: {
+        ...initialView.card,
+        name: { ...initialView.card.name, en: "Updated Name" },
+      },
+      cardFile: initialView.cardFile,
+      sourceDigest: "digest-updated",
+    });
+    const saveDraftSpy = vi
+      .spyOn(studioApi, "saveDraft")
+      .mockResolvedValue({ ...initialView.draft!, revision: 2 });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <CardStudioTab
+          packId="demo-elements"
+          settings={SAMPLE_SETTINGS}
+          onOpenSettings={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    const nameEnInput = (await screen.findByLabelText(
+      UI_STRINGS["studio.reviewer.name_en"].en,
+    )) as HTMLInputElement;
+    const notesInput = screen.getByLabelText(
+      UI_STRINGS["studio.reviewer.review_notes"].en,
+    ) as HTMLTextAreaElement;
+
+    fireEvent.change(nameEnInput, { target: { value: "Updated Name" } });
+    fireEvent.change(notesInput, { target: { value: "Timing verified" } });
+
+    const diffBtn = screen.getByRole("button", {
+      name: /Review Unsaved Diff \(2\)/,
+    });
+    await user.click(diffBtn);
+    const diffRegion = screen.getByRole("region", {
+      name: UI_STRINGS["studio.reviewer.diff_region_aria"].en,
+    });
+    expect(diffRegion).toHaveTextContent("Name (EN)");
+    expect(diffRegion).toHaveTextContent("Updated Name");
+    expect(diffRegion).toHaveTextContent("Timing verified");
+
+    // IME composing Ctrl+S (keyCode 229 / Process) must NOT trigger save
+    fireEvent.keyDown(nameEnInput, {
+      key: "s",
+      ctrlKey: true,
+      keyCode: 229,
+    });
+    fireEvent.keyDown(nameEnInput, {
+      key: "Process",
+      ctrlKey: true,
+    });
+    expect(updateCardSpy).not.toHaveBeenCalled();
+    expect(saveDraftSpy).not.toHaveBeenCalled();
+
+    // Alt+Shift+R using e.code="KeyR" (even with macOS Option+Shift symbol key "‰") resets to saved
+    fireEvent.keyDown(nameEnInput, {
+      key: "‰",
+      code: "KeyR",
+      altKey: true,
+      shiftKey: true,
+    });
+    expect(nameEnInput.value).toBe("CARD-001 Flame");
+    expect(notesInput.value).toBe("");
+    expect(
+      screen.queryByText(UI_STRINGS["studio.reviewer.unsaved_badge"].en),
+    ).not.toBeInTheDocument();
+
+    // Undo Reset restores exact dirty edits
+    const undoBtn = screen.getByRole("button", {
+      name: UI_STRINGS["studio.reviewer.undo_reset_btn"].en,
+    });
+    await user.click(undoBtn);
+    expect(nameEnInput.value).toBe("Updated Name");
+    expect(notesInput.value).toBe("Timing verified");
+
+    // Ctrl/Cmd+S saves localization + draft
+    fireEvent.keyDown(notesInput, {
+      key: "s",
+      code: "KeyS",
+      ctrlKey: true,
+    });
+    await waitFor(() => {
+      expect(updateCardSpy).toHaveBeenCalledTimes(1);
+      expect(saveDraftSpy).toHaveBeenCalledTimes(1);
+    });
+  });
 });

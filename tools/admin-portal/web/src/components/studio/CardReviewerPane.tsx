@@ -1,4 +1,11 @@
-import { memo, useEffect, useMemo, useRef } from "react";
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import { resolveLocalizedText, type LocaleCode } from "@tcg/platform-kernel";
 import type {
   AuthoringProposal,
@@ -202,6 +209,13 @@ const PendingProposalsList = memo(function PendingProposalsList({
   );
 });
 
+export type UnsavedDiffEntry = {
+  fieldKey: string;
+  label: string;
+  before: string;
+  after: string;
+};
+
 type Props = {
   packId: string;
   detail: PackDetail | null;
@@ -211,6 +225,8 @@ type Props = {
   trusted: boolean;
   writable?: boolean;
   hasUnsavedChanges?: boolean;
+  unsavedDiffs?: UnsavedDiffEntry[];
+  canUndoReset?: boolean;
   busy: boolean;
   previewLocale: LocaleCode;
   onPreviewLocaleChange: (locale: LocaleCode) => void;
@@ -248,6 +264,9 @@ type Props = {
   onCompileCard: (cardId: string) => void;
   onLlmDraftCard: (cardId: string) => void;
   onSaveDraft: () => void;
+  onSaveShortcut?: () => void;
+  onResetToSaved?: () => void;
+  onUndoReset?: () => void;
   onRunCardTest: () => void;
   llmPreview: string | null;
   cardTestResult: CardTestResult | null;
@@ -266,6 +285,8 @@ export const CardReviewerPane = memo(function CardReviewerPane({
   trusted,
   writable = true,
   hasUnsavedChanges = false,
+  unsavedDiffs = [],
+  canUndoReset = false,
   busy,
   previewLocale,
   onPreviewLocaleChange,
@@ -300,14 +321,26 @@ export const CardReviewerPane = memo(function CardReviewerPane({
   onCompileCard,
   onLlmDraftCard,
   onSaveDraft,
+  onSaveShortcut,
+  onResetToSaved,
+  onUndoReset,
   onRunCardTest,
   llmPreview,
   cardTestResult,
 }: Props) {
   const { t } = useI18n();
+  const [showDiff, setShowDiff] = useState(false);
   const locNameEnRef = useRef<HTMLInputElement | null>(null);
   const specJsonRef = useRef<HTMLTextAreaElement | null>(null);
   const localeRadioRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    setShowDiff(false);
+  }, [packId, activeCardView?.card.cardId]);
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) setShowDiff(false);
+  }, [hasUnsavedChanges]);
 
   useEffect(() => {
     if (locNameError) {
@@ -381,8 +414,45 @@ export const CardReviewerPane = memo(function CardReviewerPane({
     localeRadioRefs.current[nextIdx]?.focus();
   };
 
+  const handlePaneKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Process") {
+      return;
+    }
+    const keyLower = e.key.toLowerCase();
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      !e.altKey &&
+      (keyLower === "s" || e.code === "KeyS")
+    ) {
+      e.preventDefault();
+      if (writable && !busy && !packMismatch) {
+        if (onSaveShortcut) onSaveShortcut();
+        else onSaveDraft();
+      }
+      return;
+    }
+    if (
+      e.altKey &&
+      e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      e.code === "KeyR"
+    ) {
+      if (
+        writable &&
+        !busy &&
+        !packMismatch &&
+        hasUnsavedChanges &&
+        onResetToSaved
+      ) {
+        e.preventDefault();
+        onResetToSaved();
+      }
+    }
+  };
+
   return (
-    <div className="panel stack">
+    <div className="panel stack" onKeyDown={handlePaneKeyDown}>
       <div className="row-between">
         <div>
           <h3 className="panel-title">
@@ -473,6 +543,86 @@ export const CardReviewerPane = memo(function CardReviewerPane({
           </button>
         </div>
       </div>
+
+      {(hasUnsavedChanges || canUndoReset) && (
+        <div className="stack" style={{ gap: 6 }}>
+          <div className="row" style={{ gap: 6 }}>
+            {hasUnsavedChanges && (
+              <button
+                type="button"
+                className="sm"
+                aria-expanded={showDiff}
+                aria-controls="card-unsaved-diff-region"
+                onClick={() => setShowDiff((prev) => !prev)}
+              >
+                {t("studio.reviewer.review_diff_btn")} ({unsavedDiffs.length})
+              </button>
+            )}
+            {onResetToSaved && (
+              <button
+                type="button"
+                className="sm"
+                aria-disabled={
+                  !hasUnsavedChanges || !writable || busy || packMismatch
+                }
+                onClick={() => {
+                  if (hasUnsavedChanges && writable && !busy && !packMismatch) {
+                    onResetToSaved();
+                  }
+                }}
+              >
+                {t("studio.reviewer.reset_to_saved_btn")}
+              </button>
+            )}
+            {onUndoReset && (
+              <button
+                type="button"
+                className="sm"
+                aria-disabled={
+                  !canUndoReset || !writable || busy || packMismatch
+                }
+                onClick={() => {
+                  if (canUndoReset && writable && !busy && !packMismatch) {
+                    onUndoReset();
+                  }
+                }}
+              >
+                {t("studio.reviewer.undo_reset_btn")}
+              </button>
+            )}
+          </div>
+          {showDiff && hasUnsavedChanges && (
+            <div
+              id="card-unsaved-diff-region"
+              role="region"
+              aria-label={t("studio.reviewer.diff_region_aria")}
+              className="studio-diff-list"
+            >
+              {unsavedDiffs.length === 0 ? (
+                <div className="muted">{t("studio.reviewer.diff_empty")}</div>
+              ) : (
+                unsavedDiffs.map((entry) => (
+                  <div key={entry.fieldKey} className="studio-diff-row">
+                    <strong>{entry.label}</strong>
+                    <div className="mono" style={{ fontSize: 11.5 }}>
+                      <span className="muted">
+                        {t("studio.reviewer.diff_saved_label")}:
+                      </span>{" "}
+                      {entry.before || "—"}
+                    </div>
+                    <div className="mono" style={{ fontSize: 11.5 }}>
+                      <span style={{ color: "var(--warn)" }}>
+                        {t("studio.reviewer.diff_unsaved_label")}:
+                      </span>{" "}
+                      {entry.after || "—"}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="card-preview-layout">
         <div className="card-art-frame">

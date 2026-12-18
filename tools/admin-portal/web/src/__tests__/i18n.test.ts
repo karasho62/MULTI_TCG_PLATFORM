@@ -49,15 +49,19 @@ const REQUIRED_STUDIO_ERROR_CODES: StudioErrorCode[] = [
   "INVALID_JSON",
   "INVALID_JSON_OBJECT",
   "INVALID_MANIFEST",
+  "INVALID_OUTCOME",
   "INVALID_PACK_ID",
   "INVALID_PACK_PATH",
   "INVALID_PATH_ENCODING",
   "INVALID_REPLAY_ID",
+  "INVALID_REPLAY_IDS",
   "INVALID_ROOM_CODE",
   "INVALID_SERIES_CODE",
   "INVALID_SET_ID",
+  "INVALID_SINCE_MS",
   "INVALID_STUDIO_CONFIG",
   "INVALID_TRUST",
+  "INVALID_UNTIL_MS",
   "INVALID_URL",
   "JOB_CONCURRENCY_LIMIT",
   "JOB_NOT_FOUND",
@@ -91,6 +95,8 @@ const REQUIRED_STUDIO_ERROR_CODES: StudioErrorCode[] = [
   "REPLAY_NOT_FOUND",
   "REQUEST_ABORTED",
   "REVISION_CONFLICT",
+  "SERIES_ALREADY_STARTED",
+  "SERIES_NOT_FOUND",
   "SHUTDOWN",
   "SSE_CLIENT_LIMIT",
   "UNKNOWN_FORMAT",
@@ -127,7 +133,7 @@ describe("i18n", () => {
     }
   });
 
-  it("covers all 84 StudioErrorCode and 6 web error codes across en/ja/zh", () => {
+  it("covers all 90 StudioErrorCode and 6 web error codes across en/ja/zh", () => {
     const expectedCodes = new Set<string>([
       ...REQUIRED_STUDIO_ERROR_CODES,
       ...WEB_ONLY_ERROR_CODES,
@@ -260,5 +266,25 @@ describe("i18n", () => {
         }),
       ),
     ).toBe(`[INVALID_ROOM_CODE] ${ERROR_MESSAGES.INVALID_ROOM_CODE.zh}`);
+
+    for (const code of [
+      "INVALID_OUTCOME",
+      "INVALID_REPLAY_IDS",
+      "INVALID_SINCE_MS",
+      "INVALID_UNTIL_MS",
+      "SERIES_ALREADY_STARTED",
+      "SERIES_NOT_FOUND",
+    ] as const) {
+      expect(ERROR_MESSAGES[code].en.trim().length).toBeGreaterThan(0);
+      expect(ERROR_MESSAGES[code].ja.trim().length).toBeGreaterThan(0);
+      expect(ERROR_MESSAGES[code].zh.trim().length).toBeGreaterThan(0);
+    }
+
+    expect(result.current.t("nakama.inspector.recover_series")).toBe(
+      UI_STRINGS["nakama.inspector.recover_series"].zh,
+    );
+    expect(
+      result.current.t("nakama.replays.batch_delete_confirm", { count: 3 }),
+    ).toContain("3");
   });
 });

@@ -41,9 +41,14 @@ func _init() -> void:
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_RESIZED:
 		_sync_responsive_layout()
+	elif what == NOTIFICATION_ENTER_TREE:
+		if cosmetics != null and not cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+			cosmetics.cosmetics_changed.connect(_on_cosmetics_changed)
 	elif what == NOTIFICATION_EXIT_TREE or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree()):
 		if _arrow != null:
 			_arrow.clear_arrow()
+		if what == NOTIFICATION_EXIT_TREE and cosmetics != null and cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+			cosmetics.cosmetics_changed.disconnect(_on_cosmetics_changed)
 
 func _sync_responsive_layout() -> void:
 	if _main_split == null or _inspector == null:
@@ -60,8 +65,14 @@ func _sync_responsive_layout() -> void:
 		_inspector.size_flags_vertical = Control.SIZE_EXPAND_FILL
 
 func _input(event: InputEvent) -> void:
-	if _arrow != null and _arrow.active and event is InputEventMouseMotion:
-		_arrow.update_target((event as InputEventMouseMotion).global_position)
+	if _arrow != null and _arrow.active:
+		if event is InputEventMouseMotion:
+			_arrow.update_target((event as InputEventMouseMotion).global_position)
+		elif event.is_action_pressed("ui_cancel") and not event.is_echo():
+			_surface._cancel_selection()
+			_arrow.clear_arrow()
+			if get_viewport() != null:
+				get_viewport().set_input_as_handled()
 
 func _build_ui() -> void:
 	_main_split = BoxContainer.new()
@@ -185,7 +196,11 @@ func bind_services(
 	assets = p_assets
 	if assets:
 		assets.textures_cleared.connect(refresh_locale)
+	if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+		cosmetics.cosmetics_changed.disconnect(_on_cosmetics_changed)
 	cosmetics = p_cosmetics
+	if cosmetics != null and not cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+		cosmetics.cosmetics_changed.connect(_on_cosmetics_changed)
 	_fx_bus.cosmetics = cosmetics
 	_inspector.configure(i18n, assets, cosmetics)
 
@@ -217,11 +232,23 @@ func _on_session_refreshed(_uid: String, _uname: String) -> void:
 func _on_socket_connected() -> void:
 	_inspector.append_log(_tr("table.log_socket_connected", "Socket connected"))
 
+func _on_cosmetics_changed() -> void:
+	if cosmetics != null:
+		TcgThemeFactory.apply_cosmetics(cosmetics)
+	_inspector.refresh_locale()
+	_prompt_overlay.refresh_locale()
+	_rerender()
+
 func _on_socket_disconnected() -> void:
 	var reconnecting := session != null and session.auto_reconnect
 	if not reconnecting:
 		_rematch_in_flight = false
 		_rematch_seq = 0
+	if _arrow != null:
+		_arrow.clear_arrow()
+	_last_intent_rev = -1
+	_last_intent_key = ""
+	_last_intent_sent_msec = 0
 	var msg := _tr("table.log_socket_reconnecting", "Socket disconnected — reconnecting...") if reconnecting else _tr("table.log_socket_disconnected", "Socket disconnected")
 	_inspector.append_log(msg)
 	_fx_bus.show_banner(msg, Color("#fbbf24") if reconnecting else TcgThemeFactory.GLOW_ATTACK)
@@ -325,7 +352,7 @@ func apply_projection(projection: Dictionary) -> void:
 	var next_turn := TcgUtils.as_int(projection.get("turnNumber", 0))
 	if had_prev and prev_turn >= 0 and next_turn > prev_turn:
 		_fx_bus.show_banner(_tr("table.banner_turn", "TURN %d") % next_turn, TcgThemeFactory.BORDER_ACCENT)
-		_fx_bus.play_tone(640.0, 0.08)
+		_fx_bus.play_turn_chime()
 
 	var legal := TcgUtils.as_dict(projection.get("legalActions"))
 	var prompt := TcgUtils.as_dict(legal.get("prompt"))
@@ -334,6 +361,8 @@ func apply_projection(projection: Dictionary) -> void:
 	if not prompt.is_empty() and _arrow != null:
 		_arrow.clear_arrow()
 	var was_prompt_visible := _prompt_overlay.visible
+	if not was_prompt_visible and not prompt.is_empty():
+		_fx_bus.play_prompt_cue()
 	if not was_prompt_visible and not prompt.is_empty():
 		var vp := get_viewport()
 		var owner := vp.gui_get_focus_owner() if vp != null else null
@@ -445,7 +474,10 @@ func _submit_intent(intent: Dictionary) -> void:
 	_last_intent_rev = rev
 	_last_intent_key = key
 	_last_intent_sent_msec = now
-	_fx_bus.play_tone(480.0, 0.05)
+	if TcgUtils.as_string(intent.get("kind")) == "attack":
+		_fx_bus.play_attack_cue()
+	else:
+		_fx_bus.play_tone(480.0, 0.05)
 	session.send_intent(rev, intent, false)
 
 func _on_prompt_option(prompt_id: String, option_id: String, payload: Dictionary = {}) -> void:

@@ -532,5 +532,76 @@ describe("subscribeToJobStream", () => {
       headers: { "Content-Type": "application/json" },
       body: "{}",
     });
+
+    // Wave 12: outcome + sinceMs/untilMs replay query, recoverNakamaSeries, batch-delete, prune-rooms
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ replays: [] }), { status: 200 }),
+    );
+    await studioApi.listNakamaReplays({
+      packId: "demo-elements",
+      formatId: "standard",
+      outcome: "win",
+      sinceMs: 0,
+      untilMs: 1_700_000_000_000,
+    });
+    expect(fetchMock.mock.calls.at(-1)![0]).toBe(
+      "/api/nakama/replays?packId=demo-elements&formatId=standard&outcome=win&sinceMs=0&untilMs=1700000000000",
+    );
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ seriesCode: "SER01", recovered: true }), {
+        status: 200,
+      }),
+    );
+    await expect(studioApi.recoverNakamaSeries("SER01")).resolves.toEqual({
+      seriesCode: "SER01",
+      recovered: true,
+    });
+    expect(fetchMock.mock.calls.at(-1)![0]).toBe(
+      "/api/nakama/series/SER01/recover",
+    );
+    expect(fetchMock.mock.calls.at(-1)![1]).toMatchObject({
+      method: "POST",
+      body: "{}",
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ deletedIds: ["rep-1"], missingIds: ["rep-2"] }),
+        { status: 200 },
+      ),
+    );
+    await expect(
+      studioApi.deleteNakamaReplaysBatch(["rep-1", "rep-2"]),
+    ).resolves.toEqual({
+      deletedIds: ["rep-1"],
+      missingIds: ["rep-2"],
+    });
+    expect(fetchMock.mock.calls.at(-1)![0]).toBe(
+      "/api/nakama/replays/batch-delete",
+    );
+    expect(fetchMock.mock.calls.at(-1)![1]).toMatchObject({
+      method: "POST",
+      body: JSON.stringify({ replayIds: ["rep-1", "rep-2"] }),
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ deletedRooms: 2, deletedSeries: 1, scanned: 5 }),
+        { status: 200 },
+      ),
+    );
+    await expect(
+      studioApi.pruneNakamaRooms({ maxDeletes: 20 }),
+    ).resolves.toEqual({
+      deletedRooms: 2,
+      deletedSeries: 1,
+      scanned: 5,
+    });
+    expect(fetchMock.mock.calls.at(-1)![0]).toBe("/api/nakama/ops/prune-rooms");
+    expect(fetchMock.mock.calls.at(-1)![1]).toMatchObject({
+      method: "POST",
+      body: JSON.stringify({ maxDeletes: 20 }),
+    });
   });
 });

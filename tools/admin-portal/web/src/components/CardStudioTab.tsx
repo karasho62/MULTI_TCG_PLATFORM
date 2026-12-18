@@ -22,13 +22,16 @@ import type {
 } from "../../../server/studio-types.js";
 import type { LocaleCode } from "@tcg/platform-kernel";
 import { isAbortError, studioApi, type DraftsQueryParams } from "../api.js";
-import { useI18n } from "../i18n.js";
+import { useI18n, type UiMessageKey } from "../i18n.js";
 import { useDebouncedValue } from "../useDebouncedValue.js";
 import { useDialogFocus } from "../useDialogFocus.js";
 import { ErrorBanner, type BannerState } from "./ErrorBanner.js";
 import { AgentBatchImportModal } from "./studio/AgentBatchImportModal.js";
 import { CardCatalogPane } from "./studio/CardCatalogPane.js";
-import { CardReviewerPane } from "./studio/CardReviewerPane.js";
+import {
+  CardReviewerPane,
+  type UnsavedDiffEntry,
+} from "./studio/CardReviewerPane.js";
 import { HookJobConsole } from "./studio/HookJobConsole.js";
 
 type Props = {
@@ -38,6 +41,26 @@ type Props = {
   onOpenSettings: () => void;
   onModalOpenChange?: (open: boolean) => void;
   onAnnounce?: (msg: string) => void;
+};
+
+type UndoResetSnapshot = {
+  cardKey: string;
+  locNameEn: string;
+  locNameJa: string;
+  locNameZh: string;
+  locTextEn: string;
+  locTextJa: string;
+  locTextZh: string;
+  locDirty: boolean;
+  draftStatus: ReviewStatus;
+  engineMode: "declarative" | "script" | "hybrid";
+  specJson: string;
+  scriptSnippet: string;
+  reviewNotes: string;
+  draftDirtyFields: string[];
+  lockedFields: string[];
+  locksDirty: boolean;
+  ackSourceChange: boolean;
 };
 
 type SavedCatalogFilters = {
@@ -237,6 +260,8 @@ export function CardStudioTab({
   const [reviewNotes, setReviewNotes] = useState("");
   const [lockedFields, setLockedFields] = useState<string[]>([]);
   const [locksDirty, setLocksDirty] = useState(false);
+  const [undoResetSnapshot, setUndoResetSnapshot] =
+    useState<UndoResetSnapshot | null>(null);
 
   // Test, Emit & Modals
   const [cardTestResult, setCardTestResult] = useState<CardTestResult | null>(
@@ -520,6 +545,7 @@ export function CardStudioTab({
     setSpecJsonError(null);
     setLocksDirty(false);
     setAckSourceChange(false);
+    setUndoResetSnapshot(null);
     setReloadAfterHook(false);
     setLoading(false);
     setLoadFailed(false);
@@ -651,6 +677,7 @@ export function CardStudioTab({
       setSpecJsonError(null);
       setLocksDirty(false);
       setAckSourceChange(false);
+      setUndoResetSnapshot(null);
       setFailedArtKey(null);
       setCardTestResult(null);
       setLlmPreview(null);
@@ -1201,6 +1228,7 @@ export function CardStudioTab({
       if (!isCurrentPack(targetPackId)) return;
       if (syncedKeyRef.current === `${targetPackId}:${targetCardId}`) {
         setLocDirty(false);
+        setUndoResetSnapshot(null);
       }
       patchSingleCardView(targetCardId, (prev) => ({
         ...prev,
@@ -1300,6 +1328,7 @@ export function CardStudioTab({
         setDraftDirtyFields(new Set());
         setLocksDirty(false);
         setAckSourceChange(false);
+        setUndoResetSnapshot(null);
       }
       patchSingleCardView(targetCardId, (prev) => ({
         ...prev,
@@ -1418,6 +1447,7 @@ export function CardStudioTab({
   }, [packId, activeCardView, detail?.summary.packId, perform, isCurrentPack]);
 
   const handleToggleLockField = useCallback((field: string) => {
+    setUndoResetSnapshot(null);
     setLocksDirty(true);
     setLockedFields((prev) =>
       prev.includes(field) ? prev.filter((f) => f !== field) : [...prev, field],
@@ -1568,6 +1598,7 @@ export function CardStudioTab({
       field: "nameEn" | "nameJa" | "nameZh" | "textEn" | "textJa" | "textZh",
       value: string,
     ) => {
+      setUndoResetSnapshot(null);
       setLocDirty(true);
       if (field === "nameEn") {
         setLocNameEn(value);
@@ -1583,6 +1614,7 @@ export function CardStudioTab({
 
   const handleDraftStatusChange = useCallback(
     (status: ReviewStatus) => {
+      setUndoResetSnapshot(null);
       markDirty("status");
       setDraftStatus(status);
     },
@@ -1591,6 +1623,7 @@ export function CardStudioTab({
 
   const handleEngineModeChange = useCallback(
     (mode: "declarative" | "script" | "hybrid") => {
+      setUndoResetSnapshot(null);
       markDirty("engineMode");
       setEngineMode(mode);
     },
@@ -1599,6 +1632,7 @@ export function CardStudioTab({
 
   const handleSpecJsonChange = useCallback(
     (val: string) => {
+      setUndoResetSnapshot(null);
       markDirty("declarativeSpec");
       setSpecJson(val);
       setSpecJsonError(null);
@@ -1608,6 +1642,7 @@ export function CardStudioTab({
 
   const handleScriptSnippetChange = useCallback(
     (val: string) => {
+      setUndoResetSnapshot(null);
       markDirty("scriptSnippet");
       setScriptSnippet(val);
     },
@@ -1616,11 +1651,249 @@ export function CardStudioTab({
 
   const handleReviewNotesChange = useCallback(
     (val: string) => {
+      setUndoResetSnapshot(null);
       markDirty("reviewNotes");
       setReviewNotes(val);
     },
     [markDirty],
   );
+
+  const handleAckSourceChangeWrapped = useCallback((checked: boolean) => {
+    setUndoResetSnapshot(null);
+    setAckSourceChange(checked);
+  }, []);
+
+  const unsavedDiffs = useMemo<UnsavedDiffEntry[]>(() => {
+    if (!activeCardView) return [];
+    const { card, draft } = activeCardView;
+    const savedSpec = draft?.declarativeSpec
+      ? JSON.stringify(draft.declarativeSpec, null, 2)
+      : "{}";
+    const pairs: Array<[string, UiMessageKey, string, string]> = [
+      [
+        "nameEn",
+        "studio.reviewer.diff_field.name_en",
+        card.name.en ?? "",
+        locNameEn,
+      ],
+      [
+        "nameJa",
+        "studio.reviewer.diff_field.name_ja",
+        card.name.ja ?? "",
+        locNameJa,
+      ],
+      [
+        "nameZh",
+        "studio.reviewer.diff_field.name_zh",
+        card.name.zh ?? "",
+        locNameZh,
+      ],
+      [
+        "textEn",
+        "studio.reviewer.diff_field.text_en",
+        card.text?.en ?? "",
+        locTextEn,
+      ],
+      [
+        "textJa",
+        "studio.reviewer.diff_field.text_ja",
+        card.text?.ja ?? "",
+        locTextJa,
+      ],
+      [
+        "textZh",
+        "studio.reviewer.diff_field.text_zh",
+        card.text?.zh ?? "",
+        locTextZh,
+      ],
+      [
+        "status",
+        "studio.reviewer.diff_field.status",
+        draft?.status ?? "unparsed",
+        draftStatus,
+      ],
+      [
+        "engineMode",
+        "studio.reviewer.diff_field.engine_mode",
+        draft?.engineMode ?? "declarative",
+        engineMode,
+      ],
+      [
+        "declarativeSpec",
+        "studio.reviewer.diff_field.spec_json",
+        savedSpec,
+        specJson,
+      ],
+      [
+        "scriptSnippet",
+        "studio.reviewer.diff_field.script_snippet",
+        draft?.scriptSnippet ?? "",
+        scriptSnippet,
+      ],
+      [
+        "reviewNotes",
+        "studio.reviewer.diff_field.review_notes",
+        draft?.reviewNotes ?? "",
+        reviewNotes,
+      ],
+      [
+        "lockedFields",
+        "studio.reviewer.diff_field.locked_fields",
+        (draft?.manualOverrides.lockedFields ?? []).join(", "),
+        lockedFields.join(", "),
+      ],
+      [
+        "ackSource",
+        "studio.reviewer.diff_field.ack_source",
+        "false",
+        String(ackSourceChange),
+      ],
+    ];
+    return pairs
+      .filter(([, , before, after]) => before !== after)
+      .map(([fieldKey, msgKey, before, after]) => ({
+        fieldKey,
+        label: t(msgKey),
+        before,
+        after,
+      }));
+  }, [
+    activeCardView,
+    locNameEn,
+    locNameJa,
+    locNameZh,
+    locTextEn,
+    locTextJa,
+    locTextZh,
+    draftStatus,
+    engineMode,
+    specJson,
+    scriptSnippet,
+    reviewNotes,
+    lockedFields,
+    ackSourceChange,
+    t,
+  ]);
+
+  const handleResetToSaved = useCallback(() => {
+    if (!packId || !activeCardView) return;
+    const { card, draft } = activeCardView;
+    const cardKey = `${packId}:${card.cardId}`;
+    setUndoResetSnapshot({
+      cardKey,
+      locNameEn,
+      locNameJa,
+      locNameZh,
+      locTextEn,
+      locTextJa,
+      locTextZh,
+      locDirty,
+      draftStatus,
+      engineMode,
+      specJson,
+      scriptSnippet,
+      reviewNotes,
+      draftDirtyFields: Array.from(draftDirtyFields),
+      lockedFields: [...lockedFields],
+      locksDirty,
+      ackSourceChange,
+    });
+    setLocNameEn(card.name.en ?? "");
+    setLocNameJa(card.name.ja ?? "");
+    setLocNameZh(card.name.zh ?? "");
+    setLocTextEn(card.text?.en ?? "");
+    setLocTextJa(card.text?.ja ?? "");
+    setLocTextZh(card.text?.zh ?? "");
+    setLocDirty(false);
+    setLocNameError(null);
+    setDraftStatus(draft?.status ?? "unparsed");
+    setEngineMode(draft?.engineMode ?? "declarative");
+    setSpecJson(
+      draft?.declarativeSpec
+        ? JSON.stringify(draft.declarativeSpec, null, 2)
+        : "{}",
+    );
+    setScriptSnippet(draft?.scriptSnippet ?? "");
+    setReviewNotes(draft?.reviewNotes ?? "");
+    setLockedFields(draft?.manualOverrides.lockedFields ?? []);
+    setDraftDirtyFields(new Set());
+    setSpecJsonError(null);
+    setLocksDirty(false);
+    setAckSourceChange(false);
+    setStatusAnnouncement(t("studio.reviewer.announced_reset"));
+  }, [
+    packId,
+    activeCardView,
+    locNameEn,
+    locNameJa,
+    locNameZh,
+    locTextEn,
+    locTextJa,
+    locTextZh,
+    locDirty,
+    draftStatus,
+    engineMode,
+    specJson,
+    scriptSnippet,
+    reviewNotes,
+    draftDirtyFields,
+    lockedFields,
+    locksDirty,
+    ackSourceChange,
+    t,
+  ]);
+
+  const handleUndoReset = useCallback(() => {
+    if (!packId || !activeCardView || !undoResetSnapshot) return;
+    const cardKey = `${packId}:${activeCardView.card.cardId}`;
+    if (undoResetSnapshot.cardKey !== cardKey) return;
+    setLocNameEn(undoResetSnapshot.locNameEn);
+    setLocNameJa(undoResetSnapshot.locNameJa);
+    setLocNameZh(undoResetSnapshot.locNameZh);
+    setLocTextEn(undoResetSnapshot.locTextEn);
+    setLocTextJa(undoResetSnapshot.locTextJa);
+    setLocTextZh(undoResetSnapshot.locTextZh);
+    setLocDirty(undoResetSnapshot.locDirty);
+    setDraftStatus(undoResetSnapshot.draftStatus);
+    setEngineMode(undoResetSnapshot.engineMode);
+    setSpecJson(undoResetSnapshot.specJson);
+    setScriptSnippet(undoResetSnapshot.scriptSnippet);
+    setReviewNotes(undoResetSnapshot.reviewNotes);
+    setDraftDirtyFields(new Set(undoResetSnapshot.draftDirtyFields));
+    setLockedFields([...undoResetSnapshot.lockedFields]);
+    setLocksDirty(undoResetSnapshot.locksDirty);
+    setAckSourceChange(undoResetSnapshot.ackSourceChange);
+    setLocNameError(null);
+    setSpecJsonError(null);
+    setUndoResetSnapshot(null);
+    setStatusAnnouncement(t("studio.reviewer.announced_undo_reset"));
+  }, [packId, activeCardView, undoResetSnapshot, t]);
+
+  const handleSaveShortcut = useCallback(async () => {
+    if (locDirty) {
+      if (!locNameEn.trim()) {
+        await handleSaveLocalization();
+        return;
+      }
+      await handleSaveLocalization();
+    }
+    if (
+      draftDirtyFields.size > 0 ||
+      locksDirty ||
+      ackSourceChange ||
+      !locDirty
+    ) {
+      await handleSaveDraft();
+    }
+  }, [
+    locDirty,
+    locNameEn,
+    draftDirtyFields.size,
+    locksDirty,
+    ackSourceChange,
+    handleSaveLocalization,
+    handleSaveDraft,
+  ]);
 
   const handleOpenImportModal = useCallback(() => {
     if (!packWritable) return;
@@ -2326,6 +2599,12 @@ export function CardStudioTab({
           trusted={trusted}
           writable={packWritable}
           hasUnsavedChanges={hasUnsavedChanges}
+          unsavedDiffs={unsavedDiffs}
+          canUndoReset={
+            Boolean(undoResetSnapshot) &&
+            undoResetSnapshot?.cardKey ===
+              (activeCardView ? `${packId}:${activeCardView.card.cardId}` : "")
+          }
           busy={busy}
           previewLocale={previewLocale}
           onPreviewLocaleChange={(next) => {
@@ -2356,7 +2635,7 @@ export function CardStudioTab({
           reviewNotes={reviewNotes}
           lockedFields={lockedFields}
           ackSourceChange={ackSourceChange}
-          onAckSourceChange={setAckSourceChange}
+          onAckSourceChange={handleAckSourceChangeWrapped}
           onDraftStatusChange={handleDraftStatusChange}
           onEngineModeChange={handleEngineModeChange}
           onSpecJsonChange={handleSpecJsonChange}
@@ -2367,6 +2646,9 @@ export function CardStudioTab({
           onCompileCard={(id) => void handleCompile([id])}
           onLlmDraftCard={(id) => void handleLlmGenerate([id])}
           onSaveDraft={() => void handleSaveDraft()}
+          onSaveShortcut={() => void handleSaveShortcut()}
+          onResetToSaved={handleResetToSaved}
+          onUndoReset={handleUndoReset}
           onRunCardTest={() => void handleRunCardTest()}
           llmPreview={llmPreview}
           cardTestResult={cardTestResult}

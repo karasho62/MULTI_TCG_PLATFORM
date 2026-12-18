@@ -28,6 +28,8 @@ var _series_board_count_opt := OptionButton.new()
 var _series_team_opt := OptionButton.new()
 var _series_board_idx_opt := OptionButton.new()
 var _join_series_btn := Button.new()
+var _recover_series_btn := Button.new()
+var _recover_in_flight: bool = false
 var _series_boards_box := VBoxContainer.new()
 var _localized_buttons := {}
 var _col1_lbl: Label
@@ -262,6 +264,11 @@ func _build_ui() -> void:
 	_leave_room_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(_leave_room_btn, false)
 	_leave_room_btn.pressed.connect(func() -> void:
+		if _leave_room_btn.has_focus():
+			if _room_code_edit != null and _room_code_edit.is_visible_in_tree():
+				_room_code_edit.grab_focus()
+			elif _hotseat_btn != null and _hotseat_btn.is_visible_in_tree():
+				_hotseat_btn.grab_focus()
 		cancel_room_polling()
 		_room_info_state = "left"
 		_room_info_args = []
@@ -299,7 +306,10 @@ func _build_ui() -> void:
 	_series_code_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_series_code_edit.placeholder_text = "Series code..."
 	TcgThemeFactory.style_input(_series_code_edit)
-	_series_code_edit.text_changed.connect(func(_t: String) -> void: _update_copy_buttons())
+	_series_code_edit.text_changed.connect(func(_t: String) -> void:
+		_update_copy_buttons()
+		_update_recover_button()
+	)
 	_series_code_edit.text_submitted.connect(func(_t: String) -> void: _on_inspect_series())
 	s_row.add_child(_series_code_edit)
 	var s_check_btn := Button.new()
@@ -361,13 +371,21 @@ func _build_ui() -> void:
 	TcgThemeFactory.style_button(_join_series_btn, false)
 	_join_series_btn.pressed.connect(_on_join_series)
 	v3.add_child(_join_series_btn)
+	_recover_series_btn.text = "Recover Series"
+	_recover_series_btn.disabled = true
+	_recover_series_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_recover_series_btn.clip_text = true
+	_recover_series_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	TcgThemeFactory.style_button(_recover_series_btn, false)
+	_recover_series_btn.pressed.connect(_on_recover_series)
+	v3.add_child(_recover_series_btn)
 	v3.add_child(_series_info_label)
 	v3.add_child(_series_boards_box)
 	_localized_buttons = {
 		"connect": _connect_btn, "hotseat": hotseat_btn, "practice_bot": bot_btn,
 		"create_room": create_priv_btn, "join_room": join_btn, "spectate": spec_btn,
 		"team_series": create_s_btn, "leave_room": _leave_room_btn, "join_series": _join_series_btn,
-		"inspect_series": _inspect_series_btn,
+		"inspect_series": _inspect_series_btn, "recover_series": _recover_series_btn,
 	}
 	_endpoint_preset_opt.focus_neighbor_right = _endpoint_preset_opt.get_path_to(_hotseat_btn)
 	_endpoint_edit.focus_neighbor_right = _endpoint_edit.get_path_to(_hotseat_btn)
@@ -376,6 +394,33 @@ func _build_ui() -> void:
 	_hotseat_btn.focus_neighbor_left = _hotseat_btn.get_path_to(_connect_btn)
 	_hotseat_btn.focus_neighbor_right = _hotseat_btn.get_path_to(_series_board_count_opt)
 	_series_board_count_opt.focus_neighbor_left = _series_board_count_opt.get_path_to(_hotseat_btn)
+	_series_code_edit.focus_neighbor_left = _series_code_edit.get_path_to(join_btn)
+	_join_series_btn.focus_neighbor_left = _join_series_btn.get_path_to(spec_btn)
+	_recover_series_btn.focus_neighbor_left = _recover_series_btn.get_path_to(spec_btn)
+	join_btn.focus_neighbor_right = join_btn.get_path_to(_series_code_edit)
+	spec_btn.focus_neighbor_right = spec_btn.get_path_to(_join_series_btn)
+	_update_recover_button()
+
+func _input(event: InputEvent) -> void:
+	if not is_visible_in_tree():
+		return
+	if _waiting_room_code != "" and event.is_action_pressed("ui_cancel") and not event.is_echo():
+		var vp := get_viewport()
+		var owner := vp.gui_get_focus_owner() if vp != null else null
+		if owner != null:
+			var p: Node = owner
+			while p != null:
+				if p is Popup or p is AcceptDialog:
+					return
+				p = p.get_parent()
+		cancel_room_polling()
+		_room_info_state = "left"
+		_room_info_args = []
+		_update_room_info_label()
+		if _room_code_edit != null and _room_code_edit.is_visible_in_tree():
+			_room_code_edit.grab_focus()
+		if vp != null:
+			vp.set_input_as_handled()
 
 func _tr(key: String, fallback: String) -> String:
 	return i18n.tr_key(key) if i18n != null else fallback
@@ -551,6 +596,9 @@ func refresh_locale() -> void:
 		_update_status_label()
 		_update_room_info_label()
 		_update_copy_buttons()
+		_update_recover_button()
+		if _recover_series_btn != null:
+			_recover_series_btn.tooltip_text = i18n.tr_key("lobby.recover_series_hint")
 		if not _last_series_val.is_empty():
 			_render_series_status(_last_series_val)
 		elif not _series_error_args.is_empty():
@@ -713,13 +761,36 @@ func _on_session_refreshed(_uid: String, uname: String) -> void:
 	_status_arg = uname
 	_update_status_label()
 
+func _update_recover_button() -> void:
+	if _recover_series_btn == null:
+		return
+	var code := _series_code_edit.text.strip_edges().to_upper() if _series_code_edit != null else ""
+	var is_done := (
+		not _last_series_val.is_empty()
+		and TcgUtils.as_string(_last_series_val.get("seriesCode")).to_upper() == code
+		and TcgUtils.as_string(_last_series_val.get("status")) == "completed"
+	)
+	_recover_series_btn.disabled = _recover_in_flight or code == "" or is_done
+
 func _on_socket_connected() -> void:
 	_status_state = "connected"
 	_status_arg = session.username if session != null else ""
 	_update_status_label()
+	if _waiting_room_code != "" and session != null and session.has_active_session():
+		if is_inside_tree():
+			_room_poll_timer.start()
+		_poll_room()
+	if not _last_series_val.is_empty() and session != null and session.has_active_session():
+		_on_inspect_series()
 
 func _on_socket_disconnected() -> void:
-	var reconnecting := session != null and session.auto_reconnect
+	var reconnecting := session != null and session._can_reconnect()
+	if not reconnecting:
+		_room_req_in_flight = false
+		_recover_in_flight = false
+		_update_recover_button()
+	if reconnecting:
+		_room_poll_timer.stop()
 	_status_state = "reconnecting" if reconnecting else "disconnected"
 	_status_arg = "" if reconnecting else "dropped"
 	_update_status_label()
@@ -736,7 +807,10 @@ func _on_session_rpc_error(rpc_id: String, msg: String) -> void:
 		_room_info_state = "rpc_error"
 		_room_info_args = [rpc_id, msg]
 		_update_room_info_label()
-	elif rpc_id in ["tcg_series_status", "tcg_series_create", "tcg_series_join"]:
+	elif rpc_id in ["tcg_series_status", "tcg_series_create", "tcg_series_join", "tcg_series_recover"]:
+		if rpc_id == "tcg_series_recover":
+			_recover_in_flight = false
+			_update_recover_button()
 		_last_series_val = {}
 		_series_error_args = [rpc_id, msg]
 		_series_info_label.text = _tr("lobby.series_not_member", "[%s] %s — Join Team Series first if you are not yet a member.") % _series_error_args
@@ -1015,16 +1089,36 @@ func _on_inspect_series() -> void:
 				_on_series_response(val)
 		)
 
+func _on_recover_series() -> void:
+	var code := _series_code_edit.text.strip_edges().to_upper()
+	if code == "" or _recover_in_flight or session == null:
+		return
+	_recover_in_flight = true
+	_update_recover_button()
+	_series_req_token += 1
+	var token := _series_req_token
+	session.call_rpc("tcg_series_recover", {"seriesCode": code}, func(val: Variant) -> void:
+		if token == _series_req_token:
+			_recover_in_flight = false
+			_on_series_response(val)
+			_update_recover_button()
+	)
+
 func _on_series_response(val: Variant) -> void:
 	if val is Dictionary:
 		_render_series_status(val)
 
 func _render_series_status(val: Dictionary) -> void:
+	var vp := get_viewport()
+	var focus_owner := vp.gui_get_focus_owner() if vp != null else null
+	var focus_in_boards := focus_owner != null and is_instance_valid(focus_owner) and _series_boards_box.is_ancestor_of(focus_owner)
+	var focus_was_recover := focus_owner == _recover_series_btn
 	_last_series_val = val
 	_series_error_args = []
 	var code := TcgUtils.as_nonempty_string(val.get("seriesCode"))
 	_series_code_edit.text = code
 	_update_copy_buttons()
+	_update_recover_button()
 	var count := TcgUtils.as_int(val.get("boardCount"), 3)
 	_series_board_idx_opt.set_item_disabled(2, count == 2)
 	if count == 2 and _series_board_idx_opt.selected == 2:
@@ -1037,6 +1131,7 @@ func _render_series_status(val: Dictionary) -> void:
 		child.queue_free()
 	var taken_lbl := _tr("lobby.slot_taken", "taken")
 	var open_lbl := _tr("lobby.slot_open", "open")
+	var first_board_btn: Button = null
 	for board in TcgUtils.as_array(val.get("boards")):
 		if not board is Dictionary:
 			continue
@@ -1065,3 +1160,10 @@ func _render_series_status(val: Dictionary) -> void:
 				series_banner_updated.emit(_tr("lobby.series_banner_board", "%s · Board %d") % [banner, number])
 			)
 			row.add_child(btn)
+			if first_board_btn == null:
+				first_board_btn = btn
+	if focus_in_boards or (focus_was_recover and _recover_series_btn.disabled):
+		if first_board_btn != null and first_board_btn.is_inside_tree():
+			first_board_btn.grab_focus.call_deferred()
+		elif _inspect_series_btn != null and _inspect_series_btn.is_visible_in_tree():
+			_inspect_series_btn.grab_focus.call_deferred()

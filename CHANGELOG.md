@@ -4,7 +4,11 @@ All notable changes to the Multi-TCG Platform Engine (`MULTI_TCG_PLATFORM`) are 
 
 The format follows Conventional Releases while keeping repository history 100% IP-free.
 
-## [Unreleased] — Wave 11
+## [Unreleased] — Wave 12
+
+- **Infra, NAS Ops Automation, CI & Docs**: Extended root `package.json` Prettier globs to cover `packages/*/src/**/*.{ts,mts,mjs,d.mts}`, completed `.env.nas.example` (`COMPOSE_PROJECT_NAME`, `HOST_UID`/`HOST_GID`, `TCG_PACKS_SCAN_DIR`, `PACK_STAGER_FORCE_INSTALL`, TLS overlay vars, `NAKAMA_METRICS_PORT`), added writable-ownership preflight + loopback `127.0.0.1:9100` metrics port + `HOST_UID`/`HOST_GID` `verify-runner` alignment in `docker-compose.nas.yml`, hardened `scripts/nas-backup.sh` (`--project`/`COMPOSE_PROJECT_NAME`, live-service guard, `cron-backup` `flock` wrapper, Docker DNS `NAKAMA_HTTP_URL`/`STUDIO_URL` forwarding, shared `wait_verify_runner` retry helper in `restore` & `reload-nakama`) + stub-`docker` & multi-pack `.env.nas` integration tests in `scripts/test/nas-backup.test.mjs`, enabled `ci-diagnostics/` + per-service failure logs and `TLS_ENABLE_STUDIO=1` `/studio/` redirect/gzip/SSE-route + `verify-deploy.mjs` CI E2E in `.github/workflows/ci.yml`, and added `docs/ops/systemd-and-cron.md` with updated `README.md`/`CONTEXT.md`.
+
+## [0.2.4] — Wave 11 (PR [#35](https://github.com/karasho62/MULTI_TCG_PLATFORM/pull/35))
 
 - **Infra, NAS Ops, TLS Studio, CI & Docs**: Upgraded `docker-compose.nas.yml` `pack-stager` to non-root `${HOST_UID:-1000}:${HOST_GID:-1000}` + `.stager-lock.sha256` lockfile cache + `TCG_PACKS_SCAN_DIR`, added zero-socket `backup-runner` (`--profile backup`) and `verify-runner` (`--profile ops`) services + POSIX `scripts/nas-backup.sh` (`backup`/`restore`/`list`/`prune`/`verify`/`reload-nakama`), added opt-in `TLS_ENABLE_STUDIO=1` `/studio/` proxying (`absolute_redirect off;`, unbuffered SSE) in `docker-compose.tls.yml`, added `nas-backup.mjs verify` (`verifyBackupHealth`) + `verify-deploy.mjs --max-backup-age-hours`, added `run-perf-bench.mjs` `resolveBudgetMultiplier`/`PERF_SUITE_TIMEOUT_MS` validation and `godot-runner.mjs` testable `executeGodotScript`, wired `stage-packs.mjs` to `@tcg/sdk/es5-ast-guard` (`parseAndValidateEs5`) + `contentSha256` index digests + cross-mount `demo-elements` deduplication, added CI Buildx/Godot-import caching & `$GITHUB_STEP_SUMMARY` perf summary, and added `ADR-0006` + `restart nakama` upgrade runbooks across `README.md`/`CONTEXT.md`.
 

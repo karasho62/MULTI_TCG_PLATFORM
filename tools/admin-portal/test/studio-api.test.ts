@@ -40,7 +40,10 @@ import {
   generateCardRulesWithLlm,
   resetLlmCircuitBreakersForTests,
 } from "../server/llm-client.js";
-import { callNakamaRpc } from "../server/nakama-ops-service.js";
+import {
+  callNakamaRpc,
+  clearNakamaReadCache,
+} from "../server/nakama-ops-service.js";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -62,6 +65,8 @@ import type {
   EmitPackCodeResult,
   InboxScanResult,
   LlmGenerateResult,
+  NakamaBatchDeleteResult,
+  NakamaPruneRoomsResult,
   NakamaStatusReport,
   PackAuditReport,
   PackDetail,
@@ -6588,5 +6593,672 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     );
     assert.equal(delBadId.status, 400);
     assert.equal(delBadId.data.error.code, "INVALID_REPLAY_ID");
+  });
+
+  test("Wave 12: typed Nakama telemetry, batch replay delete, series recover, outcome/date filters, metrics cache, and prune-rooms bounds", async (t) => {
+    clearNakamaReadCache();
+    let healthCalls = 0;
+    let listPacksCalls = 0;
+    let metricsCalls = 0;
+    let pruneCalls = 0;
+    let lastListPayload: Record<string, unknown> | null = null;
+    let lastBatchDeletePayload: Record<string, unknown> | null = null;
+    let lastRecoverPayload: Record<string, unknown> | null = null;
+    let lastPrunePayload: Record<string, unknown> | null = null;
+    let metricsStatusToReturn = 200;
+    let delayHealthOnceMs = 0;
+    const secretKey = "wave12-super-secret-nk-key";
+
+    const mockNk = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (d: Buffer) => chunks.push(d));
+      req.on("end", () => {
+        void (async () => {
+          const url = new URL(req.url ?? "/", "http://127.0.0.1");
+          if (url.pathname === "/v2/account/authenticate/device") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ token: "w12-nk-jwt" }));
+            return;
+          }
+          const rawBody = Buffer.concat(chunks).toString("utf8");
+          if (url.pathname === "/v2/rpc/tcg_metrics") {
+            assert.equal(url.searchParams.get("unwrap"), "");
+            metricsCalls++;
+            if (metricsStatusToReturn !== 200) {
+              res.writeHead(metricsStatusToReturn, {
+                "Content-Type": "text/plain",
+              });
+              res.end(`metrics error using key ${secretKey}`);
+              return;
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              [
+                "# TYPE tcg_active_matches gauge",
+                "tcg_active_matches 2",
+                "# TYPE tcg_matches_initialized_total counter",
+                "tcg_matches_initialized_total 19",
+              ].join("\n"),
+            );
+            return;
+          }
+          if (!url.pathname.startsWith("/v2/rpc/")) {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          const rpcId = url.pathname.slice("/v2/rpc/".length);
+          const payload = JSON.parse(JSON.parse(rawBody) as string) as Record<
+            string,
+            unknown
+          >;
+
+          let inner: Record<string, unknown>;
+          if (rpcId === "tcg_health") {
+            healthCalls++;
+            if (delayHealthOnceMs > 0) {
+              const waitMs = delayHealthOnceMs;
+              delayHealthOnceMs = 0;
+              await new Promise((r) => setTimeout(r, waitMs));
+            }
+            inner = {
+              ok: true,
+              value: {
+                service: "multi-tcg-platform",
+                protocolVersion: "tcg-platform-v1",
+                packCount: 1,
+                packs: ["fixture-core@0.1.0"],
+                caches: {
+                  packCacheCount: 1,
+                  packCacheMax: 8,
+                  packCacheEvictions: 0,
+                  checkpointCacheCount: 3,
+                  checkpointCacheMax: 32,
+                },
+                metrics: {
+                  activeMatches: 2,
+                  syncRateLimited: 0,
+                  matchesInitialized: 19,
+                  matchesCompleted: 17,
+                  matchLoopMaxMs: 4,
+                  waitingTimeoutForfeits: 1,
+                  replaySaveFailures: 0,
+                  seriesReportFailures: 0,
+                  casRetries: 2,
+                  staleLaunchRecoveries: 3,
+                  seriesRestartRecoveries: 1,
+                  packCacheHits: 42,
+                  packCacheMisses: 2,
+                  packs: {
+                    "fixture-core": { loaded: true, loadCount: 1 },
+                  },
+                },
+              },
+            };
+          } else if (rpcId === "tcg_list_packs") {
+            listPacksCalls++;
+            inner = { ok: true, value: { packs: [] } };
+          } else if (rpcId === "tcg_replay_list") {
+            lastListPayload = payload;
+            inner = {
+              ok: true,
+              value: {
+                replays: [{ replayId: "rep-win-1", outcome: payload.outcome }],
+              },
+            };
+          } else if (rpcId === "tcg_replay_delete") {
+            lastBatchDeletePayload = payload;
+            const ids = Array.isArray(payload.replayIds)
+              ? (payload.replayIds as string[])
+              : [];
+            inner = {
+              ok: true,
+              value: {
+                deletedIds: ids.filter((id) => id !== "rep-missing"),
+                missingIds: ids.filter((id) => id === "rep-missing"),
+              },
+            };
+          } else if (rpcId === "tcg_series_recover") {
+            lastRecoverPayload = payload;
+            const code = String(payload.seriesCode ?? "");
+            if (code === "MISSING1") {
+              inner = { ok: false, error: "SERIES_NOT_FOUND" };
+            } else if (code === "ACTIVE1") {
+              inner = {
+                ok: false,
+                error: "SERIES_ALREADY_STARTED: live match active",
+              };
+            } else {
+              inner = {
+                ok: true,
+                value: { seriesCode: code, status: "waiting", recovered: true },
+              };
+            }
+          } else if (rpcId === "tcg_ops_prune_rooms") {
+            pruneCalls++;
+            lastPrunePayload = payload;
+            inner = {
+              ok: true,
+              value: {
+                deletedRooms: 4,
+                deletedSeries: 2,
+                scanned: 20,
+                roomCursor: "next-room-cur",
+                seriesCursor: "next-ser-cur",
+              },
+            };
+          } else {
+            inner = { ok: false, error: `Unknown RPC ${rpcId}` };
+          }
+
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ payload: JSON.stringify(inner) }));
+        })();
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      mockNk.listen(0, "127.0.0.1", resolve),
+    );
+    t.after(
+      () => new Promise<void>((resolve) => mockNk.close(() => resolve())),
+    );
+    const nkPort = (mockNk.address() as AddressInfo).port;
+    const prevSettings = await fetchJson<PublicStudioSettings>(
+      baseUrl,
+      "/api/settings",
+    );
+    t.after(async () => {
+      clearNakamaReadCache();
+      await fetchJson(baseUrl, "/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          nakama: {
+            httpUrl: prevSettings.data.nakama.httpUrl,
+            consoleUrl: prevSettings.data.nakama.consoleUrl,
+          },
+        }),
+      });
+    });
+
+    await fetchJson(baseUrl, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        nakama: {
+          httpUrl: `http://127.0.0.1:${nkPort}`,
+          consoleUrl: "http://127.0.0.1:7351",
+          serverKey: secretKey,
+        },
+      }),
+    });
+
+    // 1. Coalesced /api/nakama/status returns strictly-typed caches & metrics
+    delayHealthOnceMs = 40;
+    const [statusA, statusB] = await Promise.all([
+      fetchJson<NakamaStatusReport>(baseUrl, "/api/nakama/status"),
+      fetchJson<NakamaStatusReport>(baseUrl, "/api/nakama/status"),
+    ]);
+    assert.equal(statusA.status, 200);
+    assert.equal(statusB.status, 200);
+    assert.equal(healthCalls, 1);
+    assert.equal(listPacksCalls, 1);
+    assert.equal(statusA.data.online, true);
+    assert.equal(statusA.data.caches?.checkpointCacheCount, 3);
+    assert.equal(statusA.data.metrics?.matchesInitialized, 19);
+    assert.equal(statusA.data.metrics?.staleLaunchRecoveries, 3);
+    assert.equal(statusA.data.metrics?.packs["fixture-core"]?.loaded, true);
+
+    // 2. GET /api/nakama/metrics returns Prometheus text/plain + 2s cache + invalidation
+    const mRes1 = await fetch(`${baseUrl}/api/nakama/metrics`);
+    const mBody1 = await mRes1.text();
+    assert.equal(mRes1.status, 200);
+    assert.match(
+      mRes1.headers.get("content-type") ?? "",
+      /^text\/plain;\s*version=0\.0\.4/,
+    );
+    assert.match(mBody1, /^# TYPE tcg_active_matches gauge/m);
+    assert.equal(metricsCalls, 1);
+
+    const mRes2 = await fetch(`${baseUrl}/api/nakama/metrics`);
+    assert.equal(mRes2.status, 200);
+    assert.equal(await mRes2.text(), mBody1);
+    assert.equal(metricsCalls, 1);
+
+    // PUT /api/settings invalidates metricsCache
+    await fetchJson(baseUrl, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        nakama: { httpUrl: `http://127.0.0.1:${nkPort}` },
+      }),
+    });
+    const mRes3 = await fetch(`${baseUrl}/api/nakama/metrics`);
+    assert.equal(mRes3.status, 200);
+    assert.equal(metricsCalls, 2);
+
+    // 3. Batch replay delete (1..25 + partial missingIds + validation bounds)
+    const okBatch = await fetchJson<NakamaBatchDeleteResult>(
+      baseUrl,
+      "/api/nakama/replays/batch-delete",
+      {
+        method: "POST",
+        body: JSON.stringify({ replayIds: ["rep-1", "rep-missing"] }),
+      },
+    );
+    assert.equal(okBatch.status, 200);
+    assert.deepEqual(lastBatchDeletePayload, {
+      replayIds: ["rep-1", "rep-missing"],
+    });
+    assert.deepEqual(okBatch.data, {
+      deletedIds: ["rep-1"],
+      missingIds: ["rep-missing"],
+    });
+
+    const max25 = Array.from({ length: 25 }, (_, i) => `rep-${i}`);
+    const ok25 = await fetchJson<NakamaBatchDeleteResult>(
+      baseUrl,
+      "/api/nakama/replays/batch-delete",
+      { method: "POST", body: JSON.stringify({ replayIds: max25 }) },
+    );
+    assert.equal(ok25.status, 200);
+    assert.equal(ok25.data.deletedIds.length, 25);
+
+    const prevBatchPayload = lastBatchDeletePayload;
+    for (const badReplayIds of [
+      [],
+      "rep-1",
+      Array.from({ length: 26 }, (_, i) => `r-${i}`),
+    ]) {
+      const bad = await fetchJson<{ error: { code: string } }>(
+        baseUrl,
+        "/api/nakama/replays/batch-delete",
+        { method: "POST", body: JSON.stringify({ replayIds: badReplayIds }) },
+      );
+      assert.equal(bad.status, 400);
+      assert.equal(bad.data.error.code, "INVALID_REPLAY_IDS");
+    }
+    const badItem = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/nakama/replays/batch-delete",
+      {
+        method: "POST",
+        body: JSON.stringify({ replayIds: ["rep-1", "bad id"] }),
+      },
+    );
+    assert.equal(badItem.status, 400);
+    assert.equal(badItem.data.error.code, "INVALID_REPLAY_ID");
+    assert.equal(lastBatchDeletePayload, prevBatchPayload);
+
+    // 4. Series recovery route & error mappings
+    const recOk = await fetchJson<{ seriesCode: string; recovered: boolean }>(
+      baseUrl,
+      "/api/nakama/series/ser1/recover",
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    assert.equal(recOk.status, 200);
+    assert.deepEqual(lastRecoverPayload, { seriesCode: "SER1" });
+    assert.equal(recOk.data.recovered, true);
+
+    const recMissing = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/nakama/series/missing1/recover",
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    assert.equal(recMissing.status, 404);
+    assert.equal(recMissing.data.error.code, "SERIES_NOT_FOUND");
+
+    const recActive = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/nakama/series/active1/recover",
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    assert.equal(recActive.status, 409);
+    assert.equal(recActive.data.error.code, "SERIES_ALREADY_STARTED");
+
+    // 5. Filtered GET /api/nakama/replays with outcome, sinceMs, untilMs
+    const repFiltered = await fetchJson<{
+      replays: Array<{ replayId: string }>;
+    }>(
+      baseUrl,
+      "/api/nakama/replays?packId=fixture-core&formatId=std-1v1&outcome=win&sinceMs=1000&untilMs=5000",
+    );
+    assert.equal(repFiltered.status, 200);
+    assert.deepEqual(lastListPayload, {
+      packId: "fixture-core",
+      formatId: "std-1v1",
+      outcome: "win",
+      sinceMs: 1000,
+      untilMs: 5000,
+    });
+
+    const badOutcome = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/nakama/replays?outcome=invalid",
+    );
+    assert.equal(badOutcome.status, 400);
+    assert.equal(badOutcome.data.error.code, "INVALID_OUTCOME");
+
+    const badSince = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/nakama/replays?sinceMs=-5",
+    );
+    assert.equal(badSince.status, 400);
+    assert.equal(badSince.data.error.code, "INVALID_SINCE_MS");
+
+    const badRange = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/nakama/replays?sinceMs=9000&untilMs=1000",
+    );
+    assert.equal(badRange.status, 400);
+    assert.equal(badRange.data.error.code, "INVALID_SINCE_MS");
+
+    // 6. POST /api/nakama/ops/prune-rooms (bounds, pagination, cache clear, CSRF/GET rejection)
+    const getPrune = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/nakama/ops/prune-rooms",
+    );
+    assert.equal(getPrune.status, 404);
+    assert.equal(pruneCalls, 0);
+
+    const csrfPrune = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/nakama/ops/prune-rooms",
+      {
+        method: "POST",
+        headers: { Origin: "https://evil.example" },
+        body: JSON.stringify({ maxDeletes: 10 }),
+      },
+    );
+    assert.equal(csrfPrune.status, 403);
+    assert.equal(csrfPrune.data.error.code, "CSRF_ORIGIN_REJECTED");
+    assert.equal(pruneCalls, 0);
+
+    for (const invalidBody of [
+      { maxDeletes: 0 },
+      { maxDeletes: 101 },
+      { finishedTtlMs: -1 },
+      { roomCursor: "line1\nline2" },
+    ]) {
+      const badPrune = await fetchJson<{ error: { code: string } }>(
+        baseUrl,
+        "/api/nakama/ops/prune-rooms",
+        { method: "POST", body: JSON.stringify(invalidBody) },
+      );
+      assert.equal(badPrune.status, 422);
+      assert.equal(badPrune.data.error.code, "VALIDATION_ERROR");
+      assert.equal(pruneCalls, 0);
+    }
+
+    const okPrune = await fetchJson<NakamaPruneRoomsResult>(
+      baseUrl,
+      "/api/nakama/ops/prune-rooms",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          finishedTtlMs: 3600_000,
+          abandonedTtlMs: 600_000,
+          maxDeletes: 50,
+          roomCursor: "cur-r1",
+          seriesCursor: "cur-s1",
+        }),
+      },
+    );
+    assert.equal(okPrune.status, 200);
+    assert.equal(pruneCalls, 1);
+    assert.deepEqual(lastPrunePayload, {
+      finishedTtlMs: 3600_000,
+      abandonedTtlMs: 600_000,
+      maxDeletes: 50,
+      roomCursor: "cur-r1",
+      seriesCursor: "cur-s1",
+    });
+    assert.deepEqual(okPrune.data, {
+      deletedRooms: 4,
+      deletedSeries: 2,
+      scanned: 20,
+      roomCursor: "next-room-cur",
+      seriesCursor: "next-ser-cur",
+    });
+
+    // prune-rooms cleared metricsCache -> next metrics call hits Nakama and redacts serverKey on failure
+    metricsStatusToReturn = 500;
+    const mErr = await fetchJson<{ error: { code: string; message: string } }>(
+      baseUrl,
+      "/api/nakama/metrics",
+    );
+    assert.equal(mErr.status, 502);
+    assert.equal(mErr.data.error.code, "NAKAMA_RPC_HTTP_ERROR");
+    assert.equal(metricsCalls, 3);
+    assert.equal(mErr.data.error.message.includes(secretKey), false);
+    assert.match(mErr.data.error.message, /\[REDACTED\]/);
+
+    // Verify GET /api/health?detail=1 and /api/doctor never mutate or trigger prune-rooms
+    const hBefore = healthCalls;
+    const hRes = await fetchJson(baseUrl, "/api/health?detail=1");
+    assert.equal(hRes.status, 200);
+    const dRes = await fetchJson(baseUrl, "/api/doctor");
+    assert.equal(dRes.status, 200);
+    assert.equal(healthCalls, hBefore);
+    assert.equal(pruneCalls, 1);
+
+    // Also verify callNakamaRpc direct errorCode propagation
+    const errRes = await callNakamaRpc(
+      {
+        httpUrl: `http://127.0.0.1:${nkPort}`,
+        consoleUrl: "http://127.0.0.1:7351",
+        serverKey: secretKey,
+      },
+      "tcg_series_recover",
+      { seriesCode: "ACTIVE1" },
+    ).catch((e: unknown) => e);
+    assert.ok(errRes instanceof StudioError);
+    assert.equal(errRes.statusCode, 409);
+    assert.equal(errRes.code, "SERIES_ALREADY_STARTED");
+  });
+
+  test("Wave 12 live NAS findings: stage-packs contentSha256 freshness, container studio-runtime ok vs warn, and STUDIO_ALLOWED_HOSTS comma tolerance", async (t) => {
+    const prevBindHost = process.env.STUDIO_BIND_HOST;
+    const prevAllowedHosts = process.env.STUDIO_ALLOWED_HOSTS;
+    const prevStudioContainer = process.env.STUDIO_CONTAINER;
+    t.after(() => {
+      if (prevBindHost === undefined) delete process.env.STUDIO_BIND_HOST;
+      else process.env.STUDIO_BIND_HOST = prevBindHost;
+      if (prevAllowedHosts === undefined)
+        delete process.env.STUDIO_ALLOWED_HOSTS;
+      else process.env.STUDIO_ALLOWED_HOSTS = prevAllowedHosts;
+      if (prevStudioContainer === undefined)
+        delete process.env.STUDIO_CONTAINER;
+      else process.env.STUDIO_CONTAINER = prevStudioContainer;
+    });
+
+    const nasRoot = fs.mkdtempSync(path.join(tmpRoot, "w12-nas-"));
+    const packDir = path.join(nasRoot, "packs", "demo-stage");
+    fs.mkdirSync(path.join(packDir, "cards"), { recursive: true });
+    fs.mkdirSync(path.join(packDir, "dist"), { recursive: true });
+    fs.mkdirSync(path.join(nasRoot, ".local-packs", "demo-stage"), {
+      recursive: true,
+    });
+
+    const manifest = {
+      schema: "tcg-pack-manifest-1",
+      packId: "demo-stage",
+      packVersion: "1.0.0",
+      engineCompat: {
+        protocolVersion: "tcg-platform-v1",
+        minSdkVersion: "1.0.0",
+      },
+      name: { en: "Stage Match Pack" },
+      locales: ["en"],
+      defaultLocale: "en",
+      boardFile: "board.json",
+      cardFiles: ["cards.json"],
+      rulesEntry: "dist/rules.es5.js",
+      deckFormats: [],
+      presets: [],
+    };
+    const stageOrderFiles: Record<string, string> = {
+      "manifest.json": JSON.stringify(manifest),
+      "board.json": JSON.stringify({ layoutMode: "1v1", cardZones: [] }),
+      "catalog.json": "[]",
+      "client-pack.json": JSON.stringify({ packId: "demo-stage", v: 1 }),
+      "rules.es5.js": "exports.pack = { id: 'demo-stage' };\n",
+    };
+    fs.writeFileSync(
+      path.join(packDir, "manifest.json"),
+      stageOrderFiles["manifest.json"]!,
+    );
+    fs.writeFileSync(
+      path.join(packDir, "board.json"),
+      stageOrderFiles["board.json"]!,
+    );
+    fs.writeFileSync(path.join(packDir, "cards.json"), "[]");
+
+    // Compute contentSha256 using exact scripts/stage-packs.mjs framing & order
+    const stageHasher = crypto.createHash("sha256");
+    for (const [name, text] of Object.entries(stageOrderFiles)) {
+      const buf = Buffer.from(text, "utf8");
+      fs.writeFileSync(path.join(packDir, "dist", name), buf);
+      fs.writeFileSync(
+        path.join(nasRoot, ".local-packs", "demo-stage", name),
+        buf,
+      );
+      stageHasher.update(`${name}\0${buf.length}\0`);
+      stageHasher.update(buf);
+    }
+    fs.writeFileSync(
+      path.join(nasRoot, ".local-packs", "index.json"),
+      JSON.stringify({
+        schema: "tcg-packs-index-1",
+        packs: [
+          {
+            packId: "demo-stage",
+            packVersion: "1.0.0",
+            manifestPath: "packs/demo-stage/manifest.json",
+            rulesPath: "packs/demo-stage/rules.es5.js",
+            contentSha256: stageHasher.digest("hex"),
+          },
+        ],
+      }),
+    );
+
+    process.env.STUDIO_CONTAINER = "1";
+    process.env.STUDIO_BIND_HOST = "0.0.0.0";
+    process.env.STUDIO_ALLOWED_HOSTS = ",example.test,,studio:4173,studio,";
+
+    const nasApp = createStudioApp({
+      platformRoot: nasRoot,
+      externalPacksRoot: null,
+      settingsFile: path.join(nasRoot, ".studio.local.json"),
+    });
+    const nasStarted = await nasApp.start(0, "127.0.0.1");
+    t.after(async () => {
+      await nasApp.close();
+    });
+
+    // 1. Comma-tolerant STUDIO_ALLOWED_HOSTS admits studio:4173 & studio, blocks evil.example
+    const hostOkPort = await new Promise<number>((resolve, reject) => {
+      http
+        .get(
+          `${nasStarted.url}/api/health`,
+          { headers: { Host: "studio:4173" } },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        )
+        .on("error", reject);
+    });
+    assert.equal(hostOkPort, 200);
+
+    const hostOkBare = await new Promise<number>((resolve, reject) => {
+      http
+        .get(
+          `${nasStarted.url}/api/health`,
+          { headers: { Host: "studio" } },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        )
+        .on("error", reject);
+    });
+    assert.equal(hostOkBare, 200);
+
+    const hostBad = await new Promise<number>((resolve, reject) => {
+      http
+        .get(
+          `${nasStarted.url}/api/health`,
+          { headers: { Host: "rogue.example:4173" } },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        )
+        .on("error", reject);
+    });
+    assert.equal(hostBad, 403);
+
+    // 2. stage-packs contentSha256 yields stagingStatus="fresh" and container studio-runtime="ok"
+    const docOk = await fetchJson<DoctorReport>(nasStarted.url, "/api/doctor");
+    assert.equal(docOk.status, 200);
+    assert.equal(
+      docOk.data.packs.find((p) => p.packId === "demo-stage")?.stagingStatus,
+      "fresh",
+    );
+    assert.equal(
+      docOk.data.checks.find((c) => c.id === "staged-packs")?.status,
+      "ok",
+    );
+    assert.equal(
+      docOk.data.checks.find((c) => c.id === "studio-runtime")?.status,
+      "ok",
+    );
+
+    // 3. Single-byte change to client-pack.json marks staged-packs stale
+    fs.writeFileSync(
+      path.join(nasRoot, ".local-packs", "demo-stage", "client-pack.json"),
+      JSON.stringify({ packId: "demo-stage", v: 2 }),
+    );
+    const docStale = await fetchJson<DoctorReport>(
+      nasStarted.url,
+      "/api/doctor",
+    );
+    assert.equal(
+      docStale.data.packs.find((p) => p.packId === "demo-stage")?.stagingStatus,
+      "stale",
+    );
+    assert.equal(
+      docStale.data.checks.find((c) => c.id === "staged-packs")?.status,
+      "warn",
+    );
+
+    // 4. Read-only pack in container mode still keeps studio-runtime="ok" when settings & hosts are configured
+    if (process.geteuid?.() !== 0) {
+      fs.chmodSync(packDir, 0o555);
+      t.after(() => {
+        if (fs.existsSync(packDir)) fs.chmodSync(packDir, 0o755);
+      });
+      const docRoContainer = await fetchJson<DoctorReport>(
+        nasStarted.url,
+        "/api/doctor",
+      );
+      assert.equal(docRoContainer.data.runtime?.readOnlyPacksCount, 1);
+      assert.equal(
+        docRoContainer.data.checks.find((c) => c.id === "studio-runtime")
+          ?.status,
+        "ok",
+      );
+      fs.chmodSync(packDir, 0o755);
+    }
+
+    // 5. Empty STUDIO_ALLOWED_HOSTS with non-loopback STUDIO_BIND_HOST warns on studio-runtime
+    process.env.STUDIO_ALLOWED_HOSTS = "";
+    const docInsecure = await fetchJson<DoctorReport>(
+      nasStarted.url,
+      "/api/doctor",
+    );
+    assert.equal(
+      docInsecure.data.checks.find((c) => c.id === "studio-runtime")?.status,
+      "warn",
+    );
   });
 });

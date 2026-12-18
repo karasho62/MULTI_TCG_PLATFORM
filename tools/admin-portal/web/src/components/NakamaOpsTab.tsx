@@ -1,9 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { NakamaStatusReport } from "../../../server/studio-types.js";
+import type {
+  NakamaReplayOutcome,
+  NakamaStatusReport,
+} from "../../../server/studio-types.js";
 import { isAbortError, isSafeHttpUrl, studioApi } from "../api.js";
 import { useI18n } from "../i18n.js";
 import { ErrorBanner, type BannerState } from "./ErrorBanner.js";
 import { JsonPreviewPanel } from "./JsonPreviewPanel.js";
+
+const MAX_BATCH_REPLAY_DELETE = 25;
+
+function parseFilterTimestampMs(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) return Number(trimmed);
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
 
 type Props = {
   onStatusUpdated: (status: NakamaStatusReport) => void;
@@ -65,15 +78,33 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
   const [replays, setReplays] = useState<Array<Record<string, unknown>>>([]);
   const [replayPackFilter, setReplayPackFilter] = useState("");
   const [replayFormatFilter, setReplayFormatFilter] = useState("");
+  const [replayOutcomeFilter, setReplayOutcomeFilter] = useState<
+    "" | NakamaReplayOutcome
+  >("");
+  const [replaySinceInput, setReplaySinceInput] = useState("");
+  const [replayUntilInput, setReplayUntilInput] = useState("");
+  const [replayTimeRangeError, setReplayTimeRangeError] = useState(false);
   const replayPackFilterRef = useRef(replayPackFilter);
   replayPackFilterRef.current = replayPackFilter;
   const replayFormatFilterRef = useRef(replayFormatFilter);
   replayFormatFilterRef.current = replayFormatFilter;
+  const replayOutcomeFilterRef = useRef(replayOutcomeFilter);
+  replayOutcomeFilterRef.current = replayOutcomeFilter;
+  const replaySinceInputRef = useRef(replaySinceInput);
+  replaySinceInputRef.current = replaySinceInput;
+  const replayUntilInputRef = useRef(replayUntilInput);
+  replayUntilInputRef.current = replayUntilInput;
+  const [selectedReplayIds, setSelectedReplayIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [pendingDeleteReplay, setPendingDeleteReplay] = useState<{
     replayId: string;
     packId: string;
     formatId: string;
   } | null>(null);
+  const [pendingBatchDeleteIds, setPendingBatchDeleteIds] = useState<
+    string[] | null
+  >(null);
   const [selectedReplay, setSelectedReplay] = useState<Record<
     string,
     unknown
@@ -85,6 +116,8 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
   > | null>(null);
 
   const reloadReplaysBtnRef = useRef<HTMLButtonElement | null>(null);
+  const recoverSeriesBtnRef = useRef<HTMLButtonElement | null>(null);
+  const batchDeleteTriggerRef = useRef<HTMLButtonElement | null>(null);
   const deleteBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const pendingReplayFocusRef = useRef<{ nextIdx: number } | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -97,8 +130,29 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
   const reloadReplays = async (
     fromAction = false,
     parentSignal?: AbortSignal,
-    overrideFilters?: { packId?: string; formatId?: string },
+    overrideFilters?: {
+      packId?: string;
+      formatId?: string;
+      outcome?: "" | NakamaReplayOutcome;
+      sinceRaw?: string;
+      untilRaw?: string;
+    },
   ) => {
+    const filterPack = overrideFilters?.packId ?? replayPackFilterRef.current;
+    const filterFmt =
+      overrideFilters?.formatId ?? replayFormatFilterRef.current;
+    const filterOutcome =
+      overrideFilters?.outcome ?? replayOutcomeFilterRef.current;
+    const rawSince = overrideFilters?.sinceRaw ?? replaySinceInputRef.current;
+    const rawUntil = overrideFilters?.untilRaw ?? replayUntilInputRef.current;
+    const sinceMs = parseFilterTimestampMs(rawSince);
+    const untilMs = parseFilterTimestampMs(rawUntil);
+    if (sinceMs !== undefined && untilMs !== undefined && sinceMs > untilMs) {
+      setReplayTimeRangeError(true);
+      return;
+    }
+    setReplayTimeRangeError(false);
+
     let localController: AbortController | null = null;
     if (!parentSignal) {
       replaysAbortRef.current?.abort();
@@ -112,19 +166,30 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       setErrorRetry(null);
       setActionBusy(true);
     }
-    const filterPack = overrideFilters?.packId ?? replayPackFilterRef.current;
-    const filterFmt =
-      overrideFilters?.formatId ?? replayFormatFilterRef.current;
     try {
       const result = await studioApi.listNakamaReplays(
         {
           ...(filterPack ? { packId: filterPack } : {}),
           ...(filterFmt ? { formatId: filterFmt } : {}),
+          ...(filterOutcome ? { outcome: filterOutcome } : {}),
+          ...(sinceMs !== undefined ? { sinceMs } : {}),
+          ...(untilMs !== undefined ? { untilMs } : {}),
         },
         signal,
       );
       if (mountedRef.current && !signal.aborted) {
         setReplays(result.replays);
+        const presentIds = new Set(
+          result.replays.map((rep) => String(rep.replayId ?? "")),
+        );
+        setSelectedReplayIds((prev) => {
+          if (prev.size === 0) return prev;
+          const next = new Set<string>();
+          for (const id of prev) {
+            if (presentIds.has(id)) next.add(id);
+          }
+          return next.size === prev.size ? prev : next;
+        });
         if (fromAction) {
           setStatusAnnouncement(
             t("nakama.announced.replays_reloaded", {
@@ -290,6 +355,18 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
     });
   };
 
+  const handleRecoverSeries = () => {
+    if (!lookupSeriesCode.trim()) return;
+    const code = lookupSeriesCode.trim();
+    return runAction(async (signal) => {
+      const res = await studioApi.recoverNakamaSeries(code, signal);
+      if (mountedRef.current && !signal.aborted) {
+        setSeriesResult(res);
+        setStatusAnnouncement(t("nakama.announced.recovered_series", { code }));
+      }
+    });
+  };
+
   const handleInspectPack = (targetPackId: string) => {
     if (!targetPackId) return;
     return runAction(async (signal) => {
@@ -330,9 +407,16 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
       if (!mountedRef.current || signal.aborted) return;
       pendingReplayFocusRef.current = { nextIdx: Math.max(0, targetIdx) };
       setPendingDeleteReplay(null);
+      setPendingBatchDeleteIds(null);
       setReplays((prev) =>
         prev.filter((rep) => String(rep.replayId ?? "") !== target.replayId),
       );
+      setSelectedReplayIds((prev) => {
+        if (!prev.has(target.replayId)) return prev;
+        const next = new Set(prev);
+        next.delete(target.replayId);
+        return next;
+      });
       setSelectedReplay((prev) =>
         prev && String(prev.replayId ?? "") === target.replayId ? null : prev,
       );
@@ -342,12 +426,68 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
     });
   };
 
+  const handleConfirmBatchDeleteReplays = (ids: string[]) => {
+    if (ids.length === 0) return;
+    const firstRemovedIdx = replays.findIndex((rep) =>
+      ids.includes(String(rep.replayId ?? "")),
+    );
+    return runAction(async (signal) => {
+      const res = await studioApi.deleteNakamaReplaysBatch(ids, signal);
+      if (!mountedRef.current || signal.aborted) return;
+      const removed = new Set([...res.deletedIds, ...res.missingIds]);
+      pendingReplayFocusRef.current = {
+        nextIdx: Math.max(0, firstRemovedIdx),
+      };
+      setPendingBatchDeleteIds(null);
+      setPendingDeleteReplay(null);
+      setReplays((prev) =>
+        prev.filter((rep) => !removed.has(String(rep.replayId ?? ""))),
+      );
+      setSelectedReplayIds((prev) => {
+        const next = new Set(prev);
+        for (const id of removed) next.delete(id);
+        return next;
+      });
+      setSelectedReplay((prev) =>
+        prev && removed.has(String(prev.replayId ?? "")) ? null : prev,
+      );
+      setStatusAnnouncement(
+        t("nakama.announced.replays_batch_deleted", {
+          deleted: res.deletedIds.length,
+          missing: res.missingIds.length,
+        }),
+      );
+    });
+  };
+
+  const toggleReplaySelection = (replayId: string) => {
+    setSelectedReplayIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(replayId)) {
+        next.delete(replayId);
+      } else if (next.size < MAX_BATCH_REPLAY_DELETE) {
+        next.add(replayId);
+      }
+      return next;
+    });
+  };
+
+  const handleSelectVisibleReplays = () => {
+    const next = new Set<string>();
+    for (const rep of replays) {
+      const id = String(rep.replayId ?? "");
+      if (!id) continue;
+      next.add(id);
+      if (next.size >= MAX_BATCH_REPLAY_DELETE) break;
+    }
+    setSelectedReplayIds(next);
+  };
+
   const handleReplayPackFilterChange = (nextPackId: string) => {
     setReplayPackFilter(nextPackId);
     replayPackFilterRef.current = nextPackId;
-    setReplayFormatFilter("");
-    replayFormatFilterRef.current = "";
     setPendingDeleteReplay(null);
+    setPendingBatchDeleteIds(null);
     void reloadReplays(true, undefined, { packId: nextPackId, formatId: "" });
   };
 
@@ -355,10 +495,37 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
     setReplayFormatFilter(nextFormatId);
     replayFormatFilterRef.current = nextFormatId;
     setPendingDeleteReplay(null);
+    setPendingBatchDeleteIds(null);
     void reloadReplays(true, undefined, {
       packId: replayPackFilterRef.current,
       formatId: nextFormatId,
     });
+  };
+
+  const handleReplayOutcomeFilterChange = (
+    nextOutcome: "" | NakamaReplayOutcome,
+  ) => {
+    setReplayOutcomeFilter(nextOutcome);
+    replayOutcomeFilterRef.current = nextOutcome;
+    setPendingDeleteReplay(null);
+    setPendingBatchDeleteIds(null);
+    void reloadReplays(true, undefined, { outcome: nextOutcome });
+  };
+
+  const handleReplaySinceChange = (nextSince: string) => {
+    setReplaySinceInput(nextSince);
+    replaySinceInputRef.current = nextSince;
+    setPendingDeleteReplay(null);
+    setPendingBatchDeleteIds(null);
+    void reloadReplays(true, undefined, { sinceRaw: nextSince });
+  };
+
+  const handleReplayUntilChange = (nextUntil: string) => {
+    setReplayUntilInput(nextUntil);
+    replayUntilInputRef.current = nextUntil;
+    setPendingDeleteReplay(null);
+    setPendingBatchDeleteIds(null);
+    void reloadReplays(true, undefined, { untilRaw: nextUntil });
   };
 
   const handleResetReplayFilters = () => {
@@ -366,8 +533,22 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
     replayPackFilterRef.current = "";
     setReplayFormatFilter("");
     replayFormatFilterRef.current = "";
+    setReplayOutcomeFilter("");
+    replayOutcomeFilterRef.current = "";
+    setReplaySinceInput("");
+    replaySinceInputRef.current = "";
+    setReplayUntilInput("");
+    replayUntilInputRef.current = "";
+    setReplayTimeRangeError(false);
     setPendingDeleteReplay(null);
-    void reloadReplays(true, undefined, { packId: "", formatId: "" });
+    setPendingBatchDeleteIds(null);
+    void reloadReplays(true, undefined, {
+      packId: "",
+      formatId: "",
+      outcome: "",
+      sinceRaw: "",
+      untilRaw: "",
+    });
   };
 
   const copyValue = async (val: string) => {
@@ -549,31 +730,118 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
         )}
 
         {status?.online && (
-          <div className="grid-4">
-            <div className="stat-card">
-              <div className="stat-label">{t("nakama.stats.http_api")}</div>
-              <div className="stat-value mono">{status.httpUrl}</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-label">{t("nakama.stats.protocol")}</div>
-              <div className="stat-value mono">
-                {status.protocolVersion ?? "tcg-platform-v1"}
+          <div className="stack" style={{ gap: 10 }}>
+            <div className="grid-4">
+              <div className="stat-card">
+                <div className="stat-label">{t("nakama.stats.http_api")}</div>
+                <div className="stat-value mono">{status.httpUrl}</div>
+              </div>
+              <div className="stat-card">
+                <div className="stat-label">{t("nakama.stats.protocol")}</div>
+                <div className="stat-value mono">
+                  {status.protocolVersion ?? "tcg-platform-v1"}
+                </div>
+              </div>
+              <div className="stat-card">
+                <div className="stat-label">
+                  {t("nakama.stats.mounted_packs")}
+                </div>
+                <div className="stat-value">{status.packCount}</div>
+              </div>
+              <div className="stat-card">
+                <div className="stat-label">
+                  {t("nakama.stats.pack_versions")}
+                </div>
+                <div className="stat-value mono">
+                  {status.packRefs.join(", ") || t("common.none")}
+                </div>
               </div>
             </div>
-            <div className="stat-card">
-              <div className="stat-label">
-                {t("nakama.stats.mounted_packs")}
+
+            {(status.metrics || status.caches) && (
+              <div
+                className="studio-runtime-metrics"
+                role="region"
+                aria-label={t("nakama.metrics.strip_aria")}
+              >
+                {status.metrics && (
+                  <>
+                    <span className="pill info mono">
+                      {t("nakama.metrics.active_matches", {
+                        count: status.metrics.activeMatches,
+                      })}
+                    </span>
+                    <span className="pill mono">
+                      {t("nakama.metrics.initialized_completed", {
+                        init: status.metrics.matchesInitialized,
+                        done: status.metrics.matchesCompleted,
+                      })}
+                    </span>
+                    <span
+                      className={`pill mono ${
+                        status.metrics.matchLoopMaxMs >= 50 ? "warn" : "ok"
+                      }`}
+                    >
+                      {t("nakama.metrics.loop_max", {
+                        ms: status.metrics.matchLoopMaxMs.toFixed(1),
+                      })}
+                    </span>
+                    <span
+                      className={`pill mono ${
+                        status.metrics.replaySaveFailures +
+                          status.metrics.seriesReportFailures >
+                        0
+                          ? "error"
+                          : status.metrics.waitingTimeoutForfeits +
+                                status.metrics.casRetries +
+                                status.metrics.syncRateLimited >
+                              0
+                            ? "warn"
+                            : ""
+                      }`}
+                    >
+                      {t("nakama.metrics.timeouts_retries", {
+                        forfeits: status.metrics.waitingTimeoutForfeits,
+                        cas: status.metrics.casRetries,
+                        rateLimited: status.metrics.syncRateLimited,
+                        failures:
+                          status.metrics.replaySaveFailures +
+                          status.metrics.seriesReportFailures,
+                      })}
+                    </span>
+                    <span className="pill mono">
+                      {t("nakama.metrics.recoveries", {
+                        launch: status.metrics.staleLaunchRecoveries,
+                        restart: status.metrics.seriesRestartRecoveries,
+                      })}
+                    </span>
+                    <span className="pill mono">
+                      {t("nakama.metrics.cache_hits_misses", {
+                        hits: status.metrics.packCacheHits,
+                        misses: status.metrics.packCacheMisses,
+                      })}
+                    </span>
+                  </>
+                )}
+                {status.caches && (
+                  <>
+                    <span className="pill mono">
+                      {t("nakama.metrics.pack_cache", {
+                        count: status.caches.packCacheCount,
+                        max: status.caches.packCacheMax,
+                        evictions: status.caches.packCacheEvictions,
+                      })}
+                    </span>
+                    <span className="pill mono">
+                      {t("nakama.metrics.checkpoint_cache", {
+                        count: status.caches.checkpointCacheCount,
+                        max: status.caches.checkpointCacheMax,
+                      })}
+                    </span>
+                  </>
+                )}
               </div>
-              <div className="stat-value">{status.packCount}</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-label">
-                {t("nakama.stats.pack_versions")}
-              </div>
-              <div className="stat-value mono">
-                {status.packRefs.join(", ") || t("common.none")}
-              </div>
-            </div>
+            )}
           </div>
         )}
       </div>
@@ -810,6 +1078,20 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
             >
               {t("nakama.inspector.inspect_series")}
             </button>
+            <button
+              ref={recoverSeriesBtnRef}
+              type="button"
+              aria-disabled={
+                actionBusy || !status?.online || !lookupSeriesCode.trim()
+              }
+              onClick={() => {
+                if (!actionBusy && status?.online && lookupSeriesCode.trim()) {
+                  void handleRecoverSeries();
+                }
+              }}
+            >
+              {t("nakama.inspector.recover_series")}
+            </button>
           </div>
           <JsonPreviewPanel
             data={seriesResult}
@@ -897,7 +1179,51 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                 </option>
               ))}
             </select>
-            {(replayPackFilter || replayFormatFilter) && (
+            <select
+              aria-label={t("nakama.replays.filter_outcome_aria")}
+              style={{ width: "auto", minWidth: 120 }}
+              disabled={actionBusy || loading || !status?.online}
+              value={replayOutcomeFilter}
+              onChange={(e) =>
+                handleReplayOutcomeFilterChange(
+                  e.target.value as "" | NakamaReplayOutcome,
+                )
+              }
+            >
+              <option value="">{t("nakama.replays.all_outcomes")}</option>
+              <option value="win">{t("nakama.replays.outcome_win")}</option>
+              <option value="loss">{t("nakama.replays.outcome_loss")}</option>
+              <option value="draw">{t("nakama.replays.outcome_draw")}</option>
+            </select>
+            <label className="row" style={{ gap: 4, fontSize: 12 }}>
+              <span className="muted">{t("nakama.replays.since_label")}</span>
+              <input
+                type="datetime-local"
+                aria-label={t("nakama.replays.filter_since_aria")}
+                aria-invalid={replayTimeRangeError || undefined}
+                disabled={actionBusy || loading || !status?.online}
+                value={replaySinceInput}
+                onChange={(e) => handleReplaySinceChange(e.target.value)}
+                style={{ width: "auto" }}
+              />
+            </label>
+            <label className="row" style={{ gap: 4, fontSize: 12 }}>
+              <span className="muted">{t("nakama.replays.until_label")}</span>
+              <input
+                type="datetime-local"
+                aria-label={t("nakama.replays.filter_until_aria")}
+                aria-invalid={replayTimeRangeError || undefined}
+                disabled={actionBusy || loading || !status?.online}
+                value={replayUntilInput}
+                onChange={(e) => handleReplayUntilChange(e.target.value)}
+                style={{ width: "auto" }}
+              />
+            </label>
+            {(replayPackFilter ||
+              replayFormatFilter ||
+              replayOutcomeFilter ||
+              replaySinceInput ||
+              replayUntilInput) && (
               <button
                 type="button"
                 className="sm ghost"
@@ -926,6 +1252,119 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
             </button>
           </div>
         </div>
+
+        {replayTimeRangeError && (
+          <div className="banner warn" role="status" aria-live="polite">
+            {t("nakama.replays.invalid_time_range")}
+          </div>
+        )}
+
+        <div className="row-between" style={{ gap: 8 }}>
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="sm"
+              aria-disabled={actionBusy || replays.length === 0}
+              onClick={() => {
+                if (!actionBusy && replays.length > 0) {
+                  handleSelectVisibleReplays();
+                }
+              }}
+            >
+              {t("nakama.replays.select_visible", {
+                max: MAX_BATCH_REPLAY_DELETE,
+              })}
+            </button>
+            {selectedReplayIds.size > 0 && (
+              <button
+                type="button"
+                className="sm ghost"
+                aria-disabled={actionBusy}
+                onClick={() => {
+                  if (!actionBusy) setSelectedReplayIds(new Set());
+                }}
+              >
+                {t("nakama.replays.clear_selection")}
+              </button>
+            )}
+            <span className="pill mono">
+              {t("nakama.replays.selected_count", {
+                count: selectedReplayIds.size,
+                max: MAX_BATCH_REPLAY_DELETE,
+              })}
+            </span>
+            {selectedReplayIds.size >= MAX_BATCH_REPLAY_DELETE && (
+              <span className="muted" role="status" aria-live="polite">
+                {t("nakama.replays.batch_limit_hint", {
+                  max: MAX_BATCH_REPLAY_DELETE,
+                })}
+              </span>
+            )}
+          </div>
+          <button
+            ref={batchDeleteTriggerRef}
+            type="button"
+            className="sm danger"
+            aria-disabled={actionBusy || selectedReplayIds.size === 0}
+            onClick={() => {
+              if (!actionBusy && selectedReplayIds.size > 0) {
+                setPendingDeleteReplay(null);
+                setPendingBatchDeleteIds(Array.from(selectedReplayIds));
+              }
+            }}
+          >
+            {t("nakama.replays.batch_delete_btn", {
+              count: selectedReplayIds.size,
+            })}
+          </button>
+        </div>
+
+        {pendingBatchDeleteIds && (
+          <div
+            className="banner warn row-between"
+            role="alertdialog"
+            aria-label={t("nakama.replays.batch_delete_aria", {
+              count: pendingBatchDeleteIds.length,
+            })}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setPendingBatchDeleteIds(null);
+                batchDeleteTriggerRef.current?.focus();
+              }
+            }}
+          >
+            <span>
+              {t("nakama.replays.batch_delete_confirm", {
+                count: pendingBatchDeleteIds.length,
+              })}
+            </span>
+            <div className="row" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="sm"
+                autoFocus
+                disabled={actionBusy}
+                onClick={() => {
+                  setPendingBatchDeleteIds(null);
+                  batchDeleteTriggerRef.current?.focus();
+                }}
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                className="sm danger"
+                disabled={actionBusy}
+                onClick={() =>
+                  void handleConfirmBatchDeleteReplays(pendingBatchDeleteIds)
+                }
+              >
+                {t("nakama.replays.batch_delete_confirm_btn")}
+              </button>
+            </div>
+          </div>
+        )}
 
         {pendingDeleteReplay && (
           <div
@@ -981,6 +1420,13 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
             <table aria-label={t("nakama.replays.table_aria")}>
               <thead>
                 <tr>
+                  <th scope="col" style={{ width: 32 }}>
+                    <span className="sr-only">
+                      {t("nakama.replays.select_visible", {
+                        max: MAX_BATCH_REPLAY_DELETE,
+                      })}
+                    </span>
+                  </th>
                   <th scope="col">{t("nakama.replays.th_id")}</th>
                   <th scope="col">{t("nakama.replays.th_pack_format")}</th>
                   <th scope="col">{t("nakama.replays.th_actions")}</th>
@@ -995,6 +1441,10 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                 {replays.map((rep, idx) => {
                   const id = String(rep.replayId ?? "");
                   const isSelected = selectedReplay?.replayId === id;
+                  const isChecked = selectedReplayIds.has(id);
+                  const capReached =
+                    !isChecked &&
+                    selectedReplayIds.size >= MAX_BATCH_REPLAY_DELETE;
                   return (
                     <tr
                       key={id}
@@ -1041,6 +1491,18 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                         }
                       }}
                     >
+                      <td onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          tabIndex={id === effectiveFocusedReplayId ? 0 : -1}
+                          aria-label={t("nakama.replays.select_row_aria", {
+                            replayId: id,
+                          })}
+                          checked={isChecked}
+                          disabled={actionBusy || capReached}
+                          onChange={() => toggleReplaySelection(id)}
+                        />
+                      </td>
                       <td className="mono">{id}</td>
                       <td>
                         {String(rep.packId ?? "")} /{" "}
@@ -1074,6 +1536,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                             disabled={actionBusy}
                             onClick={(e) => {
                               e.stopPropagation();
+                              setPendingBatchDeleteIds(null);
                               setPendingDeleteReplay({
                                 replayId: id,
                                 packId: String(rep.packId ?? ""),
@@ -1090,7 +1553,7 @@ export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
                 })}
                 {replays.length === 0 && (
                   <tr>
-                    <td colSpan={4} className="muted">
+                    <td colSpan={5} className="muted">
                       {status?.online
                         ? t("nakama.replays.empty_online")
                         : t("nakama.replays.empty_offline")}

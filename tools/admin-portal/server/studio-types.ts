@@ -498,6 +498,67 @@ export type NakamaPackSummary = {
   }>;
 };
 
+export type NakamaHealthCaches = {
+  packCacheCount: number;
+  packCacheMax: number;
+  packCacheEvictions: number;
+  checkpointCacheCount: number;
+  checkpointCacheMax: number;
+};
+
+export type NakamaPackLoadMetrics = {
+  loaded: boolean;
+  loadCount: number;
+};
+
+export type NakamaHealthMetrics = {
+  activeMatches: number;
+  syncRateLimited: number;
+  matchesInitialized: number;
+  matchesCompleted: number;
+  matchLoopMaxMs: number;
+  waitingTimeoutForfeits: number;
+  replaySaveFailures: number;
+  seriesReportFailures: number;
+  casRetries: number;
+  staleLaunchRecoveries: number;
+  seriesRestartRecoveries: number;
+  packCacheHits: number;
+  packCacheMisses: number;
+  packs: Record<string, NakamaPackLoadMetrics>;
+};
+
+export type NakamaReplayOutcome = "win" | "loss" | "draw";
+
+export type NakamaReplayListFilters = {
+  packId?: string;
+  formatId?: string;
+  outcome?: NakamaReplayOutcome;
+  sinceMs?: number;
+  untilMs?: number;
+};
+
+export type NakamaBatchDeleteResult = {
+  deletedIds: string[];
+  missingIds: string[];
+};
+
+export type NakamaPruneRoomsOptions = {
+  finishedTtlMs?: number;
+  abandonedTtlMs?: number;
+  maxDeletes?: number;
+  roomCursor?: string;
+  seriesCursor?: string;
+};
+
+export type NakamaPruneRoomsResult = {
+  deletedRooms: number;
+  deletedSeries: number;
+  scanned: number;
+  roomCursor?: string;
+  seriesCursor?: string;
+};
+
 export type NakamaStatusReport = {
   online: boolean;
   httpUrl: string;
@@ -508,6 +569,8 @@ export type NakamaStatusReport = {
   packCount: number;
   packRefs: string[];
   packs: NakamaPackSummary[];
+  caches?: NakamaHealthCaches;
+  metrics?: NakamaHealthMetrics;
   error?: string;
 };
 
@@ -543,15 +606,19 @@ export type StudioErrorCode =
   | "INVALID_JSON"
   | "INVALID_JSON_OBJECT"
   | "INVALID_MANIFEST"
+  | "INVALID_OUTCOME"
   | "INVALID_PACK_ID"
   | "INVALID_PACK_PATH"
   | "INVALID_PATH_ENCODING"
   | "INVALID_REPLAY_ID"
+  | "INVALID_REPLAY_IDS"
   | "INVALID_ROOM_CODE"
   | "INVALID_SERIES_CODE"
   | "INVALID_SET_ID"
+  | "INVALID_SINCE_MS"
   | "INVALID_STUDIO_CONFIG"
   | "INVALID_TRUST"
+  | "INVALID_UNTIL_MS"
   | "INVALID_URL"
   | "JOB_CONCURRENCY_LIMIT"
   | "JOB_NOT_FOUND"
@@ -585,6 +652,8 @@ export type StudioErrorCode =
   | "REPLAY_NOT_FOUND"
   | "REQUEST_ABORTED"
   | "REVISION_CONFLICT"
+  | "SERIES_ALREADY_STARTED"
+  | "SERIES_NOT_FOUND"
   | "SHUTDOWN"
   | "SSE_CLIENT_LIMIT"
   | "UNKNOWN_FORMAT"

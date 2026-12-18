@@ -344,9 +344,8 @@ export function mergeContinuousContributions(
     const c = contributions[0]!;
     const statDeltas: Record<string, number> = {};
     if (c.statDeltas) {
-      const keys = Object.keys(c.statDeltas);
-      for (let j = 0; j < keys.length; j++) {
-        const stat = keys[j]!;
+      for (const stat in c.statDeltas) {
+        if (!Object.prototype.hasOwnProperty.call(c.statDeltas, stat)) continue;
         const delta = c.statDeltas[stat];
         if (typeof delta === "number" && isFinite(delta)) {
           assignStatDelta(statDeltas, stat, delta);
@@ -386,7 +385,7 @@ export function mergeContinuousContributions(
     return { statDeltas, keywords, costDelta };
   }
 
-  const statDeltasAcc: Record<string, number> = Object.create(null);
+  const statDeltas: Record<string, number> = {};
   const keywords: { keyword: string; value?: number }[] = [];
   const seenKeywords: Record<string, boolean> = Object.create(null);
   let costDelta = 0;
@@ -394,12 +393,14 @@ export function mergeContinuousContributions(
   for (let i = 0; i < contributions.length; i++) {
     const c = contributions[i]!;
     if (c.statDeltas) {
-      const keys = Object.keys(c.statDeltas);
-      for (let j = 0; j < keys.length; j++) {
-        const stat = keys[j]!;
+      for (const stat in c.statDeltas) {
+        if (!Object.prototype.hasOwnProperty.call(c.statDeltas, stat)) continue;
         const delta = c.statDeltas[stat];
         if (typeof delta === "number" && isFinite(delta)) {
-          statDeltasAcc[stat] = (statDeltasAcc[stat] ?? 0) + delta;
+          const prev = Object.prototype.hasOwnProperty.call(statDeltas, stat)
+            ? statDeltas[stat]!
+            : 0;
+          assignStatDelta(statDeltas, stat, prev + delta);
         }
       }
     }
@@ -421,13 +422,6 @@ export function mergeContinuousContributions(
     if (typeof c.costDelta === "number" && isFinite(c.costDelta)) {
       costDelta += c.costDelta;
     }
-  }
-
-  const statDeltas: Record<string, number> = {};
-  const statKeys = Object.keys(statDeltasAcc);
-  for (let i = 0; i < statKeys.length; i++) {
-    const k = statKeys[i]!;
-    assignStatDelta(statDeltas, k, statDeltasAcc[k]!);
   }
 
   return { statDeltas, keywords, costDelta };
