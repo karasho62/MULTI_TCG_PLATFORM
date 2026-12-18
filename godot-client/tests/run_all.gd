@@ -73,6 +73,7 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 	await _test_wave2_hardening(assets)
 	await _test_wave3_ux_and_stress(assets)
 	await _test_wave4_a11y_and_sync(assets)
+	_test_wave5_i18n_and_hotseat(assets)
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -110,7 +111,9 @@ func _test_i18n() -> void:
 		"lobby.hotseat", "lobby.practice_bot", "lobby.spectate", "lobby.team_series",
 		"table.end_phase", "table.pass", "table.concede", "table.cancel", "table.rematch",
 		"table.auto_pay", "table.square_cards", "table.teammate_hand", "table.target_team",
-		"table.attack_shield_base", "table.inspector", "table.waiting_opponent", "art.local", "art.enlarge", "art.text",
+		"table.attack_shield_base", "table.inspector", "table.waiting_opponent", "table.pass_device",
+		"cosmetics.title", "cosmetics.playmat", "cosmetics.sleeve", "cosmetics.mute_sfx", "cosmetics.art_dir", "cosmetics.reload_art",
+		"art.local", "art.enlarge", "art.text",
 		"art.unavailable", "replay.play", "replay.pause", "replay.step_back", "replay.step_fwd",
 		"deck.save", "deck.delete", "deck.export", "deck.import", "deck.test_bot",
 	]:
@@ -2701,3 +2704,59 @@ func _test_wave4_a11y_and_sync(assets: PackAssetLoader) -> void:
 			_assert(rim_vs_fill >= 3.0 and rim_vs_card >= 3.0,
 				"Black faction header uses visible steel rim >= 3.0:1 (vs fill=%.2f, vs card=%.2f)" % [rim_vs_fill, rim_vs_card])
 		cv.queue_free()
+
+func _test_wave5_i18n_and_hotseat(assets: PackAssetLoader) -> void:
+	# 1. CosmeticsScene full EN/JA/ZH localization via refresh_locale()
+	var c_i18n := TcgI18n.new()
+	var c_mgr := CosmeticsManager.new()
+	c_mgr.settings_path = SETTINGS
+	var c_scene := CosmeticsScene.new()
+	root.add_child(c_scene)
+	c_scene.bind_services(c_mgr, assets, c_i18n)
+	_assert(c_scene._hdr_lbl.text == "COSMETICS & LOCAL ASSET PACKS"
+		and "Mute Tabletop" in c_scene._mute_check.text
+		and c_scene._reload_btn.text == "Apply & Reload Art",
+		"CosmeticsScene renders EN headings, mute label, and reload button")
+	for loc in ["ja", "zh"]:
+		c_i18n.set_locale(loc)
+		c_scene.refresh_locale()
+		_assert(c_scene._hdr_lbl.text == c_i18n.tr_key("cosmetics.title")
+			and c_scene._pm_lbl.text == c_i18n.tr_key("cosmetics.playmat")
+			and c_scene._sl_lbl.text == c_i18n.tr_key("cosmetics.sleeve")
+			and c_scene._square_check.text == c_i18n.tr_key("table.square_cards")
+			and c_scene._autopay_check.text == c_i18n.tr_key("table.auto_pay")
+			and c_scene._mute_check.text == c_i18n.tr_key("cosmetics.mute_sfx")
+			and c_scene._art_lbl.text == c_i18n.tr_key("cosmetics.art_dir")
+			and c_scene._reload_btn.text == c_i18n.tr_key("cosmetics.reload_art"),
+			"CosmeticsScene.refresh_locale updates all labels and mute toggle for %s" % loc)
+	c_scene.queue_free()
+
+	# 2. Hotseat pending switch banner ("Pass device to P{N}...") across seat changes and locale refresh
+	var hs := _session()
+	var h_i18n := TcgI18n.new()
+	var table := TabletopScene.new()
+	root.add_child(table)
+	table.bind_services(hs, h_i18n, assets, c_mgr)
+	hs.join_match("hs-banner", false, true)
+	var emit_hs_proj := func(seat: int) -> void:
+		var raw_p := JSON.stringify({"viewer": {"kind": "seat", "seatIndex": seat}, "legalActions": {"actions": [{"intentKind": "pass"}]}})
+		hs._handle_ws_frame(JSON.stringify({"match_data": {"match_id": "hs-banner", "op_code": TcgSession.OP_PROJECTION,
+			"data": Marshalls.utf8_to_base64(raw_p)}}))
+	emit_hs_proj.call(0)
+	_assert(not table._wait_banner.visible and table._surface.visible,
+		"Active hotseat seat view shows board surface and hides pass-device banner")
+	hs.request_sync(1)
+	_assert(not table._surface.visible and table._wait_banner.visible and "P2" in table._wait_label.text,
+		"Pending hotseat switch to seat 1 hides board and shows P2 pass-device banner (got '%s')" % table._wait_label.text)
+	hs.request_sync(3)
+	_assert(not table._surface.visible and table._wait_banner.visible and "P4" in table._wait_label.text,
+		"Rapid switch updates pass-device banner to P4 (got '%s')" % table._wait_label.text)
+	h_i18n.set_locale("zh")
+	table.refresh_locale()
+	_assert(table._wait_banner.visible and "P4" in table._wait_label.text and "请将设备交给" in table._wait_label.text,
+		"refresh_locale updates visible hotseat pass-device banner in zh")
+	emit_hs_proj.call(3)
+	_assert(table._surface.visible and not table._wait_banner.visible,
+		"Confirming target seat 3 restores board surface and clears pass-device banner")
+	table.queue_free()
+	hs.queue_free()
