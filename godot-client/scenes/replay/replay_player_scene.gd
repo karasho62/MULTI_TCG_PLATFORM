@@ -14,6 +14,7 @@ var cosmetics: CosmeticsManager
 var _replay_list: ItemList
 var _replay_search_edit: LineEdit
 var _pack_filter_opt: OptionButton
+var _outcome_filter_opt: OptionButton
 var _delete_replay_btn: Button
 var _delete_dialog: ConfirmationDialog
 var _viewer_opt: OptionButton
@@ -35,6 +36,7 @@ var _action_arg: Variant = null
 var _viewer_seat_count := 4
 
 const REPLAY_CHUNK_SIZE := 50
+const MAX_REPLAY_BATCH_DELETE := 25
 
 var _list_req_token := 0
 var _load_seq := 0
@@ -50,6 +52,7 @@ var _filtered_replays: Array = []
 var _last_rebuilt_replays: Array = []
 var _known_pack_ids: Dictionary = {}
 var _pending_delete_id: String = ""
+var _pending_delete_ids: Array[String] = []
 var _active_replay_id: String = ""
 var _frames: Array = []
 var _current_index: int = 0
@@ -146,10 +149,33 @@ func _build_ui() -> void:
 	)
 	left_v.add_child(_pack_filter_opt)
 
+	_outcome_filter_opt = OptionButton.new()
+	_outcome_filter_opt.clip_text = true
+	_outcome_filter_opt.fit_to_longest_item = false
+	_outcome_filter_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_outcome_filter_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	TcgThemeFactory.style_option(_outcome_filter_opt)
+	for out_pair in [
+		["", "All Outcomes"],
+		["win", "Wins"],
+		["loss", "Losses"],
+		["draw", "Draws"],
+	]:
+		_outcome_filter_opt.add_item(out_pair[1])
+		_outcome_filter_opt.set_item_metadata(_outcome_filter_opt.item_count - 1, out_pair[0])
+	_outcome_filter_opt.select(0)
+	_outcome_filter_opt.item_selected.connect(func(_idx: int) -> void:
+		if session != null and session.has_active_session():
+			refresh_replays()
+	)
+	left_v.add_child(_outcome_filter_opt)
+
 	_replay_list = ItemList.new()
+	_replay_list.select_mode = ItemList.SELECT_MULTI
 	_replay_list.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	TcgThemeFactory.style_list(_replay_list)
 	_replay_list.item_selected.connect(_on_replay_selected)
+	_replay_list.multi_selected.connect(_on_replay_multi_selected)
 	_replay_list.item_activated.connect(func(idx: int) -> void:
 		_on_replay_selected(idx)
 		if _play_btn != null and _play_btn.is_inside_tree():
@@ -196,10 +222,20 @@ func _build_ui() -> void:
 	_delete_dialog.confirmed.connect(_on_delete_replay_confirmed)
 	_delete_dialog.canceled.connect(func() -> void:
 		_pending_delete_id = ""
-		if _delete_replay_btn != null and _delete_replay_btn.is_visible_in_tree():
+		_pending_delete_ids.clear()
+		if _delete_replay_btn != null and _delete_replay_btn.is_visible_in_tree() and not _delete_replay_btn.disabled:
 			_delete_replay_btn.grab_focus()
+		elif _replay_list != null and _replay_list.item_count > 0:
+			_replay_list.grab_focus()
 	)
 	add_child(_delete_dialog)
+
+	var left_chain: Array[Control] = [_refresh_btn, _replay_search_edit, _pack_filter_opt, _outcome_filter_opt, _replay_list, _viewer_opt, _delete_replay_btn]
+	for li in range(left_chain.size()):
+		if li > 0:
+			left_chain[li].focus_neighbor_top = left_chain[li].get_path_to(left_chain[li - 1])
+		if li + 1 < left_chain.size():
+			left_chain[li].focus_neighbor_bottom = left_chain[li].get_path_to(left_chain[li + 1])
 
 	left_panel.add_child(left_v)
 	root.add_child(left_panel)
@@ -363,6 +399,13 @@ func _refresh_action_label() -> void:
 		"delete_not_owned":
 			_action_label.text = _tr("replay.delete_not_owned", "Cannot delete replay (not found or not owned)")
 			action_col = Color("#fde68a")
+		"batch_limit":
+			_action_label.text = _tr("replay.batch_limit", "Select up to 25 replays per batch delete")
+			action_col = Color("#fde68a")
+		"batch_deleted":
+			var counts: Array = _action_arg if _action_arg is Array else [0, 0]
+			_action_label.text = _tr("replay.batch_deleted_fmt", "Deleted %d replays (%d skipped)") % [TcgUtils.as_int(counts[0]), TcgUtils.as_int(counts[1])]
+			action_col = Color("#86efac") if TcgUtils.as_int(counts[1]) == 0 else Color("#fde68a")
 		_:
 			_action_label.text = str(_action_arg) if _action_arg != null else ""
 	_action_label.add_theme_color_override("font_color", action_col)
@@ -372,6 +415,20 @@ func _selected_pack_filter() -> String:
 	if _pack_filter_opt == null or _pack_filter_opt.selected < 0:
 		return ""
 	return str(_pack_filter_opt.get_item_metadata(_pack_filter_opt.selected))
+
+func _selected_outcome_filter() -> String:
+	if _outcome_filter_opt == null or _outcome_filter_opt.selected < 0:
+		return ""
+	return str(_outcome_filter_opt.get_item_metadata(_outcome_filter_opt.selected))
+
+func _sync_outcome_filter_locales() -> void:
+	if _outcome_filter_opt == null or i18n == null:
+		return
+	var key_by_val := {"": "replay.outcome_all", "win": "replay.outcome_win", "loss": "replay.outcome_loss", "draw": "replay.outcome_draw"}
+	for i in range(_outcome_filter_opt.item_count):
+		var meta := str(_outcome_filter_opt.get_item_metadata(i))
+		if key_by_val.has(meta):
+			_outcome_filter_opt.set_item_text(i, i18n.tr_key(key_by_val[meta]))
 
 func _sync_pack_filter_options() -> void:
 	if _pack_filter_opt == null:
@@ -397,15 +454,18 @@ func _sync_pack_filter_options() -> void:
 
 func _rebuild_replay_list() -> void:
 	_last_rebuilt_replays = _replays.duplicate()
-	var prev_sel_id := ""
+	var prev_sel_ids := {}
 	var prev_sel := _replay_list.get_selected_items()
-	if not prev_sel.is_empty() and prev_sel[0] < _filtered_replays.size():
-		prev_sel_id = TcgUtils.as_string(TcgUtils.as_dict(_filtered_replays[prev_sel[0]]).get("replayId"))
+	for si in prev_sel:
+		if si >= 0 and si < _filtered_replays.size():
+			var sid := TcgUtils.as_nonempty_string(TcgUtils.as_dict(_filtered_replays[si]).get("replayId"))
+			if sid != "":
+				prev_sel_ids[sid] = true
 	var query := _replay_search_edit.text.strip_edges().to_lower() if _replay_search_edit != null else ""
 	var pack_filter := _selected_pack_filter()
 	_filtered_replays = []
 	_replay_list.clear()
-	var restore_idx := -1
+	var restored_any := false
 	for r in _replays:
 		if not (r is Dictionary):
 			continue
@@ -427,24 +487,65 @@ func _rebuild_replay_list() -> void:
 		]
 		var item_idx := _replay_list.add_item(label)
 		_replay_list.set_item_tooltip(item_idx, label)
-		if prev_sel_id != "" and rid == prev_sel_id:
-			restore_idx = item_idx
-	if restore_idx >= 0:
-		_replay_list.select(restore_idx)
-	elif not prev_sel.is_empty() and prev_sel[0] < _replay_list.item_count:
+		if rid != "" and prev_sel_ids.has(rid):
+			_replay_list.select(item_idx, false)
+			restored_any = true
+	if not restored_any and not prev_sel.is_empty() and prev_sel[0] < _replay_list.item_count:
 		_replay_list.select(prev_sel[0])
 	_update_delete_button()
 
+func _selected_replay_ids() -> Array[String]:
+	var ids: Array[String] = []
+	var seen := {}
+	if _replay_list != null:
+		for si in _replay_list.get_selected_items():
+			if si >= 0 and si < _filtered_replays.size():
+				var rid := TcgUtils.as_nonempty_string(TcgUtils.as_dict(_filtered_replays[si]).get("replayId"))
+				if rid != "" and not seen.has(rid):
+					seen[rid] = true
+					ids.append(rid)
+	if ids.is_empty() and _active_replay_id != "":
+		ids.append(_active_replay_id)
+	return ids
+
 func _update_delete_button() -> void:
-	if _delete_replay_btn != null:
-		_delete_replay_btn.disabled = _delete_in_flight or _active_replay_id == ""
+	if _delete_replay_btn == null:
+		return
+	var ids := _selected_replay_ids()
+	_delete_replay_btn.disabled = _delete_in_flight or ids.is_empty()
+	if ids.size() > 1:
+		_delete_replay_btn.text = _tr("replay.delete_batch_fmt", "Delete %d Replays") % ids.size()
+	else:
+		_delete_replay_btn.text = _tr("replay.delete", "Delete Replay")
+
+func _safe_grab_focus(ctrl: Control) -> void:
+	if ctrl != null and is_instance_valid(ctrl) and ctrl.is_inside_tree() and ctrl.is_visible_in_tree():
+		ctrl.grab_focus()
+
+func _restore_post_delete_focus() -> void:
+	if _delete_replay_btn != null and not _delete_replay_btn.disabled and _delete_replay_btn.is_visible_in_tree():
+		_safe_grab_focus.call_deferred(_delete_replay_btn)
+	elif _replay_list != null and _replay_list.item_count > 0 and _replay_list.is_visible_in_tree():
+		_safe_grab_focus.call_deferred(_replay_list)
+	elif _refresh_btn != null and _refresh_btn.is_visible_in_tree():
+		_safe_grab_focus.call_deferred(_refresh_btn)
 
 func _prompt_delete_replay() -> void:
-	if _active_replay_id == "" or _delete_in_flight or _delete_dialog == null:
+	var ids := _selected_replay_ids()
+	if ids.is_empty() or _delete_in_flight or _delete_dialog == null:
 		return
-	_pending_delete_id = _active_replay_id
+	if ids.size() > MAX_REPLAY_BATCH_DELETE:
+		_action_state = "batch_limit"
+		_action_arg = null
+		_refresh_action_label()
+		return
+	_pending_delete_ids = ids
+	_pending_delete_id = ids[0]
 	_delete_dialog.title = _tr("replay.confirm_delete_title", "Delete Replay?")
-	_delete_dialog.dialog_text = _tr("replay.confirm_delete_body", "Permanently delete replay '%s'?") % _pending_delete_id
+	if ids.size() > 1:
+		_delete_dialog.dialog_text = _tr("replay.confirm_delete_batch_body", "Permanently delete %d selected replays?") % ids.size()
+	else:
+		_delete_dialog.dialog_text = _tr("replay.confirm_delete_body", "Permanently delete replay '%s'?") % _pending_delete_id
 	var ok_btn := _delete_dialog.get_ok_button()
 	if ok_btn != null:
 		ok_btn.text = _tr("replay.confirm_delete_ok", "Delete")
@@ -454,12 +555,44 @@ func _prompt_delete_replay() -> void:
 		cancel_btn.grab_focus.call_deferred()
 
 func _on_delete_replay_confirmed() -> void:
-	var target_id := _pending_delete_id if _pending_delete_id != "" else _active_replay_id
+	var ids: Array[String] = _pending_delete_ids.duplicate()
+	if ids.is_empty():
+		ids = _selected_replay_ids()
+	var target_id := _pending_delete_id if _pending_delete_id != "" else (ids[0] if not ids.is_empty() else _active_replay_id)
 	_pending_delete_id = ""
-	if target_id == "" or session == null:
+	_pending_delete_ids.clear()
+	if ids.is_empty() or session == null:
 		return
+	var prev_first_idx := 0
+	if _replay_list != null and not _replay_list.get_selected_items().is_empty():
+		prev_first_idx = int(_replay_list.get_selected_items()[0])
 	_delete_in_flight = true
 	_update_delete_button()
+	if ids.size() > 1:
+		_expected_delete_req_id = session.call_rpc_seq("tcg_replay_delete", {"replayIds": ids}, func(val: Variant) -> void:
+			_delete_in_flight = false
+			var res := TcgUtils.as_dict(val)
+			var deleted_ids := TcgUtils.as_array(res.get("deletedIds"))
+			var missing_ids := TcgUtils.as_array(res.get("missingIds"))
+			var del_set := {}
+			for d in deleted_ids:
+				del_set[str(d)] = true
+			if not del_set.is_empty():
+				_replays = _replays.filter(func(r): return not del_set.has(TcgUtils.as_string(TcgUtils.as_dict(r).get("replayId"))))
+			if del_set.has(_active_replay_id):
+				_active_replay_id = ""
+				_clear_replay_view_state("batch_deleted", [deleted_ids.size(), missing_ids.size()])
+			else:
+				_action_state = "batch_deleted"
+				_action_arg = [deleted_ids.size(), missing_ids.size()]
+				_refresh_action_label()
+			_rebuild_replay_list()
+			if _replay_list != null and _replay_list.get_selected_items().is_empty() and _replay_list.item_count > 0:
+				_replay_list.select(clampi(prev_first_idx, 0, _replay_list.item_count - 1))
+			_update_delete_button()
+			_restore_post_delete_focus()
+		)
+		return
 	_expected_delete_req_id = session.call_rpc_seq("tcg_replay_delete", {"replayId": target_id}, func(val: Variant) -> void:
 		_delete_in_flight = false
 		var deleted := TcgUtils.as_bool(TcgUtils.as_dict(val).get("deleted", false))
@@ -473,11 +606,14 @@ func _on_delete_replay_confirmed() -> void:
 				_action_arg = target_id
 				_refresh_action_label()
 			_rebuild_replay_list()
+			if _replay_list != null and _replay_list.get_selected_items().is_empty() and _replay_list.item_count > 0:
+				_replay_list.select(clampi(prev_first_idx, 0, _replay_list.item_count - 1))
 		else:
 			_action_state = "delete_not_owned"
 			_action_arg = null
 			_refresh_action_label()
 		_update_delete_button()
+		_restore_post_delete_focus()
 	)
 
 func refresh_locale() -> void:
@@ -503,6 +639,7 @@ func refresh_locale() -> void:
 	if _speed_btn != null:
 		_speed_btn.tooltip_text = i18n.tr_key("replay.speed_tooltip")
 	_sync_pack_filter_options()
+	_sync_outcome_filter_locales()
 	_rebuild_viewer_options(_viewer_seat_count)
 	_rebuild_replay_list()
 	_inspector.refresh_locale()
@@ -546,6 +683,7 @@ func _on_rpc_error(id: String, msg: String) -> void:
 		_action_arg = msg
 		_refresh_action_label()
 		_update_delete_button()
+		_restore_post_delete_focus()
 
 func _rebuild_viewer_options(count: int) -> void:
 	_viewer_seat_count = maxi(count, 0)
@@ -571,6 +709,9 @@ func refresh_replays() -> void:
 	var filter_pack := _selected_pack_filter()
 	if filter_pack != "":
 		req_payload["packId"] = filter_pack
+	var filter_outcome := _selected_outcome_filter()
+	if filter_outcome != "":
+		req_payload["outcome"] = filter_outcome
 	_expected_list_req_id = session.call_rpc_seq("tcg_replay_list", req_payload, func(val: Variant) -> void:
 		if token != _list_req_token:
 			return
@@ -586,6 +727,11 @@ func refresh_replays() -> void:
 			_action_state = "select_prompt"
 			_refresh_action_label()
 	)
+
+func _on_replay_multi_selected(idx: int, selected: bool) -> void:
+	_update_delete_button()
+	if selected and _replay_list != null and _replay_list.get_selected_items().size() == 1:
+		_on_replay_selected(idx)
 
 func _on_replay_selected(idx: int) -> void:
 	if _last_rebuilt_replays != _replays:

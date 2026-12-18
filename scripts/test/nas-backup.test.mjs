@@ -16,6 +16,12 @@ import {
   verifyBackupChecksum,
   verifyBackupHealth,
 } from "../nas-backup.mjs";
+import {
+  deriveNakamaHttpUrlFromBindEnv,
+  loadEnvFileSafe,
+  runVerifyDeploy,
+  validateNasEnv,
+} from "../verify-deploy.mjs";
 
 const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -495,4 +501,218 @@ exit 0
   assert.notEqual(verifyRun.status, 13, verifyRun.stderr);
   assert.doesNotMatch(verifyRun.stderr, /unsettled top-level await/i);
   assert.match(verifyRun.stderr, /No backups found/);
+});
+
+test("nas-backup.sh forwards --project, Docker DNS NAKAMA_HTTP_URL/STUDIO_URL, cron-backup, and reload-nakama retries", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "nas-backup-sh-ops-"));
+  const binDir = path.join(tmp, "bin");
+  const backupDir = path.join(tmp, "backups");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(backupDir, { recursive: true });
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const envFile = path.join(tmp, ".env.nas");
+  fs.writeFileSync(
+    envFile,
+    "POSTGRES_PASSWORD=StrongDbValue987\nNAKAMA_BIND_HOST=127.0.0.1\n",
+  );
+  const dockerLog = path.join(tmp, "docker-calls.log");
+  const attemptFile = path.join(tmp, "verify-attempt.txt");
+  const dockerStub = path.join(binDir, "docker");
+  fs.writeFileSync(
+    dockerStub,
+    `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "${dockerLog}"
+if [ "\${STUB_DEAD_SERVICE:-0}" = "1" ] && echo " $* " | grep -q " ps -q "; then
+  exit 0
+fi
+if echo " $* " | grep -q " ps -q "; then
+  echo "stub-cid-123"
+  exit 0
+fi
+if echo " $* " | grep -q " backup-runner"; then
+  ts="20261219-010203-$$"
+  printf 'PGDMP' > "${backupDir}/nakama-backup-$ts.dump"
+  printf 'deadbeef  nakama-backup-%s.dump\n' "$ts" > "${backupDir}/nakama-backup-$ts.dump.sha256"
+  exit 0
+fi
+if echo " $* " | grep -q " verify-runner" && [ "\${STUB_FAIL_FIRST_VERIFY:-0}" = "1" ]; then
+  if [ ! -f "${attemptFile}" ]; then
+    echo "1" > "${attemptFile}"
+    exit 1
+  fi
+fi
+exit 0
+`,
+    { mode: 0o755 },
+  );
+
+  // Stub `flock` cleanly so Linux and macOS runners both exercise `cron-backup` locking
+  const flockStub = path.join(binDir, "flock");
+  fs.writeFileSync(
+    flockStub,
+    `#!/bin/sh
+set -eu
+# Skip -n and lock file path, then exec command
+shift 2
+exec "$@"
+`,
+    { mode: 0o755 },
+  );
+
+  const shPath = path.join(REPO_ROOT, "scripts", "nas-backup.sh");
+  const baseEnv = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH || ""}`,
+    ENV_FILE: envFile,
+    BACKUP_DIR: backupDir,
+    FLOCK_BIN: flockStub,
+    LOCK_FILE: path.join(tmp, "cron.lock"),
+    VERIFY_RETRY_ATTEMPTS: "3",
+    VERIFY_RETRY_DELAY_SEC: "0",
+  };
+
+  const verifyRes = spawnSync(
+    "sh",
+    [shPath, "--project", "multi-tcg", "verify"],
+    {
+      encoding: "utf8",
+      env: {
+        ...baseEnv,
+        STUDIO_URL: "http://studio:4173",
+        EXPECT_PACKS: "3",
+      },
+    },
+  );
+  assert.equal(verifyRes.status, 0, verifyRes.stderr);
+
+  const reloadRes = spawnSync(
+    "sh",
+    [shPath, "--project=multi-tcg", "reload-nakama"],
+    {
+      encoding: "utf8",
+      env: { ...baseEnv, STUB_FAIL_FIRST_VERIFY: "1" },
+    },
+  );
+  assert.equal(reloadRes.status, 0, reloadRes.stderr);
+
+  // Seed two older dumps so `cron-backup 1` creates a 3rd dump and prunes back to 1
+  for (let i = 1; i <= 2; i++) {
+    const oldDump = path.join(backupDir, `nakama-backup-old0${i}.dump`);
+    fs.writeFileSync(oldDump, `OLD${i}`);
+    fs.writeFileSync(`${oldDump}.sha256`, `abc  nakama-backup-old0${i}.dump\n`);
+    fs.utimesSync(oldDump, i * 1000, i * 1000);
+  }
+  const cronRes = spawnSync("sh", [shPath, "cron-backup", "1"], {
+    encoding: "utf8",
+    env: { ...baseEnv, COMPOSE_PROJECT_NAME: "multi-tcg" },
+  });
+  assert.equal(cronRes.status, 0, cronRes.stderr);
+  const remainingDumps = fs
+    .readdirSync(backupDir)
+    .filter((f) => f.endsWith(".dump"));
+  assert.equal(remainingDumps.length, 1);
+
+  const deadRes = spawnSync(
+    "sh",
+    [shPath, "--project", "wrong-proj", "backup"],
+    {
+      encoding: "utf8",
+      env: { ...baseEnv, STUB_DEAD_SERVICE: "1" },
+    },
+  );
+  assert.equal(deadRes.status, 1);
+  assert.match(deadRes.stderr, /not running in this Compose project/);
+
+  const calls = fs.readFileSync(dockerLog, "utf8");
+  assert.match(
+    calls,
+    /-p multi-tcg --env-file .* -e NAKAMA_HTTP_URL=http:\/\/nakama:7350 -e STUDIO_URL=http:\/\/studio:4173 verify-runner .* --expect-packs 3/,
+  );
+  assert.match(calls, /-p multi-tcg --env-file .* restart nakama/);
+  assert.match(
+    calls,
+    /-p multi-tcg --env-file .* --profile backup run --rm backup-runner/,
+  );
+});
+
+test("multi-pack .env.nas integrates validateNasEnv, deriveNakamaHttpUrlFromBindEnv, runVerifyDeploy, and backup/restore", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "nas-multipack-env-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const envFile = path.join(tmp, ".env.nas");
+  fs.writeFileSync(
+    envFile,
+    [
+      "COMPOSE_PROJECT_NAME=multi-tcg",
+      "HOST_UID=1000",
+      "HOST_GID=1000",
+      "POSTGRES_PASSWORD=StrongDbValue987",
+      "NAKAMA_BIND_HOST=example.com",
+      "NAKAMA_HTTP_PORT=7350",
+      "NAKAMA_SERVER_KEY=ci-synthetic-server-key",
+      "NAKAMA_SESSION_ENCRYPTION_KEY=ci-synthetic-session-enc-key-32ch",
+      "NAKAMA_SESSION_REFRESH_KEY=ci-synthetic-refresh-enc-key-32ch",
+      "NAKAMA_CONSOLE_USER=ops-admin",
+      "NAKAMA_CONSOLE_PASSWORD=StrongConsolePassword987",
+      "NAKAMA_CONSOLE_SIGNING_KEY=ci-synthetic-signing-key-32ch",
+      "NAKAMA_HTTP_KEY=ci-synthetic-http-key",
+      "TCG_EXTERNAL_PACKS_MOUNT=../external-packs",
+      "TCG_PACKS=/packs-in/pack-a/dist,/packs-in/pack-b/dist",
+      "TCG_PACKS_SCAN_DIR=/packs-in",
+      "NAKAMA_TLS_CERT_DIR=/tmp/certs",
+      "STUDIO_ALLOWED_HOSTS=127.0.0.1:4173,127.0.0.1:7443",
+      "STUDIO_ALLOWED_ORIGINS=https://127.0.0.1:7443",
+    ].join("\n") + "\n",
+  );
+
+  const parsedEnv = loadEnvFileSafe(envFile, tmp);
+  const envCheck = validateNasEnv(parsedEnv);
+  assert.equal(envCheck.ok, true);
+  assert.equal(
+    deriveNakamaHttpUrlFromBindEnv(parsedEnv),
+    "http://example.com:7350",
+  );
+
+  const backup = runBackup({
+    root: tmp,
+    execFn: (_cmd, _args, opts) => {
+      fs.writeSync(opts.stdio[1], Buffer.from("PGDMP-MULTIPACK"));
+      return { status: 0, stdout: "", stderr: "" };
+    },
+    nowFn: () => new Date("2026-12-19T06:00:00.000Z"),
+  });
+  const mtimeSec = new Date("2026-12-19T06:00:00.000Z").getTime() / 1000;
+  fs.utimesSync(backup.dumpPath, mtimeSec, mtimeSec);
+
+  const restored = await runRestore({
+    root: tmp,
+    file: backup.dumpPath,
+    envFile,
+    expectPacks: 3,
+    execFn: (_cmd, args, opts) => {
+      if (args.includes("pg_restore")) {
+        const buf = Buffer.alloc(64);
+        fs.readSync(opts.stdio[0], buf, 0, buf.length, null);
+      }
+      return { status: 0, stdout: "", stderr: "" };
+    },
+    verifyFn: async (vOpts) =>
+      runVerifyDeploy(
+        {
+          ...vOpts,
+          skipNakamaSmoke: true,
+          skipStudio: true,
+          maxBackupAgeHours: 24,
+          nowFn: () => new Date("2026-12-19T12:00:00.000Z"),
+        },
+        {},
+      ),
+  });
+  assert.equal(restored.ok, true);
+  assert.equal(restored.verified, true);
+  assert.equal(restored.verifyReport.envChecked.ok, true);
+  assert.equal(restored.verifyReport.backupHealth.ageHours, 6);
+  assert.equal(restored.verifyReport.backupHealth.sha256Verified, true);
 });

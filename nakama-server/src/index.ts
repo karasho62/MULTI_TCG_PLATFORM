@@ -26,6 +26,12 @@ export type NakamaRpcErrorCode =
   | "INVALID_ALLOW_SPECTATORS"
   | "INVALID_LIMIT"
   | "INVALID_CURSOR"
+  | "INVALID_ROOM_CURSOR"
+  | "INVALID_SERIES_CURSOR"
+  | "INVALID_FINISHED_TTL_MS"
+  | "INVALID_ABANDONED_TTL_MS"
+  | "INVALID_MAX_DELETES"
+  | "INVALID_MAX_SCAN_PAGES"
   | "INVALID_ROOM_MODE"
   | "INVALID_SEAT_COUNT"
   | "INVALID_BOT_PRESET_ID"
@@ -40,6 +46,9 @@ export type NakamaRpcErrorCode =
   | "INVALID_VERSION"
   | "INVALID_REPLAY_ID"
   | "INVALID_REPLAY_IDS"
+  | "INVALID_OUTCOME"
+  | "INVALID_SINCE_MS"
+  | "INVALID_UNTIL_MS"
   | "INVALID_REPLAY"
   | "INVALID_VIEWER_KIND"
   | "INVALID_VIEWER_SEAT"
@@ -128,12 +137,15 @@ import {
   listUserReplaysPage,
   MAX_REPLAY_BATCH_DELETE,
   MAX_REPLAY_FRAMES_PER_CHUNK,
+  type ReplayOutcome,
 } from "./replay-service.js";
 import {
   createPrivateRoom,
   createTeamSeries,
   getPrivateRoomForViewer,
   getRoomServiceMetrics,
+  MAX_OPS_PRUNE_DELETES,
+  pruneStaleRoomsAndSeries,
   redactPrivateRoomForViewer,
   getTeamSeriesForViewer,
   redactTeamSeriesForViewer,
@@ -336,46 +348,163 @@ function publicRpc(
   };
 }
 
+function collectHealthSnapshot(
+  nk: nkruntime.Nakama,
+  logger?: nkruntime.Logger,
+) {
+  const report = listInstalledPacksReport(nk, logger);
+  const packStats = getPackCacheStats();
+  const cpStats = getReplayCheckpointCacheStats();
+  const matchMetrics = getMatchRuntimeMetrics();
+  const roomMetrics = getRoomServiceMetrics();
+  return {
+    service: "multi-tcg-platform",
+    protocolVersion: PLATFORM_PROTOCOL_VERSION,
+    sdkApiVersion: SDK_API_VERSION,
+    packCount: report.packs.length,
+    skippedPackCount: report.skippedCount,
+    packs: report.packs.map((p) => `${p.packId}@${p.packVersion}`),
+    caches: {
+      packCacheCount: packStats.count,
+      packCacheMax: packStats.max,
+      packCacheEvictions: packStats.evictions,
+      checkpointCacheCount: cpStats.count,
+      checkpointCacheMax: cpStats.max,
+    },
+    metrics: {
+      activeMatches: matchMetrics.activeMatches,
+      syncRateLimited: matchMetrics.syncRateLimited,
+      matchesInitialized: matchMetrics.matchesInitialized,
+      matchesCompleted: matchMetrics.matchesCompleted,
+      matchLoopMaxMs: matchMetrics.matchLoopMaxMs,
+      waitingTimeoutForfeits: matchMetrics.waitingTimeoutForfeits,
+      replaySaveFailures: matchMetrics.replaySaveFailures,
+      seriesReportFailures: matchMetrics.seriesReportFailures,
+      casRetries: roomMetrics.casRetries,
+      staleLaunchRecoveries: roomMetrics.staleLaunchRecoveries,
+      seriesRestartRecoveries: roomMetrics.seriesRestartRecoveries,
+      packCacheHits: packStats.hits,
+      packCacheMisses: packStats.misses,
+      packs: packStats.packs,
+    },
+  };
+}
+
+export function escapePromLabelValue(value: string): string {
+  return value
+    .replace(/\r/g, "")
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, "\\n");
+}
+
+export function formatPrometheusMetrics(
+  nk: nkruntime.Nakama,
+  logger?: nkruntime.Logger,
+): string {
+  const snap = collectHealthSnapshot(nk, logger);
+  const m = snap.metrics;
+  const c = snap.caches;
+  const lines: string[] = [
+    "# TYPE tcg_active_matches gauge",
+    `tcg_active_matches ${m.activeMatches}`,
+    "# TYPE tcg_matches_initialized_total counter",
+    `tcg_matches_initialized_total ${m.matchesInitialized}`,
+    "# TYPE tcg_matches_completed_total counter",
+    `tcg_matches_completed_total ${m.matchesCompleted}`,
+    "# TYPE tcg_match_loop_max_ms gauge",
+    `tcg_match_loop_max_ms ${m.matchLoopMaxMs}`,
+    "# TYPE tcg_sync_rate_limited_total counter",
+    `tcg_sync_rate_limited_total ${m.syncRateLimited}`,
+    "# TYPE tcg_waiting_timeout_forfeits_total counter",
+    `tcg_waiting_timeout_forfeits_total ${m.waitingTimeoutForfeits}`,
+    "# TYPE tcg_replay_save_failures_total counter",
+    `tcg_replay_save_failures_total ${m.replaySaveFailures}`,
+    "# TYPE tcg_series_report_failures_total counter",
+    `tcg_series_report_failures_total ${m.seriesReportFailures}`,
+    "# TYPE tcg_cas_retries_total counter",
+    `tcg_cas_retries_total ${m.casRetries}`,
+    "# TYPE tcg_stale_launch_recoveries_total counter",
+    `tcg_stale_launch_recoveries_total ${m.staleLaunchRecoveries}`,
+    "# TYPE tcg_series_restart_recoveries_total counter",
+    `tcg_series_restart_recoveries_total ${m.seriesRestartRecoveries}`,
+    "# TYPE tcg_pack_cache_entries gauge",
+    `tcg_pack_cache_entries ${c.packCacheCount}`,
+    "# TYPE tcg_pack_cache_max gauge",
+    `tcg_pack_cache_max ${c.packCacheMax}`,
+    "# TYPE tcg_pack_cache_hits_total counter",
+    `tcg_pack_cache_hits_total ${m.packCacheHits}`,
+    "# TYPE tcg_pack_cache_misses_total counter",
+    `tcg_pack_cache_misses_total ${m.packCacheMisses}`,
+    "# TYPE tcg_pack_cache_evictions_total counter",
+    `tcg_pack_cache_evictions_total ${c.packCacheEvictions}`,
+    "# TYPE tcg_checkpoint_cache_entries gauge",
+    `tcg_checkpoint_cache_entries ${c.checkpointCacheCount}`,
+    "# TYPE tcg_checkpoint_cache_max gauge",
+    `tcg_checkpoint_cache_max ${c.checkpointCacheMax}`,
+    "# TYPE tcg_installed_packs gauge",
+    `tcg_installed_packs ${snap.packCount}`,
+    "# TYPE tcg_skipped_packs gauge",
+    `tcg_skipped_packs ${snap.skippedPackCount}`,
+  ];
+  const packIds = Object.keys(m.packs).sort();
+  if (packIds.length > 0) {
+    lines.push("# TYPE tcg_pack_loaded gauge");
+    for (let i = 0; i < packIds.length; i++) {
+      const pid = packIds[i]!;
+      const info = m.packs[pid]!;
+      lines.push(
+        `tcg_pack_loaded{pack_id="${escapePromLabelValue(pid)}"} ${info.loaded ? 1 : 0}`,
+      );
+    }
+    lines.push("# TYPE tcg_pack_load_count_total counter");
+    for (let i = 0; i < packIds.length; i++) {
+      const pid = packIds[i]!;
+      const info = m.packs[pid]!;
+      lines.push(
+        `tcg_pack_load_count_total{pack_id="${escapePromLabelValue(pid)}"} ${info.loadCount}`,
+      );
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
 export const rpcHealth: nkruntime.RpcFunction = publicRpc(
-  (nk, _payload, logger) => {
-    const report = listInstalledPacksReport(nk, logger);
-    const packStats = getPackCacheStats();
-    const cpStats = getReplayCheckpointCacheStats();
-    const matchMetrics = getMatchRuntimeMetrics();
-    const roomMetrics = getRoomServiceMetrics();
-    return rpcOk({
-      service: "multi-tcg-platform",
-      protocolVersion: PLATFORM_PROTOCOL_VERSION,
-      sdkApiVersion: SDK_API_VERSION,
-      packCount: report.packs.length,
-      skippedPackCount: report.skippedCount,
-      packs: report.packs.map((p) => `${p.packId}@${p.packVersion}`),
-      caches: {
-        packCacheCount: packStats.count,
-        packCacheMax: packStats.max,
-        packCacheEvictions: packStats.evictions,
-        checkpointCacheCount: cpStats.count,
-        checkpointCacheMax: cpStats.max,
-      },
-      metrics: {
-        activeMatches: matchMetrics.activeMatches,
-        syncRateLimited: matchMetrics.syncRateLimited,
-        matchesInitialized: matchMetrics.matchesInitialized,
-        matchesCompleted: matchMetrics.matchesCompleted,
-        matchLoopMaxMs: matchMetrics.matchLoopMaxMs,
-        waitingTimeoutForfeits: matchMetrics.waitingTimeoutForfeits,
-        replaySaveFailures: matchMetrics.replaySaveFailures,
-        seriesReportFailures: matchMetrics.seriesReportFailures,
-        casRetries: roomMetrics.casRetries,
-        staleLaunchRecoveries: roomMetrics.staleLaunchRecoveries,
-        seriesRestartRecoveries: roomMetrics.seriesRestartRecoveries,
-        packCacheHits: packStats.hits,
-        packCacheMisses: packStats.misses,
-        packs: packStats.packs,
-      },
-    });
-  },
+  (nk, _payload, logger) => rpcOk(collectHealthSnapshot(nk, logger)),
   "tcg_health",
+);
+
+export const rpcMetrics: nkruntime.RpcFunction = publicRpc(
+  (nk, _payload, logger) => formatPrometheusMetrics(nk, logger),
+  "tcg_metrics",
+);
+
+export const rpcOpsPruneRooms: nkruntime.RpcFunction = publicRpc(
+  (nk, payload) => {
+    const body = parseJsonPayload(payload);
+    const finishedTtlMs = optionalInteger(body, "finishedTtlMs", 0);
+    const abandonedTtlMs = optionalInteger(body, "abandonedTtlMs", 0);
+    const maxDeletes = optionalInteger(
+      body,
+      "maxDeletes",
+      1,
+      MAX_OPS_PRUNE_DELETES,
+    );
+    const maxScanPages = optionalInteger(body, "maxScanPages", 1, 20);
+    const roomCursor = optionalString(body, "roomCursor", 512);
+    const seriesCursor = optionalString(body, "seriesCursor", 512);
+    return rpcOk(
+      pruneStaleRoomsAndSeries(nk, Date.now(), {
+        ...(finishedTtlMs !== undefined ? { finishedTtlMs } : {}),
+        ...(abandonedTtlMs !== undefined ? { abandonedTtlMs } : {}),
+        ...(maxDeletes !== undefined ? { maxDeletes } : {}),
+        ...(maxScanPages !== undefined ? { maxScanPages } : {}),
+        ...(roomCursor ? { roomCursor } : {}),
+        ...(seriesCursor ? { seriesCursor } : {}),
+      }),
+    );
+  },
+  "tcg_ops_prune_rooms",
 );
 
 export const rpcListPacks: nkruntime.RpcFunction = publicRpc(
@@ -397,13 +526,14 @@ function authenticated(
     userId: string,
     body: Body,
     ctx: nkruntime.Context,
+    logger: nkruntime.Logger,
   ) => unknown,
   rpcName?: string,
 ): nkruntime.RpcFunction {
   return (ctx, logger, nk, payload) => {
     try {
       return rpcOk(
-        handler(nk, requireUserId(ctx), parseJsonPayload(payload), ctx),
+        handler(nk, requireUserId(ctx), parseJsonPayload(payload), ctx, logger),
       );
     } catch (error) {
       return rpcErr(error, logger, rpcName, ctx.userId);
@@ -491,9 +621,9 @@ export const rpcSeriesStatus = authenticated(
 );
 
 export const rpcSeriesRecover = authenticated(
-  (nk, userId, body) =>
+  (nk, userId, body, _ctx, logger) =>
     redactTeamSeriesForViewer(
-      recoverTeamSeries(nk, userId, requireString(body, "seriesCode")),
+      recoverTeamSeries(nk, userId, requireString(body, "seriesCode"), logger),
       userId,
     ),
   "tcg_series_recover",
@@ -538,10 +668,27 @@ export const rpcDeckDelete = authenticated(
 export const rpcReplayList = authenticated((nk, userId, body) => {
   const packId = optionalString(body, "packId");
   const formatId = optionalString(body, "formatId");
+  const outcomeRaw = optionalString(body, "outcome");
+  if (
+    outcomeRaw !== undefined &&
+    outcomeRaw !== "win" &&
+    outcomeRaw !== "loss" &&
+    outcomeRaw !== "draw"
+  ) {
+    invalid("outcome");
+  }
+  const sinceMs = optionalInteger(body, "sinceMs", 0);
+  const untilMs = optionalInteger(body, "untilMs", 0);
+  if (sinceMs !== undefined && untilMs !== undefined && sinceMs > untilMs) {
+    invalid("sinceMs");
+  }
   return listUserReplaysPage(nk, userId, {
     ...pagination(body),
     ...(packId ? { packId } : {}),
     ...(formatId ? { formatId } : {}),
+    ...(outcomeRaw ? { outcome: outcomeRaw as ReplayOutcome } : {}),
+    ...(sinceMs !== undefined ? { sinceMs } : {}),
+    ...(untilMs !== undefined ? { untilMs } : {}),
   });
 }, "tcg_replay_list");
 

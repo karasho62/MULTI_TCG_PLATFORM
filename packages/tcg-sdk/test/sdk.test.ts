@@ -3069,3 +3069,231 @@ test("Wave 11: pure-Node es5-ast-guard import, multi-frame ContinuationStack, ca
   recordPriorityPass(pw);
   assert.equal(remainingPriorityPasses(pw), 0);
 });
+
+test("Wave 12: ContinuousLayer prototype-key merge safety, [] vs null cancel abort semantics, and multi-frame ContinuationStack fuzz sweep", () => {
+  // 1) Prototype-safe accumulation across multi-layer ContinuousContribution statDeltas
+  const protoA: Record<string, number> = { toString: 2, constructor: 1 };
+  Object.defineProperty(protoA, "__proto__", {
+    value: 3,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  const protoB: Record<string, number> = { toString: 5, constructor: -1 };
+  Object.defineProperty(protoB, "__proto__", {
+    value: 4,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  const merged = mergeContinuousContributions([
+    { statDeltas: protoA, costDelta: -1 },
+    { statDeltas: protoB, costDelta: 2 },
+  ]);
+  assert.equal(merged.statDeltas.toString, 7);
+  assert.equal(merged.statDeltas.constructor, 0);
+  assert.equal(
+    Object.getOwnPropertyDescriptor(merged.statDeltas, "__proto__")?.value,
+    7,
+  );
+  assert.equal(
+    ({} as Record<string, unknown>).toString,
+    Object.prototype.toString,
+  );
+
+  // 2) [] vs null on cancelable + abortOnCancel choose_entities (min: 1 vs min: 0)
+  const r1: EntityRef = { entityId: "c1", generation: 0 };
+  const r2: EntityRef = { entityId: "c2", generation: 0 };
+  for (const min of [1, 0] as const) {
+    for (const answer of [null, []] as const) {
+      const f = createContinuationFrame({
+        frameId: `f-min-${min}`,
+        sourceRef: r1,
+        controllerSeat: 0,
+        cardId: "C1",
+        abilityId: "ab",
+        steps: [
+          fx.chooseEntities("pick", 0, { en: "Pick" }, [r1, r2], min, 2, {
+            cancelable: true,
+            abortOnCancel: true,
+          }),
+          fx.op("after_pick"),
+        ],
+      });
+      let afterRan = false;
+      const runCtx = {
+        state: {},
+        allocatePromptId: () => "p-cancel",
+        executeOp: () => {
+          afterRan = true;
+          return true;
+        },
+      };
+      const paused = advanceContinuation(f, runCtx);
+      assert.equal(paused.done, false);
+      assert.equal(resumeContinuation(f, "p-cancel", answer), true);
+      const done = advanceContinuation(f, runCtx);
+      assert.equal(done.done, true);
+      assert.equal(afterRan, min === 0 && answer !== null);
+    }
+  }
+
+  // 3) Deterministic seeded multi-frame ContinuationStack LCG fuzz sweep
+  const runStackSeed = (seedNum: number) => {
+    let rng = seedNum >>> 0;
+    const nextRand = () => {
+      rng = (Math.imul(1664525, rng) + 1013904223) >>> 0;
+      return rng;
+    };
+    let nextPromptId = 1;
+    let nextFrameId = 1;
+    const log: string[] = [];
+
+    const makeRandomSteps = (depth: number): EffectStep[] => {
+      const count = 2 + (nextRand() % 4);
+      const steps: EffectStep[] = [];
+      for (let i = 0; i < count; i++) {
+        const kind = nextRand() % 4;
+        if (kind === 0 && depth < 4) {
+          steps.push(fx.op(`spawn_${depth}_${i}`));
+        } else if (kind === 1) {
+          steps.push(
+            fx.chooseOption(
+              `opt_${i}`,
+              nextRand() % 4,
+              { en: "Choose" },
+              [
+                { id: "a", label: { en: "A" } },
+                { id: "b", label: { en: "B" } },
+              ],
+              {
+                cancelable: (nextRand() & 1) === 1,
+                abortOnCancel: (nextRand() & 2) !== 0,
+              },
+            ),
+          );
+          steps.push(fx.when(`opt_${i}`, [fx.op(`chosen_${depth}_${i}`)]));
+        } else if (kind === 2) {
+          steps.push(
+            fx.chooseEntities(
+              `ent_${i}`,
+              nextRand() % 4,
+              { en: "Targets" },
+              [r1, r2],
+              nextRand() % 2,
+              2,
+              {
+                cancelable: (nextRand() & 1) === 1,
+                abortOnCancel: (nextRand() & 2) !== 0,
+              },
+            ),
+          );
+        } else {
+          steps.push(fx.op(`work_${depth}_${i}`));
+        }
+      }
+      return steps;
+    };
+
+    let stack = createContinuationStack();
+    pushContinuationFrame(stack, {
+      frameId: `f-${nextFrameId++}`,
+      sourceRef: r1,
+      controllerSeat: 0,
+      cardId: "C-ROOT",
+      abilityId: "root",
+      steps: makeRandomSteps(0),
+    });
+
+    const ctx = {
+      state: { log },
+      allocatePromptId: () => `fp-${nextPromptId++}`,
+      executeOp: (
+        _st: { log: string[] },
+        op: string,
+        _p: Record<string, unknown>,
+        fr: ContinuationFrame,
+      ) => {
+        log.push(`${fr.frameId}:${op}`);
+        if (op.startsWith("spawn_") && stack.frames.length < 5) {
+          const depth = Number(op.split("_")[1]!) + 1;
+          pushContinuationFrame(stack, {
+            frameId: `f-${nextFrameId++}`,
+            sourceRef: r2,
+            controllerSeat: nextRand() % 4,
+            cardId: `C-${depth}`,
+            abilityId: `child-${depth}`,
+            steps: makeRandomSteps(depth),
+          });
+        }
+        return true;
+      },
+    };
+
+    let turns = 0;
+    while (turns++ < 200) {
+      const res = advanceContinuationStack(stack, ctx, 2000);
+      if (res.done) break;
+      const top = stack.frames[stack.frames.length - 1]!;
+      assert.equal(res.activeFrameId, top.frameId);
+
+      // JSON round-trip & rejected-answer immutability invariant
+      const beforeJson = JSON.stringify(stack);
+      const restored = JSON.parse(beforeJson) as typeof stack;
+      assert.equal(resumeContinuationStack(restored, "wrong-id", "a"), false);
+      if (res.prompt!.kind === "choose_option") {
+        assert.equal(
+          resumeContinuationStack(restored, res.prompt!.promptId, "invalid"),
+          false,
+        );
+      } else if (res.prompt!.kind === "select_entities") {
+        assert.equal(
+          resumeContinuationStack(restored, res.prompt!.promptId, [r1, r1]),
+          false,
+        );
+        assert.equal(
+          resumeContinuationStack(restored, res.prompt!.promptId, [
+            { entityId: "outside", generation: 0 },
+          ]),
+          false,
+        );
+      }
+      if (!res.prompt!.cancelable) {
+        assert.equal(
+          resumeContinuationStack(restored, res.prompt!.promptId, null),
+          false,
+        );
+      }
+      assert.equal(JSON.stringify(restored), beforeJson);
+      stack = restored;
+
+      const actionRoll = nextRand() % 5;
+      if (actionRoll === 0 && res.prompt!.cancelable) {
+        const c = cancelContinuation(stack, res.prompt!.promptId);
+        assert.equal(c.ok, true);
+        assert.equal(c.canceled, true);
+      } else if (actionRoll === 1) {
+        const fallback = res.prompt!.kind === "choose_option" ? "b" : [r1];
+        const t = timeoutContinuation(
+          stack,
+          res.prompt!.promptId,
+          (nextRand() & 1) === 1 ? fallback : undefined,
+        );
+        assert.equal(t.resolved, true);
+      } else {
+        const ans = res.prompt!.kind === "choose_option" ? "a" : [r1];
+        assert.equal(
+          resumeContinuationStack(stack, res.prompt!.promptId, ans),
+          true,
+        );
+      }
+    }
+
+    assert.equal(stack.frames.length, 0);
+    return log;
+  };
+
+  for (const seed of [101, 202, 303, 404]) {
+    assert.deepEqual(runStackSeed(seed), runStackSeed(seed));
+  }
+});

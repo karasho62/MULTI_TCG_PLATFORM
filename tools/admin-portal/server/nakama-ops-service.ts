@@ -7,8 +7,16 @@ import {
   sanitizeErrorText,
 } from "./command-utils.js";
 import type {
+  NakamaBatchDeleteResult,
   NakamaConnectionConfig,
+  NakamaHealthCaches,
+  NakamaHealthMetrics,
+  NakamaPackLoadMetrics,
   NakamaPackSummary,
+  NakamaPruneRoomsOptions,
+  NakamaPruneRoomsResult,
+  NakamaReplayListFilters,
+  NakamaReplayOutcome,
   NakamaStatusReport,
   StudioErrorCode,
 } from "./studio-types.js";
@@ -23,6 +31,28 @@ const JWT_EXPIRY_SKEW_MS = 15_000;
 const FALLBACK_TOKEN_TTL_MS = 45_000;
 const REPLAY_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const FORMAT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const MAX_REPLAY_BATCH_DELETE = 25;
+const MAX_PRUNE_ROOMS_DELETES = 100;
+const MAX_CURSOR_LEN = 512;
+const NAKAMA_METRICS_CACHE_TTL_MS = 2_000;
+const MAX_NAKAMA_METRICS_CACHE = 16;
+const VALID_REPLAY_OUTCOMES = new Set<NakamaReplayOutcome>([
+  "win",
+  "loss",
+  "draw",
+]);
+
+const NAKAMA_RPC_ERROR_STATUS: Partial<Record<StudioErrorCode, number>> = {
+  INVALID_REPLAY_ID: 400,
+  INVALID_REPLAY_IDS: 400,
+  INVALID_SERIES_CODE: 400,
+  INVALID_OUTCOME: 400,
+  INVALID_SINCE_MS: 400,
+  INVALID_UNTIL_MS: 400,
+  SERIES_NOT_FOUND: 404,
+  SERIES_ALREADY_STARTED: 409,
+  REPLAY_NOT_FOUND: 404,
+};
 
 type TokenCacheEntry = {
   endpointKey: string;
@@ -35,6 +65,114 @@ let inflightAuth: {
   endpointKey: string;
   promise: Promise<string>;
 } | null = null;
+
+type MetricsCacheEntry = {
+  text: string;
+  cachedAtMs: number;
+  epoch: number;
+};
+
+const inflightStatusRequests = new Map<string, Promise<NakamaStatusReport>>();
+const metricsCache = new Map<string, MetricsCacheEntry>();
+const inflightMetricsRequests = new Map<string, Promise<string>>();
+let nakamaReadCacheEpoch = 0;
+
+export function clearNakamaReadCache(): void {
+  nakamaReadCacheEpoch++;
+  metricsCache.clear();
+  inflightStatusRequests.clear();
+  inflightMetricsRequests.clear();
+}
+
+function nakamaEndpointKey(cfg: NakamaConnectionConfig): string {
+  return `${cfg.httpUrl.trim().replace(/\/+$/, "")}|${cfg.serverKey}`;
+}
+
+function toOptionalNumber(val: unknown): number | undefined {
+  return typeof val === "number" && Number.isFinite(val) ? val : undefined;
+}
+
+function normalizeNakamaCaches(raw: unknown): NakamaHealthCaches | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const packCacheCount = toOptionalNumber(raw.packCacheCount);
+  const packCacheMax = toOptionalNumber(raw.packCacheMax);
+  const packCacheEvictions = toOptionalNumber(raw.packCacheEvictions);
+  const checkpointCacheCount = toOptionalNumber(raw.checkpointCacheCount);
+  const checkpointCacheMax = toOptionalNumber(raw.checkpointCacheMax);
+  if (
+    packCacheCount === undefined ||
+    packCacheMax === undefined ||
+    packCacheEvictions === undefined ||
+    checkpointCacheCount === undefined ||
+    checkpointCacheMax === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    packCacheCount,
+    packCacheMax,
+    packCacheEvictions,
+    checkpointCacheCount,
+    checkpointCacheMax,
+  };
+}
+
+function normalizeNakamaMetrics(raw: unknown): NakamaHealthMetrics | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const numericFields = [
+    "activeMatches",
+    "syncRateLimited",
+    "matchesInitialized",
+    "matchesCompleted",
+    "matchLoopMaxMs",
+    "waitingTimeoutForfeits",
+    "replaySaveFailures",
+    "seriesReportFailures",
+    "casRetries",
+    "staleLaunchRecoveries",
+    "seriesRestartRecoveries",
+    "packCacheHits",
+    "packCacheMisses",
+  ] as const;
+  const parsedNumbers: Record<string, number> = {};
+  for (const key of numericFields) {
+    const num = toOptionalNumber(raw[key]);
+    if (num === undefined) return undefined;
+    parsedNumbers[key] = num;
+  }
+  const packs: Record<string, NakamaPackLoadMetrics> = Object.create(null);
+  if (isPlainObject(raw.packs)) {
+    for (const [packId, entry] of Object.entries(raw.packs)) {
+      if (!isPlainObject(entry)) continue;
+      if (
+        typeof entry.loaded === "boolean" &&
+        typeof entry.loadCount === "number" &&
+        Number.isFinite(entry.loadCount)
+      ) {
+        packs[packId] = {
+          loaded: entry.loaded,
+          loadCount: entry.loadCount,
+        };
+      }
+    }
+  }
+  return {
+    activeMatches: parsedNumbers.activeMatches!,
+    syncRateLimited: parsedNumbers.syncRateLimited!,
+    matchesInitialized: parsedNumbers.matchesInitialized!,
+    matchesCompleted: parsedNumbers.matchesCompleted!,
+    matchLoopMaxMs: parsedNumbers.matchLoopMaxMs!,
+    waitingTimeoutForfeits: parsedNumbers.waitingTimeoutForfeits!,
+    replaySaveFailures: parsedNumbers.replaySaveFailures!,
+    seriesReportFailures: parsedNumbers.seriesReportFailures!,
+    casRetries: parsedNumbers.casRetries!,
+    staleLaunchRecoveries: parsedNumbers.staleLaunchRecoveries!,
+    seriesRestartRecoveries: parsedNumbers.seriesRestartRecoveries!,
+    packCacheHits: parsedNumbers.packCacheHits!,
+    packCacheMisses: parsedNumbers.packCacheMisses!,
+    packs,
+  };
+}
 
 function computeTokenExpiresAtMs(token: string, nowMs = Date.now()): number {
   const parts = token.split(".");
@@ -229,8 +367,18 @@ export async function callNakamaRpc<T>(
       "error" in inner && typeof inner.error === "string"
         ? sanitizeErrorText(inner.error, [cfg.serverKey, token])
         : "Unknown RPC error";
-    if (inner.errorCode === "INVALID_REPLAY_ID") {
-      throw new StudioError(400, "INVALID_REPLAY_ID", errMsg);
+    const rawCode =
+      typeof inner.errorCode === "string" && inner.errorCode.trim() !== ""
+        ? inner.errorCode.trim()
+        : (errMsg.split(":")[0]?.trim() ?? "");
+    const mappedStatus = Object.prototype.hasOwnProperty.call(
+      NAKAMA_RPC_ERROR_STATUS,
+      rawCode,
+    )
+      ? NAKAMA_RPC_ERROR_STATUS[rawCode as StudioErrorCode]
+      : undefined;
+    if (mappedStatus !== undefined) {
+      throw new StudioError(mappedStatus, rawCode as StudioErrorCode, errMsg);
     }
     throw new StudioError(
       400,
@@ -241,50 +389,162 @@ export async function callNakamaRpc<T>(
   return inner.value as T;
 }
 
+async function fetchUnwrappedNakamaRpcText(
+  cfg: NakamaConnectionConfig,
+  rpcId: string,
+  allowRetry = true,
+): Promise<string> {
+  const httpUrl = validateHttpUrl(cfg.httpUrl, "nakama.httpUrl");
+  const token = await authenticateStudioDevice(cfg, false);
+  const { res, text: rawText } = await fetchNakamaText(
+    `${httpUrl}/v2/rpc/${encodeURIComponent(rpcId)}?unwrap`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    },
+    [cfg.serverKey, token],
+  );
+
+  if (res.status === 401 && allowRetry) {
+    await authenticateStudioDevice(cfg, true, token);
+    return fetchUnwrappedNakamaRpcText(cfg, rpcId, false);
+  }
+
+  if (!res.ok) {
+    throw new StudioError(
+      502,
+      "NAKAMA_RPC_HTTP_ERROR",
+      `Nakama RPC '${rpcId}' failed (HTTP ${res.status}): ${sanitizeErrorText(rawText, [cfg.serverKey, token]).slice(0, 300)}`,
+    );
+  }
+
+  if (!rawText || rawText.trim() === "") {
+    throw new StudioError(
+      502,
+      "NAKAMA_RPC_MALFORMED",
+      `Nakama RPC '${rpcId}' returned empty metrics output`,
+    );
+  }
+  return rawText.endsWith("\n") ? rawText : `${rawText}\n`;
+}
+
 export async function getNakamaStatus(
   registry: WorkspaceRegistry,
 ): Promise<NakamaStatusReport> {
   const cfg = registry.getSettings().nakama;
-  const checkedAt = new Date().toISOString();
+  const endpointKey = nakamaEndpointKey(cfg);
+  const inflight = inflightStatusRequests.get(endpointKey);
+  if (inflight) {
+    return inflight;
+  }
+
+  const run = (async (): Promise<NakamaStatusReport> => {
+    const checkedAt = new Date().toISOString();
+    try {
+      const health = await callNakamaRpc<{
+        service?: string;
+        protocolVersion?: string;
+        packCount?: number;
+        packs?: string[];
+        caches?: unknown;
+        metrics?: unknown;
+      }>(cfg, "tcg_health", {});
+
+      const list = await callNakamaRpc<{
+        packs?: NakamaPackSummary[];
+      }>(cfg, "tcg_list_packs", {});
+
+      const caches = normalizeNakamaCaches(health.caches);
+      const metrics = normalizeNakamaMetrics(health.metrics);
+
+      return {
+        online: true,
+        httpUrl: cfg.httpUrl,
+        consoleUrl: cfg.consoleUrl,
+        checkedAt,
+        ...(health.service !== undefined ? { service: health.service } : {}),
+        ...(health.protocolVersion !== undefined
+          ? { protocolVersion: health.protocolVersion }
+          : {}),
+        packCount: health.packCount ?? list.packs?.length ?? 0,
+        packRefs: Array.isArray(health.packs) ? health.packs : [],
+        packs: Array.isArray(list.packs) ? list.packs : [],
+        ...(caches !== undefined ? { caches } : {}),
+        ...(metrics !== undefined ? { metrics } : {}),
+      };
+    } catch (err) {
+      return {
+        online: false,
+        httpUrl: cfg.httpUrl,
+        consoleUrl: cfg.consoleUrl,
+        checkedAt,
+        packCount: 0,
+        packRefs: [],
+        packs: [],
+        error:
+          err instanceof Error
+            ? sanitizeErrorText(err.message, [cfg.serverKey])
+            : "Unable to reach Nakama HTTP endpoint",
+      };
+    }
+  })();
+
+  inflightStatusRequests.set(endpointKey, run);
   try {
-    const health = await callNakamaRpc<{
-      service?: string;
-      protocolVersion?: string;
-      packCount?: number;
-      packs?: string[];
-    }>(cfg, "tcg_health", {});
+    return await run;
+  } finally {
+    if (inflightStatusRequests.get(endpointKey) === run) {
+      inflightStatusRequests.delete(endpointKey);
+    }
+  }
+}
 
-    const list = await callNakamaRpc<{
-      packs?: NakamaPackSummary[];
-    }>(cfg, "tcg_list_packs", {});
+export async function getNakamaMetrics(
+  registry: WorkspaceRegistry,
+): Promise<string> {
+  const cfg = registry.getSettings().nakama;
+  const endpointKey = nakamaEndpointKey(cfg);
+  const nowMs = Date.now();
+  const cached = metricsCache.get(endpointKey);
+  if (cached && nowMs - cached.cachedAtMs < NAKAMA_METRICS_CACHE_TTL_MS) {
+    metricsCache.delete(endpointKey);
+    metricsCache.set(endpointKey, cached);
+    return cached.text;
+  }
 
-    return {
-      online: true,
-      httpUrl: cfg.httpUrl,
-      consoleUrl: cfg.consoleUrl,
-      checkedAt,
-      ...(health.service !== undefined ? { service: health.service } : {}),
-      ...(health.protocolVersion !== undefined
-        ? { protocolVersion: health.protocolVersion }
-        : {}),
-      packCount: health.packCount ?? list.packs?.length ?? 0,
-      packRefs: Array.isArray(health.packs) ? health.packs : [],
-      packs: Array.isArray(list.packs) ? list.packs : [],
-    };
-  } catch (err) {
-    return {
-      online: false,
-      httpUrl: cfg.httpUrl,
-      consoleUrl: cfg.consoleUrl,
-      checkedAt,
-      packCount: 0,
-      packRefs: [],
-      packs: [],
-      error:
-        err instanceof Error
-          ? sanitizeErrorText(err.message, [cfg.serverKey])
-          : "Unable to reach Nakama HTTP endpoint",
-    };
+  const inflight = inflightMetricsRequests.get(endpointKey);
+  if (inflight) {
+    return inflight;
+  }
+
+  const epochAtStart = nakamaReadCacheEpoch;
+  const run = fetchUnwrappedNakamaRpcText(cfg, "tcg_metrics").then((text) => {
+    if (nakamaReadCacheEpoch === epochAtStart) {
+      metricsCache.delete(endpointKey);
+      metricsCache.set(endpointKey, {
+        text,
+        cachedAtMs: Date.now(),
+        epoch: epochAtStart,
+      });
+      if (metricsCache.size > MAX_NAKAMA_METRICS_CACHE) {
+        const oldestKey = metricsCache.keys().next().value;
+        if (oldestKey !== undefined) metricsCache.delete(oldestKey);
+      }
+    }
+    return text;
+  });
+
+  inflightMetricsRequests.set(endpointKey, run);
+  try {
+    return await run;
+  } finally {
+    if (inflightMetricsRequests.get(endpointKey) === run) {
+      inflightMetricsRequests.delete(endpointKey);
+    }
   }
 }
 
@@ -423,6 +683,25 @@ export async function getNakamaSeriesStatus(
   });
 }
 
+export async function recoverNakamaSeries(
+  registry: WorkspaceRegistry,
+  seriesCode: string,
+): Promise<Record<string, unknown>> {
+  const code = validateNakamaIdentifier(
+    seriesCode,
+    "INVALID_SERIES_CODE",
+    "Series code",
+  ).toUpperCase();
+  const cfg = registry.getSettings().nakama;
+  const result = await callNakamaRpc<Record<string, unknown>>(
+    cfg,
+    "tcg_series_recover",
+    { seriesCode: code },
+  );
+  clearNakamaReadCache();
+  return result;
+}
+
 function validateStrictReplayId(replayId: string): string {
   const trimmed = validateNakamaIdentifier(
     replayId,
@@ -441,9 +720,9 @@ function validateStrictReplayId(replayId: string): string {
 
 export async function listNakamaReplays(
   registry: WorkspaceRegistry,
-  filters?: { packId?: string; formatId?: string },
+  filters?: NakamaReplayListFilters,
 ): Promise<{ replays: Array<Record<string, unknown>> }> {
-  const payload: Record<string, string> = {};
+  const payload: Record<string, string | number> = {};
   if (filters?.packId !== undefined && filters.packId.trim() !== "") {
     const packId = filters.packId.trim();
     if (!VALID_PACK_ID_RE.test(packId)) {
@@ -457,6 +736,47 @@ export async function listNakamaReplays(
       throw new StudioError(422, "VALIDATION_ERROR", "Invalid formatId filter");
     }
     payload.formatId = formatId;
+  }
+  if (filters?.outcome !== undefined) {
+    if (!VALID_REPLAY_OUTCOMES.has(filters.outcome)) {
+      throw new StudioError(
+        400,
+        "INVALID_OUTCOME",
+        "outcome must be 'win', 'loss', or 'draw'",
+      );
+    }
+    payload.outcome = filters.outcome;
+  }
+  if (filters?.sinceMs !== undefined) {
+    if (!Number.isSafeInteger(filters.sinceMs) || filters.sinceMs < 0) {
+      throw new StudioError(
+        400,
+        "INVALID_SINCE_MS",
+        "sinceMs must be a non-negative integer",
+      );
+    }
+    payload.sinceMs = filters.sinceMs;
+  }
+  if (filters?.untilMs !== undefined) {
+    if (!Number.isSafeInteger(filters.untilMs) || filters.untilMs < 0) {
+      throw new StudioError(
+        400,
+        "INVALID_UNTIL_MS",
+        "untilMs must be a non-negative integer",
+      );
+    }
+    payload.untilMs = filters.untilMs;
+  }
+  if (
+    typeof payload.sinceMs === "number" &&
+    typeof payload.untilMs === "number" &&
+    payload.sinceMs > payload.untilMs
+  ) {
+    throw new StudioError(
+      400,
+      "INVALID_SINCE_MS",
+      "sinceMs must be less than or equal to untilMs",
+    );
   }
   const cfg = registry.getSettings().nakama;
   return callNakamaRpc<{ replays: Array<Record<string, unknown>> }>(
@@ -495,5 +815,153 @@ export async function deleteNakamaReplay(
       `Replay '${trimmed}' was not found or is not owned by the Studio user`,
     );
   }
+  clearNakamaReadCache();
   return { deleted: true, replayId: trimmed };
+}
+
+export async function deleteNakamaReplaysBatch(
+  registry: WorkspaceRegistry,
+  replayIds: unknown,
+): Promise<NakamaBatchDeleteResult> {
+  if (
+    !Array.isArray(replayIds) ||
+    replayIds.length === 0 ||
+    replayIds.length > MAX_REPLAY_BATCH_DELETE
+  ) {
+    throw new StudioError(
+      400,
+      "INVALID_REPLAY_IDS",
+      `replayIds must be an array containing between 1 and ${MAX_REPLAY_BATCH_DELETE} replay IDs`,
+    );
+  }
+  const validatedIds: string[] = [];
+  for (let i = 0; i < replayIds.length; i++) {
+    const raw = replayIds[i];
+    if (typeof raw !== "string") {
+      throw new StudioError(
+        400,
+        "INVALID_REPLAY_ID",
+        "Each replayIds entry must be a string",
+      );
+    }
+    validatedIds.push(validateStrictReplayId(raw));
+  }
+  const cfg = registry.getSettings().nakama;
+  const result = await callNakamaRpc<{
+    deletedIds?: unknown;
+    missingIds?: unknown;
+  }>(cfg, "tcg_replay_delete", { replayIds: validatedIds });
+  clearNakamaReadCache();
+  return {
+    deletedIds: Array.isArray(result?.deletedIds)
+      ? result.deletedIds.filter((id): id is string => typeof id === "string")
+      : [],
+    missingIds: Array.isArray(result?.missingIds)
+      ? result.missingIds.filter((id): id is string => typeof id === "string")
+      : [],
+  };
+}
+
+function validateOptionalCursor(
+  raw: unknown,
+  fieldName: string,
+): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `${fieldName} must be a string`,
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > MAX_CURSOR_LEN || /[\r\n\0]/.test(trimmed)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      `${fieldName} is invalid or exceeds ${MAX_CURSOR_LEN} characters`,
+    );
+  }
+  return trimmed;
+}
+
+export async function pruneNakamaRooms(
+  registry: WorkspaceRegistry,
+  options: NakamaPruneRoomsOptions = {},
+): Promise<NakamaPruneRoomsResult> {
+  if (!isPlainObject(options)) {
+    throw new StudioError(
+      422,
+      "VALIDATION_ERROR",
+      "prune-rooms payload must be a JSON object",
+    );
+  }
+  const payload: Record<string, string | number> = {};
+  if (options.finishedTtlMs !== undefined) {
+    if (
+      !Number.isSafeInteger(options.finishedTtlMs) ||
+      options.finishedTtlMs < 0
+    ) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        "finishedTtlMs must be a non-negative safe integer",
+      );
+    }
+    payload.finishedTtlMs = options.finishedTtlMs;
+  }
+  if (options.abandonedTtlMs !== undefined) {
+    if (
+      !Number.isSafeInteger(options.abandonedTtlMs) ||
+      options.abandonedTtlMs < 0
+    ) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        "abandonedTtlMs must be a non-negative safe integer",
+      );
+    }
+    payload.abandonedTtlMs = options.abandonedTtlMs;
+  }
+  if (options.maxDeletes !== undefined) {
+    if (
+      !Number.isSafeInteger(options.maxDeletes) ||
+      options.maxDeletes < 1 ||
+      options.maxDeletes > MAX_PRUNE_ROOMS_DELETES
+    ) {
+      throw new StudioError(
+        422,
+        "VALIDATION_ERROR",
+        `maxDeletes must be an integer between 1 and ${MAX_PRUNE_ROOMS_DELETES}`,
+      );
+    }
+    payload.maxDeletes = options.maxDeletes;
+  }
+  const roomCursor = validateOptionalCursor(options.roomCursor, "roomCursor");
+  if (roomCursor !== undefined) payload.roomCursor = roomCursor;
+  const seriesCursor = validateOptionalCursor(
+    options.seriesCursor,
+    "seriesCursor",
+  );
+  if (seriesCursor !== undefined) payload.seriesCursor = seriesCursor;
+
+  const cfg = registry.getSettings().nakama;
+  const result = await callNakamaRpc<Record<string, unknown>>(
+    cfg,
+    "tcg_ops_prune_rooms",
+    payload,
+  );
+  clearNakamaReadCache();
+  return {
+    deletedRooms: toOptionalNumber(result?.deletedRooms) ?? 0,
+    deletedSeries: toOptionalNumber(result?.deletedSeries) ?? 0,
+    scanned: toOptionalNumber(result?.scanned) ?? 0,
+    ...(typeof result?.roomCursor === "string" && result.roomCursor !== ""
+      ? { roomCursor: result.roomCursor }
+      : {}),
+    ...(typeof result?.seriesCursor === "string" && result.seriesCursor !== ""
+      ? { seriesCursor: result.seriesCursor }
+      : {}),
+  };
 }

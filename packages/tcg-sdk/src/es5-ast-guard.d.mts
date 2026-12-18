@@ -1,15 +1,25 @@
 import type * as acorn from "acorn";
 
+/**
+ * Configuration options for ES5 Goja runtime stdlib AST validation.
+ */
 export type ValidateEs5RuntimeStdlibOptions = {
+  /** Human-readable bundle label prefixed to thrown validation errors. */
   readonly label?: string;
 };
 
+/**
+ * Shared Acorn parser options matching Nakama Goja strict ES5 scripts.
+ */
 export const ES5_PARSE_OPTIONS: Readonly<{
   ecmaVersion: 5;
   sourceType: "script";
   locations: true;
 }>;
 
+/**
+ * Parser callback compatible with `acorn.parse`.
+ */
 export type Es5ParseFunction = (
   code: string,
   options: acorn.Options,

@@ -27,8 +27,8 @@
     "test:scripts": "node --test scripts/test/*.test.mjs",
     "check:hygiene": "node scripts/check-ip-hygiene.mjs",
     "bench": "node scripts/run-perf-bench.mjs",
-    "format": "prettier --write \"packages/*/src/**/*.ts\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"packs/*/scripts/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\" \"nakama-server/scripts/*.mjs\" \"tools/*/server/**/*.ts\" \"tools/*/test/**/*.ts\" \"tools/*/web/src/**/*.{ts,tsx}\" \"tools/*/vite.config.ts\" \"scripts/*.mjs\" \"scripts/test/*.mjs\"",
-    "format:check": "prettier --check \"packages/*/src/**/*.ts\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"packs/*/scripts/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\" \"nakama-server/scripts/*.mjs\" \"tools/*/server/**/*.ts\" \"tools/*/test/**/*.ts\" \"tools/*/web/src/**/*.{ts,tsx}\" \"tools/*/vite.config.ts\" \"scripts/*.mjs\" \"scripts/test/*.mjs\"",
+    "format": "prettier --write \"packages/*/src/**/*.{ts,mts,mjs,d.mts}\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"packs/*/scripts/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\" \"nakama-server/scripts/*.mjs\" \"tools/*/server/**/*.ts\" \"tools/*/test/**/*.ts\" \"tools/*/web/src/**/*.{ts,tsx}\" \"tools/*/vite.config.ts\" \"scripts/*.mjs\" \"scripts/test/*.mjs\"",
+    "format:check": "prettier --check \"packages/*/src/**/*.{ts,mts,mjs,d.mts}\" \"packages/*/test/**/*.ts\" \"packs/*/src/**/*.ts\" \"packs/*/test/**/*.ts\" \"packs/*/scripts/*.ts\" \"nakama-server/src/**/*.ts\" \"nakama-server/test/**/*.ts\" \"nakama-server/scripts/*.mjs\" \"tools/*/server/**/*.ts\" \"tools/*/test/**/*.ts\" \"tools/*/web/src/**/*.{ts,tsx}\" \"tools/*/vite.config.ts\" \"scripts/*.mjs\" \"scripts/test/*.mjs\"",
     "ci:fast": "npm run typecheck && npm run build:packs && npm test && npm run build:server && npm run stage:packs && npm run build:studio"
   },
   "devDependencies": {

@@ -1035,6 +1035,63 @@ async function main() {
         };
       })(),
     },
+    {
+      id: "B5n",
+      name: "listUserReplaysPage(outcome+date) under 90 mixed-outcome replays",
+      softWarnMs: 5,
+      hardFailMs: 25,
+      fn: (() => {
+        const hOut = createMockNakama({ includeDemoElements: false });
+        for (let i = 0; i < 90; i++) {
+          const outcomeWin = i % 5 === 0;
+          saveMatchReplay(
+            hOut.nk,
+            {
+              ...replay500,
+              replayId: `b5n-${i}`,
+              recordedAtMs: 100_000 + i * 1_000,
+              actions: [],
+              gameOver: {
+                reason: "ko",
+                winningSeats: outcomeWin ? [0] : [1],
+                losingSeats: outcomeWin ? [1] : [0],
+              },
+            },
+            ["u0", "u1"],
+          );
+        }
+        return () => {
+          const origList = hOut.nk.storageList;
+          const origRead = hOut.nk.storageRead;
+          let listCalls = 0;
+          let readCalls = 0;
+          hOut.nk.storageList = (...args) => {
+            listCalls++;
+            return origList(...args);
+          };
+          hOut.nk.storageRead = (...args) => {
+            readCalls++;
+            return origRead(...args);
+          };
+          try {
+            const page = listUserReplaysPage(hOut.nk, "u0", {
+              outcome: "win",
+              sinceMs: 140_000,
+              untilMs: 189_000,
+              limit: 50,
+            });
+            if (page.replays.length !== 10 || readCalls > 0 || listCalls > 3) {
+              throw new Error(
+                `Unexpected B5n result: len=${page.replays.length}, readCalls=${readCalls}, listCalls=${listCalls}`,
+              );
+            }
+          } finally {
+            hOut.nk.storageList = origList;
+            hOut.nk.storageRead = origRead;
+          }
+        };
+      })(),
+    },
   ];
 
   await runPerfSuite("nakama-server", cases);

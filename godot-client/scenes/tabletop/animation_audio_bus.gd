@@ -22,6 +22,8 @@ var _sfx_pool: Array[AudioStreamPlayer] = []
 var _sfx_cursor: int = 0
 var _banner_queue: Array[Dictionary] = []
 var _banner_active: bool = false
+var last_cue: Dictionary = {}
+var cue_count: int = 0
 
 func _init() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -52,7 +54,10 @@ func _init() -> void:
 	_sfx_player = _sfx_pool[0]
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_EXIT_TREE:
+	if what == NOTIFICATION_ENTER_TREE:
+		if cosmetics != null and not cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+			cosmetics.cosmetics_changed.connect(_on_cosmetics_changed)
+	elif what == NOTIFICATION_EXIT_TREE:
 		if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
 			cosmetics.cosmetics_changed.disconnect(_on_cosmetics_changed)
 	if what == NOTIFICATION_EXIT_TREE or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree()):
@@ -124,9 +129,29 @@ func _on_banner_finished() -> void:
 		var next: Dictionary = _banner_queue.pop_front()
 		_display_banner(TcgUtils.as_string(next.get("text", "")), next.get("accent", TcgThemeFactory.BORDER_ACCENT))
 
-func play_tone(freq_hz: float = 520.0, duration_sec: float = 0.07) -> void:
-	if cosmetics != null and (cosmetics.sfx_muted or cosmetics.sfx_volume_pct <= 0):
+static func compute_tone_volume_db(pct: int) -> float:
+	var clamped := clampi(pct, 1, 100)
+	return -14.0 + linear_to_db(float(clamped) / 100.0)
+
+func should_play_tone() -> bool:
+	return cosmetics == null or (not cosmetics.sfx_muted and cosmetics.sfx_volume_pct > 0)
+
+func play_turn_chime() -> void:
+	play_tone(640.0, 0.08, "turn")
+
+func play_attack_cue() -> void:
+	play_tone(340.0, 0.09, "attack")
+
+func play_prompt_cue() -> void:
+	play_tone(520.0, 0.07, "prompt")
+
+func play_tone(freq_hz: float = 520.0, duration_sec: float = 0.07, cue_kind: String = "tone") -> void:
+	if not should_play_tone():
 		return
+	var pct := clampi(cosmetics.sfx_volume_pct, 1, 100) if cosmetics != null else 100
+	var vol_db := compute_tone_volume_db(pct)
+	last_cue = {"kind": cue_kind, "freq_hz": freq_hz, "duration_sec": duration_sec, "volume_db": vol_db}
+	cue_count += 1
 	if not is_inside_tree() or DisplayServer.get_name() == "headless" or _sfx_pool.is_empty():
 		return
 	var player: AudioStreamPlayer = null
@@ -141,8 +166,7 @@ func play_tone(freq_hz: float = 520.0, duration_sec: float = 0.07) -> void:
 	gen.mix_rate = 22050.0
 	gen.buffer_length = duration_sec + 0.05
 	player.stream = gen
-	var pct := clampi(cosmetics.sfx_volume_pct, 1, 100) if cosmetics != null else 100
-	player.volume_db = -14.0 + linear_to_db(float(pct) / 100.0)
+	player.volume_db = vol_db
 	player.play()
 	var pb := player.get_stream_playback() as AudioStreamGeneratorPlayback
 	if pb == null:

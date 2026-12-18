@@ -585,8 +585,12 @@ func _run_suite() -> void:
 		_assert(s_code != "" and (s_val.get("boards", []) as Array).size() == 3, "3on3 Team Series created with 3 boards (%s)" % s_code)
 		var status_res := await _rpc_await(session, "tcg_series_status", {"seriesCode": s_code})
 		_assert(bool(status_res["ok"]) and str((status_res["value"] as Dictionary).get("seriesCode", "")) == s_code, "tcg_series_status returned live series state")
+		var bad_rec := await _rpc_await(session, "tcg_series_recover", {"seriesCode": "ZZZZZZ"})
+		_assert(not bool(bad_rec["ok"]), "tcg_series_recover rejects unknown seriesCode")
+		var ok_rec := await _rpc_await(session, "tcg_series_recover", {"seriesCode": s_code})
+		_assert(bool(ok_rec["ok"]) and str((ok_rec["value"] as Dictionary).get("seriesCode", "")) == s_code, "tcg_series_recover returns live series state for member")
 
-	# 7. Live ReplayPlayerScene frame playback
+	# 7. Live ReplayPlayerScene frame playback + outcome filter + batch delete
 	shell._switch_page("replays")
 	var rp := shell.replay_scene
 	rp._replays.clear()
@@ -595,11 +599,13 @@ func _run_suite() -> void:
 	var got_replays := await _wait_until(func() -> bool: return rp._replays.size() > 0, 8.0)
 	_assert(got_replays, "ReplayPlayerScene fetched live replay list (%d replays)" % rp._replays.size())
 	if got_replays:
+		var target_del_id := ""
 		var pick_idx := 0
 		for ri in range(rp._filtered_replays.size()):
 			var entry := TcgUtils.as_dict(rp._filtered_replays[ri])
 			if TcgUtils.as_int(entry.get("actionCount", 0)) >= 2:
 				pick_idx = ri
+				target_del_id = str(entry.get("replayId", ""))
 				break
 		rp._on_replay_selected(pick_idx)
 		var got_frames := await _wait_until(func() -> bool: return rp._frames.size() >= 2, 8.0)
@@ -621,6 +627,14 @@ func _run_suite() -> void:
 				rp._viewer_opt.item_selected.emit(0)
 				var got_spec_view := await _wait_until(func() -> bool: return rp._render_count > pre_rc2 and not rp._frames.is_empty(), 8.0)
 				_assert(got_spec_view and not rp._surface._hand_panel.visible, "ReplayPlayerScene Spectator switch hides hand panel")
+		var out_loss_res := await _rpc_await(session, "tcg_replay_list", {"outcome": "loss"})
+		_assert(bool(out_loss_res["ok"]) and (out_loss_res["value"] as Dictionary).get("replays") is Array,
+			"tcg_replay_list supports live outcome filter ('loss')")
+		if target_del_id != "":
+			var batch_del_res := await _rpc_await(session, "tcg_replay_delete", {"replayIds": [target_del_id]})
+			var del_ids := TcgUtils.as_array(TcgUtils.as_dict(batch_del_res.get("value")).get("deletedIds"))
+			_assert(bool(batch_del_res["ok"]) and del_ids.has(target_del_id),
+				"tcg_replay_delete batch { replayIds } deleted live replay '%s'" % target_del_id)
 
 	# 8. Live EN -> JA -> ZH Locale Switching
 	shell.set_language("ja")

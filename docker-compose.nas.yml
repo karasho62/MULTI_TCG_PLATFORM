@@ -38,6 +38,12 @@ services:
       - /bin/sh
       - -ec
       - >-
+        for DIR in node_modules node_modules/acorn .local-packs nakama-server/dist packs/demo-elements/dist; do
+          if [ -e "$$DIR" ] && [ ! -w "$$DIR" ]; then
+            echo "PACK_STAGER_PERMS_ERROR: $$DIR is not writable by uid=$$(id -u) gid=$$(id -g). Run once: sudo chown -R $$(id -u):$$(id -g) node_modules .local-packs nakama-server/dist packs/demo-elements/dist packages/*/dist" >&2;
+            exit 1;
+          fi;
+        done;
         LOCK_HASH="$$(sha256sum package-lock.json | cut -d' ' -f1)";
         if [ "$$PACK_STAGER_FORCE_INSTALL" = "1" ] || [ ! -d node_modules/acorn ] || [ ! -f node_modules/.stager-lock.sha256 ] || [ "$$(cat node_modules/.stager-lock.sha256)" != "$$LOCK_HASH" ]; then
           npm ci &&
@@ -63,6 +69,7 @@ services:
       - "${NAKAMA_BIND_HOST:?Set NAKAMA_BIND_HOST in .env.nas}:${NAKAMA_HTTP_PORT:-7350}:7350"
       - "127.0.0.1:${NAKAMA_CONSOLE_PORT:-7351}:7351"
       - "127.0.0.1:${NAKAMA_GRPC_PORT:-7349}:7349"
+      - "127.0.0.1:${NAKAMA_METRICS_PORT:-9100}:9100"
     mem_limit: 1536m
     cpus: "2.0"
     logging:
@@ -89,7 +96,7 @@ services:
       STUDIO_SETTINGS_FILE: /data/studio.local.json
       STUDIO_NAKAMA_FROM_ENV: "1"
       STUDIO_EXTERNAL_PACKS_ROOT: "none"
-      STUDIO_ALLOWED_HOSTS: ${STUDIO_ALLOWED_HOSTS:-}
+      STUDIO_ALLOWED_HOSTS: "${STUDIO_ALLOWED_HOSTS:+${STUDIO_ALLOWED_HOSTS},}studio:4173,studio"
       STUDIO_ALLOWED_ORIGINS: ${STUDIO_ALLOWED_ORIGINS:-}
       NAKAMA_HTTP_URL: "http://nakama:${NAKAMA_INTERNAL_HTTP_PORT:-7350}"
       NAKAMA_CONSOLE_URL: "http://nakama:${NAKAMA_INTERNAL_CONSOLE_PORT:-7351}"
@@ -144,10 +151,13 @@ services:
   verify-runner:
     image: node:22-alpine
     profiles: ["ops"]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     working_dir: /work
     read_only: true
     environment:
       NAKAMA_HTTP_URL: "http://nakama:${NAKAMA_INTERNAL_HTTP_PORT:-7350}"
+      NAKAMA_SERVER_KEY: ${NAKAMA_SERVER_KEY:-}
+      STUDIO_URL: ${STUDIO_URL:-}
     volumes:
       - .:/work:ro
     entrypoint: ["node", "scripts/verify-deploy.mjs"]

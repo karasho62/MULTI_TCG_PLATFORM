@@ -16,6 +16,10 @@ import type {
   InboxScanResult,
   JobRecord,
   LlmGenerateResult,
+  NakamaBatchDeleteResult,
+  NakamaPruneRoomsOptions,
+  NakamaPruneRoomsResult,
+  NakamaReplayListFilters,
   NakamaStatusReport,
   PackAuditReport,
   PackDetail,
@@ -765,8 +769,20 @@ export const studioApi = {
       signal ? { signal } : undefined,
     );
   },
+  recoverNakamaSeries(
+    code: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return requestJson(
+      `/api/nakama/series/${encodeURIComponent(code)}/recover`,
+      {
+        method: "POST",
+        ...(signal ? { signal } : {}),
+      },
+    );
+  },
   listNakamaReplays(
-    paramsOrSignal?: { packId?: string; formatId?: string } | AbortSignal,
+    paramsOrSignal?: NakamaReplayListFilters | AbortSignal,
     maybeSignal?: AbortSignal,
   ): Promise<{ replays: Array<Record<string, unknown>> }> {
     const isSignal =
@@ -774,11 +790,16 @@ export const studioApi = {
       typeof (paramsOrSignal as AbortSignal).aborted === "boolean";
     const params = isSignal
       ? undefined
-      : (paramsOrSignal as { packId?: string; formatId?: string } | undefined);
+      : (paramsOrSignal as NakamaReplayListFilters | undefined);
     const signal = isSignal ? (paramsOrSignal as AbortSignal) : maybeSignal;
     const qs = new URLSearchParams();
     if (params?.packId) qs.set("packId", params.packId);
     if (params?.formatId) qs.set("formatId", params.formatId);
+    if (params?.outcome) qs.set("outcome", params.outcome);
+    if (typeof params?.sinceMs === "number" && Number.isFinite(params.sinceMs))
+      qs.set("sinceMs", String(params.sinceMs));
+    if (typeof params?.untilMs === "number" && Number.isFinite(params.untilMs))
+      qs.set("untilMs", String(params.untilMs));
     const query = qs.toString();
     return requestJson(
       query ? `/api/nakama/replays?${query}` : "/api/nakama/replays",
@@ -800,6 +821,26 @@ export const studioApi = {
   ): Promise<{ deleted: boolean; replayId: string }> {
     return requestJson(`/api/nakama/replays/${encodeURIComponent(replayId)}`, {
       method: "DELETE",
+      ...(signal ? { signal } : {}),
+    });
+  },
+  deleteNakamaReplaysBatch(
+    replayIds: string[],
+    signal?: AbortSignal,
+  ): Promise<NakamaBatchDeleteResult> {
+    return requestJson("/api/nakama/replays/batch-delete", {
+      method: "POST",
+      body: JSON.stringify({ replayIds }),
+      ...(signal ? { signal } : {}),
+    });
+  },
+  pruneNakamaRooms(
+    options: NakamaPruneRoomsOptions = {},
+    signal?: AbortSignal,
+  ): Promise<NakamaPruneRoomsResult> {
+    return requestJson("/api/nakama/ops/prune-rooms", {
+      method: "POST",
+      body: JSON.stringify(options),
       ...(signal ? { signal } : {}),
     });
   },

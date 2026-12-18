@@ -40,4 +40,6 @@ godot-client/export_presets.cfg
 *.log
 .tmp/
 .codex-tasks/
+.ci-diagnostics/
+ci-diagnostics/
 coverage/

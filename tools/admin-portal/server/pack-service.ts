@@ -479,7 +479,24 @@ const distFreshnessCache = new Map<
     result: { hasDist: boolean; distFreshness: DistFreshness };
   }
 >();
+const DIST_STAGE_FILE_ORDER = [
+  "manifest.json",
+  "board.json",
+  "catalog.json",
+  "client-pack.json",
+  "rules.es5.js",
+] as const;
+
 const distContentSha256Cache = new Map<
+  string,
+  {
+    distSig: string;
+    checkedAtMs: number;
+    sha256: string | null;
+  }
+>();
+
+const distStageSha256Cache = new Map<
   string,
   {
     distSig: string;
@@ -501,67 +518,109 @@ export function getPackCacheStats(): {
 export function clearDistFreshnessCache(packDir?: string): void {
   if (packDir) {
     const key = packLockKey(packDir);
+    const distKey = packLockKey(path.join(packDir, "dist"));
     distFreshnessCache.delete(key);
     distContentSha256Cache.delete(key);
-    distContentSha256Cache.delete(packLockKey(path.join(packDir, "dist")));
+    distContentSha256Cache.delete(distKey);
+    distStageSha256Cache.delete(key);
+    distStageSha256Cache.delete(distKey);
   } else {
     distFreshnessCache.clear();
     distContentSha256Cache.clear();
+    distStageSha256Cache.clear();
   }
 }
 
-export function getDirectoryContentSha256(targetDir: string): string | null {
+function getDirectorySha256WithFormat(
+  targetDir: string,
+  cache: Map<
+    string,
+    { distSig: string; checkedAtMs: number; sha256: string | null }
+  >,
+  fileOrder: readonly string[],
+  includeLengthPrefix: boolean,
+): string | null {
   const cacheKey = packLockKey(targetDir);
-  const filePaths = DIST_REQUIRED_FILES.map((file) =>
-    resolveInsideDir(targetDir, file),
-  );
+  const filePaths = fileOrder.map((file) => resolveInsideDir(targetDir, file));
   const sig = filePaths.map(statSignature).join("|");
   const nowMs = Date.now();
-  const cached = distContentSha256Cache.get(cacheKey);
+  const cached = cache.get(cacheKey);
   if (
     cached &&
     cached.distSig === sig &&
     nowMs - cached.checkedAtMs < DIST_FRESHNESS_TTL_MS
   ) {
-    distContentSha256Cache.delete(cacheKey);
-    distContentSha256Cache.set(cacheKey, cached);
+    cache.delete(cacheKey);
+    cache.set(cacheKey, cached);
     return cached.sha256;
   }
 
   let sha256: string | null = null;
   try {
     const hasher = crypto.createHash("sha256");
-    for (let i = 0; i < DIST_REQUIRED_FILES.length; i++) {
-      const file = DIST_REQUIRED_FILES[i]!;
+    for (let i = 0; i < fileOrder.length; i++) {
+      const file = fileOrder[i]!;
       const filePath = filePaths[i]!;
       if (!fs.statSync(filePath).isFile()) {
         throw new Error("missing");
       }
-      hasher.update(file);
-      hasher.update("\0");
-      hasher.update(fs.readFileSync(filePath));
-      hasher.update("\0");
+      const buf = fs.readFileSync(filePath);
+      if (includeLengthPrefix) {
+        hasher.update(`${file}\0${buf.length}\0`);
+        hasher.update(buf);
+      } else {
+        hasher.update(file);
+        hasher.update("\0");
+        hasher.update(buf);
+        hasher.update("\0");
+      }
     }
     sha256 = hasher.digest("hex");
   } catch {
     sha256 = null;
   }
 
-  distContentSha256Cache.delete(cacheKey);
-  distContentSha256Cache.set(cacheKey, {
+  cache.delete(cacheKey);
+  cache.set(cacheKey, {
     distSig: sig,
     checkedAtMs: nowMs,
     sha256,
   });
-  if (distContentSha256Cache.size > MAX_DIST_FRESHNESS_CACHE) {
-    const oldestKey = distContentSha256Cache.keys().next().value;
-    if (oldestKey !== undefined) distContentSha256Cache.delete(oldestKey);
+  if (cache.size > MAX_DIST_FRESHNESS_CACHE) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
   }
   return sha256;
 }
 
+export function getDirectoryContentSha256(targetDir: string): string | null {
+  return getDirectorySha256WithFormat(
+    targetDir,
+    distContentSha256Cache,
+    DIST_REQUIRED_FILES,
+    false,
+  );
+}
+
 export function getDistContentSha256(packDir: string): string | null {
   return getDirectoryContentSha256(resolveInsideDir(packDir, "dist"));
+}
+
+/**
+ * Computes the pack directory SHA-256 using `scripts/stage-packs.mjs`'s
+ * `computePackContentSha256` file order and length-prefixed framing.
+ */
+export function getDirectoryStageSha256(targetDir: string): string | null {
+  return getDirectorySha256WithFormat(
+    targetDir,
+    distStageSha256Cache,
+    DIST_STAGE_FILE_ORDER,
+    true,
+  );
+}
+
+export function getDistStageSha256(packDir: string): string | null {
+  return getDirectoryStageSha256(resolveInsideDir(packDir, "dist"));
 }
 
 function statSignature(filePath: string): string {

@@ -43,6 +43,8 @@ const minified = await esbuild.transform(transpiled, {
 // Unminified top-level Goja global declarations required by Nakama's AST callback extractor
 const globalWrapper = `
 var rpcHealth = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcHealth(ctx, logger, nk, payload); };
+var rpcMetrics = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcMetrics(ctx, logger, nk, payload); };
+var rpcOpsPruneRooms = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcOpsPruneRooms(ctx, logger, nk, payload); };
 var rpcListPacks = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcListPacks(ctx, logger, nk, payload); };
 var rpcGetPack = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcGetPack(ctx, logger, nk, payload); };
 var rpcRoomCreate = function(ctx, logger, nk, payload) { return TcgPlatformHost.rpcRoomCreate(ctx, logger, nk, payload); };
@@ -72,6 +74,8 @@ var matchSignal = function(ctx, logger, nk, dispatcher, tick, state, data) { ret
 
 var InitModule = function(ctx, logger, nk, initializer) {
   initializer.registerRpc("tcg_health", rpcHealth);
+  initializer.registerRpc("tcg_metrics", rpcMetrics);
+  initializer.registerRpc("tcg_ops_prune_rooms", rpcOpsPruneRooms);
   initializer.registerRpc("tcg_list_packs", rpcListPacks);
   initializer.registerRpc("tcg_get_pack", rpcGetPack);
   initializer.registerRpc("tcg_room_create", rpcRoomCreate);

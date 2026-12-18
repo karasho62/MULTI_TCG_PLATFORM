@@ -2,6 +2,9 @@ import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { clearPackCacheForTests, loadPack } from "../src/pack-registry.js";
 import {
+  DEFAULT_ABANDONED_ROOM_TTL_MS,
+  DEFAULT_FINISHED_ROOM_TTL_MS,
+  MAX_OPS_PRUNE_DELETES,
   STALE_LAUNCH_TTL_MS,
   createPrivateRoom,
   createTeamSeries,
@@ -12,12 +15,13 @@ import {
   getTeamSeries,
   joinPrivateRoom,
   joinTeamSeries,
+  pruneStaleRoomsAndSeries,
   recoverTeamSeries,
   rematchPrivateRoom,
   reportTeamSeriesBoardResult,
   resetRoomServiceMetricsForTests,
 } from "../src/room-service.js";
-import { createMockNakama } from "./mock-nakama.js";
+import { createMockLogger, createMockNakama } from "./mock-nakama.js";
 
 describe("room-service: private rooms", () => {
   afterEach(() => {
@@ -1673,6 +1677,176 @@ describe("room and series safeguards", () => {
     assert.equal(finalized.scoreA, 2);
     assert.equal(finalized.winnerTeam, "A");
     assert.equal(h.createdMatches.length, countBeforeFinal);
+  });
+
+  it("emits series_recovered structured log and prunes stale rooms/series safely with cursor pagination and CAS conflict tolerance", () => {
+    const h = createMockNakama();
+    const nk = h.nk;
+    const logger = createMockLogger();
+
+    const origMatchCreate = nk.matchCreate;
+    nk.matchCreate = (name, params) => {
+      const id = origMatchCreate(name, params);
+      h.setMatchSignal(id, () =>
+        JSON.stringify({ revision: 1, gameOver: null }),
+      );
+      return id;
+    };
+
+    // 1. Structured series_recovered log
+    const s = createTeamSeries(nk, "la0", {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      boardCount: 2,
+    });
+    joinTeamSeries(nk, "lb0", {
+      seriesCode: s.seriesCode,
+      team: "B",
+      boardIndex: 0,
+    });
+    joinTeamSeries(nk, "la1", {
+      seriesCode: s.seriesCode,
+      team: "A",
+      boardIndex: 1,
+    });
+    const running = joinTeamSeries(nk, "lb1", {
+      seriesCode: s.seriesCode,
+      team: "B",
+      boardIndex: 1,
+    });
+    h.setMatchSignal(running.boards[1]!.matchId!, () => {
+      throw new Error("Match not found");
+    });
+    recoverTeamSeries(nk, "lb1", s.seriesCode, logger);
+    assert.ok(
+      logger.entries.some(
+        (e) =>
+          e.level === "info" &&
+          String(e.args[0]).includes("series_recovered") &&
+          String(e.args[1]).includes(s.seriesCode),
+      ),
+    );
+
+    // 2. pruneStaleRoomsAndSeries across >100 live/expired rooms + CAS conflict preservation
+    const nowMs = 100_000_000;
+    const sysUid = "00000000-0000-0000-0000-000000000000";
+    for (let i = 0; i < 105; i++) {
+      const code = `0LIVE${String(i).padStart(3, "0")}`;
+      nk.storageWrite([
+        {
+          collection: "tcg_rooms",
+          key: code,
+          userId: sysUid,
+          value: {
+            roomCode: code,
+            packId: "demo-elements",
+            formatId: "demo-1v1",
+            roomMode: "multiplayer",
+            hostUserId: "u0",
+            seats: [],
+            matchId: null,
+            createdAtMs: nowMs - 1_000,
+          },
+          permissionRead: 0,
+          permissionWrite: 0,
+        },
+      ]);
+    }
+    for (let i = 0; i < 3; i++) {
+      const code = `ZOLD${i}`;
+      nk.storageWrite([
+        {
+          collection: "tcg_rooms",
+          key: code,
+          userId: sysUid,
+          value: {
+            roomCode: code,
+            packId: "demo-elements",
+            formatId: "demo-1v1",
+            roomMode: "multiplayer",
+            hostUserId: "u0",
+            seats: [],
+            matchId: i === 2 ? "live-room-match" : null,
+            createdAtMs: nowMs - DEFAULT_FINISHED_ROOM_TTL_MS - 1_000,
+          },
+          permissionRead: 0,
+          permissionWrite: 0,
+        },
+      ]);
+    }
+    h.setMatchSignal("live-room-match", () =>
+      JSON.stringify({ revision: 1, gameOver: null }),
+    );
+    // Expired finished series + active running series
+    nk.storageWrite([
+      {
+        collection: "tcg_team_series",
+        key: "ZSERFIN",
+        userId: sysUid,
+        value: {
+          seriesCode: "ZSERFIN",
+          packId: "demo-elements",
+          formatId: "demo-3on3",
+          hostUserId: "u0",
+          boardCount: 2,
+          boards: [],
+          status: "finished",
+          scoreA: 2,
+          scoreB: 0,
+          winnerTeam: "A",
+          createdAtMs: nowMs - DEFAULT_FINISHED_ROOM_TTL_MS - 1_000,
+        },
+        permissionRead: 0,
+        permissionWrite: 0,
+      },
+      {
+        collection: "tcg_team_series",
+        key: "ZSERRUN",
+        userId: sysUid,
+        value: {
+          seriesCode: "ZSERRUN",
+          packId: "demo-elements",
+          formatId: "demo-3on3",
+          hostUserId: "u0",
+          boardCount: 2,
+          boards: [],
+          status: "running",
+          scoreA: 0,
+          scoreB: 0,
+          winnerTeam: null,
+          createdAtMs: nowMs - DEFAULT_ABANDONED_ROOM_TTL_MS - 999_999,
+        },
+        permissionRead: 0,
+        permissionWrite: 0,
+      },
+    ]);
+
+    // First sweep with maxDeletes=1 prunes ZOLD0, preserves live room & running series, and supports roomCursor resume
+    const sweep1 = pruneStaleRoomsAndSeries(nk, nowMs, {
+      maxDeletes: 1,
+      maxScanPages: 5,
+    });
+    assert.equal(sweep1.deletedRooms, 1);
+    assert.equal(getPrivateRoom(nk, "ZOLD1").roomCode, "ZOLD1");
+
+    // Simulate concurrent modification (version conflict) on ZOLD1 while ZSERFIN still deletes cleanly
+    const origDelete = nk.storageDelete;
+    nk.storageDelete = (reqs) => {
+      if (reqs.some((r) => r.key === "ZOLD1")) {
+        throw new Error("Storage delete rejected: version check failed");
+      }
+      return origDelete(reqs);
+    };
+    const sweep2 = pruneStaleRoomsAndSeries(nk, nowMs, {
+      maxDeletes: MAX_OPS_PRUNE_DELETES,
+      maxScanPages: 5,
+    });
+    nk.storageDelete = origDelete;
+    assert.equal(sweep2.deletedRooms, 0);
+    assert.equal(sweep2.deletedSeries, 1);
+    assert.equal(getPrivateRoom(nk, "ZOLD1").roomCode, "ZOLD1");
+    assert.equal(getPrivateRoom(nk, "ZOLD2").roomCode, "ZOLD2");
+    assert.equal(getTeamSeries(nk, "ZSERRUN").status, "running");
   });
 });
 

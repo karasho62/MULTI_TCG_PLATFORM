@@ -62,6 +62,7 @@ jobs:
           NAKAMA_HTTP_KEY: ci-synthetic-http-key
         run: |
           node --check scripts/*.mjs scripts/test/*.mjs
+          sh -n scripts/nas-backup.sh
           npm run test:scripts
           docker compose config --quiet
           docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile stage --profile studio --profile tls --profile backup --profile ops config --quiet
@@ -187,7 +188,7 @@ jobs:
           NAKAMA_CONSOLE_PORT: "0"
           NAKAMA_GRPC_PORT: "0"
         run: |
-          mkdir -p .ci-diagnostics
+          mkdir -p ci-diagnostics
           docker compose up -d --wait --wait-timeout 90
           NAKAMA_ADDR="$(docker compose port nakama 7350 | head -n 1 | sed -e 's/^0\.0\.0\.0:/127.0.0.1:/' -e 's/^\[::\]:/127.0.0.1:/')"
           test -n "$NAKAMA_ADDR"
@@ -198,7 +199,7 @@ jobs:
         env:
           COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
           NAKAMA_SERVER_KEY: ci-synthetic-server-key
-          GODOT_LOG_FILE: .ci-diagnostics/godot-live-e2e.log
+          GODOT_LOG_FILE: ci-diagnostics/godot-live-e2e.log
         run: GODOT_BIN=/tmp/godot-4.3-stable/Godot_v4.3-stable_linux.x86_64 npm run test:godot-live
       - name: Set up Docker Buildx for Studio container caching
         uses: docker/setup-buildx-action@v3
@@ -215,11 +216,14 @@ jobs:
           NAKAMA_CONSOLE_SIGNING_KEY: ci-synthetic-signing-key-32ch
           NAKAMA_HTTP_KEY: ci-synthetic-http-key
           STUDIO_PORT: "4173"
+          STUDIO_ALLOWED_HOSTS: "127.0.0.1:4173,127.0.0.1:7443"
+          STUDIO_ALLOWED_ORIGINS: "https://127.0.0.1:7443"
         run: |
           docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio build studio
           docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio up -d --no-deps --wait --wait-timeout 60 studio
           STUDIO_URL="http://127.0.0.1:${STUDIO_PORT}" node scripts/verify-deploy.mjs --skip-nakama-smoke --json
           node scripts/verify-deploy.mjs --health-only --expect-packs 1 --expect-zero-skipped --json
+          docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile ops run --rm -e NAKAMA_SERVER_KEY="${NAKAMA_SERVER_KEY}" -e STUDIO_URL=http://studio:4173 verify-runner --health-only --expect-packs 1 --expect-zero-skipped --json
       - name: Exercise TLS proxy and NAS backup/restore smoke
         env:
           COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
@@ -235,6 +239,7 @@ jobs:
           NAKAMA_CONSOLE_PASSWORD: ci-synthetic-console-password
           NAKAMA_CONSOLE_SIGNING_KEY: ci-synthetic-signing-key-32ch
           NAKAMA_HTTP_KEY: ci-synthetic-http-key
+          TLS_ENABLE_STUDIO: "1"
         run: |
           mkdir -p /tmp/ci-tls
           openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
@@ -243,6 +248,18 @@ jobs:
           chmod 644 /tmp/ci-tls/cert.pem /tmp/ci-tls/key.pem
           docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile tls up -d --no-deps --wait --wait-timeout 60 tls-proxy
           NODE_EXTRA_CA_CERTS=/tmp/ci-tls/cert.pem NAKAMA_HTTP_URL="https://127.0.0.1:${NAKAMA_HTTPS_PORT}" node scripts/verify-deploy.mjs --health-only --expect-packs 1 --expect-zero-skipped --json
+          curl -sI --cacert /tmp/ci-tls/cert.pem "https://127.0.0.1:${NAKAMA_HTTPS_PORT}/studio" | tee /tmp/ci-studio-redirect.txt
+          grep -Eq "^HTTP/[0-9.]+ 301" /tmp/ci-studio-redirect.txt
+          grep -Fiq "location: /studio/" /tmp/ci-studio-redirect.txt
+          rm -f /tmp/ci-studio-redirect.txt
+          NODE_EXTRA_CA_CERTS=/tmp/ci-tls/cert.pem STUDIO_URL="https://127.0.0.1:${NAKAMA_HTTPS_PORT}/studio" node scripts/verify-deploy.mjs --skip-nakama-smoke --json
+          curl -fsS --cacert /tmp/ci-tls/cert.pem -H "Accept-Encoding: gzip" -D /tmp/ci-studio-cards.hdr -o /dev/null "https://127.0.0.1:${NAKAMA_HTTPS_PORT}/studio/api/packs/demo-elements/cards"
+          grep -Fiq "content-encoding: gzip" /tmp/ci-studio-cards.hdr
+          rm -f /tmp/ci-studio-cards.hdr
+          SSE_STATUS="$(curl -s --cacert /tmp/ci-tls/cert.pem -o /tmp/ci-studio-sse.json -w "%{http_code}" "https://127.0.0.1:${NAKAMA_HTTPS_PORT}/studio/api/jobs/nonexistent/stream")"
+          test "$SSE_STATUS" = "404"
+          grep -Fq "JOB_NOT_FOUND" /tmp/ci-studio-sse.json
+          rm -f /tmp/ci-studio-sse.json
           DUMP_PATH="$(node scripts/nas-backup.mjs backup --json | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); console.log(d.dumpPath)")"
           node scripts/nas-backup.mjs list --json
           NODE_EXTRA_CA_CERTS=/tmp/ci-tls/cert.pem NAKAMA_HTTP_URL="https://127.0.0.1:${NAKAMA_HTTPS_PORT}" node scripts/nas-backup.mjs restore --file "$DUMP_PATH" --expect-packs 1 --json
@@ -253,6 +270,9 @@ jobs:
           COMPOSE_PROJECT_NAME: tcg-ci-${{ github.run_id }}-${{ github.run_attempt }}
           POSTGRES_PASSWORD: ci-synthetic-db-password
           NAKAMA_BIND_HOST: "127.0.0.1"
+          NAKAMA_TLS_BIND_HOST: "127.0.0.1"
+          NAKAMA_HTTPS_PORT: "7443"
+          NAKAMA_TLS_CERT_DIR: /tmp/ci-tls
           NAKAMA_SERVER_KEY: ci-synthetic-server-key
           NAKAMA_SESSION_ENCRYPTION_KEY: ci-synthetic-session-enc-key-32ch
           NAKAMA_SESSION_REFRESH_KEY: ci-synthetic-refresh-enc-key-32ch
@@ -261,18 +281,26 @@ jobs:
           NAKAMA_CONSOLE_SIGNING_KEY: ci-synthetic-signing-key-32ch
           NAKAMA_HTTP_KEY: ci-synthetic-http-key
         run: |
-          mkdir -p .ci-diagnostics
-          docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio ps -a > .ci-diagnostics/compose-ps.txt || true
-          docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio logs --no-color --timestamps nakama postgres studio > .ci-diagnostics/compose-logs.txt || true
-          cat .ci-diagnostics/compose-ps.txt || true
-          tail -n 120 .ci-diagnostics/compose-logs.txt || true
+          mkdir -p ci-diagnostics
+          docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile studio --profile tls --profile stage ps -a > ci-diagnostics/compose-ps.txt || true
+          docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile studio --profile tls logs --no-color --timestamps nakama postgres studio tls-proxy > ci-diagnostics/compose-logs.txt || true
+          cat ci-diagnostics/compose-ps.txt || true
+          if [ -f ci-diagnostics/godot-live-e2e.log ]; then
+            echo "=== godot-live-e2e.log (tail 80) ==="
+            tail -n 80 ci-diagnostics/godot-live-e2e.log || true
+          fi
+          for SVC in nakama postgres studio tls-proxy; do
+            echo "=== $SVC logs (tail 60) ==="
+            docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile studio --profile tls logs --no-color --timestamps --tail 60 "$SVC" || true
+          done
       - name: Upload live E2E diagnostics artifact
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: live-docker-e2e-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 7
-          path: .ci-diagnostics/
+          include-hidden-files: true
+          path: ci-diagnostics/
           if-no-files-found: ignore
       - name: Tear down Docker stack
         if: always()

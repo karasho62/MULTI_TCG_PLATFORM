@@ -434,6 +434,8 @@ function formatAstError(label, message, node) {
  *
  * @param {import("acorn").Program} ast
  * @param {{ readonly label?: string }} [options]
+ * @returns {void}
+ * @throws {Error} When unguarded ES6+ runtime APIs or non-ES5 RegExp flags are found.
  */
 export function validateEs5RuntimeStdlib(ast, options) {
   const label =
@@ -929,6 +931,8 @@ export function validateEs5RuntimeStdlib(ast, options) {
  * @param {(code: string, options: typeof ES5_PARSE_OPTIONS) => import("acorn").Program} parseFn
  * @param {{ readonly label?: string }} [options]
  * @returns {import("acorn").Program}
+ * @throws {TypeError} When `parseFn` is not a function.
+ * @throws {Error} When `code` fails ES5 parsing or Goja ES5 stdlib checks.
  */
 export function parseAndValidateEs5(code, parseFn, options) {
   if (typeof parseFn !== "function") {

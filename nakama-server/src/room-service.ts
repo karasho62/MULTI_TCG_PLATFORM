@@ -76,9 +76,12 @@ function generateRoomCode(nk: nkruntime.Nakama): string {
   return code;
 }
 
-const MAX_CAS_RETRIES = 6;
+export const MAX_CAS_RETRIES = 6;
 const SERIES_CAS_RETRIES = 8;
 export const STALE_LAUNCH_TTL_MS = 15_000;
+export const DEFAULT_FINISHED_ROOM_TTL_MS = 24 * 3600_000;
+export const DEFAULT_ABANDONED_ROOM_TTL_MS = 6 * 3600_000;
+export const MAX_OPS_PRUNE_DELETES = 100;
 
 let casRetryCount = 0;
 let staleLaunchRecoveries = 0;
@@ -714,6 +717,7 @@ export function joinTeamSeries(
     deck?: DeckSubmission;
     recover?: boolean;
   },
+  logger?: nkruntime.Logger,
 ): TeamSeriesRecord {
   const result = retryCas(() => {
     const entry = readSeriesEntry(nk, input.seriesCode);
@@ -722,7 +726,8 @@ export function joinTeamSeries(
     const nowMs = Date.now();
     let recoveredStaleLaunch = false;
     let recoveredSeriesRestart = false;
-    let finalizedFromSignal = false;
+    let finalizedCount = 0;
+    let restartedCount = 0;
     if (series.status === "launching") {
       if (!isSeriesMember(series, userId))
         throw new Error("SERIES_ALREADY_STARTED");
@@ -732,6 +737,8 @@ export function joinTeamSeries(
           launch: false,
           recoveredStaleLaunch,
           recoveredSeriesRestart,
+          finalizedCount,
+          restartedCount,
         };
       }
       series.status = "recruiting";
@@ -747,6 +754,8 @@ export function joinTeamSeries(
           launch: false,
           recoveredStaleLaunch,
           recoveredSeriesRestart,
+          finalizedCount,
+          restartedCount,
         };
       }
       let needsRestartRecovery = false;
@@ -754,6 +763,7 @@ export function joinTeamSeries(
         if (b.winnerTeam !== null) continue;
         if (b.matchId === null) {
           needsRestartRecovery = true;
+          restartedCount++;
           continue;
         }
         const probe = inspectMatchState(nk, b.matchId);
@@ -766,29 +776,34 @@ export function joinTeamSeries(
               b.matchId,
             )
           ) {
-            finalizedFromSignal = true;
+            finalizedCount++;
           }
         } else if (!probe.alive) {
           b.matchId = null;
           needsRestartRecovery = true;
+          restartedCount++;
         }
       }
       if ((series.status as string) === "finished") {
-        if (finalizedFromSignal) writeSeries(nk, series, entry.version);
+        if (finalizedCount > 0) writeSeries(nk, series, entry.version);
         return {
           series,
           launch: false,
           recoveredStaleLaunch,
           recoveredSeriesRestart,
+          finalizedCount,
+          restartedCount,
         };
       }
       if (!needsRestartRecovery) {
-        if (finalizedFromSignal) writeSeries(nk, series, entry.version);
+        if (finalizedCount > 0) writeSeries(nk, series, entry.version);
         return {
           series,
           launch: false,
           recoveredStaleLaunch,
           recoveredSeriesRestart,
+          finalizedCount,
+          restartedCount,
         };
       }
       recoveredSeriesRestart = true;
@@ -800,6 +815,8 @@ export function joinTeamSeries(
         launch: true,
         recoveredStaleLaunch,
         recoveredSeriesRestart,
+        finalizedCount,
+        restartedCount,
       };
     }
     if (series.status !== "recruiting") {
@@ -810,6 +827,8 @@ export function joinTeamSeries(
         launch: false,
         recoveredStaleLaunch,
         recoveredSeriesRestart,
+        finalizedCount,
+        restartedCount,
       };
     }
     if (input.recover) {
@@ -825,10 +844,15 @@ export function joinTeamSeries(
           launch: false,
           recoveredStaleLaunch,
           recoveredSeriesRestart,
+          finalizedCount,
+          restartedCount,
         };
       }
       for (const b of series.boards) {
-        if (b.winnerTeam !== null || b.matchId === null) continue;
+        if (b.winnerTeam !== null || b.matchId === null) {
+          if (b.winnerTeam === null && b.matchId === null) restartedCount++;
+          continue;
+        }
         const probe = inspectMatchState(nk, b.matchId);
         if (probe.gameOver) {
           if (
@@ -839,10 +863,11 @@ export function joinTeamSeries(
               b.matchId,
             )
           ) {
-            finalizedFromSignal = true;
+            finalizedCount++;
           }
         } else if (!probe.alive) {
           b.matchId = null;
+          restartedCount++;
         }
       }
       if ((series.status as string) === "finished") {
@@ -852,6 +877,8 @@ export function joinTeamSeries(
           launch: false,
           recoveredStaleLaunch,
           recoveredSeriesRestart,
+          finalizedCount,
+          restartedCount,
         };
       }
       series.status = "launching";
@@ -862,6 +889,8 @@ export function joinTeamSeries(
         launch: true,
         recoveredStaleLaunch,
         recoveredSeriesRestart,
+        finalizedCount,
+        restartedCount,
       };
     }
     if (input.team !== "A" && input.team !== "B")
@@ -920,12 +949,29 @@ export function joinTeamSeries(
       launch: readyToLaunch,
       recoveredStaleLaunch,
       recoveredSeriesRestart,
+      finalizedCount,
+      restartedCount,
     };
   });
   if (result.recoveredStaleLaunch) staleLaunchRecoveries++;
   if (result.recoveredSeriesRestart) seriesRestartRecoveries++;
   const { series } = result;
-  if (!result.launch) return series;
+  if (!result.launch) {
+    if (
+      input.recover &&
+      (result.recoveredStaleLaunch ||
+        result.recoveredSeriesRestart ||
+        result.finalizedCount > 0)
+    ) {
+      logStructured(logger, "info", "series_recovered", {
+        seriesCode: series.seriesCode,
+        staleLaunch: result.recoveredStaleLaunch,
+        finalizedBoards: result.finalizedCount,
+        restartedBoards: result.restartedCount,
+      });
+    }
+    return series;
+  }
   const participants: string[] = [];
   for (const b of series.boards)
     participants.push(b.teamAUserId!, b.teamBUserId!);
@@ -1001,10 +1047,25 @@ export function joinTeamSeries(
         throw err;
       }
     }
-    return updateSeries(nk, series.seriesCode, (current) => {
+    const updated = updateSeries(nk, series.seriesCode, (current) => {
       if (current.status === "launching") current.status = "running";
       delete current.launchingAtMs;
     });
+    if (
+      input.recover &&
+      (result.recoveredStaleLaunch ||
+        result.recoveredSeriesRestart ||
+        result.finalizedCount > 0 ||
+        result.restartedCount > 0)
+    ) {
+      logStructured(logger, "info", "series_recovered", {
+        seriesCode: updated.seriesCode,
+        staleLaunch: result.recoveredStaleLaunch,
+        finalizedBoards: result.finalizedCount,
+        restartedBoards: result.restartedCount,
+      });
+    }
+    return updated;
   } catch (error) {
     try {
       updateSeries(nk, series.seriesCode, (current) => {
@@ -1021,13 +1082,19 @@ export function recoverTeamSeries(
   nk: nkruntime.Nakama,
   userId: string,
   seriesCode: string,
+  logger?: nkruntime.Logger,
 ): TeamSeriesRecord {
-  return joinTeamSeries(nk, userId, {
-    seriesCode,
-    team: "A",
-    boardIndex: 0,
-    recover: true,
-  });
+  return joinTeamSeries(
+    nk,
+    userId,
+    {
+      seriesCode,
+      team: "A",
+      boardIndex: 0,
+      recover: true,
+    },
+    logger,
+  );
 }
 
 // Board results may arrive while later boards are being created.
@@ -1239,4 +1306,168 @@ export function getTeamSeriesForViewer(
   if (!isSeriesMember(series, userId) && series.allowSpectators !== true)
     throw new Error("NOT_SERIES_MEMBER");
   return redactTeamSeriesForViewer(series, userId);
+}
+
+function deleteCollectedCasSafe(
+  nk: nkruntime.Nakama,
+  reqs: nkruntime.StorageDeleteRequest[],
+): number {
+  if (reqs.length === 0) return 0;
+  try {
+    nk.storageDelete(reqs);
+    return reqs.length;
+  } catch (error) {
+    if (!isVersionConflictError(error)) throw error;
+    let deleted = 0;
+    for (let i = 0; i < reqs.length; i++) {
+      try {
+        nk.storageDelete([reqs[i]!]);
+        deleted++;
+      } catch (innerErr) {
+        if (!isVersionConflictError(innerErr)) throw innerErr;
+      }
+    }
+    return deleted;
+  }
+}
+
+export function pruneStaleRoomsAndSeries(
+  nk: nkruntime.Nakama,
+  nowMs = Date.now(),
+  options: {
+    finishedTtlMs?: number;
+    abandonedTtlMs?: number;
+    maxDeletes?: number;
+    maxScanPages?: number;
+    roomCursor?: string;
+    seriesCursor?: string;
+  } = {},
+): {
+  deletedRooms: number;
+  deletedSeries: number;
+  scanned: number;
+  roomCursor?: string;
+  seriesCursor?: string;
+} {
+  const finishedTtlMs = options.finishedTtlMs ?? DEFAULT_FINISHED_ROOM_TTL_MS;
+  const abandonedTtlMs =
+    options.abandonedTtlMs ?? DEFAULT_ABANDONED_ROOM_TTL_MS;
+  const maxDeletes = options.maxDeletes ?? MAX_OPS_PRUNE_DELETES;
+  const maxScanPages = options.maxScanPages ?? 10;
+  if (!isSafeNonNegativeInt(finishedTtlMs))
+    throw new Error("INVALID_FINISHED_TTL_MS");
+  if (!isSafeNonNegativeInt(abandonedTtlMs))
+    throw new Error("INVALID_ABANDONED_TTL_MS");
+  if (
+    !isSafeNonNegativeInt(maxDeletes) ||
+    maxDeletes < 1 ||
+    maxDeletes > MAX_OPS_PRUNE_DELETES
+  ) {
+    throw new Error("INVALID_MAX_DELETES");
+  }
+  if (
+    !isSafeNonNegativeInt(maxScanPages) ||
+    maxScanPages < 1 ||
+    maxScanPages > 20
+  ) {
+    throw new Error("INVALID_MAX_SCAN_PAGES");
+  }
+
+  let scanned = 0;
+  const roomDeletes: nkruntime.StorageDeleteRequest[] = [];
+  let roomCursor = options.roomCursor;
+  for (
+    let page = 0;
+    page < maxScanPages && roomDeletes.length < maxDeletes;
+    page++
+  ) {
+    const prev = roomCursor;
+    const list = nk.storageList(SYSTEM_USER_ID, ROOM_COLLECTION, 100, prev);
+    const objs = list.objects ?? [];
+    let stoppedMidPage = false;
+    for (let i = 0; i < objs.length; i++) {
+      scanned++;
+      const obj = objs[i]!;
+      const room = obj.value as PrivateRoomRecord | undefined;
+      if (!room || typeof room !== "object") continue;
+      if (typeof room.createdAtMs !== "number") continue;
+      if (room.launchState === "launching" && !isLaunchStale(room, nowMs)) {
+        continue;
+      }
+      if (room.matchId && isMatchAlive(nk, room.matchId)) continue;
+      const ttl = room.matchId !== null ? finishedTtlMs : abandonedTtlMs;
+      if (nowMs - room.createdAtMs < ttl) continue;
+      roomDeletes.push({
+        collection: ROOM_COLLECTION,
+        key: obj.key,
+        userId: SYSTEM_USER_ID,
+        ...(obj.version ? { version: obj.version } : {}),
+      });
+      if (roomDeletes.length >= maxDeletes) {
+        if (i < objs.length - 1) stoppedMidPage = true;
+        break;
+      }
+    }
+    const next = list.cursor;
+    if (stoppedMidPage) {
+      roomCursor = prev;
+      break;
+    }
+    roomCursor = next && next !== prev ? next : undefined;
+    if (!roomCursor) break;
+  }
+
+  const deletedRooms = deleteCollectedCasSafe(nk, roomDeletes);
+  const remainingBudget = maxDeletes - roomDeletes.length;
+  const seriesDeletes: nkruntime.StorageDeleteRequest[] = [];
+  let seriesCursor = options.seriesCursor;
+  for (
+    let page = 0;
+    page < maxScanPages && seriesDeletes.length < remainingBudget;
+    page++
+  ) {
+    const prev = seriesCursor;
+    const list = nk.storageList(SYSTEM_USER_ID, SERIES_COLLECTION, 100, prev);
+    const objs = list.objects ?? [];
+    let stoppedMidPage = false;
+    for (let i = 0; i < objs.length; i++) {
+      scanned++;
+      const obj = objs[i]!;
+      const series = obj.value as TeamSeriesRecord | undefined;
+      if (!series || typeof series !== "object") continue;
+      if (typeof series.createdAtMs !== "number") continue;
+      if (series.status === "running") continue;
+      if (series.status === "launching" && !isLaunchStale(series, nowMs)) {
+        continue;
+      }
+      const ttl = series.status === "finished" ? finishedTtlMs : abandonedTtlMs;
+      if (nowMs - series.createdAtMs < ttl) continue;
+      seriesDeletes.push({
+        collection: SERIES_COLLECTION,
+        key: obj.key,
+        userId: SYSTEM_USER_ID,
+        ...(obj.version ? { version: obj.version } : {}),
+      });
+      if (seriesDeletes.length >= remainingBudget) {
+        if (i < objs.length - 1) stoppedMidPage = true;
+        break;
+      }
+    }
+    const next = list.cursor;
+    if (stoppedMidPage) {
+      seriesCursor = prev;
+      break;
+    }
+    seriesCursor = next && next !== prev ? next : undefined;
+    if (!seriesCursor) break;
+  }
+
+  const deletedSeries = deleteCollectedCasSafe(nk, seriesDeletes);
+  return {
+    deletedRooms,
+    deletedSeries,
+    scanned,
+    ...(roomCursor ? { roomCursor } : {}),
+    ...(seriesCursor ? { seriesCursor } : {}),
+  };
 }

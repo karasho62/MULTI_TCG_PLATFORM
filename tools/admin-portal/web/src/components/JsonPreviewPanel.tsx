@@ -1,8 +1,16 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useI18n } from "../i18n.js";
 
 const PREVIEW_CHUNK_CHARS = 16_000;
 const LARGE_JSON_WARN_BYTES = 512 * 1024;
+const MAX_HIGHLIGHT_SPANS = 200;
 
 type Props = {
   data: unknown;
@@ -10,6 +18,22 @@ type Props = {
   emptyText?: string;
   defaultCollapsed?: boolean;
 };
+
+function findMatchIndices(
+  haystackLower: string,
+  needleLower: string,
+): number[] {
+  if (!needleLower) return [];
+  const out: number[] = [];
+  let pos = 0;
+  while (pos <= haystackLower.length - needleLower.length) {
+    const found = haystackLower.indexOf(needleLower, pos);
+    if (found < 0) break;
+    out.push(found);
+    pos = found + needleLower.length;
+  }
+  return out;
+}
 
 function summarizeJson(data: unknown): string[] {
   if (data === null || typeof data !== "object" || Array.isArray(data)) {
@@ -48,6 +72,9 @@ export const JsonPreviewPanel = memo(function JsonPreviewPanel({
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [charLimit, setCharLimit] = useState(PREVIEW_CHUNK_CHARS);
   const [copied, setCopied] = useState(false);
+  const [clipboardError, setClipboardError] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
   const copyTimerRef = useRef<number | null>(null);
 
   const formatted = useMemo(() => {
@@ -55,11 +82,23 @@ export const JsonPreviewPanel = memo(function JsonPreviewPanel({
     return JSON.stringify(data, null, 2);
   }, [data]);
 
+  const lowerFormatted = useMemo(() => formatted.toLowerCase(), [formatted]);
+  const needleLower = searchQuery.trim().toLowerCase();
+  const matches = useMemo(
+    () => findMatchIndices(lowerFormatted, needleLower),
+    [lowerFormatted, needleLower],
+  );
+  const safeMatchIdx =
+    matches.length > 0 ? Math.min(activeMatchIdx, matches.length - 1) : 0;
+
   const summary = useMemo(() => summarizeJson(data), [data]);
 
   useEffect(() => {
     setCharLimit(PREVIEW_CHUNK_CHARS);
     setCollapsed(defaultCollapsed);
+    setSearchQuery("");
+    setActiveMatchIdx(0);
+    setClipboardError(false);
   }, [data, defaultCollapsed]);
 
   useEffect(() => {
@@ -84,16 +123,56 @@ export const JsonPreviewPanel = memo(function JsonPreviewPanel({
   const visibleText = isTruncated ? formatted.slice(0, charLimit) : formatted;
   const kbLabel = `${(totalChars / 1024).toFixed(1)} KB`;
 
+  const goToMatch = (nextIdx: number) => {
+    if (matches.length === 0) return;
+    const wrapped =
+      ((nextIdx % matches.length) + matches.length) % matches.length;
+    setActiveMatchIdx(wrapped);
+    const matchEnd = matches[wrapped]! + needleLower.length;
+    if (matchEnd > charLimit) {
+      setCharLimit(Math.min(totalChars, matchEnd + 512));
+    }
+  };
+
+  const renderedVisible = (() => {
+    if (!needleLower || matches.length === 0) return visibleText;
+    const nodes: ReactNode[] = [];
+    let cursor = 0;
+    let renderedMarks = 0;
+    for (let i = 0; i < matches.length; i++) {
+      const start = matches[i]!;
+      const end = start + needleLower.length;
+      if (start >= visibleText.length) break;
+      if (renderedMarks >= MAX_HIGHLIGHT_SPANS) break;
+      if (start > cursor) nodes.push(visibleText.slice(cursor, start));
+      const clippedEnd = Math.min(end, visibleText.length);
+      nodes.push(
+        <mark
+          key={start}
+          className={`json-match ${i === safeMatchIdx ? "active" : ""}`}
+        >
+          {visibleText.slice(start, clippedEnd)}
+        </mark>,
+      );
+      cursor = clippedEnd;
+      renderedMarks++;
+    }
+    if (cursor < visibleText.length) nodes.push(visibleText.slice(cursor));
+    return nodes;
+  })();
+
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(formatted);
+      setClipboardError(false);
       setCopied(true);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
       copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
     } catch {
-      /* clipboard permission denied */
+      setCopied(false);
+      setClipboardError(true);
     }
   };
 
@@ -118,6 +197,88 @@ export const JsonPreviewPanel = memo(function JsonPreviewPanel({
           ))}
         </div>
         <div className="row" style={{ gap: 6 }}>
+          {!collapsed && (
+            <>
+              <input
+                type="search"
+                aria-label={t("common.json.search_aria")}
+                placeholder={t("common.json.search_placeholder")}
+                value={searchQuery}
+                style={{ width: "min(180px, 100%)", padding: "4px 8px" }}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSearchQuery(val);
+                  setActiveMatchIdx(0);
+                  const nextNeedle = val.trim().toLowerCase();
+                  if (nextNeedle) {
+                    const firstPos = lowerFormatted.indexOf(nextNeedle);
+                    if (
+                      firstPos >= 0 &&
+                      firstPos + nextNeedle.length > charLimit
+                    ) {
+                      setCharLimit(
+                        Math.min(
+                          totalChars,
+                          firstPos + nextNeedle.length + 512,
+                        ),
+                      );
+                    }
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (
+                    e.nativeEvent.isComposing ||
+                    e.keyCode === 229 ||
+                    e.key === "Process"
+                  ) {
+                    return;
+                  }
+                  if (e.key === "Escape" && searchQuery) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSearchQuery("");
+                    setActiveMatchIdx(0);
+                  } else if (e.key === "Enter" && matches.length > 0) {
+                    e.preventDefault();
+                    goToMatch(e.shiftKey ? safeMatchIdx - 1 : safeMatchIdx + 1);
+                  }
+                }}
+              />
+              {needleLower && (
+                <>
+                  <button
+                    type="button"
+                    className="sm"
+                    disabled={matches.length === 0}
+                    onClick={() => goToMatch(safeMatchIdx - 1)}
+                  >
+                    {t("common.json.prev_match")}
+                  </button>
+                  <button
+                    type="button"
+                    className="sm"
+                    disabled={matches.length === 0}
+                    onClick={() => goToMatch(safeMatchIdx + 1)}
+                  >
+                    {t("common.json.next_match")}
+                  </button>
+                  <span
+                    className="muted mono"
+                    role="status"
+                    aria-live="polite"
+                    style={{ fontSize: 11.5 }}
+                  >
+                    {matches.length > 0
+                      ? t("common.json.match_count", {
+                          current: safeMatchIdx + 1,
+                          total: matches.length,
+                        })
+                      : t("common.json.no_matches")}
+                  </span>
+                </>
+              )}
+            </>
+          )}
           {!collapsed && isTruncated && (
             <>
               <button
@@ -148,12 +309,22 @@ export const JsonPreviewPanel = memo(function JsonPreviewPanel({
           >
             {copied ? t("common.copied") : `${t("common.copy")} JSON`}
           </button>
+          {clipboardError && (
+            <span
+              className="muted"
+              role="status"
+              aria-live="polite"
+              style={{ fontSize: 11.5, color: "var(--err)" }}
+            >
+              {t("common.clipboard_unavailable")}
+            </span>
+          )}
         </div>
       </div>
 
       {!collapsed && (
         <div className="console" role="region" tabIndex={0} aria-label={label}>
-          {visibleText}
+          {renderedVisible}
           {isTruncated &&
             `\n... [truncated ${((totalChars - charLimit) / 1024).toFixed(1)} KB remaining — click +16 KB or Show Full JSON]`}
         </div>

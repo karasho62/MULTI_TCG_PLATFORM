@@ -991,3 +991,41 @@ tr.selected td:first-child {
     border: 1px solid CanvasText;
   }
 }
+
+mark.json-match {
+  background: rgba(251, 191, 36, 0.28);
+  color: var(--text);
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+mark.json-match.active {
+  background: rgba(56, 189, 248, 0.42);
+  outline: 1px solid var(--accent);
+}
+
+.studio-diff-list {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 12px;
+}
+
+.studio-diff-row {
+  display: grid;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.studio-runtime-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}

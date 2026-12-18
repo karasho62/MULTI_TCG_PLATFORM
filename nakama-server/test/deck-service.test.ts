@@ -919,5 +919,58 @@ describe("deck versions and paging", () => {
       deck: ember,
     });
     assert.equal(updated.name, "Updated At Cap");
+
+    // Malformed string cursors and cross-user deckId + expectedVersion stay safe & isolated
+    for (const badCursor of ["p:NaN:x", "p:-1:x", "p:999:x", "legacy:"]) {
+      assert.doesNotThrow(() =>
+        listUserDecksPage(h.nk, "u-cap", { cursor: badCursor, limit: 10 }),
+      );
+      assert.doesNotThrow(() =>
+        listUserDecksPage(h.nk, "u-cap", {
+          packId: "demo-elements",
+          cursor: badCursor,
+          limit: 10,
+        }),
+      );
+    }
+    assert.equal(
+      listUserDecksPage(h.nk, "u-cap", { cursor: "p:999:x", limit: 10 }).decks
+        .length,
+      0,
+    );
+
+    const userADeck = saveUserDeck(h.nk, "u-iso-a", {
+      deckId: "shared-deck-id",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "Owner A",
+      deck: ember,
+    });
+    // Cross-user save with user A's expectedVersion fails CAS; saving without version stays isolated in user B's namespace
+    assert.throws(
+      () =>
+        saveUserDeck(h.nk, "u-iso-b", {
+          deckId: "shared-deck-id",
+          packId: "demo-elements",
+          formatId: "demo-1v1",
+          name: "Hijack B",
+          expectedVersion: userADeck.version!,
+          deck: ember,
+        }),
+      /version check failed/,
+    );
+    const userBDeck = saveUserDeck(h.nk, "u-iso-b", {
+      deckId: "shared-deck-id",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "Owner B",
+      deck: ember,
+    });
+    assert.equal(userBDeck.name, "Owner B");
+    assert.equal(
+      listUserDecksPage(h.nk, "u-iso-a", { packId: "demo-elements" }).decks[0]
+        ?.name,
+      "Owner A",
+    );
   });
 });
