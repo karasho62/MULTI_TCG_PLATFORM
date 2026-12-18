@@ -63,8 +63,9 @@ export function parseVerifyArgs(argv) {
     maxSeriesReportFailures: null,
     expectStudioStagedPacks: null,
     checkMetrics: false,
+    nakamaPromUrl: null,
     maxBackupAgeHours: null,
-    backupDir: "backups",
+    backupDir: null,
     skipStudio: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -161,6 +162,16 @@ export function parseVerifyArgs(argv) {
       const val = arg.slice(11);
       if (!val) throw new Error("Missing value for --env-file");
       opts.envFile = val;
+    } else if (arg === "--nakama-prom-url") {
+      const val = argv[++i];
+      if (!val || val.startsWith("-")) {
+        throw new Error("Missing value for --nakama-prom-url");
+      }
+      opts.nakamaPromUrl = normalizeNakamaHttpUrl(val, "--nakama-prom-url");
+    } else if (arg.startsWith("--nakama-prom-url=")) {
+      const val = arg.slice(18);
+      if (!val) throw new Error("Missing value for --nakama-prom-url");
+      opts.nakamaPromUrl = normalizeNakamaHttpUrl(val, "--nakama-prom-url");
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -568,6 +579,52 @@ export async function verifyNakamaHealth(env = process.env, options = {}) {
   };
 }
 
+export async function verifyNakamaPromEndpoint(
+  promUrl,
+  timeoutMs = 10_000,
+  redactSecret = null,
+) {
+  const url = normalizeNakamaHttpUrl(promUrl, "--nakama-prom-url");
+  let res;
+  try {
+    res = await fetch(url, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    if (err?.name === "TimeoutError") {
+      throw new Error(
+        `Nakama Prometheus request timed out after ${timeoutMs}ms at ${url}`,
+        { cause: err },
+      );
+    }
+    throw new Error(
+      `Nakama Prometheus request failed at ${url} (${err?.message || err})`,
+      { cause: err },
+    );
+  }
+  const text = await res.text();
+  if (res.status !== 200) {
+    throw new Error(
+      `Nakama Prometheus endpoint returned HTTP ${res.status} at ${url}: ${text.slice(0, 200)}`,
+    );
+  }
+  if (!text.includes("process_resident_memory_bytes")) {
+    throw new Error(
+      `Nakama Prometheus endpoint missing "process_resident_memory_bytes" at ${url}`,
+    );
+  }
+  if (
+    typeof redactSecret === "string" &&
+    redactSecret.length >= 6 &&
+    text.includes(redactSecret)
+  ) {
+    throw new Error(
+      `Nakama Prometheus endpoint reflected a secret credential at ${url}`,
+    );
+  }
+  return { ok: true, promUrl: url };
+}
+
 export function deriveNakamaHttpUrlFromBindEnv(env = {}) {
   const explicit =
     typeof env.NAKAMA_HTTP_URL === "string" ? env.NAKAMA_HTTP_URL.trim() : "";
@@ -682,23 +739,56 @@ export async function runVerifyDeploy(options = {}) {
     });
   }
 
+  let nakamaProm = null;
+  const rawPromUrl =
+    typeof options.nakamaPromUrl === "string" && options.nakamaPromUrl.trim()
+      ? options.nakamaPromUrl.trim()
+      : typeof mergedEnv.NAKAMA_PROM_URL === "string" &&
+          mergedEnv.NAKAMA_PROM_URL.trim()
+        ? mergedEnv.NAKAMA_PROM_URL.trim()
+        : null;
+  if (rawPromUrl) {
+    const promTimeoutMs = resolvePositiveTimeoutMs(
+      mergedEnv.NAKAMA_HTTP_TIMEOUT_MS,
+      10_000,
+      "NAKAMA_HTTP_TIMEOUT_MS",
+    );
+    nakamaProm = await verifyNakamaPromEndpoint(
+      rawPromUrl,
+      promTimeoutMs,
+      mergedEnv.NAKAMA_SERVER_KEY,
+    );
+  }
+
   let backupHealth = null;
   if (
     options.maxBackupAgeHours !== null &&
     options.maxBackupAgeHours !== undefined
   ) {
     const { verifyBackupHealth } = await import("./nas-backup.mjs");
+    const envBackupDir =
+      typeof mergedEnv.NAS_BACKUP_DIR === "string" &&
+      mergedEnv.NAS_BACKUP_DIR.trim()
+        ? mergedEnv.NAS_BACKUP_DIR.trim()
+        : null;
     backupHealth = verifyBackupHealth({
       root,
-      backupDir: options.backupDir || "backups",
+      backupDir: options.backupDir || envBackupDir || "backups",
       maxAgeHours: options.maxBackupAgeHours,
       ...(options.nowFn ? { nowFn: options.nowFn } : {}),
     });
   }
 
-  if (!envResult && !nakamaSmoke && !nakamaHealth && !studio && !backupHealth) {
+  if (
+    !envResult &&
+    !nakamaSmoke &&
+    !nakamaHealth &&
+    !nakamaProm &&
+    !studio &&
+    !backupHealth
+  ) {
     throw new Error(
-      "Nothing selected to verify: enable Nakama smoke/health, set STUDIO_URL, pass --max-backup-age-hours, or pass --env-file / --require-non-default-env",
+      "Nothing selected to verify: enable Nakama smoke/health, pass --nakama-prom-url, set STUDIO_URL, pass --max-backup-age-hours, or pass --env-file / --require-non-default-env",
     );
   }
 
@@ -708,6 +798,7 @@ export async function runVerifyDeploy(options = {}) {
     envChecked: envResult,
     nakamaSmoke,
     nakamaHealth,
+    nakamaProm,
     studio,
     backupHealth,
   };
@@ -744,8 +835,8 @@ async function main() {
   }
   if (opts.help) {
     console.log(
-      "Usage: node scripts/verify-deploy.mjs [--env-file <path>] [--require-non-default-env] [--health-only] [--expect-packs <n>] [--expect-pack-ids <csv>] [--expect-zero-skipped] [--check-metrics] [--max-replay-save-failures <n>] [--max-series-report-failures <n>] [--expect-studio-staged-packs <n>] [--max-backup-age-hours <n>] [--backup-dir <dir>] [--skip-nakama-smoke] [--skip-studio] [--json] [--help]\n" +
-        "Validates non-default NAS secrets, checks Nakama health/pack IDs/metrics or runs scripts/nakama-smoke.mjs, checks backup freshness, and probes STUDIO_URL when set.",
+      "Usage: node scripts/verify-deploy.mjs [--env-file <path>] [--require-non-default-env] [--health-only] [--expect-packs <n>] [--expect-pack-ids <csv>] [--expect-zero-skipped] [--check-metrics] [--nakama-prom-url <url>] [--max-replay-save-failures <n>] [--max-series-report-failures <n>] [--expect-studio-staged-packs <n>] [--max-backup-age-hours <n>] [--backup-dir <dir>] [--skip-nakama-smoke] [--skip-studio] [--json] [--help]\n" +
+        "Validates non-default NAS secrets, checks Nakama health/pack IDs/metrics or runs scripts/nakama-smoke.mjs, probes Prometheus metrics, checks backup freshness, and probes STUDIO_URL when set.",
     );
     process.exit(0);
   }
@@ -765,6 +856,11 @@ async function main() {
       if (report.nakamaHealth) {
         console.log(
           `✔ Nakama tcg_health verified (packs=${report.nakamaHealth.packCount}, skipped=${report.nakamaHealth.skippedPackCount ?? "n/a"})`,
+        );
+      }
+      if (report.nakamaProm) {
+        console.log(
+          `✔ Nakama Prometheus verified at ${report.nakamaProm.promUrl}`,
         );
       }
       if (report.studio) {

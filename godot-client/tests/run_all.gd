@@ -88,6 +88,7 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 	await _test_wave12_series_batch_and_polish(assets)
 	await _test_wave13_a11y_scale_and_resilience(assets)
 	await _test_wave14_delta_offline_and_export(assets)
+	await _test_wave15_cosmetics_card_prompt_and_shell(assets)
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -135,6 +136,10 @@ func _test_i18n() -> void:
 		"table.banner_rejected", "table.banner_rpc_error", "table.banner_offline", "table.viewing_seat_fmt",
 		"replay.bookmark_add", "replay.bookmark_remove", "replay.bookmark_prev", "replay.bookmark_next",
 		"replay.tooltip_scrubber_step_fmt", "replay.export_json", "replay.import_json", "replay.json_title",
+		"cosmetics.tooltip_playmat", "cosmetics.tooltip_sleeve", "cosmetics.tooltip_square", "cosmetics.tooltip_autopay",
+		"cosmetics.tooltip_mute", "cosmetics.tooltip_ui_scale", "cosmetics.tooltip_high_contrast",
+		"cosmetics.tooltip_reduced_motion", "cosmetics.tooltip_asset_root", "cosmetics.tooltip_reload_art",
+		"cosmetics.tooltip_reset", "prompt.auto_suggested_tag", "prompt.clear_selection",
 	]:
 		_assert(TcgI18n.UI_STRINGS.has(scene_key), "UI_STRINGS contains referenced key %s" % scene_key)
 	var key_rx := RegEx.new()
@@ -5885,5 +5890,164 @@ func _test_wave14_delta_offline_and_export(assets: PackAssetLoader) -> void:
 	vp.queue_free()
 	await process_frame
 	for path in [w14_settings, w14_profile, w14_bookmarks]:
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+func _test_wave15_cosmetics_card_prompt_and_shell(assets: PackAssetLoader) -> void:
+	var nonce := "%d_%d" % [OS.get_process_id(), Time.get_ticks_usec()]
+	var w15_settings := "user://w15-settings-%s.cfg" % nonce
+	var w15_profile := "user://w15-profile-%s.cfg" % nonce
+	var w15_bookmarks := "user://w15-bookmarks-%s.cfg" % nonce
+
+	var vp := SubViewport.new()
+	vp.size = Vector2i(1280, 760)
+	root.add_child(vp)
+
+	var packed: PackedScene = load("res://scenes/app_shell.tscn")
+	var shell := packed.instantiate() as AppShell
+	shell.settings_path_override = w15_settings
+	shell.profile_path_override = w15_profile
+	vp.add_child(shell)
+	await process_frame
+	shell.replay_scene.bookmarks_path = w15_bookmarks
+
+	var cos := shell.cosmetics
+	var cs := shell.cosmetics_scene
+
+	# 1. CosmeticsScene: un-applied path reset, wrap, 1.3x headroom, 3-locale tooltips
+	shell._switch_page("cosmetics")
+	cs._asset_root_edit.text = "user://unapplied-w15"
+	cs._reset_btn.pressed.emit()
+	_assert(cs._asset_root_edit.text == "user://asset-packs",
+		"Wave15 CosmeticsScene reset restores un-applied _asset_root_edit text")
+	_assert(cs._reset_btn.focus_neighbor_bottom == cs._reset_btn.get_path_to(cs._playmat_opt),
+		"Wave15 CosmeticsScene wraps _reset_btn bottom focus cleanly to _playmat_opt")
+	cs._volume_slider.value = 40.0
+	cs._mute_check.button_pressed = true
+	cs._ui_scale_opt.select(3) # 1.3x
+	cs._ui_scale_opt.item_selected.emit(3)
+	await process_frame
+	_assert(cos.sfx_volume_pct == 40 and cos.sfx_muted and is_equal_approx(TcgThemeFactory.ui_scale, 1.3),
+		"Wave15 CosmeticsScene widgets drive volume/mute/1.3x state")
+	_assert(cs._panel.custom_minimum_size.x > 560.0 and cs._pm_lbl.custom_minimum_size.x > 180.0,
+		"Wave15 CosmeticsScene scales panel & labels proportionally at 1.3x")
+	for loc in ["en", "ja", "zh"]:
+		shell.set_language(loc)
+		_assert(cs._playmat_opt.tooltip_text != "" and cs._reset_btn.tooltip_text != "",
+			"Wave15 CosmeticsScene exposes localized tooltip_text for %s" % loc)
+	shell.set_language("en")
+
+	# 2. CardView: focus ring across setup(), _hovered vs focus_exited, live cosmetics_changed
+	var cv := CardView.new()
+	vp.add_child(cv)
+	cv.setup("sample", {"ref": {"entityId": "w15-c1"}, "cardId": "missing"}, shell.i18n, assets, cos)
+	cv.grab_focus()
+	cv._on_hover_enter()
+	cv.setup("sample", {"ref": {"entityId": "w15-c1"}, "cardId": "missing"}, shell.i18n, assets, cos)
+	var sb_focus := cv.get_theme_stylebox("panel") as StyleBoxFlat
+	_assert(sb_focus != null and sb_focus.border_color == Color("#f8fafc"),
+		"Wave15 CardView preserves white focus ring across setup() refresh")
+	cv._on_focus_exit()
+	_assert(cv.z_index == 10,
+		"Wave15 CardView keeps hover z_index when focus exits while pointer hovers")
+	cv._on_hover_exit()
+	cos.set_ui_scale(1.3)
+	_assert(cv._title_label.get_theme_font_size("font_size") == TcgThemeFactory.scaled_font(11),
+		"Wave15 CardView rescales typography on cosmetics_changed without setup()")
+	cv.queue_free()
+
+	# 3. PromptOverlay: shrinking candidate focus clamp, pay_cost hints & Clear, en/ja/zh submit
+	var po := PromptOverlay.new()
+	po.bind_cosmetics(cos)
+	vp.add_child(po)
+	var base_p := {
+		"promptId": "w15-p1", "kind": "select_entities", "min": 1, "max": 2,
+		"candidateRefs": [{"entityId": "e1"}, {"entityId": "e2"}, {"entityId": "e3"}],
+	}
+	po.show_prompt(base_p, shell.i18n, [], {}, assets)
+	await process_frame
+	po._options_box.get_child(2).grab_focus()
+	po.show_prompt({
+		"promptId": "w15-p1", "kind": "select_entities", "min": 1, "max": 2,
+		"candidateRefs": [{"entityId": "e1"}, {"entityId": "e2"}],
+	}, shell.i18n, [], {}, assets)
+	await process_frame
+	_assert(vp.gui_get_focus_owner() == po._options_box.get_child(1),
+		"Wave15 PromptOverlay clamps shrinking candidate focus index 2 -> 1")
+	po.show_prompt({
+		"promptId": "w15-pay", "kind": "pay_cost", "amount": 2,
+		"poolRefs": [{"entityId": "r1"}, {"entityId": "r2"}],
+		"suggestedRefs": [{"entityId": "r1"}, {"entityId": "r2"}],
+		"allowManualOverride": true,
+	}, shell.i18n, [], {}, assets, true)
+	await process_frame
+	_assert(shell.i18n.tr_key("prompt.auto_suggested_tag").strip_edges() in po._hint_label.text
+		and po._clear_btn != null and po._clear_btn.visible,
+		"Wave15 PromptOverlay shows pay_cost auto-suggested tag & Clear button")
+	po._clear_btn.pressed.emit()
+	_assert(po.get_selected_refs().is_empty(), "Wave15 PromptOverlay Clear empties selected refs")
+	po.queue_free()
+
+	# 4. AppShell modal bypass, top-bar 1.3x, InspectorPanel focus recovery, AnimationAudioBus matrix
+	shell._switch_page("tabletop")
+	_assert(shell._title_lbl.get_theme_font_size("font_size") == TcgThemeFactory.scaled_font(14),
+		"Wave15 AppShell scales top-bar title font with ui_scale")
+	var art_dlg := shell.tabletop_scene._inspector._art_dialog
+	art_dlg.show()
+	var tab_ev := InputEventKey.new()
+	tab_ev.keycode = KEY_TAB
+	tab_ev.ctrl_pressed = true
+	tab_ev.pressed = true
+	shell._input(tab_ev)
+	_assert(shell._active_page_id == "tabletop",
+		"Wave15 AppShell blocks Ctrl+Tab while _art_dialog modal is visible")
+	art_dlg.hide()
+
+	var bus := AnimationAudioBus.new()
+	bus.cosmetics = cos
+	vp.add_child(bus)
+	cos.set_sfx_muted(false); cos.set_sfx_volume(100)
+	_assert(bus.should_play_tone(), "Wave15 should_play_tone returns true when unmuted and volume > 0")
+	cos.set_sfx_volume(0)
+	_assert(not bus.should_play_tone(), "Wave15 should_play_tone returns false at 0% volume")
+	cos.set_sfx_volume(50); cos.set_sfx_muted(true)
+	_assert(not bus.should_play_tone(), "Wave15 should_play_tone returns false when muted")
+	bus.cosmetics = null
+	_assert(bus.should_play_tone(), "Wave15 should_play_tone allows audio cue when cosmetics is null")
+	bus.cosmetics = cos
+	bus.show_banner("W15 Multi-line\n1.3x Banner Test", TcgThemeFactory.GLOW_SHIELD)
+	_assert(bus._banner.anchor_bottom - bus._banner.anchor_top >= 0.17 and bus._banner.custom_minimum_size.y >= 56.0,
+		"Wave15 AnimationAudioBus expands banner vertical bounds at 1.3x")
+	bus.queue_free()
+
+	# InspectorPanel focus_neighbor_left + departing quick-action recovery
+	var insp := shell.tabletop_scene._inspector
+	var quick_proj := {
+		"packId": "sample", "revision": 10, "turnNumber": 1, "phase": "main",
+		"viewer": {"kind": "seat", "seatIndex": 0}, "seats": [{"seatIndex": 0}, {"seatIndex": 1}],
+		"legalActions": {"actions": [{"intentKind": "play_card", "label": {"en": "Play Unit"}}]},
+	}
+	insp.update_match_state(quick_proj, false, 0)
+	insp.set_surface_focus_target(shell.tabletop_scene._surface)
+	_assert(insp._quick_actions_box.get_child_count() == 1,
+		"Wave15 InspectorPanel builds quick action button for play_card")
+	var qa_btn := insp._quick_actions_box.get_child(0) as Button
+	qa_btn.grab_focus()
+	await process_frame
+	insp.update_match_state({"packId": "sample", "revision": 11, "turnNumber": 2, "phase": "main",
+		"viewer": {"kind": "seat", "seatIndex": 0}, "seats": [{"seatIndex": 0}, {"seatIndex": 1}],
+		"legalActions": {"actions": []}}, false, 0)
+	await process_frame
+	_assert(insp.get_primary_focus_control().focus_neighbor_left != NodePath(""),
+		"Wave15 InspectorPanel preserves _surface_focus_target across update_match_state()")
+
+	# Cleanup & restore globals
+	cos.reset_defaults()
+	TcgThemeFactory.ui_scale = 1.0
+	TcgThemeFactory.high_contrast = false
+	vp.remove_child(shell); shell.queue_free()
+	vp.queue_free()
+	await process_frame
+	for path in [w15_settings, w15_profile, w15_bookmarks]:
 		if FileAccess.file_exists(path):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))

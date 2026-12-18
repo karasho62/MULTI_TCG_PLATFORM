@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   adjacentActiveSeats,
   AuthorityOwner,
+  buildNPatternOrder,
   buildReplayTimelineChunk,
   canonicalJson,
   expandReplayTimelineChunk,
@@ -15,6 +16,8 @@ import {
   sha256,
   sha256FirstUint32,
   validateDeckAgainstFormat,
+  validateFormatSeatRing,
+  validateSeatRing,
   type CardCatalog,
   type DeckSubmission,
   type FormatPolicy,
@@ -377,6 +380,96 @@ let b1iLastStep = -1;
 let b1iLastChunk: ReturnType<typeof buildReplayTimelineChunk> | null = null;
 let b1hLastHex = "";
 let b1hLastU32 = 0;
+
+let b1jReady = false;
+let b1jChecks = 0;
+let b1jSeats4: SeatStatus[] = [];
+let b1jSeats8: SeatStatus[] = [];
+let b1jTeams4: TeamConfig[] = [];
+let b1jCatalog: CardCatalog;
+let b1jFormat4: FormatPolicy;
+let b1jFormat8: FormatPolicy;
+let b1jDeck: DeckSubmission;
+
+function b1jSetup(): void {
+  if (b1jReady) return;
+  b1jSeats4 = [0, 1, 2, 3].map((seatIndex) => ({
+    seatIndex,
+    playerId: `b1j-p${seatIndex}`,
+    eliminated: false,
+  }));
+  b1jSeats8 = Array.from({ length: 8 }, (_, seatIndex) => ({
+    seatIndex,
+    playerId: `b1j-f${seatIndex}`,
+    eliminated: false,
+  }));
+  b1jTeams4 = [
+    { teamId: "team-a", seats: [0, 2], leaderSeat: 0 },
+    { teamId: "team-b", seats: [1, 3], leaderSeat: 1 },
+  ];
+  const cards: CardCatalog["cards"] = {};
+  const main: string[] = [];
+  const reserve: string[] = [];
+  for (let i = 0; i < 20; i++) {
+    const cid = `B1J-${i}`;
+    cards[cid] = {
+      cardId: cid,
+      name: { en: `Card ${i}` },
+      cardType: "unit",
+      setId: "B1J",
+      colors: ["red"],
+      cost: 1,
+      stats: { ap: 1, hp: 1 },
+      traits: [],
+      keywords: [],
+    };
+    for (let copy = 0; copy < 3; copy++) main.push(cid);
+    if (i < 12) reserve.push(cid);
+  }
+  b1jCatalog = { packId: "b1j", packVersion: "1.0.0", cards };
+  b1jFormat4 = {
+    formatId: "b1j-2v2",
+    name: { en: "2v2" },
+    seatCount: 4,
+    minSeats: 4,
+    turnSchedule: "simultaneous_team",
+    roomKind: "single_table",
+    teams: b1jTeams4,
+    deckRules: {
+      sections: [
+        {
+          sectionId: "main",
+          label: { en: "Main" },
+          minCards: 40,
+          maxCards: 60,
+          maxCopiesPerCard: 4,
+          allowedCardTypes: ["unit"],
+        },
+        {
+          sectionId: "reserve",
+          label: { en: "Reserve" },
+          minCards: 0,
+          maxCards: 15,
+          maxCopiesPerCard: 4,
+          allowedCardTypes: ["unit"],
+        },
+      ],
+    },
+    banlist: {},
+  };
+  b1jFormat8 = {
+    formatId: "b1j-ffa8",
+    name: { en: "FFA 8" },
+    seatCount: 8,
+    minSeats: 2,
+    turnSchedule: "alternating_seat",
+    roomKind: "single_table",
+    deckRules: b1jFormat4.deckRules,
+    banlist: {},
+  };
+  b1jDeck = { sections: { main, reserve } };
+  b1jReady = true;
+}
 
 await runPerfSuite("platform-kernel", [
   {
@@ -808,6 +901,37 @@ await runPerfSuite("platform-kernel", [
         deltaBytes,
         fullBytes: b1iFullBytes,
       };
+    },
+  },
+  {
+    id: "B1j",
+    name: "250-cycle validateFormatSeatRing(4P/8P) + validateSeatRing + buildNPatternOrder + validateDeckAgainstFormat",
+    softWarnMs: 12,
+    hardFailMs: 35,
+    fn() {
+      b1jSetup();
+      b1jChecks = 0;
+      for (let i = 0; i < 250; i++) {
+        const order = buildNPatternOrder(b1jTeams4);
+        if (order.length !== 4) throw new Error("bad n-pattern");
+        if (!validateSeatRing(b1jSeats4, b1jTeams4).ok) {
+          throw new Error("bad ring4");
+        }
+        if (!validateFormatSeatRing(b1jFormat4, b1jSeats4).ok) {
+          throw new Error("bad fmt4");
+        }
+        if (!validateFormatSeatRing(b1jFormat8, b1jSeats8).ok) {
+          throw new Error("bad fmt8");
+        }
+        if (!validateDeckAgainstFormat(b1jDeck, b1jFormat4, b1jCatalog).ok) {
+          throw new Error("bad deck");
+        }
+        b1jChecks += 5;
+      }
+    },
+    check() {
+      assert.equal(b1jChecks, 1250);
+      return { checks: b1jChecks };
     },
   },
 ]);

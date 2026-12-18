@@ -18,6 +18,7 @@ var _started: bool = false
 var _timeout_scale: float = 1.0
 var _tmp_settings_path: String = ""
 var _tmp_profile_path: String = ""
+var _tmp_bookmarks_path: String = ""
 
 func _scaled_timeout(base_sec: float) -> float:
 	return base_sec * _timeout_scale
@@ -118,6 +119,7 @@ func _run_suite() -> void:
 	var nonce := "%d_%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	_tmp_settings_path = "user://e2e_settings_%s.cfg" % nonce
 	_tmp_profile_path = "user://e2e_profile_%s.cfg" % nonce
+	_tmp_bookmarks_path = "user://e2e_bookmarks_%s.cfg" % nonce
 
 	var packed: PackedScene = load("res://scenes/app_shell.tscn")
 	_assert(packed != null, "Load res://scenes/app_shell.tscn")
@@ -607,6 +609,7 @@ func _run_suite() -> void:
 	# 7. Live ReplayPlayerScene frame playback + outcome filter + batch delete
 	shell._switch_page("replays")
 	var rp := shell.replay_scene
+	rp.bookmarks_path = _tmp_bookmarks_path
 	rp._replays.clear()
 	rp._frames.clear()
 	rp.refresh_replays()
@@ -630,6 +633,8 @@ func _run_suite() -> void:
 			_assert(rp._current_index == 1, "ReplayPlayerScene steps forward to frame 1")
 			rp.step_back()
 			_assert(rp._current_index == 0, "ReplayPlayerScene steps back to frame 0")
+			rp.toggle_bookmark_step()
+			_assert(rp._bookmark_steps.size() >= 1, "ReplayPlayerScene isolated live bookmark toggle persisted")
 			if rp._viewer_opt.item_count > 1:
 				var pre_rc := rp._render_count
 				rp._viewer_opt.select(1)
@@ -715,14 +720,25 @@ func _run_suite() -> void:
 					_assert(gone, "UI-driven batch delete removed live replay '%s'" % target_del_id)
 					break
 
-	# 8. Live EN -> JA -> ZH Locale Switching, 1.3x/High-Contrast/Reset & Reconnect Exhaustion Banner
-	shell.cosmetics.set_ui_scale(1.3)
-	shell.cosmetics.set_high_contrast(true)
-	_assert(is_equal_approx(TcgThemeFactory.ui_scale, 1.3) and TcgThemeFactory.high_contrast,
-		"AppShell live cosmetics enabled 1.3x ui_scale and high_contrast")
-	shell.cosmetics.reset_defaults()
-	_assert(is_equal_approx(TcgThemeFactory.ui_scale, 1.0) and not TcgThemeFactory.high_contrast and shell.cosmetics.sfx_volume_pct == 100,
-		"AppShell CosmeticsManager.reset_defaults restored default theme & volume")
+	# 8. Live EN -> JA -> ZH Locale Switching, CosmeticsScene Controls, 1.3x/High-Contrast/Reset & Reconnect Exhaustion Banner
+	shell._switch_page("cosmetics")
+	var cs := shell.cosmetics_scene
+	cs._asset_root_edit.text = "user://unapplied-live"
+	cs._volume_slider.value = 35.0
+	cs._ui_scale_opt.select(3)
+	cs._ui_scale_opt.item_selected.emit(3)
+	cs._high_contrast_check.button_pressed = true
+	await process_frame
+	_assert(is_equal_approx(TcgThemeFactory.ui_scale, 1.3) and TcgThemeFactory.high_contrast
+		and shell._title_lbl.get_theme_font_size("font_size") == TcgThemeFactory.scaled_font(14),
+		"AppShell & CosmeticsScene live controls enabled 1.3x top-bar scaling and high_contrast")
+	cs._reset_btn.pressed.emit()
+	await process_frame
+	_assert(cs._asset_root_edit.text == "user://asset-packs"
+		and is_equal_approx(TcgThemeFactory.ui_scale, 1.0)
+		and not TcgThemeFactory.high_contrast
+		and shell.cosmetics.sfx_volume_pct == 100,
+		"CosmeticsScene Reset Defaults restored default theme, volume, and un-applied asset path")
 	tabletop._socket_banner_state = "exhausted"
 	tabletop._update_waiting_banner()
 	_assert(tabletop._wait_banner.visible and tabletop._wait_label.text.begins_with("⚠"),
@@ -740,7 +756,7 @@ func _run_suite() -> void:
 func _finish(shell: AppShell) -> void:
 	if shell != null:
 		shell.queue_free()
-	for tmp_path in [_tmp_settings_path, _tmp_profile_path]:
+	for tmp_path in [_tmp_settings_path, _tmp_profile_path, _tmp_bookmarks_path]:
 		if tmp_path != "" and FileAccess.file_exists(tmp_path):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp_path))
 	print("Live E2E Passed assertions: %d, Failed: %d" % [_passed, _failures.size()])

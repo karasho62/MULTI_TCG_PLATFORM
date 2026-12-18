@@ -12,7 +12,9 @@ import type {
 import {
   StudioError,
   atomicWriteFileSync,
+  hasProtoKey,
   isPlainObject,
+  KeyedAsyncMutex,
   parseCommandString,
   validateHttpUrl,
   resolveInsideDir,
@@ -196,10 +198,30 @@ function safeUrl(value: string, fallback: string) {
   }
 }
 
+const MAX_STUDIO_CONFIG_BYTES = 256 * 1024;
+const MAX_CONFIG_COMMAND_CHARS = 2_048;
+const MAX_SUPPORTED_SETS = 128;
+const MAX_SUPPORTED_SET_ID_CHARS = 64;
+
 function configBytes(dir: string) {
   const file = resolveInsideDir(dir, "studio.config.json");
-  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return null;
-  if (!fs.statSync(file).isFile()) throw new Error("Expected a regular file");
+  const lst = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!lst) return null;
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new StudioError(
+      422,
+      "INVALID_STUDIO_CONFIG",
+      "studio.config.json must be a regular non-symlink file",
+    );
+  }
+  const st = fs.statSync(file);
+  if (st.size > MAX_STUDIO_CONFIG_BYTES) {
+    throw new StudioError(
+      422,
+      "INVALID_STUDIO_CONFIG",
+      `studio.config.json exceeds ${MAX_STUDIO_CONFIG_BYTES} byte limit`,
+    );
+  }
   return fs.readFileSync(file);
 }
 
@@ -217,7 +239,14 @@ function validateConfig(
   if (!bytes) return { config: null };
   const raw = JSON.parse(bytes.toString("utf8")) as PackStudioPluginConfig;
   const command = (v: unknown) => {
-    if (typeof v !== "string" || v.trim() === "") return false;
+    if (
+      typeof v !== "string" ||
+      v.trim() === "" ||
+      v.length > MAX_CONFIG_COMMAND_CHARS ||
+      /\0/.test(v)
+    ) {
+      return false;
+    }
     try {
       parseCommandString(v);
       return true;
@@ -229,8 +258,10 @@ function validateConfig(
     config: null,
     error: "Invalid studio.config.json " + field,
   });
-  if (!isPlainObject(raw) || raw.schema !== "tcg-pack-studio-1")
-    return invalid("schema");
+  if (!isPlainObject(raw) || hasProtoKey(raw)) {
+    return invalid("object");
+  }
+  if (raw.schema !== "tcg-pack-studio-1") return invalid("schema");
   if (raw.packId !== id) return invalid("packId");
   for (const key of ["inboxDir", "authoringDir"] as const) {
     if (key in raw) {
@@ -271,7 +302,15 @@ function validateConfig(
       const sets = options.supportedSets;
       if (
         sets !== undefined &&
-        (!Array.isArray(sets) || sets.some((x) => typeof x !== "string"))
+        (!Array.isArray(sets) ||
+          sets.length > MAX_SUPPORTED_SETS ||
+          sets.some(
+            (x) =>
+              typeof x !== "string" ||
+              x.trim() === "" ||
+              x.length > MAX_SUPPORTED_SET_ID_CHARS ||
+              /[\r\n\0]/.test(x),
+          ))
       )
         return invalid(prefix + "supportedSets");
       for (const flag of ["supportsWithArt", "supportsCheckUpdates"])
@@ -291,7 +330,19 @@ function readStudioConfig(dir: string, id: string) {
       configDigest: digest(bytes),
       ...(result.error ? { studioConfigError: result.error } : {}),
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof StudioError) {
+      return {
+        studioConfig: null,
+        studioConfigError: err.message,
+      };
+    }
+    if (err instanceof SyntaxError) {
+      return {
+        studioConfig: null,
+        studioConfigError: "Malformed JSON in studio.config.json",
+      };
+    }
     return {
       studioConfig: null,
       studioConfigError: "Unreadable or invalid studio.config.json",
@@ -365,6 +416,7 @@ export class WorkspaceRegistry {
   readonly externalPacksRoot: string | null;
   readonly settingsFile: string;
   private lastSettingsRecoveryWarning: string | null = null;
+  private readonly settingsMutex = new KeyedAsyncMutex();
   private lastDuplicatePackWarnings: Array<{
     packId: string;
     activeDir: string;
@@ -453,6 +505,10 @@ export class WorkspaceRegistry {
     }
   }
 
+  private withSettingsLock<T>(fn: () => Promise<T> | T): Promise<T> {
+    return this.settingsMutex.withLock(canonical(this.settingsFile), fn);
+  }
+
   private writePersistedSettings(data: PersistedStudioSettings): void {
     atomicWriteFileSync(
       this.settingsFile,
@@ -490,22 +546,24 @@ export class WorkspaceRegistry {
     return { trusted: true, configDigest, trustedAt: entry.trustedAt };
   }
 
-  setPackTrust(pack: DiscoveredPack, trusted: boolean): PackTrustInfo {
-    const data = this.readPersistedSettings();
-    const key = canonical(pack.packDir);
-    const entries = (data.trustedPacks ??= {});
-    if (trusted) {
-      const { configDigest } = this.getPackTrustInfo(pack);
-      if (pack.studioConfigError || configDigest !== pack.configDigest)
-        throw new StudioError(
-          422,
-          "INVALID_STUDIO_CONFIG",
-          pack.studioConfigError ?? "Configuration changed, reload the pack",
-        );
-      entries[key] = { configDigest, trustedAt: new Date().toISOString() };
-    } else delete entries[key];
-    this.writePersistedSettings(data);
-    return this.getPackTrustInfo(pack);
+  setPackTrust(pack: DiscoveredPack, trusted: boolean): Promise<PackTrustInfo> {
+    return this.withSettingsLock(() => {
+      const data = this.readPersistedSettings();
+      const key = canonical(pack.packDir);
+      const entries = (data.trustedPacks ??= {});
+      if (trusted) {
+        const { configDigest } = this.getPackTrustInfo(pack);
+        if (pack.studioConfigError || configDigest !== pack.configDigest)
+          throw new StudioError(
+            422,
+            "INVALID_STUDIO_CONFIG",
+            pack.studioConfigError ?? "Configuration changed, reload the pack",
+          );
+        entries[key] = { configDigest, trustedAt: new Date().toISOString() };
+      } else delete entries[key];
+      this.writePersistedSettings(data);
+      return this.getPackTrustInfo(pack);
+    });
   }
 
   assertPackTrusted(pack: DiscoveredPack, label: string) {
@@ -639,11 +697,13 @@ export class WorkspaceRegistry {
     };
   }
 
-  saveSettings(settings: StudioLocalSettings): void {
-    const { trustedPacks } = this.readPersistedSettings();
-    this.writePersistedSettings({
-      ...settings,
-      ...(trustedPacks ? { trustedPacks } : {}),
+  saveSettings(settings: StudioLocalSettings): Promise<void> {
+    return this.withSettingsLock(() => {
+      const { trustedPacks } = this.readPersistedSettings();
+      this.writePersistedSettings({
+        ...settings,
+        ...(trustedPacks ? { trustedPacks } : {}),
+      });
     });
   }
 
@@ -653,240 +713,248 @@ export class WorkspaceRegistry {
       clearServerKey?: boolean;
     };
     llm?: Partial<LlmProviderConfig> & { clearLocalApiKey?: boolean };
-  }): PublicStudioSettings {
-    if (!isPlainObject(patch)) {
-      throw new StudioError(
-        422,
-        "VALIDATION_ERROR",
-        "Settings payload must be a JSON object",
-      );
-    }
-    const persisted = this.readPersistedSettings();
-
-    if (patch.godotAssetDir !== undefined) {
-      if (
-        typeof patch.godotAssetDir !== "string" ||
-        patch.godotAssetDir.includes("\0")
-      ) {
+  }): Promise<PublicStudioSettings> {
+    return this.withSettingsLock(() => {
+      if (!isPlainObject(patch)) {
         throw new StudioError(
           422,
           "VALIDATION_ERROR",
-          "godotAssetDir must be a valid string path",
+          "Settings payload must be a JSON object",
         );
       }
-      if (patch.godotAssetDir.trim() !== "") {
-        persisted.godotAssetDir = patch.godotAssetDir.trim();
-      }
-    }
+      const persisted = this.readPersistedSettings();
 
-    if (patch.nakama !== undefined) {
-      if (!isPlainObject(patch.nakama)) {
-        throw new StudioError(
-          422,
-          "VALIDATION_ERROR",
-          "nakama settings must be a JSON object",
-        );
-      }
-      const nextNakama: Partial<StudioLocalSettings["nakama"]> = {
-        ...(persisted.nakama ?? {}),
-      };
-      if (patch.nakama.httpUrl !== undefined) {
-        nextNakama.httpUrl = validateHttpUrl(
-          patch.nakama.httpUrl,
-          "nakama.httpUrl",
-        );
-      }
-      if (patch.nakama.consoleUrl !== undefined) {
-        nextNakama.consoleUrl = validateHttpUrl(
-          patch.nakama.consoleUrl,
-          "nakama.consoleUrl",
-        );
-      }
-      if (patch.nakama.serverKey !== undefined) {
-        if (typeof patch.nakama.serverKey !== "string") {
-          throw new StudioError(
-            422,
-            "VALIDATION_ERROR",
-            "nakama.serverKey must be a string",
-          );
-        }
-        if (patch.nakama.serverKey.trim() !== "") {
-          nextNakama.serverKey = patch.nakama.serverKey.trim();
-        }
-      }
-      if (patch.nakama.clearServerKey !== undefined) {
-        if (typeof patch.nakama.clearServerKey !== "boolean") {
-          throw new StudioError(
-            422,
-            "VALIDATION_ERROR",
-            "nakama.clearServerKey must be a boolean",
-          );
-        }
-        if (patch.nakama.clearServerKey === true) nextNakama.serverKey = "";
-      }
-      persisted.nakama = nextNakama;
-    }
-
-    if (patch.llm !== undefined) {
-      if (!isPlainObject(patch.llm)) {
-        throw new StudioError(
-          422,
-          "VALIDATION_ERROR",
-          "llm settings must be a JSON object",
-        );
-      }
-      const nextLlm: Partial<LlmProviderConfig> = { ...(persisted.llm ?? {}) };
-      if (patch.llm.provider !== undefined) {
-        const provider = parseProviderKind(patch.llm.provider);
-        if (!provider) {
-          throw new StudioError(
-            422,
-            "VALIDATION_ERROR",
-            "llm.provider must be one of: openai-compatible, gemini, anthropic",
-          );
-        }
-        nextLlm.provider = provider;
-      }
-      if (patch.llm.baseUrl !== undefined) {
-        nextLlm.baseUrl = validateHttpUrl(patch.llm.baseUrl, "llm.baseUrl");
-      }
-      if (patch.llm.model !== undefined) {
+      if (patch.godotAssetDir !== undefined) {
         if (
-          typeof patch.llm.model !== "string" ||
-          patch.llm.model.trim() === ""
+          typeof patch.godotAssetDir !== "string" ||
+          /[\r\n\0]/.test(patch.godotAssetDir)
         ) {
           throw new StudioError(
             422,
             "VALIDATION_ERROR",
-            "llm.model must be a non-empty string",
+            "godotAssetDir must be a valid string path",
           );
         }
-        nextLlm.model = patch.llm.model.trim();
+        if (patch.godotAssetDir.trim() !== "") {
+          persisted.godotAssetDir = patch.godotAssetDir.trim();
+        }
       }
-      if (patch.llm.apiKeyEnv !== undefined) {
-        if (typeof patch.llm.apiKeyEnv !== "string")
-          throw new StudioError(
-            422,
-            "INVALID_API_KEY_ENV",
-            "Expected an environment variable name",
-          );
-        const trimmed = patch.llm.apiKeyEnv.trim();
-        if (trimmed && !isAllowedApiKeyEnv(trimmed))
-          throw new StudioError(
-            422,
-            "INVALID_API_KEY_ENV",
-            "Unsupported API key environment variable",
-          );
-        if (trimmed) nextLlm.apiKeyEnv = trimmed;
-        else delete nextLlm.apiKeyEnv;
-      }
-      if (patch.llm.clearLocalApiKey !== undefined) {
-        if (typeof patch.llm.clearLocalApiKey !== "boolean") {
+
+      if (patch.nakama !== undefined) {
+        if (!isPlainObject(patch.nakama)) {
           throw new StudioError(
             422,
             "VALIDATION_ERROR",
-            "llm.clearLocalApiKey must be a boolean",
+            "nakama settings must be a JSON object",
           );
         }
+        const nextNakama: Partial<StudioLocalSettings["nakama"]> = {
+          ...(persisted.nakama ?? {}),
+        };
+        if (patch.nakama.httpUrl !== undefined) {
+          nextNakama.httpUrl = validateHttpUrl(
+            patch.nakama.httpUrl,
+            "nakama.httpUrl",
+          );
+        }
+        if (patch.nakama.consoleUrl !== undefined) {
+          nextNakama.consoleUrl = validateHttpUrl(
+            patch.nakama.consoleUrl,
+            "nakama.consoleUrl",
+          );
+        }
+        if (patch.nakama.serverKey !== undefined) {
+          if (typeof patch.nakama.serverKey !== "string") {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              "nakama.serverKey must be a string",
+            );
+          }
+          if (patch.nakama.serverKey.trim() !== "") {
+            nextNakama.serverKey = patch.nakama.serverKey.trim();
+          }
+        }
+        if (patch.nakama.clearServerKey !== undefined) {
+          if (typeof patch.nakama.clearServerKey !== "boolean") {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              "nakama.clearServerKey must be a boolean",
+            );
+          }
+          if (patch.nakama.clearServerKey === true) nextNakama.serverKey = "";
+        }
+        persisted.nakama = nextNakama;
       }
-      if (
-        patch.llm.apiKey !== undefined &&
-        typeof patch.llm.apiKey !== "string"
-      ) {
+
+      if (patch.llm !== undefined) {
+        if (!isPlainObject(patch.llm)) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "llm settings must be a JSON object",
+          );
+        }
+        const nextLlm: Partial<LlmProviderConfig> = {
+          ...(persisted.llm ?? {}),
+        };
+        if (patch.llm.provider !== undefined) {
+          const provider = parseProviderKind(patch.llm.provider);
+          if (!provider) {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              "llm.provider must be one of: openai-compatible, gemini, anthropic",
+            );
+          }
+          nextLlm.provider = provider;
+        }
+        if (patch.llm.baseUrl !== undefined) {
+          nextLlm.baseUrl = validateHttpUrl(patch.llm.baseUrl, "llm.baseUrl");
+        }
+        if (patch.llm.model !== undefined) {
+          if (
+            typeof patch.llm.model !== "string" ||
+            patch.llm.model.trim() === ""
+          ) {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              "llm.model must be a non-empty string",
+            );
+          }
+          nextLlm.model = patch.llm.model.trim();
+        }
+        if (patch.llm.apiKeyEnv !== undefined) {
+          if (typeof patch.llm.apiKeyEnv !== "string")
+            throw new StudioError(
+              422,
+              "INVALID_API_KEY_ENV",
+              "Expected an environment variable name",
+            );
+          const trimmed = patch.llm.apiKeyEnv.trim();
+          if (trimmed && !isAllowedApiKeyEnv(trimmed))
+            throw new StudioError(
+              422,
+              "INVALID_API_KEY_ENV",
+              "Unsupported API key environment variable",
+            );
+          if (trimmed) nextLlm.apiKeyEnv = trimmed;
+          else delete nextLlm.apiKeyEnv;
+        }
+        if (patch.llm.clearLocalApiKey !== undefined) {
+          if (typeof patch.llm.clearLocalApiKey !== "boolean") {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              "llm.clearLocalApiKey must be a boolean",
+            );
+          }
+        }
+        if (
+          patch.llm.apiKey !== undefined &&
+          typeof patch.llm.apiKey !== "string"
+        ) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "llm.apiKey must be a string",
+          );
+        }
+        if (patch.llm.clearLocalApiKey) {
+          delete nextLlm.apiKey;
+        } else if (
+          typeof patch.llm.apiKey === "string" &&
+          patch.llm.apiKey.trim() !== ""
+        ) {
+          nextLlm.apiKey = patch.llm.apiKey.trim();
+        }
+        persisted.llm = nextLlm;
+      }
+
+      this.writePersistedSettings(persisted);
+      return this.getPublicSettings();
+    });
+  }
+
+  mountPackPath(rawPath: string): Promise<DiscoveredPack> {
+    return this.withSettingsLock(() => {
+      if (typeof rawPath !== "string" || rawPath.includes("\0")) {
         throw new StudioError(
-          422,
-          "VALIDATION_ERROR",
-          "llm.apiKey must be a string",
+          400,
+          "INVALID_PACK_PATH",
+          "Pack directory path is invalid",
         );
       }
-      if (patch.llm.clearLocalApiKey) {
-        delete nextLlm.apiKey;
-      } else if (
-        typeof patch.llm.apiKey === "string" &&
-        patch.llm.apiKey.trim() !== ""
-      ) {
-        nextLlm.apiKey = patch.llm.apiKey.trim();
+      const expanded = expandHomeDir(rawPath);
+      if (!expanded) {
+        throw new StudioError(
+          400,
+          "INVALID_PACK_PATH",
+          "Pack directory path is required",
+        );
       }
-      persisted.llm = nextLlm;
-    }
+      const resolved = path.resolve(this.platformRoot, expanded);
+      const manifestPath = path.join(resolved, "manifest.json");
+      if (!fs.existsSync(manifestPath)) {
+        throw new StudioError(
+          400,
+          "MANIFEST_NOT_FOUND",
+          `No manifest.json found at ${resolved}`,
+        );
+      }
+      const packId = readManifestPackId(manifestPath);
+      if (!packId) {
+        throw new StudioError(
+          422,
+          "INVALID_MANIFEST",
+          `Invalid pack manifest at ${manifestPath}`,
+        );
+      }
 
-    this.writePersistedSettings(persisted);
-    return this.getPublicSettings();
+      const persisted = this.readPersistedSettings();
+      const list = Array.isArray(persisted.mountedPackPaths)
+        ? persisted.mountedPackPaths.slice()
+        : [];
+      if (
+        !list.some((p) => normalizeMountPath(this.platformRoot, p) === resolved)
+      ) {
+        list.push(resolved);
+        persisted.mountedPackPaths = list;
+        this.writePersistedSettings(persisted);
+      }
+
+      return {
+        packId,
+        packDir: resolved,
+        source: "mounted",
+        manifestPath,
+        ...readStudioConfig(resolved, packId),
+      };
+    });
   }
 
-  mountPackPath(rawPath: string): DiscoveredPack {
-    if (typeof rawPath !== "string" || rawPath.includes("\0")) {
-      throw new StudioError(
-        400,
-        "INVALID_PACK_PATH",
-        "Pack directory path is invalid",
+  unmountPackPath(rawPath: string): Promise<boolean> {
+    return this.withSettingsLock(() => {
+      if (typeof rawPath !== "string" || rawPath.includes("\0")) return false;
+      const expanded = expandHomeDir(rawPath);
+      if (!expanded) return false;
+      const resolved = path.resolve(this.platformRoot, expanded);
+      const persisted = this.readPersistedSettings();
+      const list = Array.isArray(persisted.mountedPackPaths)
+        ? persisted.mountedPackPaths
+        : [];
+      const next = list.filter(
+        (p) => normalizeMountPath(this.platformRoot, p) !== resolved,
       );
-    }
-    const expanded = expandHomeDir(rawPath);
-    if (!expanded) {
-      throw new StudioError(
-        400,
-        "INVALID_PACK_PATH",
-        "Pack directory path is required",
-      );
-    }
-    const resolved = path.resolve(this.platformRoot, expanded);
-    const manifestPath = path.join(resolved, "manifest.json");
-    if (!fs.existsSync(manifestPath)) {
-      throw new StudioError(
-        400,
-        "MANIFEST_NOT_FOUND",
-        `No manifest.json found at ${resolved}`,
-      );
-    }
-    const packId = readManifestPackId(manifestPath);
-    if (!packId) {
-      throw new StudioError(
-        422,
-        "INVALID_MANIFEST",
-        `Invalid pack manifest at ${manifestPath}`,
-      );
-    }
-
-    const persisted = this.readPersistedSettings();
-    const list = Array.isArray(persisted.mountedPackPaths)
-      ? persisted.mountedPackPaths.slice()
-      : [];
-    if (
-      !list.some((p) => normalizeMountPath(this.platformRoot, p) === resolved)
-    ) {
-      list.push(resolved);
-      persisted.mountedPackPaths = list;
-      this.writePersistedSettings(persisted);
-    }
-
-    return {
-      packId,
-      packDir: resolved,
-      source: "mounted",
-      manifestPath,
-      ...readStudioConfig(resolved, packId),
-    };
-  }
-
-  unmountPackPath(rawPath: string): boolean {
-    if (typeof rawPath !== "string" || rawPath.includes("\0")) return false;
-    const expanded = expandHomeDir(rawPath);
-    if (!expanded) return false;
-    const resolved = path.resolve(this.platformRoot, expanded);
-    const persisted = this.readPersistedSettings();
-    const list = Array.isArray(persisted.mountedPackPaths)
-      ? persisted.mountedPackPaths
-      : [];
-    const next = list.filter(
-      (p) => normalizeMountPath(this.platformRoot, p) !== resolved,
-    );
-    if (next.length !== list.length) {
-      persisted.mountedPackPaths = next;
-      this.writePersistedSettings(persisted);
-      return true;
-    }
-    return false;
+      if (next.length !== list.length) {
+        persisted.mountedPackPaths = next;
+        this.writePersistedSettings(persisted);
+        return true;
+      }
+      return false;
+    });
   }
 
   resolveMountTargetDir(rawPath: string): string | null {

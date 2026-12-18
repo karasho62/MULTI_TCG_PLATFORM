@@ -1,5 +1,6 @@
 import { WorkspaceRegistry } from "../server/workspace-registry.js";
 import {
+  applyGeneratedProposalToStore,
   batchVerifyDrafts,
   compilePackCards,
   emitPackCode,
@@ -18,7 +19,9 @@ import {
   evictPackCaches,
   filterPackCardLazyEntries,
   findPackCardMetadata,
+  getPackCacheStats,
   getPackDetail,
+  setMaxCardFileCacheBytesForTests,
   updatePackCard,
   computeDistFreshness,
   readPackManifest,
@@ -30,6 +33,8 @@ import {
   resolveInsideDirForWrite,
   isPathWritableOrCreatable,
   JobManager,
+  packLockKey,
+  packMutex,
   StudioError,
   buildIsolatedHookEnv,
   formatSseFrame,
@@ -43,6 +48,8 @@ import {
 import {
   clearDoctorToolchainCacheForTests,
   getDoctorToolchainCacheSizesForTests,
+  PACK_TASK_NAMES,
+  PLATFORM_TASK_NAMES,
   runDoctorReport,
 } from "../server/doctor-service.js";
 import {
@@ -4945,6 +4952,11 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
         );
         return;
       }
+      if (url.pathname === "/v2/rpc/tcg_metrics") {
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("# TYPE tcg_up gauge\ntcg_up 1\n");
+        return;
+      }
       if (url.pathname === "/v2/rpc/tcg_list_packs") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
@@ -7725,6 +7737,11 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
         );
         return;
       }
+      if (url.pathname === "/v2/rpc/tcg_metrics") {
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("# TYPE tcg_up gauge\ntcg_up 1\n");
+        return;
+      }
       if (url.pathname === "/v2/rpc/tcg_list_packs") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
@@ -7932,6 +7949,16 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     const specJson = (await specFirst.json()) as {
       openapi: string;
       paths: Record<string, Record<string, unknown>>;
+      components: {
+        schemas: Record<
+          string,
+          {
+            type?: string;
+            required?: string[];
+            properties?: Record<string, Record<string, unknown>>;
+          }
+        >;
+      };
     };
     assert.equal(specJson.openapi, "3.1.0");
     for (const [m, p] of OPENAPI_ROUTE_SPECS) {
@@ -7941,6 +7968,35 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
       );
     }
     assert.deepEqual(specJson, getOpenApiSpec());
+    // Assert every $ref resolves cleanly and enums match doctor-service constants
+    const visitRefs = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (const item of node) visitRefs(item);
+        return;
+      }
+      const rec = node as Record<string, unknown>;
+      if (typeof rec.$ref === "string") {
+        const prefix = "#/components/schemas/";
+        assert.ok(rec.$ref.startsWith(prefix), `Unexpected $ref ${rec.$ref}`);
+        const key = rec.$ref.slice(prefix.length);
+        assert.ok(
+          specJson.components.schemas[key],
+          `Missing OpenAPI component schema ${key}`,
+        );
+      }
+      for (const val of Object.values(rec)) visitRefs(val);
+    };
+    visitRefs(specJson.paths);
+    visitRefs(specJson.components);
+    assert.deepEqual(
+      specJson.components.schemas.DoctorRun?.properties?.task?.enum,
+      [...PLATFORM_TASK_NAMES, ...PACK_TASK_NAMES],
+    );
+    assert.deepEqual(
+      specJson.components.schemas.JobRecord?.properties?.status?.enum,
+      ["running", "succeeded", "failed"],
+    );
     const indexSrc = fs.readFileSync(
       path.resolve(import.meta.dirname, "..", "server", "index.ts"),
       "utf8",
@@ -7967,6 +8023,120 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
       headers: { "If-None-Match": etag },
     });
     assert.equal(spec304.status, 304);
+    const headOpenApi = await fetch(`${started.url}/api/openapi.json`, {
+      method: "HEAD",
+    });
+    assert.equal(headOpenApi.status, 200);
+    assert.equal(headOpenApi.headers.get("etag"), etag);
+    assert.ok(Number(headOpenApi.headers.get("content-length")) > 100);
+    assert.equal(await headOpenApi.text(), "");
+    assert.equal(
+      (
+        await fetch(`${started.url}/api/openapi.json`, {
+          headers: { "If-None-Match": `"other", ${etag}` },
+        })
+      ).status,
+      304,
+    );
+    assert.equal(
+      (
+        await fetch(`${started.url}/api/openapi.json`, {
+          headers: { "If-None-Match": `'"a,b"', ${etag}` },
+        })
+      ).status,
+      304,
+    );
+    assert.equal(
+      (
+        await fetch(`${started.url}/api/openapi.json`, {
+          headers: { "If-None-Match": etag.replace(/^W\//, "") },
+        })
+      ).status,
+      304,
+    );
+    assert.equal(
+      (
+        await fetch(`${started.url}/api/openapi.json`, {
+          headers: { "If-None-Match": "*" },
+        })
+      ).status,
+      304,
+    );
+    assert.equal(
+      (
+        await fetch(`${started.url}/api/openapi.json`, {
+          headers: { "If-None-Match": '"stale"' },
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await fetch(`${started.url}/api/openapi.json`, {
+          headers: { "If-None-Match": `W/ ${etag.slice(2)}` },
+        })
+      ).status,
+      200,
+    );
+    // Live schema doc-test checks against OpenAPI components
+    const assertMatchesComponent = (
+      schemaName: string,
+      payload: Record<string, unknown>,
+    ) => {
+      const schema = specJson.components.schemas[schemaName];
+      assert.ok(schema, `Missing schema ${schemaName}`);
+      for (const reqKey of schema.required ?? []) {
+        assert.notEqual(
+          payload[reqKey],
+          undefined,
+          `${schemaName} missing required field ${reqKey}`,
+        );
+      }
+      for (const [propKey, propSchema] of Object.entries(
+        schema.properties ?? {},
+      )) {
+        const val = payload[propKey];
+        if (val === undefined) continue;
+        if (propSchema.type === "string") assert.equal(typeof val, "string");
+        else if (propSchema.type === "boolean")
+          assert.equal(typeof val, "boolean");
+        else if (propSchema.type === "integer")
+          assert.ok(typeof val === "number" && Number.isInteger(val));
+        else if (propSchema.type === "array") assert.ok(Array.isArray(val));
+        else if (propSchema.type === "object")
+          assert.ok(val !== null && typeof val === "object");
+      }
+    };
+    const [healthLive, settingsLive, docLive, packLive] = await Promise.all([
+      fetchJson<Record<string, unknown>>(started.url, "/api/health?detail=1"),
+      fetchJson<Record<string, unknown>>(started.url, "/api/settings"),
+      fetchJson<Record<string, unknown>>(started.url, "/api/doctor"),
+      fetchJson<Record<string, unknown>>(
+        started.url,
+        "/api/packs/openapi-pack",
+      ),
+    ]);
+    assertMatchesComponent("HealthReport", healthLive.data);
+    assertMatchesComponent("PublicStudioSettings", settingsLive.data);
+    assertMatchesComponent("DoctorReport", docLive.data);
+    assertMatchesComponent("PackDetail", packLive.data);
+    assertMatchesComponent("NakamaStatusReport", nakStatus.data as never);
+    const errLive = await fetchJson<Record<string, unknown>>(
+      started.url,
+      "/api/packs/nonexistent-pack-w15",
+    );
+    assert.equal(errLive.status, 404);
+    assertMatchesComponent("ApiErrorBody", errLive.data);
+    const headMetrics = await fetch(`${started.url}/api/nakama/metrics`, {
+      method: "HEAD",
+    });
+    assert.equal(headMetrics.status, 200);
+    assert.equal(
+      headMetrics.headers.get("content-type"),
+      "text/plain; version=0.0.4; charset=utf-8",
+    );
+    assert.ok(Number(headMetrics.headers.get("content-length")) > 0);
+    assert.equal(await headMetrics.text(), "");
 
     // 5. Structured audit log + validated X-Request-Id + zero secret query leakage
     auditEvents.length = 0;
@@ -9047,5 +9217,439 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     );
     assert.equal(healthAfterSseClose.status, 200);
     assert.equal(healthAfterSseClose.data.activeSseStreams, 0);
+  });
+
+  test("Wave 15 cache byte LRU, symlinked art subdir, lock/job telemetry, authoring/LLM bounds, settings mutex & config cap", async (t) => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tcg-w15-"));
+    t.after(() => {
+      setMaxCardFileCacheBytesForTests(null);
+      resetLlmCircuitBreakersForTests();
+      evictPackCaches();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    });
+
+    const packADir = path.join(tmpRoot, "packs", "pack-a");
+    const packBDir = path.join(tmpRoot, "packs", "pack-b");
+    createFixturePack(packADir, { packId: "pack-a" });
+    createFixturePack(packBDir, { packId: "pack-b" });
+    const setAPath = path.join(packADir, "cards", "set-a.json");
+    const existingSetA = JSON.parse(fs.readFileSync(setAPath, "utf8")) as {
+      cards: Array<Record<string, unknown>>;
+    };
+    for (let idx = 3; idx <= 9; idx++) {
+      existingSetA.cards.push({
+        ...existingSetA.cards[1]!,
+        cardId: `FX-00${idx}`,
+        name: { en: `Spark ${idx}` },
+      });
+    }
+    fs.writeFileSync(setAPath, JSON.stringify(existingSetA, null, 2) + "\n");
+
+    // Oversized studio.config.json (> 256 KB) vs malformed JSON diagnostic + proto key check
+    const oversizedDir = path.join(tmpRoot, "packs", "pack-oversized-cfg");
+    createFixturePack(oversizedDir, { packId: "pack-oversized-cfg" });
+    fs.writeFileSync(
+      path.join(oversizedDir, "studio.config.json"),
+      JSON.stringify({
+        schema: "tcg-pack-studio-1",
+        packId: "pack-oversized-cfg",
+        pad: "x".repeat(265_000),
+      }),
+    );
+    const badJsonDir = path.join(tmpRoot, "packs", "pack-bad-cfg");
+    createFixturePack(badJsonDir, { packId: "pack-bad-cfg" });
+    fs.writeFileSync(path.join(badJsonDir, "studio.config.json"), "{broken");
+    const protoCfgDir = path.join(tmpRoot, "packs", "pack-proto-cfg");
+    createFixturePack(protoCfgDir, { packId: "pack-proto-cfg" });
+    fs.writeFileSync(
+      path.join(protoCfgDir, "studio.config.json"),
+      '{"schema":"tcg-pack-studio-1","packId":"pack-proto-cfg","__proto__":{"polluted":1}}',
+    );
+
+    const godotAssetsDir = path.join(tmpRoot, "godot-assets");
+    const outsideArtDir = path.join(tmpRoot, "outside-art");
+    fs.mkdirSync(path.join(godotAssetsDir, "pack-a"), { recursive: true });
+    fs.mkdirSync(outsideArtDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideArtDir, "FX-001.png"), "PNGDATA");
+    fs.symlinkSync(
+      outsideArtDir,
+      path.join(godotAssetsDir, "pack-a", "SET01"),
+      "dir",
+    );
+
+    const app = createStudioApp({
+      platformRoot: tmpRoot,
+      externalPacksRoot: null,
+      settingsFile: path.join(tmpRoot, "settings.json"),
+    });
+    const started = await app.start(0, "127.0.0.1");
+    t.after(() => app.close());
+
+    // 1. Settings mutex serializes concurrent PUT /api/settings + rejects \r/\n godotAssetDir
+    const badAssetDirRes = await fetchJson<{ error: { code: string } }>(
+      started.url,
+      "/api/settings",
+      {
+        method: "PUT",
+        body: JSON.stringify({ godotAssetDir: `${godotAssetsDir}\nevil` }),
+      },
+    );
+    assert.equal(badAssetDirRes.status, 422);
+    assert.equal(badAssetDirRes.data.error.code, "VALIDATION_ERROR");
+
+    const [s1, s2] = await Promise.all([
+      fetchJson<PublicStudioSettings>(started.url, "/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ godotAssetDir: godotAssetsDir }),
+      }),
+      fetchJson<PublicStudioSettings>(started.url, "/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          nakama: { consoleUrl: "http://127.0.0.1:7399" },
+        }),
+      }),
+    ]);
+    assert.equal(s1.status, 200);
+    assert.equal(s2.status, 200);
+    const mergedSettings = await fetchJson<PublicStudioSettings>(
+      started.url,
+      "/api/settings",
+    );
+    assert.equal(mergedSettings.data.godotAssetDir, godotAssetsDir);
+    assert.equal(
+      mergedSettings.data.nakama.consoleUrl,
+      "http://127.0.0.1:7399",
+    );
+
+    // 2. Intermediate symlinked godotAssetDir/<ns>/<setId> fails closed cleanly
+    const artRes = await fetch(`${started.url}/api/packs/pack-a/art/FX-001`);
+    assert.equal(artRes.status, 404);
+
+    // 3. Cache byte budget eviction + distCaches & studio.config.json size/proto diagnostics
+    setMaxCardFileCacheBytesForTests(1);
+    await fetchJson(started.url, "/api/packs/pack-a");
+    await fetchJson(started.url, "/api/packs/pack-b");
+    const cacheStats = getPackCacheStats();
+    assert.equal(cacheStats.cardFiles, 1);
+    assert.ok(cacheStats.cardFileBytes > 0);
+    assert.ok(typeof cacheStats.distCaches.distFreshness === "number");
+    assert.ok(typeof cacheStats.distCaches.distContentSha256 === "number");
+    assert.ok(typeof cacheStats.distCaches.distStageSha256 === "number");
+
+    const docRes = await fetchJson<DoctorReport>(started.url, "/api/doctor");
+    assert.equal(docRes.status, 200);
+    const oversizedCheck = docRes.data.packs.find(
+      (p) => p.packId === "pack-oversized-cfg",
+    );
+    assert.match(oversizedCheck?.studioConfigError ?? "", /262144/);
+    const badJsonCheck = docRes.data.packs.find(
+      (p) => p.packId === "pack-bad-cfg",
+    );
+    assert.match(badJsonCheck?.studioConfigError ?? "", /Malformed JSON/);
+    const protoCheck = docRes.data.packs.find(
+      (p) => p.packId === "pack-proto-cfg",
+    );
+    assert.match(protoCheck?.studioConfigError ?? "", /Invalid studio\.config/);
+    assert.ok(docRes.data.runtime?.packMutex);
+    assert.equal(typeof docRes.data.runtime?.truncatedJobs, "number");
+    assert.equal(typeof docRes.data.runtime?.reapedOrphanJobs, "number");
+
+    // 4. packMutex.getStats() waitingCount + JobManager truncatedJobs & auto-reap
+    let releaseHold!: () => void;
+    const holdGate = new Promise<void>((r) => {
+      releaseHold = r;
+    });
+    const lockA = packMutex.withLock(packLockKey(packADir), () => holdGate);
+    const lockB = packMutex.withLock(packLockKey(packADir), () => "done");
+    const mutexWhileLocked = packMutex.getStats();
+    assert.equal(mutexWhileLocked.activeLocks, 1);
+    assert.equal(mutexWhileLocked.waitingCount, 1);
+    releaseHold();
+    await Promise.all([lockA, lockB]);
+    assert.deepEqual(packMutex.getStats(), { activeLocks: 0, waitingCount: 0 });
+
+    const jm = new JobManager();
+    for (let j = 0; j < 15; j++) {
+      const job = jm.startJob({
+        task: "ci:fast",
+        label: `job-${j}`,
+        executable: process.execPath,
+        args: [
+          "-e",
+          j === 0
+            ? 'process.stdout.write("x".repeat(260000))'
+            : 'process.stdout.write("ok")',
+        ],
+        cwd: tmpRoot,
+      });
+      await new Promise<void>((resolve) => {
+        const unsub = jm.subscribe(job.jobId, (ev) => {
+          if (ev.type === "done") {
+            unsub();
+            resolve();
+          }
+        });
+        if (jm.getJob(job.jobId)?.status !== "running") {
+          unsub();
+          resolve();
+        }
+      });
+    }
+    const statsBeforeReap = jm.getRuntimeStats(Date.now());
+    assert.equal(statsBeforeReap.truncatedJobs, 1);
+    assert.equal(statsBeforeReap.historyJobs, 15);
+    const statsAfterReap = jm.getRuntimeStats(Date.now() + 2 * 60 * 60 * 1000);
+    assert.equal(statsAfterReap.historyJobs, 10);
+
+    // 5. Draft input bounds & prototype-pollution stripping
+    for (const [label, bodyText] of [
+      [
+        "oversized script",
+        JSON.stringify({ scriptSnippet: "s".repeat(65_537) }),
+      ],
+      ["oversized notes", JSON.stringify({ reviewNotes: "n".repeat(8_193) })],
+      [
+        "too many clauses",
+        JSON.stringify({ unparsedClauses: Array(129).fill("c") }),
+      ],
+      [
+        "oversized clause",
+        JSON.stringify({ unparsedClauses: ["u".repeat(1_025)] }),
+      ],
+      ["unknown lock", JSON.stringify({ lockedFields: ["bogusField"] })],
+      [
+        "too many locks",
+        JSON.stringify({ lockedFields: Array(17).fill("status") }),
+      ],
+    ] as const) {
+      const res = await fetch(`${started.url}/api/packs/pack-a/drafts/FX-001`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: bodyText,
+      });
+      assert.equal(res.status, 422, `${label} should fail with 422`);
+    }
+
+    const protoPut = await fetch(
+      `${started.url}/api/packs/pack-a/drafts/FX-001`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: '{"declarativeSpec":{"__proto__":{"w15Polluted":1},"trigger":"onPlay"}}',
+      },
+    );
+    assert.equal(protoPut.status, 200);
+    assert.equal(({} as Record<string, unknown>).w15Polluted, undefined);
+    const persistedDraftsRaw = fs.readFileSync(
+      path.join(packADir, "authoring", "drafts.json"),
+      "utf8",
+    );
+    assert.equal(persistedDraftsRaw.includes('"__proto__"'), false);
+
+    // 6. applyGeneratedProposalToStore FIFO cap (MAX_PENDING_PROPOSALS_PER_CARD = 10)
+    const packAObj = app.registry.getDiscoveredPack("pack-a");
+    const storeA = loadAuthoringStore(packAObj);
+    const cardA1 = {
+      cardId: "FX-001",
+      setId: "SET01",
+      cardType: "unit",
+      colors: ["red"],
+      cost: 1,
+      name: { en: "FX-001" },
+      stats: { power: 1000 },
+      traits: [],
+      keywords: [],
+    };
+    for (let i = 1; i <= 12; i++) {
+      applyGeneratedProposalToStore(storeA, cardA1, {
+        source: "llm",
+        engineMode: "declarative",
+        declarativeSpec: { proposalSeq: i },
+        unparsedClauses: [],
+        notes: `p-${i}`,
+      });
+    }
+    const cappedProps = storeA.drafts["FX-001"]?.pendingProposals ?? [];
+    assert.equal(cappedProps.length, 10);
+    assert.equal(cappedProps[0]?.notes, "p-3");
+    assert.equal(cappedProps[9]?.notes, "p-12");
+
+    // 7. LLM fence extraction with embedded backticks + 429 vs 5xx circuit separation + batch short-circuit
+    let llmCallIdx = 0;
+    let mockMode: "fence" | "rate429-then-500" | "circuit-mid-batch" = "fence";
+    const mockLlmSrv = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        llmCallIdx++;
+        if (mockMode === "fence") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content:
+                      '```json\n{"engineMode":"hybrid","declarativeSpec":{"ok":true,"__proto__":{"hacked":1}},"scriptSnippet":"const md = \\"```js\\\\nreturn 1;\\\\n```\\";","unparsedClauses":["' +
+                      "z".repeat(1500) +
+                      '"]}\n```',
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (mockMode === "rate429-then-500") {
+          if (llmCallIdx <= 3) {
+            res.writeHead(429, {
+              "Content-Type": "application/json",
+              "Retry-After": "10",
+            });
+            res.end(JSON.stringify({ error: "rate limited" }));
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content:
+                      '{"engineMode":"declarative","declarativeSpec":{"ok":true},"unparsedClauses":[]}',
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (llmCallIdx === 1) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content:
+                      '{"engineMode":"declarative","declarativeSpec":{"batch":1},"unparsedClauses":[]}',
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "upstream down" }));
+      });
+    });
+    await new Promise<void>((resolve) =>
+      mockLlmSrv.listen(0, "127.0.0.1", () => resolve()),
+    );
+    t.after(() => mockLlmSrv.close());
+    const mockLlmPort = (mockLlmSrv.address() as AddressInfo).port;
+    const llmCfg = {
+      provider: "openai-compatible" as const,
+      baseUrl: `http://127.0.0.1:${mockLlmPort}/v1`,
+      model: "test-w15-model",
+      apiKey: "w15-key",
+    };
+
+    const fencedOut = await generateCardRulesWithLlm({
+      config: llmCfg,
+      manifest: readPackManifest(packAObj),
+      board: {
+        schema: "tcg-board-1",
+        packId: "pack-a",
+        layoutMode: "lanes",
+        cardZones: [],
+      } as never,
+      card: cardA1,
+    });
+    assert.match(fencedOut.scriptSnippet ?? "", /```js/);
+    assert.equal(fencedOut.unparsedClauses[0]?.length, 1024);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(
+        fencedOut.declarativeSpec,
+        "__proto__",
+      ),
+      false,
+    );
+
+    // 3 consecutive 429s must NOT trip the 5xx circuit breaker
+    mockMode = "rate429-then-500";
+    llmCallIdx = 0;
+    for (let i = 0; i < 3; i++) {
+      await assert.rejects(
+        generateCardRulesWithLlm({
+          config: llmCfg,
+          manifest: readPackManifest(packAObj),
+          board: {
+            schema: "tcg-board-1",
+            packId: "pack-a",
+            layoutMode: "lanes",
+            cardZones: [],
+          } as never,
+          card: cardA1,
+        }),
+        { statusCode: 429, code: "LLM_RATE_LIMITED" },
+      );
+    }
+    const stillOpenOk = await generateCardRulesWithLlm({
+      config: llmCfg,
+      manifest: readPackManifest(packAObj),
+      board: {
+        schema: "tcg-board-1",
+        packId: "pack-a",
+        layoutMode: "lanes",
+        cardZones: [],
+      } as never,
+      card: cardA1,
+    });
+    assert.equal(stillOpenOk.engineMode, "declarative");
+
+    // Mid-batch circuit break persists FX-002 and short-circuits remaining unstarted cards
+    await app.registry.updateSettings({ llm: llmCfg });
+    mockMode = "circuit-mid-batch";
+    llmCallIdx = 0;
+    const batchRes = await fetchJson<{
+      summary?: {
+        requested: number;
+        succeeded: number;
+        failed: number;
+        stoppedByCircuit: boolean;
+      };
+      outcomes: Array<{ cardId: string; action: string; errorCode?: string }>;
+    }>(started.url, "/api/packs/pack-a/authoring/llm-generate", {
+      method: "POST",
+      body: JSON.stringify({
+        cardIds: [
+          "FX-002",
+          "FX-003",
+          "FX-004",
+          "FX-005",
+          "FX-006",
+          "FX-007",
+          "FX-008",
+          "FX-009",
+        ],
+        dryRun: false,
+      }),
+    });
+    assert.equal(batchRes.status, 200);
+    assert.equal(batchRes.data.summary?.requested, 8);
+    assert.equal(batchRes.data.summary?.succeeded, 1);
+    assert.equal(batchRes.data.summary?.stoppedByCircuit, true);
+    assert.ok(
+      llmCallIdx < 8,
+      `Expected short-circuit to stop upstream calls early (got ${llmCallIdx})`,
+    );
+    assert.ok(
+      batchRes.data.outcomes.some(
+        (o) => o.action === "error" && o.errorCode === "LLM_CIRCUIT_OPEN",
+      ),
+    );
+    const savedStore = loadAuthoringStoreReadOnly(packAObj);
+    assert.ok(savedStore.drafts["FX-002"]);
   });
 });

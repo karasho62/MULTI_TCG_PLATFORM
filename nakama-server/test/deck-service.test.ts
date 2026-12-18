@@ -157,19 +157,31 @@ describe("deck-service", () => {
     assert.ok(draft.validationErrors.length > 0);
     assert.equal(draft.validationErrors[0]?.code, "SECTION_SIZE_INVALID");
 
-    // Over-length deckId (>80 code points) falls back to auto-generated ID, and name truncates to 80 chars
+    // Malformed non-empty deckId (>80 code points / whitespace) rejects with INVALID_DECK_ID, while empty deckId allocates UUID and name truncates to 80 chars
     const longId = "x".repeat(85);
+    for (const badId of [longId, "   ", "bad deck!"]) {
+      assert.throws(
+        () =>
+          saveUserDeck(harness.nk, "user-1", {
+            deckId: badId,
+            packId: "demo-elements",
+            formatId: "demo-1v1",
+            name: "Should Fail",
+            deck: ember,
+          }),
+        /INVALID_DECK_ID/,
+      );
+    }
     const longName = "N".repeat(100);
-    const autoFallback = saveUserDeck(harness.nk, "user-1", {
-      deckId: longId,
+    const emptyIdAuto = saveUserDeck(harness.nk, "user-1", {
+      deckId: "",
       packId: "demo-elements",
       formatId: "demo-1v1",
       name: longName,
       deck: ember,
     });
-    assert.notEqual(autoFallback.deckId, longId);
-    assert.match(autoFallback.deckId, /^deck-/);
-    assert.equal(autoFallback.name.length, 80);
+    assert.match(emptyIdAuto.deckId, /^deck-/);
+    assert.equal(emptyIdAuto.name.length, 80);
   });
 
   it("listUserDecks filters by packId, isolates users, and sorts by updatedAtMs descending", () => {
@@ -1023,5 +1035,74 @@ describe("deck versions and paging", () => {
       ]).length,
       0,
     );
+  });
+
+  it("enforces Wave 15 whitespace name normalization, explicit-ID version:* create guard, and sorted packIds", () => {
+    const h = createMockNakama();
+    const { ember } = getPresetDecks(h);
+
+    // Whitespace-only name normalizes cleanly to Untitled Deck
+    const wsSaved = saveUserDeck(h.nk, "u-w15", {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      deckId: "d-ws-trim",
+      name: "    ",
+      deck: ember,
+    });
+    assert.equal(wsSaved.name, "Untitled Deck");
+
+    // Existing explicit-ID overwrite without expectedVersion keeps working cleanly
+    const overwritten = saveUserDeck(h.nk, "u-w15", {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      deckId: "d-ws-trim",
+      name: "  Trimmed Title  ",
+      deck: ember,
+    });
+    assert.equal(overwritten.name, "Trimmed Title");
+
+    // Concurrent explicit-ID NEW create passes version: "*" (if-none-match)
+    let observedCreateVersion: string | undefined;
+    const origWrite = h.nk.storageWrite;
+    h.nk.storageWrite = (reqs) => {
+      if (reqs[0]?.collection === "tcg_decks__demo-elements") {
+        observedCreateVersion = reqs[0].version;
+      }
+      return origWrite(reqs);
+    };
+    saveUserDeck(h.nk, "u-w15", {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      deckId: "d-explicit-new",
+      name: "New Explicit",
+      deck: ember,
+    });
+    h.nk.storageWrite = origWrite;
+    assert.equal(observedCreateVersion, "*");
+
+    // ensureUserDeckPack sorts & deduplicates legacy duplicate packIds
+    h.nk.storageWrite([
+      {
+        collection: "tcg_deck_packs",
+        key: "packs",
+        userId: "u-w15-dup",
+        value: { packIds: ["z-pack", "demo-elements", "z-pack", "a-pack"] },
+      },
+    ]);
+    saveUserDeck(h.nk, "u-w15-dup", {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      deckId: "d-dup-clean",
+      name: "Dedup",
+      deck: ember,
+    });
+    const packIdxRow = h.nk.storageRead([
+      { collection: "tcg_deck_packs", key: "packs", userId: "u-w15-dup" },
+    ])[0]?.value as { packIds?: string[] } | undefined;
+    assert.deepEqual(packIdxRow?.packIds, [
+      "a-pack",
+      "demo-elements",
+      "z-pack",
+    ]);
   });
 });

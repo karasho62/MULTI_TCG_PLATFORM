@@ -3021,6 +3021,81 @@ const UI_STRINGS = {
     ja: "対戦結果 ({reason})",
     zh: "对局结果 ({reason})",
   },
+  "studio.inbox.file_too_large": {
+    en: 'File "{name}" exceeds the {maxMb} MiB upload limit.',
+    ja: 'ファイル "{name}" はアップロード上限 ({maxMb} MiB) を超えています。',
+    zh: '文件 "{name}" 超出了 {maxMb} MiB 上传上限。',
+  },
+  "packs.dirty.board_confirm": {
+    en: "Discard unsaved board topology edits?",
+    ja: "未保存の盤面トポロジー編集を破棄しますか？",
+    zh: "要放弃未保存的棋盘拓扑编辑吗？",
+  },
+  "packs.dirty.pack_confirm": {
+    en: "Discard unsaved pack edits for {packId}?",
+    ja: "パック {packId} の未保存の編集を破棄しますか？",
+    zh: "要放弃卡包 {packId} 中未保存的编辑吗？",
+  },
+  "packs.presets.validate_active_btn": {
+    en: "Validate Active Preset",
+    ja: "選択中プリセットを検証",
+    zh: "校验当前预设",
+  },
+  "packs.diag.jump_label": {
+    en: "Jump to {target} ({path})",
+    ja: "{target} ({path}) へ移動",
+    zh: "跳转至 {target} ({path})",
+  },
+  "packs.diag.target_formats": {
+    en: "Formats JSON",
+    ja: "フォーマット JSON",
+    zh: "赛制 JSON",
+  },
+  "packs.diag.target_presets": {
+    en: "Presets JSON",
+    ja: "プリセット JSON",
+    zh: "预设 JSON",
+  },
+  "packs.diag.target_board": {
+    en: "Board JSON",
+    ja: "盤面 JSON",
+    zh: "棋盘 JSON",
+  },
+  "doctor.matrix.restage_btn": {
+    en: "Re-stage",
+    ja: "再ステージ",
+    zh: "重新分发",
+  },
+  "doctor.matrix.restage_aria": {
+    en: "Re-stage {packId}",
+    ja: "{packId} を再ステージ",
+    zh: "重新分发 {packId}",
+  },
+  "doctor.copy_json_btn": {
+    en: "Copy Diagnostics JSON",
+    ja: "診断 JSON をコピー",
+    zh: "复制诊断 JSON",
+  },
+  "doctor.copied_json": {
+    en: "Copied diagnostics JSON",
+    ja: "診断 JSON をコピーしました",
+    zh: "已复制诊断 JSON",
+  },
+  "doctor.runtime.card_cache_mb": {
+    en: "Card Cache: {mb} MB ({dist} dist)",
+    ja: "カードキャッシュ: {mb} MB (dist {dist})",
+    zh: "卡牌缓存: {mb} MB (dist {dist})",
+  },
+  "doctor.runtime.pack_mutex": {
+    en: "Pack Mutex: {active} active / {waiting} waiting",
+    ja: "パックMutex: {active} 実行 / {waiting} 待機",
+    zh: "卡包互斥锁: {active} 占用 / {waiting} 等待",
+  },
+  "doctor.runtime.job_cleanup": {
+    en: "Job Cleanup: {truncated} truncated / {reaped} reaped",
+    ja: "ジョブ整理: {truncated} 切り詰め / {reaped} 回収",
+    zh: "任务清理: {truncated} 截断 / {reaped} 回收",
+  },
 } as const satisfies Record<string, Record<LocaleCode, string>>;
 
 export type UiMessageKey = keyof typeof UI_STRINGS;

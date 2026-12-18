@@ -28,11 +28,29 @@ function ensureUserDeckPack(
     const existing = isPlainObject(row?.value)
       ? (row.value as { packIds?: unknown }).packIds
       : undefined;
-    const packIds: string[] = Array.isArray(existing)
+    const rawPackIds: string[] = Array.isArray(existing)
       ? existing.filter((id): id is string => typeof id === "string" && !!id)
       : [];
-    if (packIds.indexOf(packId) >= 0) return;
-    packIds.push(packId);
+    const seenIds: Record<string, boolean> = Object.create(null);
+    const deduped: string[] = [];
+    for (let i = 0; i < rawPackIds.length; i++) {
+      const id = rawPackIds[i]!;
+      if (!seenIds[id]) {
+        seenIds[id] = true;
+        deduped.push(id);
+      }
+    }
+    const sortedClean = deduped.slice().sort();
+    const alreadyNormalized =
+      seenIds[packId] === true &&
+      rawPackIds.length === sortedClean.length &&
+      rawPackIds.every((id, idx) => id === sortedClean[idx]);
+    if (alreadyNormalized) return;
+    if (!seenIds[packId]) {
+      sortedClean.push(packId);
+      sortedClean.sort();
+    }
+    const packIds = sortedClean;
     try {
       nk.storageWrite([
         {
@@ -102,27 +120,35 @@ export function saveUserDeck(
     (typeof input.expectedVersion !== "string" || !input.expectedVersion)
   )
     throw new Error("INVALID_VERSION");
+  const hasExplicitDeckId = input.deckId !== undefined && input.deckId !== "";
+  if (
+    hasExplicitDeckId &&
+    (typeof input.deckId !== "string" ||
+      !input.deckId.trim() ||
+      input.deckId !== input.deckId.trim() ||
+      /\s|[\u0000-\u001f\u007f]/.test(input.deckId) ||
+      !isIdentifier(input.deckId, 80))
+  ) {
+    throw new Error("INVALID_DECK_ID");
+  }
   const pack = loadPack(nk, input.packId);
   const { format, effectiveCatalog } = getFormatOrThrow(pack, input.formatId);
-  const deckId =
-    input.deckId && isIdentifier(input.deckId, 80)
-      ? input.deckId
-      : `deck-${nk.uuidv4().slice(0, 12)}`;
+  const deckId = hasExplicitDeckId
+    ? input.deckId!
+    : `deck-${nk.uuidv4().slice(0, 12)}`;
+  const cleanName = typeof input.name === "string" ? input.name.trim() : "";
   const check = pack.module.validateDeck(input.deck, format, effectiveCatalog);
   const record: StoredDeck = {
     deckId,
     packId: input.packId,
     formatId: input.formatId,
-    name: (input.name || "Untitled Deck").slice(0, 80),
+    name: (cleanName || "Untitled Deck").slice(0, 80),
     deck: input.deck,
     legal: check.ok,
     validationErrors: check.ok ? [] : check.errors,
     updatedAtMs: Date.now(),
   };
   const collection = packDeckCollection(input.packId);
-  const hasExplicitDeckId = Boolean(
-    input.deckId && isIdentifier(input.deckId, 80),
-  );
   let isNewDeck = true;
   let writeVersion = input.expectedVersion;
   let legacyToDelete: { version: string; key: string } | null = null;
@@ -154,7 +180,11 @@ export function saveUserDeck(
         userId,
       },
     ]);
-    if (existing.length > 0) isNewDeck = false;
+    if (existing.length > 0) {
+      isNewDeck = false;
+    } else {
+      writeVersion = "*";
+    }
   }
   if (isNewDeck) {
     let deckCount = 0;

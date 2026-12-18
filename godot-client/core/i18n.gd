@@ -334,6 +334,19 @@ const UI_STRINGS: Dictionary = {
 	"replay.export_json": {"en": "Export JSON", "ja": "JSON書き出し", "zh": "导出 JSON"},
 	"replay.import_json": {"en": "Import JSON", "ja": "JSON読み込み", "zh": "导入 JSON"},
 	"replay.json_title": {"en": "Replay JSON", "ja": "リプレイ JSON", "zh": "回放 JSON"},
+	"cosmetics.tooltip_playmat": {"en": "Select tabletop playmat theme", "ja": "プレイマットテーマを選択", "zh": "选择桌面牌垫主题"},
+	"cosmetics.tooltip_sleeve": {"en": "Select card back sleeve style", "ja": "カードスリーブを選択", "zh": "选择卡背保护套样式"},
+	"cosmetics.tooltip_square": {"en": "Use square compact card frames on tabletop", "ja": "テーブル上でスクエア表示を使用", "zh": "在对战桌使用方形紧凑卡牌视图"},
+	"cosmetics.tooltip_autopay": {"en": "Automatically pre-select suggested resource cards", "ja": "推奨リソースカードを自動選択", "zh": "自动预选推荐的资源卡牌"},
+	"cosmetics.tooltip_mute": {"en": "Mute or unmute tabletop audio cues", "ja": "効果音のミュート切り替え", "zh": "静音或取消静音桌面音效"},
+	"cosmetics.tooltip_ui_scale": {"en": "Scale client typography and panels (1.0x–1.3x)", "ja": "UIの文字とパネルサイズを変更 (1.0x–1.3x)", "zh": "缩放客户端文字与面板尺寸 (1.0x–1.3x)"},
+	"cosmetics.tooltip_high_contrast": {"en": "Emphasize borders and muted labels", "ja": "枠線と補助テキストのコントラストを強調", "zh": "增强边框与辅助文字对比度"},
+	"cosmetics.tooltip_reduced_motion": {"en": "Minimize tabletop animations and banner fades", "ja": "テーブルアニメーションと演出を軽減", "zh": "减少桌面动画与提示淡入淡出"},
+	"cosmetics.tooltip_asset_root": {"en": "Local directory for custom card artwork packs", "ja": "ローカルカード画像パックの参照先ディレクトリ", "zh": "自定义卡图资源包的本地目录路径"},
+	"cosmetics.tooltip_reload_art": {"en": "Save custom asset path and clear texture cache", "ja": "画像パスを保存してキャッシュを再読込", "zh": "保存卡图路径并清除纹理缓存"},
+	"cosmetics.tooltip_reset": {"en": "Restore default cosmetics, scale, and asset path", "ja": "表示設定・拡大率・画像パスを初期設定に戻す", "zh": "恢复默认外观、缩放与卡图路径"},
+	"prompt.auto_suggested_tag": {"en": " (Auto-suggested)", "ja": " (自動推奨)", "zh": "（自动推荐）"},
+	"prompt.clear_selection": {"en": "Clear", "ja": "クリア", "zh": "清空"},
 }
 
 func set_locale(locale: String) -> void:

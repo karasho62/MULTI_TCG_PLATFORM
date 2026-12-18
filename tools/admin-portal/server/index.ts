@@ -35,6 +35,7 @@ import {
   formatSseFrame,
   isPlainObject,
   packLockKey,
+  packMutex,
   resolveInsideDirReal,
   sanitizeErrorText,
 } from "./command-utils.js";
@@ -346,9 +347,36 @@ function normalizeRequestId(raw: string | string[] | undefined): string {
 
 function stripWeakEtagPrefix(tag: string): string {
   const trimmed = tag.trim();
-  return trimmed.startsWith("W/") || trimmed.startsWith("w/")
-    ? trimmed.slice(2).trim()
-    : trimmed;
+  if (trimmed === "*") return "*";
+  if (
+    trimmed.startsWith('W/"') &&
+    trimmed.endsWith('"') &&
+    trimmed.length >= 4
+  ) {
+    const inner = trimmed.slice(2);
+    return inner.indexOf('"', 1) === inner.length - 1 ? inner : "";
+  }
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    return trimmed.indexOf('"', 1) === trimmed.length - 1 ? trimmed : "";
+  }
+  return "";
+}
+
+function splitIfNoneMatchTags(raw: string): string[] {
+  const parts: string[] = [];
+  let inQuotes = false;
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (ch === "," && !inQuotes) {
+      parts.push(raw.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(raw.slice(start));
+  return parts;
 }
 
 function matchesIfNoneMatch(
@@ -360,8 +388,11 @@ function matchesIfNoneMatch(
   const trimmed = raw.trim();
   if (!trimmed) return false;
   if (trimmed === "*") return true;
-  const normalizedCandidates = new Set(candidates.map(stripWeakEtagPrefix));
-  for (const part of trimmed.split(",")) {
+  const normalizedCandidates = new Set(
+    candidates.map(stripWeakEtagPrefix).filter(Boolean),
+  );
+  if (normalizedCandidates.size === 0) return false;
+  for (const part of splitIfNoneMatchTags(trimmed)) {
     const cleaned = stripWeakEtagPrefix(part);
     if (cleaned === "*" || (cleaned && normalizedCandidates.has(cleaned))) {
       return true;
@@ -420,11 +451,8 @@ async function sendApiJson(
     ...(headers ?? {}),
   };
 
-  if (
-    (req.method ?? "GET").toUpperCase() !== "HEAD" &&
-    rawBuf.byteLength >= GZIP_MIN_BYTES &&
-    acceptsGzip(req)
-  ) {
+  const isHead = (req.method ?? "GET").toUpperCase() === "HEAD";
+  if (!isHead && rawBuf.byteLength >= GZIP_MIN_BYTES && acceptsGzip(req)) {
     try {
       const gz = await gzipAsync(rawBuf);
       if (gz.byteLength < rawBuf.byteLength) {
@@ -445,7 +473,7 @@ async function sendApiJson(
     ...baseHeaders,
     "Content-Length": String(rawBuf.byteLength),
   });
-  res.end(rawBuf);
+  res.end(isHead ? undefined : rawBuf);
 }
 
 function sendError(res: http.ServerResponse, err: unknown): void {
@@ -905,7 +933,10 @@ export function createStudioApp(
     const pathname = url.pathname;
     const segments = pathname.split("/").filter(Boolean); // ["api", ...]
 
-    if (method === "GET" && pathname === "/api/openapi.json") {
+    if (
+      (method === "GET" || method === "HEAD") &&
+      pathname === "/api/openapi.json"
+    ) {
       await replyJson(
         200,
         getOpenApiSpec(),
@@ -942,10 +973,15 @@ export function createStudioApp(
         ...(jobStats.oldestRunningJobAgeMs !== undefined
           ? { oldestRunningJobAgeMs: jobStats.oldestRunningJobAgeMs }
           : {}),
+        packMutex: packMutex.getStats(),
+        truncatedJobs: jobStats.truncatedJobs,
+        reapedOrphanJobs: jobStats.reapedOrphanJobs,
         cacheCounts: {
           cardFiles: packCaches.cardFiles,
           catalogIndexes: packCaches.catalogIndexes,
           authoringStores: authoringCaches.authoringStores,
+          cardFileBytes: packCaches.cardFileBytes,
+          distCaches: packCaches.distCaches,
         },
       });
       return;
@@ -958,7 +994,7 @@ export function createStudioApp(
 
     if (method === "PUT" && pathname === "/api/settings") {
       const body = await readJsonBody(req);
-      const updated = registry.updateSettings(
+      const updated = await registry.updateSettings(
         body as Parameters<WorkspaceRegistry["updateSettings"]>[0],
       );
       clearNakamaReadCache();
@@ -1226,7 +1262,7 @@ export function createStudioApp(
     if (method === "POST" && pathname === "/api/packs/mount") {
       const body = await readJsonBody(req);
       const rawPath = typeof body.path === "string" ? body.path : "";
-      const mounted = registry.mountPackPath(rawPath);
+      const mounted = await registry.mountPackPath(rawPath);
       const detail = getPackDetail(mounted, registry);
       sendJson(res, 201, detail, {
         Location: `/api/packs/${encodeURIComponent(mounted.packId)}`,
@@ -1238,7 +1274,7 @@ export function createStudioApp(
       const body = await readJsonBody(req);
       const rawPath = typeof body.path === "string" ? body.path : "";
       const targetDir = registry.resolveMountTargetDir(rawPath);
-      const removed = registry.unmountPackPath(rawPath);
+      const removed = await registry.unmountPackPath(rawPath);
       if (removed && targetDir) {
         evictPackCaches(targetDir);
       }
@@ -1973,7 +2009,7 @@ export function createStudioApp(
           );
         sendJson(res, 200, {
           packId: pack.packId,
-          trust: registry.setPackTrust(pack, body.trusted ?? true),
+          trust: await registry.setPackTrust(pack, body.trusted ?? true),
         });
         return;
       }
@@ -1999,14 +2035,17 @@ export function createStudioApp(
       return;
     }
 
-    if (method === "GET" && pathname === "/api/nakama/metrics") {
+    if (
+      (method === "GET" || method === "HEAD") &&
+      pathname === "/api/nakama/metrics"
+    ) {
       const body = await getNakamaMetrics(registry);
       res.writeHead(200, {
         "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
         "Cache-Control": "no-store",
         "Content-Length": String(Buffer.byteLength(body, "utf8")),
       });
-      res.end(body);
+      res.end(method === "HEAD" ? undefined : body);
       return;
     }
 

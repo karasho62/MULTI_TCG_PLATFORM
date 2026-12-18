@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile as execFileCb, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFile = promisify(execFileCb);
 import {
   deriveNakamaHttpUrlFromBindEnv,
   loadEnvFileSafe,
   parseVerifyArgs,
   runVerifyDeploy,
   validateNasEnv,
+  verifyNakamaPromEndpoint,
   verifyStudioEndpoint,
 } from "../verify-deploy.mjs";
 
@@ -606,4 +611,162 @@ test("verify-deploy enforces --expect-pack-ids, failure budgets, --check-metrics
   assert.equal(errEnv.schema, "tcg-ops-report-1");
   assert.equal(errEnv.ok, false);
   assert.equal(errEnv.code, "VERIFY_DEPLOY_CLI_ERROR");
+});
+
+test("verify-deploy resolves NAS_BACKUP_DIR from .env.nas unless --backup-dir overrides and supports --nakama-prom-url", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "verify-w15-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const envBackupDir = path.join(tmp, "nas-env-backups");
+  const cliBackupDir = path.join(tmp, "cli-override-backups");
+  for (const dir of [envBackupDir, cliBackupDir]) {
+    fs.mkdirSync(dir, { recursive: true });
+    const dumpPath = path.join(dir, "nakama-backup-20261219-060000.dump");
+    fs.writeFileSync(dumpPath, `PGDMP-${path.basename(dir)}`);
+    const digest = crypto
+      .createHash("sha256")
+      .update(fs.readFileSync(dumpPath))
+      .digest("hex");
+    fs.writeFileSync(
+      `${dumpPath}.sha256`,
+      `${digest}  nakama-backup-20261219-060000.dump\n`,
+    );
+    const tsSec = new Date("2026-12-19T06:00:00.000Z").getTime() / 1000;
+    fs.utimesSync(dumpPath, tsSec, tsSec);
+  }
+
+  const envFile = path.join(tmp, ".env.nas");
+  fs.writeFileSync(
+    envFile,
+    [
+      "POSTGRES_PASSWORD=StrongDbValue987",
+      "NAKAMA_BIND_HOST=127.0.0.1",
+      "NAKAMA_SERVER_KEY=CustomLiveServerKey987",
+      "NAKAMA_SESSION_ENCRYPTION_KEY=11223344556677889900aabbccddeeff",
+      "NAKAMA_SESSION_REFRESH_KEY=ffeeddccbbaa00998877665544332211",
+      "NAKAMA_CONSOLE_USER=ops-admin",
+      "NAKAMA_CONSOLE_PASSWORD=StrongConsolePass456",
+      "NAKAMA_CONSOLE_SIGNING_KEY=abcdef0123456789abcdef0123456789",
+      "NAKAMA_HTTP_KEY=CustomHttpKey456",
+      `NAS_BACKUP_DIR=${envBackupDir}`,
+    ].join("\n") + "\n",
+  );
+
+  // Parsed --backup-dir stays null when omitted so NAS_BACKUP_DIR applies cleanly
+  const defaultOpts = parseVerifyArgs([
+    "--env-file",
+    envFile,
+    "--max-backup-age-hours",
+    "26",
+    "--skip-nakama-smoke",
+    "--skip-studio",
+  ]);
+  assert.equal(defaultOpts.backupDir, null);
+
+  const envResolved = await runVerifyDeploy({
+    ...defaultOpts,
+    root: tmp,
+    nowFn: () => new Date("2026-12-19T10:00:00.000Z"),
+  });
+  assert.equal(envResolved.backupHealth.backupDir, envBackupDir);
+  assert.equal(envResolved.backupHealth.sha256Verified, true);
+
+  // Explicit --backup-dir overrides NAS_BACKUP_DIR from .env.nas
+  const cliOpts = parseVerifyArgs([
+    "--env-file",
+    envFile,
+    "--backup-dir",
+    cliBackupDir,
+    "--max-backup-age-hours",
+    "26",
+    "--skip-nakama-smoke",
+    "--skip-studio",
+  ]);
+  const cliResolved = await runVerifyDeploy({
+    ...cliOpts,
+    root: tmp,
+    nowFn: () => new Date("2026-12-19T10:00:00.000Z"),
+  });
+  assert.equal(cliResolved.backupHealth.backupDir, cliBackupDir);
+
+  // Loopback :9100/metrics probe via --nakama-prom-url
+  let promMode = "ok";
+  const promSrv = await startHttpServer((req, res) => {
+    if (req.url !== "/metrics") {
+      res.writeHead(404).end("not found");
+      return;
+    }
+    if (promMode === "503") {
+      res.writeHead(503).end("unavailable");
+      return;
+    }
+    if (promMode === "missing-gauge") {
+      res
+        .writeHead(200, { "content-type": "text/plain" })
+        .end("go_goroutines 8\n");
+      return;
+    }
+    if (promMode === "secret-leak") {
+      res
+        .writeHead(200, { "content-type": "text/plain" })
+        .end("process_resident_memory_bytes 1024\n# CustomLiveServerKey987\n");
+      return;
+    }
+    res
+      .writeHead(200, { "content-type": "text/plain; version=0.0.4" })
+      .end(
+        "# TYPE process_resident_memory_bytes gauge\nprocess_resident_memory_bytes 4096\n",
+      );
+  });
+  t.after(() => promSrv.close());
+
+  assert.throws(
+    () =>
+      parseVerifyArgs([
+        "--nakama-prom-url",
+        "http://user:pass@127.0.0.1:9100/metrics",
+      ]),
+    /embedded credentials/,
+  );
+
+  const { stdout: promStdout } = await execFile(
+    process.execPath,
+    [
+      VERIFY_SCRIPT,
+      "--skip-nakama-smoke",
+      "--skip-studio",
+      "--nakama-prom-url",
+      `${promSrv.url}/metrics`,
+      "--json",
+    ],
+    { encoding: "utf8" },
+  );
+  const promReport = JSON.parse(promStdout);
+  assert.equal(promReport.schema, "tcg-ops-report-1");
+  assert.equal(promReport.ok, true);
+  assert.deepEqual(promReport.nakamaProm, {
+    ok: true,
+    promUrl: `${promSrv.url}/metrics`,
+  });
+
+  promMode = "missing-gauge";
+  await assert.rejects(
+    () => verifyNakamaPromEndpoint(`${promSrv.url}/metrics`, 2000),
+    /process_resident_memory_bytes/,
+  );
+  promMode = "503";
+  await assert.rejects(
+    () => verifyNakamaPromEndpoint(`${promSrv.url}/metrics`, 2000),
+    /HTTP 503/,
+  );
+  promMode = "secret-leak";
+  await assert.rejects(
+    () =>
+      verifyNakamaPromEndpoint(
+        `${promSrv.url}/metrics`,
+        2000,
+        "CustomLiveServerKey987",
+      ),
+    /reflected a secret/,
+  );
 });

@@ -17,6 +17,8 @@ var _last_i18n: TcgI18n
 var _last_projection: Dictionary
 var _last_assets: PackAssetLoader
 var _last_smart_auto_pay := true
+var _cosmetics: CosmeticsManager = null
+var _clear_btn: Button
 var _cancel_btn: Button
 var _hint_label: Label
 var _candidates: Array = []
@@ -76,6 +78,20 @@ func _init() -> void:
 			entities_submitted.emit(TcgUtils.as_nonempty_string(_prompt.get("promptId")), get_selected_refs(), TcgUtils.as_string(_prompt.get("kind")))
 	)
 	footer.add_child(_submit_btn)
+	_clear_btn = Button.new()
+	_clear_btn.text = "Clear"
+	_clear_btn.visible = false
+	TcgThemeFactory.style_button(_clear_btn, false)
+	_clear_btn.pressed.connect(func() -> void:
+		if not visible or not _allow_manual:
+			return
+		_selection_edited = true
+		_selected_refs = []
+		_sync_checkboxes()
+		_update_submit_state()
+		selection_changed.emit()
+	)
+	footer.add_child(_clear_btn)
 	_cancel_btn = Button.new()
 	_cancel_btn.tooltip_text = "Cancel prompt"
 	TcgThemeFactory.style_button(_cancel_btn, false)
@@ -84,14 +100,61 @@ func _init() -> void:
 			prompt_cancelled.emit(TcgUtils.as_nonempty_string(_prompt.get("promptId")))
 	)
 	footer.add_child(_cancel_btn)
+	_apply_theme()
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_ENTER_TREE:
+		if _cosmetics != null and not _cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+			_cosmetics.cosmetics_changed.connect(_on_cosmetics_changed)
+	elif what == NOTIFICATION_EXIT_TREE:
+		if _cosmetics != null and _cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+			_cosmetics.cosmetics_changed.disconnect(_on_cosmetics_changed)
+
+func bind_cosmetics(p_cosmetics: CosmeticsManager) -> void:
+	if _cosmetics != null and _cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+		_cosmetics.cosmetics_changed.disconnect(_on_cosmetics_changed)
+	_cosmetics = p_cosmetics
+	if _cosmetics != null and not _cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+		_cosmetics.cosmetics_changed.connect(_on_cosmetics_changed)
+	_on_cosmetics_changed()
+
+func _on_cosmetics_changed() -> void:
+	if _cosmetics != null:
+		TcgThemeFactory.apply_cosmetics(_cosmetics)
+	_apply_theme()
+
+func _apply_theme() -> void:
+	add_theme_stylebox_override(
+		"panel",
+		TcgThemeFactory.make_panel_style(Color(TcgThemeFactory.panel_bg(), 0.96), TcgThemeFactory.BORDER_ACCENT, 10, 2, 14),
+	)
+	if _title != null:
+		_title.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(14))
+	if _hint_label != null:
+		_hint_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+		_hint_label.add_theme_color_override("font_color", TcgThemeFactory.text_muted())
+	if _submit_btn != null:
+		TcgThemeFactory.style_button(_submit_btn, true)
+	if _clear_btn != null:
+		TcgThemeFactory.style_button(_clear_btn, false)
+	if _cancel_btn != null:
+		TcgThemeFactory.style_button(_cancel_btn, false)
+	if _scroll != null and _options_box != null:
+		var vp_h := get_viewport().get_visible_rect().size.y if get_viewport() != null else 900.0
+		var max_scroll_h := minf(220.0 * maxf(1.0, TcgThemeFactory.ui_scale), maxf(96.0, vp_h * 0.35))
+		var row_h := 44.0 * maxf(1.0, TcgThemeFactory.ui_scale)
+		_scroll.custom_minimum_size.y = minf(max_scroll_h, row_h * _options_box.get_child_count())
 
 func _tr(key: String, fallback: String) -> String:
 	return _last_i18n.tr_key(key) if _last_i18n != null else fallback
 
 func refresh_locale() -> void:
+	_apply_theme()
 	if _last_i18n != null:
 		_submit_btn.tooltip_text = _last_i18n.tr_key("table.tooltip_prompt_submit")
 		_cancel_btn.tooltip_text = _last_i18n.tr_key("table.tooltip_prompt_cancel")
+		if _clear_btn != null:
+			_clear_btn.text = _last_i18n.tr_key("prompt.clear_selection")
 		if not visible:
 			_submit_btn.text = _last_i18n.tr_key("prompt.confirm_default")
 			_cancel_btn.text = _last_i18n.tr_key("table.cancel")
@@ -119,6 +182,8 @@ func show_prompt(
 	_candidates = []
 	_hint_label.visible = false
 	_submit_btn.visible = false
+	if _clear_btn != null:
+		_clear_btn.visible = false
 	_cancel_btn.visible = TcgUtils.as_bool(prompt.get("cancelable"))
 	if not same:
 		_selection_edited = false
@@ -286,11 +351,11 @@ func show_prompt(
 			_options_box.add_child(cb)
 
 		_submit_btn.visible = true
+		if _clear_btn != null:
+			_clear_btn.visible = _allow_manual and _max_n > 1
 		_sync_checkboxes()
 		_update_submit_state()
-	var vp_h := get_viewport().get_visible_rect().size.y if get_viewport() != null else 900.0
-	var max_scroll_h := minf(220.0, maxf(96.0, vp_h * 0.35))
-	_scroll.custom_minimum_size.y = minf(max_scroll_h, 44.0 * _options_box.get_child_count())
+	_apply_theme()
 	_sync_focus_trap()
 	if not same and is_inside_tree():
 		call_deferred("_focus_default_control", pid)
@@ -306,8 +371,9 @@ func _restore_option_focus(expected_pid: String, opt_idx: int) -> void:
 	if focusables.is_empty():
 		return
 	var opts := _options_box.get_children()
-	if opt_idx >= 0 and opt_idx < opts.size():
-		var ctrl := opts[opt_idx] as Control
+	if not opts.is_empty():
+		var clamped_idx := clampi(opt_idx, 0, opts.size() - 1)
+		var ctrl := opts[clamped_idx] as Control
 		if ctrl != null and ctrl.visible and ctrl.focus_mode != Control.FOCUS_NONE and not (ctrl is BaseButton and (ctrl as BaseButton).disabled):
 			ctrl.grab_focus()
 			return
@@ -320,7 +386,7 @@ func _collect_focusables() -> Array[Control]:
 		if ctrl != null and ctrl.visible and ctrl.focus_mode != Control.FOCUS_NONE:
 			if not (ctrl is BaseButton and (ctrl as BaseButton).disabled):
 				out.append(ctrl)
-	for btn in [_submit_btn, _cancel_btn]:
+	for btn in [_submit_btn, _clear_btn, _cancel_btn]:
 		if btn != null and btn.visible and btn.focus_mode != Control.FOCUS_NONE and not btn.disabled:
 			out.append(btn)
 	return out
@@ -431,7 +497,13 @@ func _toggle_ref(ref: Dictionary, on: bool, max_n: int) -> void:
 
 func _update_submit_state() -> void:
 	var n := _selected_refs.size()
-	_hint_label.text = _tr("prompt.selected_count", "Selected %d / %d..%d") % [n, _min_n, _max_n]
+	var hint := _tr("prompt.selected_count", "Selected %d / %d..%d") % [n, _min_n, _max_n]
+	if TcgUtils.as_string(_prompt.get("kind")) == "pay_cost" and not _selection_edited and n > 0:
+		hint += _tr("prompt.auto_suggested_tag", " (Auto-suggested)")
+	_hint_label.text = hint
+	if _clear_btn != null:
+		_clear_btn.text = _tr("prompt.clear_selection", "Clear")
+		_clear_btn.disabled = n == 0
 	_submit_btn.disabled = n < _min_n or n > _max_n
 	_submit_btn.tooltip_text = _tr("table.tooltip_prompt_submit", "Submit prompt selection")
 	if _min_n == 0 and n == 0:

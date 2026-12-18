@@ -5201,3 +5201,222 @@ test("Wave 14: @tcg/platform-kernel/replay has zero node:* imports and expandRep
     undefined,
   );
 });
+
+test("Wave 15 validation.ts: rejects non-plain format/catalog/banlist/maxCopiesPerCard and unknown deck sections", () => {
+  const catalog: CardCatalog = {
+    packId: "w15-pack",
+    packVersion: "1.0.0",
+    cards: {
+      "C-1": {
+        cardId: "C-1",
+        name: { en: "Spark" },
+        cardType: "unit",
+        setId: "CORE",
+        colors: ["red"],
+        cost: 1,
+        stats: { ap: 1, hp: 1 },
+        traits: [],
+        keywords: [],
+      },
+    },
+  };
+  const validFormat: FormatPolicy = {
+    formatId: "w15-duel",
+    name: { en: "Duel" },
+    seatCount: 2,
+    turnSchedule: "alternating_seat",
+    roomKind: "single_table",
+    deckRules: {
+      sections: [
+        {
+          sectionId: "main",
+          label: { en: "Main" },
+          minCards: 1,
+          maxCards: 10,
+          maxCopiesPerCard: 4,
+          allowedCardTypes: ["unit"],
+        },
+      ],
+    },
+    banlist: {},
+  };
+
+  assert.equal(
+    validateDeckAgainstFormat(
+      { sections: { main: ["C-1"] } },
+      validFormat,
+      catalog,
+    ).ok,
+    true,
+  );
+
+  // Undefined banlist remains accepted when format omits banlist.
+  const noBanlistFormat: FormatPolicy = {
+    ...validFormat,
+    banlist: undefined as unknown as Record<string, number>,
+  };
+  assert.equal(
+    validateDeckAgainstFormat(
+      { sections: { main: ["C-1"] } },
+      noBanlistFormat,
+      catalog,
+    ).ok,
+    true,
+  );
+
+  // Non-plain format / deckRules / catalog.cards
+  const badFormatRes = validateDeckAgainstFormat(
+    { sections: { main: ["C-1"] } },
+    [] as unknown as FormatPolicy,
+    catalog,
+  );
+  assert.equal(badFormatRes.ok, false);
+  assert.equal(badFormatRes.errors[0]?.code, "INVALID_DECK");
+
+  const badDeckRulesRes = validateDeckAgainstFormat(
+    { sections: { main: ["C-1"] } },
+    { ...validFormat, deckRules: null as unknown as FormatPolicy["deckRules"] },
+    catalog,
+  );
+  assert.equal(badDeckRulesRes.ok, false);
+  assert.equal(badDeckRulesRes.errors[0]?.code, "INVALID_DECK");
+
+  const badCatalogRes = validateDeckAgainstFormat(
+    { sections: { main: ["C-1"] } },
+    validFormat,
+    { ...catalog, cards: [] as unknown as CardCatalog["cards"] },
+  );
+  assert.equal(badCatalogRes.ok, false);
+  assert.equal(badCatalogRes.errors[0]?.code, "INVALID_DECK");
+
+  // Non-integer or negative maxCopiesPerCard
+  const negMaxCopies = validateDeckAgainstFormat(
+    { sections: { main: ["C-1"] } },
+    {
+      ...validFormat,
+      deckRules: {
+        sections: [
+          { ...validFormat.deckRules.sections[0]!, maxCopiesPerCard: -1 },
+        ],
+      },
+    },
+    catalog,
+  );
+  assert.equal(negMaxCopies.ok, false);
+  assert.equal(negMaxCopies.errors[0]?.code, "INVALID_DECK");
+
+  // Non-plain banlist, fractional ban limit (INVALID_DECK), and negative ban limit (BANNED_CARD)
+  const badBanlistType = validateDeckAgainstFormat(
+    { sections: { main: ["C-1"] } },
+    { ...validFormat, banlist: [] as unknown as Record<string, number> },
+    catalog,
+  );
+  assert.equal(badBanlistType.ok, false);
+  assert.equal(badBanlistType.errors[0]?.code, "INVALID_DECK");
+
+  const fracBanLimit = validateDeckAgainstFormat(
+    { sections: { main: ["C-1"] } },
+    { ...validFormat, banlist: { "C-1": 1.5 } },
+    catalog,
+  );
+  assert.equal(fracBanLimit.ok, false);
+  assert.equal(fracBanLimit.errors[0]?.code, "INVALID_DECK");
+
+  const negBanLimit = validateDeckAgainstFormat(
+    { sections: { main: ["C-1"] } },
+    { ...validFormat, banlist: { "C-1": -1 } },
+    catalog,
+  );
+  assert.equal(negBanLimit.ok, false);
+  assert.equal(negBanLimit.errors[0]?.code, "BANNED_CARD");
+
+  // Unknown deck section key must be rejected with path /sections/<extraKey>
+  const extraSectionRes = validateDeckAgainstFormat(
+    { sections: { main: ["C-1"], extraUnknown: ["C-1"] } },
+    validFormat,
+    catalog,
+  );
+  assert.equal(extraSectionRes.ok, false);
+  assert.equal(extraSectionRes.errors[0]?.code, "INVALID_DECK");
+  assert.equal(extraSectionRes.errors[0]?.path, "/sections/extraUnknown");
+});
+
+test("Wave 15 seat-ring.ts: enforces plain structures, dense 0..N-1 seats, team >= 2, and dedupes N-pattern order", () => {
+  // buildNPatternOrder skips non-plain/non-array teams and deduplicates duplicate seat indices.
+  const order = buildNPatternOrder([
+    null as unknown as { teamId: string; seats: number[]; leaderSeat: number },
+    { teamId: "alpha", seats: [0, 2, 0], leaderSeat: 0 },
+    { teamId: "bad", seats: "nope" as unknown as number[], leaderSeat: 0 },
+    { teamId: "beta", seats: [1, 3, 2], leaderSeat: 1 },
+  ]);
+  assert.deepEqual(order, [0, 1, 2, 3]);
+
+  const goodSeats = [0, 1, 2, 3].map((seatIndex) => ({
+    seatIndex,
+    playerId: `p${seatIndex}`,
+    eliminated: false,
+  }));
+  const twoTeams = [
+    { teamId: "alpha", seats: [0, 2], leaderSeat: 0 },
+    { teamId: "beta", seats: [1, 3], leaderSeat: 1 },
+  ];
+
+  // validateSeatRing guards
+  assert.equal(
+    validateSeatRing("bad" as unknown as typeof goodSeats).ok,
+    false,
+  );
+  assert.equal(
+    validateSeatRing([null as unknown as (typeof goodSeats)[number]]).ok,
+    false,
+  );
+  assert.equal(
+    validateSeatRing(goodSeats, "bad" as unknown as typeof twoTeams).ok,
+    false,
+  );
+  assert.equal(
+    validateSeatRing(goodSeats, [
+      { teamId: "only", seats: [0, 1], leaderSeat: 0 },
+    ]).ok,
+    false,
+  );
+  assert.equal(validateSeatRing(goodSeats, twoTeams).ok, true);
+
+  // validateFormatSeatRing rejects sparse seatIndex, non-plain policy, and single-team team schedule
+  assert.equal(
+    validateFormatSeatRing(
+      "bad" as unknown as Parameters<typeof validateFormatSeatRing>[0],
+      goodSeats,
+    ).ok,
+    false,
+  );
+  const sparseSeats = [2, 5, 7, 9].map((seatIndex) => ({
+    seatIndex,
+    playerId: `p${seatIndex}`,
+    eliminated: false,
+  }));
+  assert.equal(
+    validateFormatSeatRing(
+      {
+        seatCount: 4,
+        minSeats: 2,
+        turnSchedule: "alternating_seat",
+        roomKind: "single_table",
+      },
+      sparseSeats,
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validateFormatSeatRing(
+      {
+        seatCount: 2,
+        turnSchedule: "simultaneous_team",
+        roomKind: "team_series",
+        teams: [{ teamId: "only", seats: [0, 1], leaderSeat: 0 }],
+      },
+      goodSeats.slice(0, 2),
+    ).ok,
+    false,
+  );
+});

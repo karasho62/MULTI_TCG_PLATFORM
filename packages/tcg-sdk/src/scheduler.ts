@@ -48,8 +48,24 @@ export type TriggerQueueState = {
 export function createTriggerQueue(
   tiers: string[] = ["burst", "ordinary"],
 ): TriggerQueueState {
+  if (!Array.isArray(tiers) || tiers.length === 0) {
+    throw new TypeError("Invalid trigger tiers: expected non-empty array");
+  }
+  const seenTiers: Record<string, boolean> = Object.create(null);
+  const outTiers: string[] = [];
+  for (let i = 0; i < tiers.length; i++) {
+    const t = tiers[i];
+    if (typeof t !== "string" || t.length === 0) {
+      throw new TypeError(`Invalid trigger tier at index ${i}`);
+    }
+    if (seenTiers[t]) {
+      throw new Error(`Duplicate trigger tier '${t}'`);
+    }
+    seenTiers[t] = true;
+    outTiers.push(t);
+  }
   return {
-    tiers: tiers.slice(),
+    tiers: outTiers,
     nextId: 1,
     items: [],
     frames: [],
@@ -60,6 +76,7 @@ export function createTriggerQueue(
 type QueueByIdCache = {
   itemsRef: TriggerItem[];
   len: number;
+  nextId: number;
   first: TriggerItem | undefined;
   last: TriggerItem | undefined;
   byId: Map<string, TriggerItem> | Record<string, TriggerItem>;
@@ -105,6 +122,7 @@ function getByIdMap(
 ): Map<string, TriggerItem> | Record<string, TriggerItem> {
   const items = queue.items;
   const len = items.length;
+  const nextId = queue.nextId;
   const first = len > 0 ? items[0] : undefined;
   const last = len > 0 ? items[len - 1] : undefined;
   if (triggerQueueCache) {
@@ -113,6 +131,7 @@ function getByIdMap(
       cached &&
       cached.itemsRef === items &&
       cached.len === len &&
+      cached.nextId === nextId &&
       cached.first === first &&
       cached.last === last
     ) {
@@ -121,7 +140,14 @@ function getByIdMap(
   }
   const byId = buildById(items);
   if (triggerQueueCache) {
-    triggerQueueCache.set(queue, { itemsRef: items, len, first, last, byId });
+    triggerQueueCache.set(queue, {
+      itemsRef: items,
+      len,
+      nextId,
+      first,
+      last,
+      byId,
+    });
   }
   return byId;
 }
@@ -164,6 +190,17 @@ export function enqueueTriggerBatch(
     payload?: Record<string, unknown>;
   }[],
 ): TriggerItem[] {
+  if (!Array.isArray(observations)) {
+    throw new TypeError("Invalid trigger observations: expected array");
+  }
+  if (typeof batchId !== "string" || batchId.length === 0) {
+    throw new TypeError("Invalid trigger batchId");
+  }
+  for (let i = 0; i < queue.frames.length; i++) {
+    if (queue.frames[i]!.batchId === batchId) {
+      throw new Error(`Trigger batch '${batchId}' is already active`);
+    }
+  }
   if (observations.length === 0) return [];
   const seenKeys: Record<string, boolean> = Object.create(null);
   const added: TriggerItem[] = [];

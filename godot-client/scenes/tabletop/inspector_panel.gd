@@ -65,6 +65,7 @@ var _mute_toggle: CheckButton
 var _art_box: PanelContainer
 var _act_scroll: ScrollContainer
 var _restore_enlarge_focus := false
+var _surface_focus_target: Control = null
 
 func _init() -> void:
 	custom_minimum_size = Vector2(330, 0)
@@ -336,6 +337,12 @@ func _apply_theme_from_cosmetics() -> void:
 		_log_title.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
 	if _log_box != null:
 		_log_box.add_theme_font_size_override("normal_font_size", TcgThemeFactory.scaled_font(11))
+	var scale_x := maxf(1.0, TcgThemeFactory.ui_scale)
+	custom_minimum_size = Vector2(roundi(330.0 * scale_x), custom_minimum_size.y)
+	if _art_status != null:
+		_art_status.custom_minimum_size = Vector2(roundi(90.0 * scale_x), 0)
+	if _art_dialog != null:
+		TcgThemeFactory.style_dialog(_art_dialog)
 	TcgThemeFactory.style_check(_square_toggle)
 	if _mute_toggle != null:
 		TcgThemeFactory.style_check(_mute_toggle)
@@ -645,6 +652,9 @@ func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: 
 			_hotseat_box.add_child(btn)
 
 	# Quick legal actions
+	var vp := get_viewport() if is_inside_tree() else null
+	var cur_focus := vp.gui_get_focus_owner() if vp != null else null
+	var quick_focus_lost := cur_focus != null and is_instance_valid(cur_focus) and _quick_actions_box.is_ancestor_of(cur_focus)
 	for c in _quick_actions_box.get_children():
 		_quick_actions_box.remove_child(c)
 		c.queue_free()
@@ -674,6 +684,12 @@ func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: 
 			btn.pressed.connect(_on_quick_action.bind(act))
 			_quick_actions_box.add_child(btn)
 	_update_controls()
+	if _surface_focus_target != null and is_instance_valid(_surface_focus_target):
+		set_surface_focus_target(_surface_focus_target)
+	if quick_focus_lost:
+		var next_focus := get_primary_focus_control()
+		if next_focus != null and is_instance_valid(next_focus) and next_focus.is_visible_in_tree():
+			next_focus.grab_focus()
 
 func _actions_blocked() -> bool:
 	return _interaction_locked or _read_only or (_spectator and not _standalone_actions) or _game_over or _has_prompt
@@ -750,6 +766,7 @@ func get_primary_focus_control() -> Control:
 	return _square_toggle
 
 func set_surface_focus_target(target: Control) -> void:
+	_surface_focus_target = target
 	var np := NodePath("")
 	var targets: Array[Control] = [_enlarge, _card_text, _square_toggle, _mute_toggle, _end_btn, _concede_btn, _log_box]
 	for child in _hotseat_box.get_children():

@@ -274,3 +274,61 @@ echo '{"cases":[{"id":"B1","medianMs":5,"softWarnMs":10,"hardFailMs":20,"peakHea
   assert.equal(errEnv.ok, false);
   assert.equal(errEnv.code, "BENCH_CLI_ERROR");
 });
+
+test("runBenchRunner validates PERF_SOFT_WARN_MULTIPLIER and scales effectiveSoftWarnMs", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bench-soft-warn-w15-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(tmp, "node_modules", ".bin"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "tools", "admin-portal", "test"), {
+    recursive: true,
+  });
+  fs.writeFileSync(
+    path.join(tmp, "tools", "admin-portal", "test", "perf.bench.ts"),
+    "// stub\n",
+  );
+  fs.writeFileSync(
+    path.join(tmp, "node_modules", ".bin", "tsx"),
+    `#!/bin/sh
+echo '{"cases":[{"id":"B1","medianMs":12,"softWarnMs":10,"hardFailMs":20,"peakHeapDeltaKB":0}]}'
+`,
+    { mode: 0o755 },
+  );
+
+  // Default softWarnMultiplier=1.0 -> 12ms triggers warn against 10ms softWarnMs
+  const defaultRes = runBenchRunner({ root: tmp, suites: ["admin-portal"] });
+  assert.equal(defaultRes.softWarnMultiplier, 1);
+  assert.equal(defaultRes.suites[0].status, "warn");
+  assert.equal(defaultRes.suites[0].cases[0].effectiveSoftWarnMs, 10);
+
+  // PERF_SOFT_WARN_MULTIPLIER=1.5 scales effectiveSoftWarnMs to 15ms -> 12ms passes cleanly
+  const scaledRes = runBenchRunner({
+    root: tmp,
+    suites: ["admin-portal"],
+    strict: true,
+    env: { ...process.env, PERF_SOFT_WARN_MULTIPLIER: "1.5" },
+  });
+  assert.equal(scaledRes.ok, true);
+  assert.equal(scaledRes.softWarnMultiplier, 1.5);
+  assert.equal(scaledRes.suites[0].status, "pass");
+  assert.equal(scaledRes.suites[0].cases[0].effectiveSoftWarnMs, 15);
+
+  assert.throws(
+    () =>
+      runBenchRunner({
+        root: tmp,
+        suites: ["admin-portal"],
+        env: { ...process.env, PERF_SOFT_WARN_MULTIPLIER: "0" },
+      }),
+    /Invalid PERF_SOFT_WARN_MULTIPLIER/,
+  );
+  assert.throws(
+    () =>
+      runBenchRunner({
+        root: tmp,
+        suites: ["admin-portal"],
+        env: { ...process.env, PERF_SOFT_WARN_MULTIPLIER: "abc" },
+      }),
+    /Invalid PERF_SOFT_WARN_MULTIPLIER/,
+  );
+});

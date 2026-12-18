@@ -83,6 +83,8 @@ import {
   timeoutContinuation,
   upsertModifier,
   upsertModifiersBatch,
+  partitionActiveResources,
+  peekContinuationFrame,
   type ContinuousLayerEntry,
   type KeywordGrant,
   type StatModifier,
@@ -3926,4 +3928,439 @@ export default {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Wave 15 es5-ast-guard + pack-builder: collectEs5RuntimeStdlibIssues, diagnoseEs5Source, UTF-16 snippet bounds, routing & ID/locale guards", async () => {
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const es5Guard = await import("@tcg/sdk/es5-ast-guard");
+  const packBuilder = await import("../src/pack-builder.js");
+
+  assert.equal(
+    packBuilder.collectEs5RuntimeStdlibIssues,
+    es5Guard.collectEs5RuntimeStdlibIssues,
+  );
+  assert.equal(packBuilder.diagnoseEs5Source, es5Guard.diagnoseEs5Source);
+
+  // diagnoseEs5Source non-throwing syntax error, multi-issue collection & clean ES5
+  const syn = es5Guard.diagnoseEs5Source("const x = (;", acorn.parse);
+  assert.equal(syn.ok, false);
+  assert.equal(syn.code, "ES5_SYNTAX_ERROR");
+  assert.deepEqual(syn.issues, []);
+
+  const badEs6 = es5Guard.diagnoseEs5Source(
+    "var a = Object.assign({}, x); var b = Array.from(y); var m = new Map();",
+    acorn.parse,
+  );
+  assert.equal(badEs6.ok, false);
+  assert.equal(badEs6.code, "ES5_STDLIB_FORBIDDEN");
+  assert.equal(badEs6.issues.length, 3);
+
+  const limitedAst = acorn.parse(
+    "var a = Object.assign({}, x); var b = Array.from(y); var m = new Map();",
+    { ecmaVersion: 5 },
+  );
+  const capped = es5Guard.collectEs5RuntimeStdlibIssues(limitedAst, {
+    maxIssues: 2,
+  });
+  assert.equal(capped.length, 2);
+
+  const goodEs5 = es5Guard.diagnoseEs5Source(
+    "function add(a, b) { return a + b; }",
+    acorn.parse,
+  );
+  assert.deepEqual(goodEs5, { ok: true, issues: [] });
+
+  // UTF-16 surrogate pair boundary clamping around emoji prefix
+  const emojiCode =
+    "\uD83D\uDEE1\uFE0F " + "x".repeat(40) + " Object.assign({}, x)";
+  const emojiAst = acorn.parse(
+    "var v = " +
+      JSON.stringify("\uD83D\uDEE1\uFE0F") +
+      "; var z = Object.assign({}, x);",
+    {
+      ecmaVersion: 5,
+    },
+  );
+  const issues = es5Guard.collectEs5RuntimeStdlibIssues(emojiAst);
+  assert.equal(issues.length, 1);
+  // Direct snippet clamp on surrogate boundaries must stay well-formed UTF-16
+  const snippet = extractAstSnippet(emojiCode, { start: 1, end: 20 }, 16);
+  assert.ok(snippet !== null);
+  for (let i = 0; i < snippet.length; i++) {
+    const cu = snippet.charCodeAt(i);
+    if (cu >= 0xd800 && cu <= 0xdbff) {
+      const next = snippet.charCodeAt(i + 1);
+      assert.ok(next >= 0xdc00 && next <= 0xdfff);
+      i++;
+    } else {
+      assert.ok(!(cu >= 0xdc00 && cu <= 0xdfff));
+    }
+  }
+
+  // buildGamePack routing, forbidden subpath rejection, and manifest/catalog guards
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "w15-pb-"));
+  const writePackTree = (opts: {
+    entryCode: string;
+    formatId?: string;
+    cardId?: string;
+    setId?: string;
+    extraNameLocale?: Record<string, unknown>;
+  }): string => {
+    const dir = fs.mkdtempSync(path.join(tmpDir, "case-"));
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "cards"), { recursive: true });
+    const cardId = opts.cardId ?? "EL-001";
+    const setId = opts.setId ?? "CORE";
+    const formatId = opts.formatId ?? "duel";
+    fs.writeFileSync(path.join(dir, "src/index.ts"), opts.entryCode, "utf8");
+    fs.writeFileSync(
+      path.join(dir, "board.json"),
+      JSON.stringify({
+        layoutMode: "1v1",
+        cardZones: [
+          {
+            zoneId: "hand",
+            label: { en: "Hand", ja: "手札", zh: "手牌" },
+            owner: "seat",
+            visibility: "owner_only",
+            kind: "fan",
+            anchor: "hand",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(dir, "cards/core.json"),
+      JSON.stringify([
+        {
+          cardId,
+          setId,
+          cardType: "unit",
+          name: opts.extraNameLocale ?? { en: "Spark" },
+          colors: ["red"],
+          cost: 1,
+          stats: { ap: 2, hp: 2 },
+        },
+      ]),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(dir, "manifest.json"),
+      JSON.stringify({
+        schema: "tcg-pack-manifest-1",
+        packId: "w15-test-pack",
+        packVersion: "1.0.0",
+        engineCompat: {
+          protocolVersion: createRuntimeSdk().protocolVersion,
+          minSdkVersion: "1.0.0",
+        },
+        name: { en: "Wave 15 Test Pack" },
+        locales: ["en", "ja", "zh"],
+        defaultLocale: "en",
+        boardFile: "board.json",
+        cardFiles: ["cards/core.json"],
+        rulesEntry: "src/index.ts",
+        formats: [
+          {
+            formatId,
+            name: { en: "Duel" },
+            seatCount: 2,
+            minSeats: 2,
+            turnSchedule: "alternating_seat",
+            roomKind: "single_table",
+            deckRules: {
+              sections: [
+                {
+                  sectionId: "main",
+                  label: { en: "Main" },
+                  minCards: 1,
+                  maxCards: 10,
+                  maxCopiesPerCard: 4,
+                  allowedCardTypes: ["unit"],
+                },
+              ],
+            },
+            banlist: {},
+          },
+        ],
+        presets: [
+          {
+            id: "starter",
+            name: { en: "Starter" },
+            colors: ["red"],
+            formatIds: [formatId],
+            deck: { sections: { main: [cardId] } },
+          },
+        ],
+      }),
+      "utf8",
+    );
+    return dir;
+  };
+
+  try {
+    // Allowed subpath routing (@tcg/platform-kernel/facilities & /replay) + uppercase EL-001/CORE
+    const validDir = writePackTree({
+      entryCode: `
+        import { PLATFORM_PROTOCOL_VERSION, ok } from "@tcg/platform-kernel";
+        import { attachFacilities } from "@tcg/platform-kernel/facilities";
+        import { buildReplayTimelineChunk } from "@tcg/platform-kernel/replay";
+        export default {
+          packId: "w15-test-pack",
+          packVersion: "1.0.0",
+          validateDeck: () => ok(true),
+          createInitialState: () => ok({ v: PLATFORM_PROTOCOL_VERSION, hasF: typeof attachFacilities, hasR: typeof buildReplayTimelineChunk }),
+          dispatch: (s: { v: number }) => ok({ state: s, events: [], gameOver: null }),
+          projectForSeat: () => null,
+          queryLegalActions: (_s: unknown, seatIndex: number) => ({ seatIndex, revision: 0, actions: [], prompt: null, canConcede: true }),
+          extractClockFacts: () => ({ terminal: false, turnNumber: 1, turnOwnerSeats: [0], decisionSeats: [], turnClockRunning: true, decisionClockRunning: false }),
+        };
+      `,
+    });
+    const outDir = path.join(validDir, "dist");
+    const built = await buildGamePack({ packDir: validDir, outDir });
+    assert.ok(built.rulesBytes > 0);
+
+    // Forbidden build-time SDK subpaths fail closed
+    for (const forbiddenSubpath of [
+      "@tcg/sdk/pack-builder",
+      "@tcg/sdk/es5-ast-guard",
+    ]) {
+      const badDir = writePackTree({
+        entryCode: `
+          import { diagnoseEs5RuntimeStdlib } from "${forbiddenSubpath}";
+          export default { leak: typeof diagnoseEs5RuntimeStdlib };
+        `,
+      });
+      await assert.rejects(
+        () =>
+          buildGamePack({ packDir: badDir, outDir: path.join(badDir, "dist") }),
+        /cannot bundle build-time subpath/i,
+      );
+    }
+
+    // Invalid formatId / cardId / setId / proto key / bad locale fail closed
+    const badFormatDir = writePackTree({
+      entryCode: "export default {};",
+      formatId: "../bad-format",
+    });
+    await assert.rejects(
+      () =>
+        buildGamePack({
+          packDir: badFormatDir,
+          outDir: path.join(badFormatDir, "dist"),
+        }),
+      /Invalid or missing formatId/,
+    );
+
+    const badCardDir = writePackTree({
+      entryCode: "export default {};",
+      cardId: "bad card/id",
+    });
+    await assert.rejects(
+      () =>
+        buildGamePack({
+          packDir: badCardDir,
+          outDir: path.join(badCardDir, "dist"),
+        }),
+      /Invalid cardId/,
+    );
+
+    const protoSetDir = writePackTree({
+      entryCode: "export default {};",
+      setId: "__proto__",
+    });
+    await assert.rejects(
+      () =>
+        buildGamePack({
+          packDir: protoSetDir,
+          outDir: path.join(protoSetDir, "dist"),
+        }),
+      /Invalid setId/,
+    );
+
+    const badLocaleDir = writePackTree({
+      entryCode: "export default {};",
+      extraNameLocale: { en: "Spark", de: "Funke" },
+    });
+    await assert.rejects(
+      () =>
+        buildGamePack({
+          packDir: badLocaleDir,
+          outDir: path.join(badLocaleDir, "dist"),
+        }),
+      /name\.de: expected string locale/,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Wave 15 runtime kits & primitives: stack-kit, partitionActiveResources, rng, scheduler, and continuation", async () => {
+  const sdk = await import("../src/index.js");
+  type RngState = Parameters<typeof sdk.nextRngUint>[0];
+  type ContinuationStackArg = Parameters<typeof sdk.createContinuationStack>[0];
+
+  // stack-kit: remainingPriorityPasses clamps negative consecutivePasses & removePrioritySeat purges duplicates + ignores invalid seats
+  const seats = [0, 1, 2].map((seatIndex) => ({
+    seatIndex,
+    playerId: `p${seatIndex}`,
+    eliminated: false,
+  }));
+  const win = sdk.openPriorityWindow({
+    windowId: "main",
+    seats,
+    startSeat: 0,
+    includeStart: true,
+  });
+  const wNeg = { ...win, consecutivePasses: -5 };
+  assert.equal(sdk.remainingPriorityPasses(wNeg), 3);
+  assert.equal(sdk.recordPriorityPass(wNeg).closed, false);
+
+  const dupWin = {
+    ...win,
+    order: [0, 1, 1, 2, 1],
+    currentIndex: 3,
+  };
+  const negIgnored = sdk.removePrioritySeat(
+    { ...dupWin, order: dupWin.order.slice() },
+    -1,
+  );
+  assert.equal(negIgnored.closed, false);
+  const nanIgnored = sdk.removePrioritySeat(
+    { ...dupWin, order: dupWin.order.slice() },
+    1.5,
+  );
+  assert.equal(nanIgnored.closed, false);
+  const dupTarget = { ...dupWin, order: dupWin.order.slice() };
+  const removed = sdk.removePrioritySeat(dupTarget, 1);
+  assert.deepEqual(dupTarget.order, [0, 2]);
+  assert.equal(removed.nextSeat, 2);
+
+  // resource-shield-kit: partitionActiveResources
+  const part = partitionActiveResources([
+    {
+      ref: { entityId: "r0", generation: 0 },
+      active: false,
+      consumable: false,
+    },
+    { ref: { entityId: "r1", generation: 0 }, active: true, consumable: false },
+    { ref: { entityId: "ex", generation: 0 }, active: true, consumable: true },
+  ]);
+  assert.equal(part.normal.length, 1);
+  assert.equal(part.consumable.length, 1);
+  assert.equal(part.normal[0]!.entityId, "r1");
+  assert.equal(part.consumable[0]!.entityId, "ex");
+
+  // rng: bound === 1 at MAX_SAFE_INT (nextRngUint succeeds, nextBoundedUint requires < MAX_SAFE_INT) + non-array state guards
+  assert.throws(
+    () => sdk.nextBoundedUint("w15", "d", 1, Number.MAX_SAFE_INTEGER),
+    RangeError,
+  );
+  assert.equal(
+    sdk.nextRngUint(sdk.createRngState("w15", "d", Number.MAX_SAFE_INTEGER), 1)
+      .value,
+    0,
+  );
+  assert.throws(
+    () => sdk.nextBoundedUint("w15", "d", 2, Number.MAX_SAFE_INTEGER),
+    RangeError,
+  );
+  assert.throws(() => sdk.nextRngUint("bad" as unknown as RngState, 4), Error);
+  assert.throws(
+    () => sdk.shuffleWithRng([1, 2], "bad" as unknown as RngState),
+    Error,
+  );
+  assert.throws(
+    () => sdk.rollDiceWithRng(6, 2, "bad" as unknown as RngState),
+    Error,
+  );
+
+  // scheduler: createTriggerQueue & enqueueTriggerBatch guards + QueueByIdCache nextId parity
+  assert.throws(
+    () => sdk.createTriggerQueue("bad" as unknown as string[]),
+    /non-empty|array|tiers/i,
+  );
+  assert.throws(() => sdk.createTriggerQueue([]), /non-empty|tiers/i);
+  assert.throws(
+    () => sdk.createTriggerQueue(["turn", "turn"]),
+    /duplicate|tiers/i,
+  );
+
+  const q = sdk.createTriggerQueue(["state", "effect"]);
+  assert.throws(
+    () => sdk.enqueueTriggerBatch(q, "b1", "bad" as unknown as []),
+    /array/i,
+  );
+  assert.throws(() => sdk.enqueueTriggerBatch(q, "", []), /batchId/i);
+  const items1 = sdk.enqueueTriggerBatch(q, "b1", [
+    {
+      dedupKey: "k1",
+      tier: "effect",
+      controllerSeat: 0,
+      sourceRef: { entityId: "u1", generation: 0 },
+      cardId: "C1",
+      abilityId: "a1",
+    },
+  ]);
+  assert.equal(items1.length, 1);
+  assert.throws(
+    () =>
+      sdk.enqueueTriggerBatch(q, "b1", [
+        {
+          dedupKey: "k2",
+          tier: "effect",
+          controllerSeat: 0,
+          sourceRef: { entityId: "u2", generation: 0 },
+          cardId: "C2",
+          abilityId: "a2",
+        },
+      ]),
+    /already active/i,
+  );
+  const settled = sdk.settleTriggerQueue(q, seats, 0);
+  assert.equal(settled?.id, items1[0]!.id);
+  sdk.completeRunningTrigger(q);
+  const items2 = sdk.enqueueTriggerBatch(q, "b2", [
+    {
+      dedupKey: "k3",
+      tier: "state",
+      controllerSeat: 1,
+      sourceRef: { entityId: "u3", generation: 0 },
+      cardId: "C3",
+      abilityId: "a3",
+    },
+  ]);
+  assert.equal(items2.length, 1);
+
+  // continuation: createContinuationStack & peekContinuationFrame
+  assert.equal(peekContinuationFrame(sdk.createContinuationStack([])), null);
+  assert.throws(
+    () => sdk.createContinuationStack("bad" as unknown as ContinuationStackArg),
+    sdk.isContinuationError,
+  );
+  assert.throws(
+    () =>
+      sdk.createContinuationStack([
+        null as unknown as NonNullable<ContinuationStackArg>[number],
+      ]),
+    sdk.isContinuationError,
+  );
+  const f1 = sdk.createContinuationFrame({
+    frameId: "f1",
+    sourceRef: { entityId: "u1", generation: 0 },
+    controllerSeat: 0,
+    cardId: "C1",
+    abilityId: "a1",
+    steps: [],
+  });
+  assert.throws(
+    () => sdk.createContinuationStack([f1, f1]),
+    sdk.isContinuationError,
+  );
+  const stacked = sdk.createContinuationStack([f1]);
+  assert.equal(peekContinuationFrame(stacked)?.frameId, "f1");
+  assert.equal(stacked.frames.length, 1);
 });

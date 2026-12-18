@@ -540,6 +540,8 @@ describe("App accessibility, landmarks, modals, and locale switching", () => {
     expect(css).toContain("@media (prefers-reduced-transparency: reduce)");
     expect(css).toContain(".dropzone:focus-within");
     expect(css).toContain("outline: 2px solid Highlight");
+    expect(css).toContain('input[type="search"]');
+    expect(css).toContain("input:disabled");
   });
 
   it("opens offline OpenApiExplorerModal (filters, GET-only guard, text/plain metrics probe, two-step Escape) and preserves Settings draft on error", async () => {

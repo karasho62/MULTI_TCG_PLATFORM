@@ -149,6 +149,23 @@ export function validateDeckAgainstFormat(
   if (!isPlainObject(deck) || !isPlainObject(deck.sections)) {
     return fail("INVALID_DECK", "Deck must contain a sections map");
   }
+  if (
+    !isPlainObject(format) ||
+    !isPlainObject(format.deckRules) ||
+    !Array.isArray(format.deckRules.sections)
+  ) {
+    return fail("INVALID_DECK", "Format must specify valid deckRules");
+  }
+  if (!isPlainObject(catalog) || !isPlainObject(catalog.cards)) {
+    return fail("INVALID_DECK", "Catalog must contain a cards map");
+  }
+  if (format.banlist !== undefined && !isPlainObject(format.banlist)) {
+    return fail(
+      "INVALID_DECK",
+      `Format '${String(format.formatId ?? "")}' has invalid banlist`,
+    );
+  }
+  const banlist = isPlainObject(format.banlist) ? format.banlist : undefined;
   const rules = format.deckRules;
   if (
     (rules.minColors !== undefined && !isSafeNonNegativeInt(rules.minColors)) ||
@@ -172,8 +189,21 @@ export function validateDeckAgainstFormat(
     }
   }
 
+  const knownSectionIds: Record<string, true> = Object.create(null);
   for (let i = 0; i < rules.sections.length; i++) {
-    const spec = rules.sections[i]!;
+    const spec = rules.sections[i];
+    if (
+      !isPlainObject(spec) ||
+      typeof spec.sectionId !== "string" ||
+      spec.sectionId.length === 0 ||
+      !Array.isArray(spec.allowedCardTypes)
+    ) {
+      return fail(
+        "INVALID_DECK",
+        `Format section spec at index ${i} is malformed`,
+      );
+    }
+    knownSectionIds[spec.sectionId] = true;
     const cards = hasOwn(deck.sections, spec.sectionId)
       ? deck.sections[spec.sectionId]
       : undefined;
@@ -202,10 +232,7 @@ export function validateDeckAgainstFormat(
         `/sections/${spec.sectionId}`,
       );
     }
-    if (
-      !isFiniteNumber(spec.maxCopiesPerCard) ||
-      Math.floor(spec.maxCopiesPerCard) !== spec.maxCopiesPerCard
-    ) {
+    if (!isSafeNonNegativeInt(spec.maxCopiesPerCard)) {
       return fail(
         "INVALID_DECK",
         `Format section '${spec.sectionId}' has invalid maxCopiesPerCard`,
@@ -244,10 +271,14 @@ export function validateDeckAgainstFormat(
       }
       const nextCount = (copies[cardId] ?? 0) + 1;
       copies[cardId] = nextCount;
-      const banLimit = hasOwn(format.banlist, cardId)
-        ? format.banlist[cardId]
-        : undefined;
-      if (banLimit !== undefined && !isFiniteNumber(banLimit)) {
+      const banLimit =
+        banlist && hasOwn(banlist, cardId) ? banlist[cardId] : undefined;
+      if (
+        banLimit !== undefined &&
+        (!isFiniteNumber(banLimit) ||
+          Math.floor(banLimit) !== banLimit ||
+          Math.abs(banLimit) > 9007199254740991)
+      ) {
         return fail(
           "INVALID_DECK",
           `Format '${format.formatId}' has invalid banlist limit for '${cardId}'`,
@@ -281,6 +312,19 @@ export function validateDeckAgainstFormat(
           }
         }
       }
+    }
+  }
+
+  for (const extraSection in deck.sections) {
+    if (
+      Object.prototype.hasOwnProperty.call(deck.sections, extraSection) &&
+      !knownSectionIds[extraSection]
+    ) {
+      return fail(
+        "INVALID_DECK",
+        `Unknown deck section '${extraSection}'`,
+        `/sections/${extraSection}`,
+      );
     }
   }
 

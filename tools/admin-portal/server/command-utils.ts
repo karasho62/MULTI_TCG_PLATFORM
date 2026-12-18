@@ -46,6 +46,50 @@ export function formatSseFrame(ev: StudioJobSseEvent): string {
   return `${prefix}event: ${ev.event}\ndata: ${JSON.stringify(ev.data)}\n\n`;
 }
 
+const PROTO_POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/** Returns true if any nested plain object owns a prototype-polluting key. */
+export function hasProtoKey(
+  value: unknown,
+  seen: Set<object> = new Set(),
+): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => hasProtoKey(item, seen));
+  }
+  for (const key of Object.keys(value)) {
+    if (PROTO_POLLUTION_KEYS.has(key)) return true;
+    if (hasProtoKey((value as Record<string, unknown>)[key], seen)) return true;
+  }
+  return false;
+}
+
+/** Recursively copies plain objects and arrays while stripping prototype-polluting keys. */
+export function stripProtoKeys<T>(
+  value: T,
+  seen: Map<object, unknown> = new Map(),
+): T {
+  if (!value || typeof value !== "object") return value;
+  if (seen.has(value)) return seen.get(value) as T;
+  if (Array.isArray(value)) {
+    const arr: unknown[] = [];
+    seen.set(value, arr);
+    for (const item of value) {
+      arr.push(stripProtoKeys(item, seen));
+    }
+    return arr as unknown as T;
+  }
+  const clean: Record<string, unknown> = {};
+  seen.set(value, clean);
+  for (const key of Object.keys(value)) {
+    if (PROTO_POLLUTION_KEYS.has(key)) continue;
+    clean[key] = stripProtoKeys((value as Record<string, unknown>)[key], seen);
+  }
+  return clean as T;
+}
+
 export class StudioError extends Error {
   readonly statusCode: number;
   readonly code: StudioErrorCode;
@@ -237,20 +281,34 @@ export async function withReadOnlyPackGuardAsync<T>(
 
 export class KeyedAsyncMutex {
   private readonly tails = new Map<string, Promise<void>>();
+  private readonly depths = new Map<string, number>();
+
   async withLock<T>(key: string, fn: () => Promise<T> | T): Promise<T> {
     const previous = this.tails.get(key);
+    this.depths.set(key, (this.depths.get(key) ?? 0) + 1);
     let release!: () => void;
     const tail = new Promise<void>((resolve) => {
       release = resolve;
     });
     this.tails.set(key, tail);
     try {
-      await previous;
+      if (previous) await previous;
       return await fn();
     } finally {
+      const nextDepth = (this.depths.get(key) ?? 1) - 1;
+      if (nextDepth <= 0) this.depths.delete(key);
+      else this.depths.set(key, nextDepth);
       release();
       if (this.tails.get(key) === tail) this.tails.delete(key);
     }
+  }
+
+  getStats(): { activeLocks: number; waitingCount: number } {
+    let waitingCount = 0;
+    for (const depth of this.depths.values()) {
+      if (depth > 1) waitingCount += depth - 1;
+    }
+    return { activeLocks: this.depths.size, waitingCount };
   }
 }
 
@@ -706,6 +764,8 @@ export class JobManager {
 
   private readonly children = new Map<string, ChildProcess>();
   private readonly stops = new Map<string, (reason: string) => void>();
+  private truncatedJobsCount = 0;
+  private reapedOrphanJobsCount = 0;
   private closed = false;
   cancelJob(id: string) {
     const record = this.getJob(id);
@@ -734,6 +794,7 @@ export class JobManager {
       }
     }
     this.trimHistory(nowMs, retentionMs);
+    this.reapedOrphanJobsCount += reaped;
     return reaped;
   }
   private trimHistory(
@@ -783,7 +844,10 @@ export class JobManager {
     activeJobs: number;
     historyJobs: number;
     oldestRunningJobAgeMs?: number;
+    truncatedJobs: number;
+    reapedOrphanJobs: number;
   } {
+    this.reapStaleJobs(nowMs);
     let oldestRunningJobAgeMs: number | undefined;
     for (const id of this.children.keys()) {
       const rec = this.jobs.get(id);
@@ -802,6 +866,8 @@ export class JobManager {
       activeJobs: this.children.size,
       historyJobs: this.jobs.size,
       ...(oldestRunningJobAgeMs !== undefined ? { oldestRunningJobAgeMs } : {}),
+      truncatedJobs: this.truncatedJobsCount,
+      reapedOrphanJobs: this.reapedOrphanJobsCount,
     };
   }
 
@@ -870,6 +936,7 @@ export class JobManager {
     };
 
     let settled = false;
+    let outputTruncated = false;
     const append = (chunk: string, force = false) => {
       if ((settled && !force) || !chunk) return;
       let rest = chunk;
@@ -887,6 +954,10 @@ export class JobManager {
           if (!tailOverflow) {
             tailOverflow = true;
             emittedTrunc = true;
+            if (!outputTruncated) {
+              outputTruncated = true;
+              this.truncatedJobsCount++;
+            }
           }
         }
       }

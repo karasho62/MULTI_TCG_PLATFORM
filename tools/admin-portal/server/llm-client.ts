@@ -9,6 +9,7 @@ import {
   parseUpstreamJson,
   readBoundedResponseText,
   sanitizeErrorText,
+  stripProtoKeys,
 } from "./command-utils.js";
 import type {
   LlmProviderConfig,
@@ -25,6 +26,7 @@ const LLM_MAX_RETRY_AFTER_MS = 5_000;
 const MAX_SCRIPT_SNIPPET_CHARS = 65_536;
 const MAX_NOTES_CHARS = 8_192;
 const MAX_UNPARSED_CLAUSES = 64;
+const MAX_UNPARSED_CLAUSE_CHARS = 1_024;
 const LLM_CIRCUIT_FAILURE_THRESHOLD = 3;
 const LLM_CIRCUIT_COOLDOWN_MS = 30_000;
 const MAX_CIRCUIT_BREAKER_ENTRIES = 32;
@@ -125,24 +127,73 @@ function buildUserPrompt(req: LlmGenerateRequest): string {
   return parts.join("\n\n");
 }
 
+function findBalancedJsonObject(text: string): string | null {
+  const start = text.indexOf("{");
+  if (start < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        return text.slice(start, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
 function extractJsonObject(
   rawText: string,
   secrets: ReadonlyArray<string | undefined> = [],
 ): Record<string, unknown> {
   const trimmed = rawText.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced && fenced[1] ? fenced[1].trim() : trimmed;
-  try {
-    const parsed = JSON.parse(candidate) as unknown;
+  let candidate = trimmed;
+  const outerFence = trimmed.match(/^```(?:json)?[ \t]*\r?\n?/i);
+  if (outerFence && trimmed.endsWith("```")) {
+    candidate = trimmed.slice(outerFence[0].length, trimmed.length - 3).trim();
+  }
+  const tryParseObj = (text: string): Record<string, unknown> | null => {
+    const parsed = JSON.parse(text) as unknown;
     if (
       parsed === null ||
       typeof parsed !== "object" ||
       Array.isArray(parsed)
     ) {
-      throw new Error("Expected a JSON object");
+      return null;
     }
     return parsed as Record<string, unknown>;
+  };
+  try {
+    const direct = tryParseObj(candidate);
+    if (direct) return direct;
+    throw new Error("Expected a JSON object");
   } catch (err) {
+    const balanced = findBalancedJsonObject(candidate);
+    if (balanced && balanced !== candidate) {
+      try {
+        const extracted = tryParseObj(balanced);
+        if (extracted) return extracted;
+      } catch {
+        // Fall through to structured parse error below
+      }
+    }
     const rawMsg = err instanceof Error ? err.message : String(err);
     throw new StudioError(
       502,
@@ -170,13 +221,18 @@ function normalizeLlmOutput(
     obj.declarativeSpec !== null &&
     typeof obj.declarativeSpec === "object" &&
     !Array.isArray(obj.declarativeSpec)
-      ? (obj.declarativeSpec as Record<string, unknown>)
+      ? stripProtoKeys(obj.declarativeSpec as Record<string, unknown>)
       : null;
 
   const unparsedClauses = Array.isArray(obj.unparsedClauses)
     ? obj.unparsedClauses
         .filter((c): c is string => typeof c === "string")
         .slice(0, MAX_UNPARSED_CLAUSES)
+        .map((c) =>
+          c.length > MAX_UNPARSED_CLAUSE_CHARS
+            ? c.slice(0, MAX_UNPARSED_CLAUSE_CHARS)
+            : c,
+        )
     : [];
 
   const result: LlmRuleGenerationOutput = {
@@ -355,7 +411,8 @@ function recordCircuitFailure(key: string, err: unknown): void {
       err.code === "LLM_ABORTED" ||
       err.code === "LLM_NOT_CONFIGURED" ||
       err.code === "VALIDATION_ERROR" ||
-      err.code === "LLM_CIRCUIT_OPEN"
+      err.code === "LLM_CIRCUIT_OPEN" ||
+      err.code === "LLM_RATE_LIMITED"
     ) {
       return;
     }

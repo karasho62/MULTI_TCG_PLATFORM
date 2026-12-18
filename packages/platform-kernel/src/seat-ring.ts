@@ -1,5 +1,5 @@
 import { fail, ok, type Outcome, type SeatRingErrorCode } from "./types.js";
-import { isSafeNonNegativeInt } from "./json.js";
+import { isPlainObject, isSafeNonNegativeInt } from "./json.js";
 import type {
   FormatPolicy,
   SeatStatus,
@@ -142,17 +142,25 @@ export function orderedPriorityRing(
  * Builds the N-pattern cross-team turn order (e.g. A1 -> B1 -> A2 -> B2).
  */
 export function buildNPatternOrder(teams: readonly TeamConfig[]): number[] {
-  if (teams.length === 0) return [];
+  if (!Array.isArray(teams) || teams.length === 0) return [];
   let maxLen = 0;
   for (let i = 0; i < teams.length; i++) {
-    const len = teams[i]!.seats.length;
+    const team = teams[i];
+    if (!isPlainObject(team) || !Array.isArray(team.seats)) continue;
+    const len = team.seats.length;
     if (len > maxLen) maxLen = len;
   }
   const order: number[] = [];
+  const seen: Record<number, boolean> = Object.create(null);
   for (let slot = 0; slot < maxLen; slot++) {
     for (let ti = 0; ti < teams.length; ti++) {
-      const seat = teams[ti]!.seats[slot];
-      if (seat !== undefined) order.push(seat);
+      const team = teams[ti];
+      if (!isPlainObject(team) || !Array.isArray(team.seats)) continue;
+      const seat = team.seats[slot];
+      if (seat !== undefined && !seen[seat]) {
+        seen[seat] = true;
+        order.push(seat);
+      }
     }
   }
   return order;
@@ -277,19 +285,36 @@ export function validateSeatRing(
   seats: readonly { seatIndex: number }[],
   teams?: readonly TeamConfig[],
 ): Outcome<true, SeatRingErrorCode> {
-  if (!seats.length) return fail("INVALID_SEAT_RING", "Empty ring");
+  if (!Array.isArray(seats) || !seats.length) {
+    return fail("INVALID_SEAT_RING", "Empty ring");
+  }
   const assigned: Record<number, boolean> = Object.create(null);
   for (let i = 0; i < seats.length; i++) {
-    const id = seats[i]!.seatIndex;
+    const seat = seats[i];
+    if (!isPlainObject(seat)) {
+      return fail("INVALID_SEAT_RING", "Invalid seat entry");
+    }
+    const id = seat.seatIndex;
     if (!isSafeNonNegativeInt(id) || assigned[id] !== undefined)
       return fail("INVALID_SEAT_RING", "Invalid or duplicate seat");
     assigned[id] = false;
   }
+  if (teams !== undefined && !Array.isArray(teams)) {
+    return fail("INVALID_SEAT_RING", "Teams must be an array");
+  }
   if (teams && teams.length > 0) {
+    if (teams.length < 2) {
+      return fail(
+        "INVALID_SEAT_RING",
+        "Teams configuration requires at least 2 teams",
+      );
+    }
     const seenTeamIds: Record<string, boolean> = Object.create(null);
     for (let t = 0; t < teams.length; t++) {
-      const team = teams[t]!;
+      const team = teams[t];
       if (
+        !isPlainObject(team) ||
+        !Array.isArray(team.seats) ||
         typeof team.teamId !== "string" ||
         team.teamId.length === 0 ||
         seenTeamIds[team.teamId]
@@ -334,8 +359,19 @@ export function validateFormatSeatRing(
   >,
   seats: readonly { seatIndex: number }[],
 ): Outcome<true, SeatRingErrorCode> {
+  if (!isPlainObject(policy)) {
+    return fail("INVALID_SEAT_RING", "Format policy must be an object");
+  }
   const ring = validateSeatRing(seats, policy.teams);
   if (!ring.ok) return ring;
+  for (let i = 0; i < seats.length; i++) {
+    if (seats[i]!.seatIndex >= seats.length) {
+      return fail(
+        "INVALID_SEAT_RING",
+        "Seat indices must form a dense 0..N-1 ring",
+      );
+    }
+  }
   if (!isSafeNonNegativeInt(policy.seatCount) || policy.seatCount <= 0) {
     return fail(
       "INVALID_SEAT_RING",
@@ -344,7 +380,7 @@ export function validateFormatSeatRing(
   }
   if (
     policy.turnSchedule !== "alternating_seat" &&
-    (!policy.teams || policy.teams.length === 0)
+    (!policy.teams || policy.teams.length < 2)
   ) {
     return fail(
       "INVALID_SEAT_RING",

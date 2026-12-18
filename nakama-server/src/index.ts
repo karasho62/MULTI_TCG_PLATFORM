@@ -1,6 +1,7 @@
 import {
   isPlainObject,
   PLATFORM_PROTOCOL_VERSION,
+  utf8ByteLength,
   type AuthorityErrorCode,
   type DeckSubmission,
   type ReplayErrorCode,
@@ -168,8 +169,13 @@ function requireUserId(ctx: nkruntime.Context): string {
   return ctx.userId;
 }
 
+export const MAX_RPC_PAYLOAD_BYTES = 256 * 1024;
+
 function parseJsonPayload(payload: string): Record<string, unknown> {
   if (!payload || payload.trim() === "") return {};
+  if (utf8ByteLength(payload) > MAX_RPC_PAYLOAD_BYTES) {
+    throw new Error("INVALID_PAYLOAD");
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(payload);
@@ -194,8 +200,28 @@ function requireString(body: Body, key: string, maxLen = MAX_RPC_STR_LEN) {
   return value;
 }
 
+function requireTrimmedIdentifier(
+  body: Body,
+  key: string,
+  maxLen = MAX_RPC_STR_LEN,
+) {
+  const value = requireString(body, key, maxLen);
+  if (value !== value.trim()) invalid(key);
+  return value;
+}
+
 function optionalString(body: Body, key: string, maxLen = MAX_RPC_STR_LEN) {
   return body[key] === undefined ? undefined : requireString(body, key, maxLen);
+}
+
+function optionalTrimmedIdentifier(
+  body: Body,
+  key: string,
+  maxLen = MAX_RPC_STR_LEN,
+) {
+  return body[key] === undefined
+    ? undefined
+    : requireTrimmedIdentifier(body, key, maxLen);
 }
 
 function optionalDeckText(body: Body, key: string) {
@@ -279,8 +305,8 @@ function optionalDeck(body: Body): DeckSubmission | undefined {
 }
 
 function selection(body: Body) {
-  const presetId = optionalString(body, "presetId"),
-    deckId = optionalString(body, "deckId"),
+  const presetId = optionalTrimmedIdentifier(body, "presetId"),
+    deckId = optionalTrimmedIdentifier(body, "deckId"),
     deck = optionalDeck(body);
   return {
     ...(presetId ? { presetId } : {}),
@@ -292,8 +318,8 @@ function selection(body: Body) {
 function creation(body: Body) {
   const allowSpectators = optionalBoolean(body, "allowSpectators");
   return {
-    packId: requireString(body, "packId"),
-    formatId: requireString(body, "formatId"),
+    packId: requireTrimmedIdentifier(body, "packId"),
+    formatId: requireTrimmedIdentifier(body, "formatId"),
     ...(allowSpectators !== undefined ? { allowSpectators } : {}),
     ...selection(body),
   };
@@ -312,6 +338,14 @@ function rpcOk(value: unknown): string {
 const VERSION_CONFLICT_CODE: NakamaRpcErrorCode = "VERSION_CONFLICT";
 const INTERNAL_ERROR_CODE: NakamaRpcErrorCode = "INTERNAL_ERROR";
 
+let rpcClientErrors = 0;
+let rpcInternalErrors = 0;
+
+export function resetRpcErrorMetricsForTests(): void {
+  rpcClientErrors = 0;
+  rpcInternalErrors = 0;
+}
+
 function rpcErr(
   error: unknown,
   logger?: nkruntime.Logger,
@@ -319,15 +353,20 @@ function rpcErr(
   userId?: string,
 ): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (/version check failed/i.test(message))
+  if (/version check failed/i.test(message)) {
+    rpcClientErrors++;
     return JSON.stringify({ ok: false, error: VERSION_CONFLICT_CODE });
+  }
   const code = message.split(":")[0]!;
   if (
     /^(?:(?:INVALID|ROOM|SERIES|REPLAY)_[A-Z0-9_]+|UNAUTHENTICATED|FORBIDDEN|PACK_NOT_FOUND|PACK_VERSION_MISMATCH|INCOMPATIBLE_PACK|FORMAT_NOT_FOUND|DECK_NOT_FOUND|DECK_LIMIT_REACHED|PRESET_NOT_FOUND|SEAT_UNAVAILABLE|ALREADY_SEATED|BOARD_ALREADY_LAUNCHED|NOT_ROOM_MEMBER|NOT_SERIES_MEMBER|MATCH_STILL_ACTIVE|REMATCH_IN_PROGRESS|MATCH_INIT_FAILED|VERSION_CONFLICT|INPUT_LIMIT|MODULE_INTERNAL_ERROR)$/.test(
       code,
     )
-  )
+  ) {
+    rpcClientErrors++;
     return JSON.stringify({ ok: false, error: message });
+  }
+  rpcInternalErrors++;
   logger?.error(
     "rpc_internal_error %s: %s",
     JSON.stringify({
@@ -392,6 +431,7 @@ function collectHealthSnapshot(
       packCacheCount: packStats.count,
       packCacheMax: packStats.max,
       packCacheEvictions: packStats.evictions,
+      packClientBytes: packStats.clientPackBytes,
       checkpointCacheCount: cpStats.count,
       checkpointCacheMax: cpStats.max,
       checkpointCacheHits: cpStats.hits,
@@ -411,9 +451,11 @@ function collectHealthSnapshot(
       emptyAbandonedCloses: matchMetrics.emptyAbandonedCloses,
       watchdogTerminations: matchMetrics.watchdogTerminations,
       replaySaveFailures: matchMetrics.replaySaveFailures,
+      replayTooLargeRejections: replayMetrics.replayTooLargeRejections,
       seriesReportFailures: matchMetrics.seriesReportFailures,
       seriesReportExhausted: matchMetrics.seriesReportExhausted,
       casRetries: roomMetrics.casRetries,
+      casExhaustions: roomMetrics.casExhaustions,
       staleLaunchRecoveries: roomMetrics.staleLaunchRecoveries,
       seriesRestartRecoveries: roomMetrics.seriesRestartRecoveries,
       opsRoomsPruned: roomMetrics.opsRoomsPruned,
@@ -467,12 +509,19 @@ export function formatPrometheusMetrics(
     `tcg_watchdog_terminations_total ${m.watchdogTerminations}`,
     "# TYPE tcg_replay_save_failures_total counter",
     `tcg_replay_save_failures_total ${m.replaySaveFailures}`,
+    "# TYPE tcg_replay_too_large_rejections_total counter",
+    `tcg_replay_too_large_rejections_total ${m.replayTooLargeRejections}`,
     "# TYPE tcg_series_report_failures_total counter",
     `tcg_series_report_failures_total ${m.seriesReportFailures}`,
     "# TYPE tcg_series_report_exhausted_total counter",
     `tcg_series_report_exhausted_total ${m.seriesReportExhausted}`,
     "# TYPE tcg_cas_retries_total counter",
     `tcg_cas_retries_total ${m.casRetries}`,
+    "# TYPE tcg_cas_exhaustions_total counter",
+    `tcg_cas_exhaustions_total ${m.casExhaustions}`,
+    "# TYPE tcg_rpc_errors_total counter",
+    `tcg_rpc_errors_total{kind="client"} ${rpcClientErrors}`,
+    `tcg_rpc_errors_total{kind="internal"} ${rpcInternalErrors}`,
     "# TYPE tcg_stale_launch_recoveries_total counter",
     `tcg_stale_launch_recoveries_total ${m.staleLaunchRecoveries}`,
     "# TYPE tcg_series_restart_recoveries_total counter",
@@ -499,6 +548,8 @@ export function formatPrometheusMetrics(
     `tcg_pack_cache_misses_total ${m.packCacheMisses}`,
     "# TYPE tcg_pack_cache_evictions_total counter",
     `tcg_pack_cache_evictions_total ${c.packCacheEvictions}`,
+    "# TYPE tcg_pack_client_bytes gauge",
+    `tcg_pack_client_bytes ${c.packClientBytes}`,
     "# TYPE tcg_pack_hot_reloads_total counter",
     `tcg_pack_hot_reloads_total ${m.packHotReloads}`,
     "# TYPE tcg_pack_reload_failures_total counter",
@@ -638,7 +689,7 @@ export const rpcListPacks: nkruntime.RpcFunction = publicRpc(
 
 export const rpcGetPack: nkruntime.RpcFunction = publicRpc((nk, payload) => {
   const body = parseJsonPayload(payload);
-  const packId = requireString(body, "packId");
+  const packId = requireTrimmedIdentifier(body, "packId");
   const pack = loadPack(nk, packId);
   return getClientPackRpcResponse(pack);
 }, "tcg_get_pack");
@@ -673,7 +724,7 @@ export const rpcRoomCreate = authenticated((nk, userId, body, ctx) => {
   )
     invalid("roomMode");
   const seatCount = optionalInteger(body, "seatCount", 1),
-    botPresetId = optionalString(body, "botPresetId");
+    botPresetId = optionalTrimmedIdentifier(body, "botPresetId");
   const room = createPrivateRoom(nk, userId, ctx.username || "Player 1", {
     ...creation(body),
     ...(roomMode ? { roomMode } : {}),
@@ -686,7 +737,7 @@ export const rpcRoomCreate = authenticated((nk, userId, body, ctx) => {
 export const rpcRoomJoin = authenticated((nk, userId, body, ctx) => {
   const seatIndex = optionalInteger(body, "seatIndex");
   const room = joinPrivateRoom(nk, userId, ctx.username || "Player", {
-    roomCode: requireString(body, "roomCode"),
+    roomCode: requireTrimmedIdentifier(body, "roomCode"),
     ...(seatIndex !== undefined ? { seatIndex } : {}),
     ...selection(body),
   });
@@ -695,14 +746,22 @@ export const rpcRoomJoin = authenticated((nk, userId, body, ctx) => {
 
 export const rpcRoomStatus = authenticated(
   (nk, userId, body) =>
-    getPrivateRoomForViewer(nk, userId, requireString(body, "roomCode")),
+    getPrivateRoomForViewer(
+      nk,
+      userId,
+      requireTrimmedIdentifier(body, "roomCode"),
+    ),
   "tcg_room_status",
 );
 
 export const rpcRoomRematch = authenticated(
   (nk, userId, body) =>
     redactPrivateRoomForViewer(
-      rematchPrivateRoom(nk, userId, requireString(body, "roomCode")),
+      rematchPrivateRoom(
+        nk,
+        userId,
+        requireTrimmedIdentifier(body, "roomCode"),
+      ),
       userId,
     ),
   "tcg_room_rematch",
@@ -727,7 +786,7 @@ export const rpcSeriesJoin = authenticated((nk, userId, body) => {
   if (boardIndex === undefined) invalid("boardIndex");
   return redactTeamSeriesForViewer(
     joinTeamSeries(nk, userId, {
-      seriesCode: requireString(body, "seriesCode"),
+      seriesCode: requireTrimmedIdentifier(body, "seriesCode"),
       team,
       boardIndex,
       ...(recover !== undefined ? { recover } : {}),
@@ -739,14 +798,23 @@ export const rpcSeriesJoin = authenticated((nk, userId, body) => {
 
 export const rpcSeriesStatus = authenticated(
   (nk, userId, body) =>
-    getTeamSeriesForViewer(nk, userId, requireString(body, "seriesCode")),
+    getTeamSeriesForViewer(
+      nk,
+      userId,
+      requireTrimmedIdentifier(body, "seriesCode"),
+    ),
   "tcg_series_status",
 );
 
 export const rpcSeriesRecover = authenticated(
   (nk, userId, body, _ctx, logger) =>
     redactTeamSeriesForViewer(
-      recoverTeamSeries(nk, userId, requireString(body, "seriesCode"), logger),
+      recoverTeamSeries(
+        nk,
+        userId,
+        requireTrimmedIdentifier(body, "seriesCode"),
+        logger,
+      ),
       userId,
     ),
   "tcg_series_recover",
@@ -756,11 +824,11 @@ export const rpcDeckSave = authenticated((nk, userId, body) => {
   const deck = optionalDeck(body);
   if (!deck) invalid("deck");
   const name = optionalDeckText(body, "name"),
-    deckId = optionalString(body, "deckId"),
+    deckId = optionalTrimmedIdentifier(body, "deckId"),
     expectedVersion = optionalString(body, "expectedVersion");
   return saveUserDeck(nk, userId, {
-    packId: requireString(body, "packId"),
-    formatId: requireString(body, "formatId"),
+    packId: requireTrimmedIdentifier(body, "packId"),
+    formatId: requireTrimmedIdentifier(body, "formatId"),
     deck,
     ...(name ? { name } : {}),
     ...(deckId ? { deckId } : {}),
@@ -769,7 +837,7 @@ export const rpcDeckSave = authenticated((nk, userId, body) => {
 }, "tcg_deck_save");
 
 export const rpcDeckList = authenticated((nk, userId, body) => {
-  const packId = optionalString(body, "packId"),
+  const packId = optionalTrimmedIdentifier(body, "packId"),
     page = pagination(body);
   return page.limit || page.cursor
     ? listUserDecksPage(nk, userId, { ...page, ...(packId ? { packId } : {}) })
@@ -781,16 +849,16 @@ export const rpcDeckDelete = authenticated(
     deleteUserDeck(
       nk,
       userId,
-      requireString(body, "packId"),
-      requireString(body, "deckId"),
+      requireTrimmedIdentifier(body, "packId"),
+      requireTrimmedIdentifier(body, "deckId"),
       optionalString(body, "expectedVersion"),
     ),
   "tcg_deck_delete",
 );
 
 export const rpcReplayList = authenticated((nk, userId, body) => {
-  const packId = optionalString(body, "packId");
-  const formatId = optionalString(body, "formatId");
+  const packId = optionalTrimmedIdentifier(body, "packId");
+  const formatId = optionalTrimmedIdentifier(body, "formatId");
   const outcomeRaw = optionalString(body, "outcome");
   if (
     outcomeRaw !== undefined &&
@@ -836,11 +904,15 @@ export const rpcReplayDelete = authenticated((nk, userId, body) => {
     }
     return deleteMatchReplaysBatch(nk, userId, body.replayIds as string[]);
   }
-  return deleteMatchReplay(nk, userId, requireString(body, "replayId"));
+  return deleteMatchReplay(
+    nk,
+    userId,
+    requireTrimmedIdentifier(body, "replayId"),
+  );
 }, "tcg_replay_delete");
 
 function parseReplayViewer(body: Body): SeatViewer {
-  const viewerKind = optionalString(body, "viewerKind");
+  const viewerKind = optionalTrimmedIdentifier(body, "viewerKind");
   const seat = optionalInteger(body, "viewerSeat", -1) ?? -1;
   if (
     viewerKind !== undefined &&
@@ -862,7 +934,7 @@ export const rpcReplayGet = authenticated((nk, userId, body) => {
   const replay = getRedactedMatchReplay(
     nk,
     userId,
-    requireString(body, "replayId"),
+    requireTrimmedIdentifier(body, "replayId"),
     requestedViewer,
   );
   if (!replay) throw new Error("REPLAY_NOT_FOUND");
@@ -870,7 +942,7 @@ export const rpcReplayGet = authenticated((nk, userId, body) => {
 }, "tcg_replay_get");
 
 export const rpcReplayFrames = authenticated((nk, userId, body) => {
-  const replayId = requireString(body, "replayId"),
+  const replayId = requireTrimmedIdentifier(body, "replayId"),
     viewer = parseReplayViewer(body),
     startStep = optionalInteger(body, "startStep", 0),
     maxFrames = optionalInteger(body, "maxFrames", 1),

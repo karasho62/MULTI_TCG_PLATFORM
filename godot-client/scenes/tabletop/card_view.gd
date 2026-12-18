@@ -23,6 +23,7 @@ var pack_id: String = ""
 var is_actionable: bool = false
 var is_selected: bool = false
 var is_square_mode: bool = false
+var is_hand_size: bool = false
 var is_compact_resource: bool = false
 var drag_actions: Array = []
 
@@ -51,6 +52,8 @@ const DRAG_THRESHOLD := 8.0
 var _pointer_down := false
 var _press_pos := Vector2.ZERO
 var _drag_started := false
+var _hovered := false
+var _unhighlighted_border := false
 var _hover_tween: Tween
 
 func _init() -> void:
@@ -76,6 +79,7 @@ func _notification(what: int) -> void:
 			if _drag_started:
 				_drag_started = false
 				drag_ended.emit()
+		_hovered = false
 		if _hover_tween != null and _hover_tween.is_valid():
 			_hover_tween.kill()
 		_hover_tween = null
@@ -231,16 +235,17 @@ func setup(
 	is_selected = p_selected
 	drag_actions = p_drag_actions
 	is_compact_resource = p_resource_size
+	is_hand_size = p_hand_size and not p_resource_size
 	is_square_mode = p_cosmetics.square_cards_mode and not p_hand_size and not p_resource_size
 
+	var base_size := SIZE_STANDARD
 	if p_resource_size:
-		custom_minimum_size = SIZE_RESOURCE
+		base_size = SIZE_RESOURCE
 	elif is_square_mode:
-		custom_minimum_size = SIZE_SQUARE
+		base_size = SIZE_SQUARE
 	elif p_hand_size:
-		custom_minimum_size = SIZE_HAND
-	else:
-		custom_minimum_size = SIZE_STANDARD
+		base_size = SIZE_HAND
+	custom_minimum_size = base_size * clampf(TcgThemeFactory.ui_scale, 1.0, 1.2)
 
 	var is_hidden := TcgUtils.is_entity_hidden(entity)
 	_face.visible = not is_hidden
@@ -276,9 +281,13 @@ func setup(
 		)
 		_sleeve_crest.text = TcgUtils.as_string(slv["crest"])
 		_sleeve_crest.add_theme_color_override("font_color", slv["border"])
+		_unhighlighted_border = false
 		_base_panel_style = TcgThemeFactory.make_panel_style(slv["bg"], slv["border"], 8, 1, 2)
 		add_theme_stylebox_override("panel", _base_panel_style)
 		tooltip_text = _i18n.tr_key("common.face_down_card") if _i18n != null else "Face-Down Card"
+		_apply_scaled_fonts()
+		if has_focus():
+			_apply_focus_ring()
 		return
 
 	var card_id := TcgUtils.as_string(entity.get("cardId", ""))
@@ -294,6 +303,7 @@ func setup(
 
 	var border_col := TcgThemeFactory.border_subtle()
 	var border_w := 1
+	_unhighlighted_border = false
 	var state_markers: PackedStringArray = []
 	if is_selected:
 		border_col = TcgThemeFactory.BORDER_ACCENT
@@ -306,6 +316,8 @@ func setup(
 	elif has_link:
 		border_col = TcgThemeFactory.GLOW_LINK
 		border_w = 2
+	else:
+		_unhighlighted_border = true
 	for act_v in drag_actions:
 		if act_v is Dictionary and "attack" in TcgUtils.as_string(act_v.get("actionKind", "")).to_lower():
 			state_markers.append(_i18n.tr_key("table.state_attack") if _i18n != null else "[Targetable]")
@@ -446,34 +458,68 @@ func setup(
 	pivot_offset = custom_minimum_size * 0.5
 	rotation_degrees = 14.0 if rested else 0.0
 	_rest_applied = rested
+	_apply_scaled_fonts()
+	if has_focus():
+		_apply_focus_ring()
+
+func _apply_focus_ring() -> void:
+	if _base_panel_style == null:
+		return
+	var focus_sb := _base_panel_style.duplicate() as StyleBoxFlat
+	focus_sb.border_color = Color("#fde047") if TcgThemeFactory.high_contrast else Color("#f8fafc")
+	focus_sb.set_border_width_all(maxi(2, focus_sb.border_width_left))
+	add_theme_stylebox_override("panel", focus_sb)
+
+func _apply_scaled_fonts() -> void:
+	if _cost_label != null:
+		_cost_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+	if _seat_chip != null:
+		_seat_chip.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(10))
+	if _body_label != null:
+		_body_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(10))
+	if _title_label != null:
+		_title_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+	if _stats_label != null:
+		_stats_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(12))
+	if _damage_badge != null:
+		_damage_badge.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+	if _attach_label != null:
+		_attach_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(10))
+	if _badges_box != null:
+		var pill_font := TcgThemeFactory.scaled_font(10)
+		for child in _badges_box.get_children():
+			if child is Label:
+				(child as Label).add_theme_font_size_override("font_size", pill_font)
 
 func _on_hover_enter() -> void:
+	_hovered = true
 	z_index = 10
 	if not TcgUtils.is_entity_hidden(entity):
 		card_hovered.emit(entity, card_meta)
 	_scale_to(Vector2(1.06, 1.06))
 
 func _on_hover_exit() -> void:
+	_hovered = false
 	if not has_focus():
 		z_index = 0
 		_scale_to(Vector2.ONE)
 
 func _on_focus_enter() -> void:
 	z_index = 10
-	if _base_panel_style != null:
-		var focus_sb := _base_panel_style.duplicate() as StyleBoxFlat
-		focus_sb.border_color = Color("#f8fafc")
-		focus_sb.set_border_width_all(maxi(2, focus_sb.border_width_left))
-		add_theme_stylebox_override("panel", focus_sb)
+	_apply_focus_ring()
 	if not TcgUtils.is_entity_hidden(entity):
 		card_hovered.emit(entity, card_meta)
 	_scale_to(Vector2(1.06, 1.06))
 
 func _on_focus_exit() -> void:
-	z_index = 0
 	if _base_panel_style != null:
 		add_theme_stylebox_override("panel", _base_panel_style)
-	_scale_to(Vector2.ONE)
+	if _hovered:
+		z_index = 10
+		_scale_to(Vector2(1.06, 1.06))
+	else:
+		z_index = 0
+		_scale_to(Vector2.ONE)
 
 func _on_cosmetics_changed() -> void:
 	if _cosmetics != null and _cosmetics.reduced_motion:
@@ -481,6 +527,16 @@ func _on_cosmetics_changed() -> void:
 			_hover_tween.kill()
 		_hover_tween = null
 		scale = Vector2.ONE
+	if _cosmetics != null:
+		TcgThemeFactory.apply_cosmetics(_cosmetics)
+	_apply_scaled_fonts()
+	if _base_panel_style != null:
+		if _unhighlighted_border and not TcgUtils.is_entity_hidden(entity):
+			_base_panel_style.border_color = TcgThemeFactory.border_subtle()
+		if has_focus():
+			_apply_focus_ring()
+		else:
+			add_theme_stylebox_override("panel", _base_panel_style)
 
 func _scale_to(target: Vector2) -> void:
 	if _hover_tween != null and _hover_tween.is_valid():

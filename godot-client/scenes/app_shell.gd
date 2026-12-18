@@ -331,9 +331,11 @@ func _wire_signals() -> void:
 func _input(event: InputEvent) -> void:
 	if not is_visible_in_tree():
 		return
-	if deck_lab_scene != null and ((deck_lab_scene._json_dialog != null and deck_lab_scene._json_dialog.visible) or (deck_lab_scene._delete_dialog != null and deck_lab_scene._delete_dialog.visible)):
+	if deck_lab_scene != null and ((deck_lab_scene._json_dialog != null and deck_lab_scene._json_dialog.visible) or (deck_lab_scene._delete_dialog != null and deck_lab_scene._delete_dialog.visible) or (deck_lab_scene._inspector != null and deck_lab_scene._inspector._art_dialog != null and deck_lab_scene._inspector._art_dialog.visible)):
 		return
-	if replay_scene != null and ((replay_scene._delete_dialog != null and replay_scene._delete_dialog.visible) or (replay_scene._json_dialog != null and replay_scene._json_dialog.visible)):
+	if replay_scene != null and ((replay_scene._delete_dialog != null and replay_scene._delete_dialog.visible) or (replay_scene._json_dialog != null and replay_scene._json_dialog.visible) or (replay_scene._inspector != null and replay_scene._inspector._art_dialog != null and replay_scene._inspector._art_dialog.visible)):
+		return
+	if tabletop_scene != null and tabletop_scene._inspector != null and tabletop_scene._inspector._art_dialog != null and tabletop_scene._inspector._art_dialog.visible:
 		return
 	if _error_bar.visible and event.is_action_pressed("ui_cancel") and not event.is_echo():
 		_dismiss_error_bar()
@@ -374,9 +376,29 @@ static func _find_first_focusable(root_node: Node) -> Control:
 			return found
 	return null
 
+func _apply_top_bar_theme() -> void:
+	var scale_x := maxf(1.0, TcgThemeFactory.ui_scale)
+	if _title_lbl != null:
+		_title_lbl.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(14))
+	if _conn_badge != null:
+		_conn_badge.custom_minimum_size = Vector2(roundi(96.0 * scale_x), 0)
+		_conn_badge.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(11))
+		if _conn_state != "online" and _conn_state != "reconnecting":
+			_conn_badge.add_theme_color_override("font_color", TcgThemeFactory.text_muted())
+	if _error_label != null:
+		_error_label.add_theme_font_size_override("font_size", TcgThemeFactory.scaled_font(12))
+	for pid in _nav_buttons:
+		TcgThemeFactory.style_button(_nav_buttons[pid], pid == _active_page_id)
+	if i18n != null:
+		for loc in _lang_buttons:
+			TcgThemeFactory.style_button(_lang_buttons[loc], loc == i18n.current_locale)
+	if _dismiss_error_btn != null:
+		TcgThemeFactory.style_button(_dismiss_error_btn, false)
+
 func _sync_mute_button() -> void:
 	if cosmetics != null:
 		TcgThemeFactory.apply_cosmetics(cosmetics)
+	_apply_top_bar_theme()
 	if _mute_btn == null or cosmetics == null or i18n == null:
 		return
 	_mute_btn.text = i18n.tr_key("app.unmute_sfx" if cosmetics.sfx_muted else "app.mute_sfx")

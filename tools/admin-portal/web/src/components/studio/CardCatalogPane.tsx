@@ -178,6 +178,11 @@ export const CardCatalogPane = memo(function CardCatalogPane({
     if (target !== page) onPageChange(target);
   }, [pageInput, page, totalPages, onPageChange]);
 
+  const handleResetFilters = useCallback(() => {
+    onResetFilters();
+    searchInputRef.current?.focus();
+  }, [onResetFilters]);
+
   const allPageSelected = useMemo(
     () =>
       pagedCards.length > 0 &&
@@ -356,7 +361,11 @@ export const CardCatalogPane = memo(function CardCatalogPane({
           <option value="locked">{t("studio.catalog.flag_locked")}</option>
         </select>
         {hasActiveFilters && (
-          <button type="button" className="sm ghost" onClick={onResetFilters}>
+          <button
+            type="button"
+            className="sm ghost"
+            onClick={handleResetFilters}
+          >
             {t("studio.catalog.reset")}
           </button>
         )}
@@ -660,7 +669,7 @@ export const CardCatalogPane = memo(function CardCatalogPane({
                       type="button"
                       className="sm ghost"
                       style={{ marginLeft: 8 }}
-                      onClick={onResetFilters}
+                      onClick={handleResetFilters}
                     >
                       {t("studio.catalog.reset_filters")}
                     </button>

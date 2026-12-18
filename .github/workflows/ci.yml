@@ -254,7 +254,7 @@ jobs:
             fs.writeFileSync(rulesPath, rules);
           '
           npm ci --ignore-scripts
-          docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio build studio
+          docker buildx build --load --cache-from "type=gha,scope=studio" --cache-to "type=gha,mode=max,scope=studio" -f tools/admin-portal/Dockerfile -t "${COMPOSE_PROJECT_NAME}-studio:latest" .
           node scripts/stage-packs.mjs --scan-dir /tmp/ci-scan-packs --out .local-packs
           docker compose -f docker-compose.yml -f docker-compose.nas.yml --profile studio up -d --force-recreate --wait --wait-timeout 90 nakama
           NAKAMA_ADDR="$(docker compose -f docker-compose.yml -f docker-compose.nas.yml port nakama 7350 | head -n 1 | sed -e 's/^0\.0\.0\.0:/127.0.0.1:/' -e 's/^\[::\]:/127.0.0.1:/')"
@@ -266,7 +266,7 @@ jobs:
           grep -Fq "process_resident_memory_bytes" /tmp/ci-nakama-prom.txt
           ! grep -Fq "ci-synthetic-" /tmp/ci-nakama-prom.txt
           rm -f /tmp/ci-nakama-prom.txt
-          STUDIO_URL="http://127.0.0.1:${STUDIO_PORT}" node scripts/verify-deploy.mjs --expect-packs 2 --expect-pack-ids demo-elements,synth-wave14 --expect-studio-staged-packs 2 --check-metrics --skip-nakama-smoke --json
+          STUDIO_URL="http://127.0.0.1:${STUDIO_PORT}" node scripts/verify-deploy.mjs --expect-packs 2 --expect-pack-ids demo-elements,synth-wave14 --expect-studio-staged-packs 2 --check-metrics --nakama-prom-url http://127.0.0.1:9100/metrics --skip-nakama-smoke --json
           curl -fsS -D /tmp/ci-studio-metrics.hdr -o /tmp/ci-studio-metrics.txt "http://127.0.0.1:${STUDIO_PORT}/api/nakama/metrics"
           grep -Fiq "content-type: text/plain; version=0.0.4" /tmp/ci-studio-metrics.hdr
           grep -Fq "# TYPE tcg_active_matches gauge" /tmp/ci-studio-metrics.txt
@@ -364,7 +364,7 @@ jobs:
           test ! -e "$DUMP_1" && test ! -e "${DUMP_1}.sha256" && test -f "$DUMP_2" && test -f "${DUMP_2}.sha256"
           NODE_EXTRA_CA_CERTS=/tmp/ci-tls/cert.pem NAKAMA_HTTP_URL="https://127.0.0.1:${NAKAMA_HTTPS_PORT}" node scripts/nas-backup.mjs restore -f docker-compose.yml -f docker-compose.nas.yml --file "$DUMP_2" --expect-packs 2 --json
           node scripts/nas-backup.mjs verify --backup-dir ci-nas-backups --json
-          NODE_EXTRA_CA_CERTS=/tmp/ci-tls/cert.pem NAKAMA_HTTP_URL="https://127.0.0.1:${NAKAMA_HTTPS_PORT}" STUDIO_URL="https://127.0.0.1:${NAKAMA_HTTPS_PORT}/studio" node scripts/verify-deploy.mjs --health-only --expect-packs 2 --expect-pack-ids demo-elements,synth-wave14 --expect-studio-staged-packs 2 --check-metrics --max-backup-age-hours 26 --backup-dir ci-nas-backups --json
+          NAS_BACKUP_DIR=ci-nas-backups NODE_EXTRA_CA_CERTS=/tmp/ci-tls/cert.pem NAKAMA_HTTP_URL="https://127.0.0.1:${NAKAMA_HTTPS_PORT}" STUDIO_URL="https://127.0.0.1:${NAKAMA_HTTPS_PORT}/studio" node scripts/verify-deploy.mjs --health-only --expect-packs 2 --expect-pack-ids demo-elements,synth-wave14 --expect-studio-staged-packs 2 --check-metrics --max-backup-age-hours 26 --json
           rm -rf ci-nas-backups /tmp/ci-scan-packs /tmp/ci-tls
       - name: Collect Docker and Godot failure diagnostics
         if: failure()
@@ -385,6 +385,12 @@ jobs:
         run: |
           mkdir -p ci-diagnostics
           docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile studio --profile tls --profile stage ps -a > ci-diagnostics/compose-ps.txt || true
+          for SVC in nakama postgres studio tls-proxy; do
+            CID="$(docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile studio --profile tls ps -q "$SVC" 2>/dev/null || true)"
+            if [ -n "$CID" ]; then
+              docker inspect --format "$SVC status={{.State.Status}} exit={{.State.ExitCode}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} ro={{.HostConfig.ReadonlyRootfs}} err={{.State.Error}}" "$CID" >> ci-diagnostics/compose-ps.txt || true
+            fi
+          done
           docker compose -f docker-compose.yml -f docker-compose.nas.yml -f docker-compose.tls.yml --profile studio --profile tls logs --no-color --timestamps nakama postgres studio tls-proxy > ci-diagnostics/compose-logs.txt || true
           cat ci-diagnostics/compose-ps.txt || true
           if [ -f ci-diagnostics/godot-live-e2e.log ]; then

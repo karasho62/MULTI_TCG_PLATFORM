@@ -11,8 +11,10 @@ import {
   type ReplayRecord,
 } from "@tcg/platform-kernel";
 import {
+  MAX_RPC_PAYLOAD_BYTES,
   escapePromLabelValue,
   matchmakerMatched,
+  resetRpcErrorMetricsForTests,
   rpcDeckDelete,
   rpcDeckList,
   rpcDeckSave,
@@ -67,6 +69,9 @@ import {
   loadPack,
 } from "../src/pack-registry.js";
 import {
+  CHECKPOINT_BUCKET_STRIDE,
+  MAX_REPLAY_ACTIONS,
+  MAX_REPLAY_BYTES,
   MAX_USER_REPLAYS_RETAINED,
   CHECKPOINT_CACHE_TTL_MS,
   buildMatchReplayFrames,
@@ -8184,5 +8189,298 @@ describe("bot-first cooldown, reject backoff, and human disconnect pause", () =>
 
     void deleteMatchReplaysBatch;
     void pruneStaleRoomsAndSeries;
+  });
+
+  it("enforces Wave 15 stride checkpoint scrubbing, saveMatchReplay 160-char/size rejections, RPC payload cap, trimmed IDs, and bounded error counters", () => {
+    resetRpcErrorMetricsForTests();
+    resetRoomServiceMetricsForTests();
+    resetReplayServiceMetricsForTests();
+    clearReplayCheckpointCacheForTests();
+    clearPackCacheForTests();
+    const h = createMockNakama();
+    const logger = createMockLogger();
+
+    // 1. Pre-parse > 256 KB RPC payload cap + trimmed identifier validation + tcg_rpc_errors_total{kind}
+    const bigPayload = `{"packId":"${"a".repeat(MAX_RPC_PAYLOAD_BYTES + 1)}"}`;
+    const tooBigOut = JSON.parse(
+      rpcGetPack(createMockContext(), logger, h.nk, bigPayload) as string,
+    ) as { ok: boolean; error: string };
+    assert.equal(tooBigOut.ok, false);
+    assert.equal(tooBigOut.error, "INVALID_PAYLOAD");
+
+    const untrimmedOut = JSON.parse(
+      rpcRoomStatus(
+        createMockContext({ userId: "u0" }),
+        logger,
+        h.nk,
+        JSON.stringify({ roomCode: " ABC123 " }),
+      ) as string,
+    ) as { ok: boolean; error: string };
+    assert.equal(untrimmedOut.ok, false);
+    assert.equal(untrimmedOut.error, "INVALID_ROOM_CODE");
+
+    // 2. Stride-bucket checkpoint cache (CHECKPOINT_BUCKET_STRIDE = 64): 110 -> 40 -> 130 preserves forward bucket + startStep 0 -> 2 hits b0
+    const fastDeck = { name: "Fast", sections: { main: ["F1"] } };
+    h.registerVirtualPack({
+      manifest: {
+        schema: "tcg-pack-manifest-1",
+        packId: "stride-pack",
+        packVersion: "1.0.0",
+        engineCompat: {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          minSdkVersion: "1.0.0",
+        },
+        name: { en: "Stride" },
+        locales: ["en"],
+        defaultLocale: "en",
+        formats: [
+          {
+            formatId: "fmt-1v1",
+            name: { en: "1v1" },
+            seatCount: 2,
+            turnSchedule: "alternating_seat",
+            roomKind: "single_table",
+            deckRules: {
+              sections: [
+                {
+                  sectionId: "main",
+                  label: { en: "Main" },
+                  minCards: 1,
+                  maxCards: 4,
+                  maxCopiesPerCard: 4,
+                  allowedCardTypes: ["unit"],
+                },
+              ],
+            },
+            banlist: {},
+          },
+        ],
+        presets: [
+          {
+            id: "p0",
+            name: { en: "P0" },
+            colors: ["red"],
+            formatIds: ["fmt-1v1"],
+            deck: fastDeck,
+          },
+        ],
+        cardFiles: ["cards.json"],
+        boardFile: "board.json",
+        rulesEntry: "rules.ts",
+      },
+      board: { layoutMode: "ffa_ring", cardZones: [] },
+      catalog: {
+        packId: "stride-pack",
+        packVersion: "1.0.0",
+        cards: {
+          F1: {
+            cardId: "F1",
+            setId: "S",
+            name: { en: "F1" },
+            cardType: "unit",
+            colors: ["red"],
+            cost: 1,
+            stats: { ap: 1, hp: 1 },
+            traits: [],
+            keywords: [],
+          },
+        },
+      },
+      rulesSource: `
+        var k = sdk.kernel;
+        exports.default = {
+          packId: "stride-pack",
+          packVersion: "1.0.0",
+          boardTopology: { layoutMode: "ffa_ring", cardZones: [] },
+          validateDeck: function() { return k.ok(true); },
+          createInitialState: function() { return k.ok({ step: 0, active: 0 }); },
+          dispatch: function(state) {
+            var next = { step: state.step + 1, active: (state.active + 1) % 2 };
+            return k.ok({ state: next, events: [], gameOver: null });
+          },
+          projectForSeat: function(state, viewer) {
+            return {
+              protocolVersion: k.PLATFORM_PROTOCOL_VERSION,
+              matchId: "m-stride",
+              packId: "stride-pack",
+              revision: state.step, phase: "main", viewer: viewer,
+              seats: [0, 1].map(function(i) { return { seatIndex: i, playerId: "u" + i, eliminated: false }; }),
+              turn: { activeSeats: [state.active], turnDirection: "clockwise", prioritySeats: [state.active] },
+              topology: { layoutMode: "ffa_ring", cardZones: [] }, zones: [], combat: null,
+              recentEvents: [], legalActions: null, gameOver: null
+            };
+          },
+          queryLegalActions: function() { return null; },
+          extractClockFacts: function(state) {
+            return { terminal: false, turnNumber: state.step + 1, turnOwnerSeats: [state.active], decisionSeats: [], turnClockRunning: true, decisionClockRunning: false };
+          }
+        };
+      `,
+    });
+    const spPack = loadPack(h.nk, "stride-pack");
+    const spFmt = getFormatOrThrow(spPack, "fmt-1v1");
+    const spSeed = {
+      matchId: "m-stride",
+      packId: "stride-pack",
+      packVersion: "1.0.0",
+      formatId: "fmt-1v1",
+      randomSeed: "s-stride",
+      seats: [
+        { seatIndex: 0, playerId: "u0", displayName: "P0", deck: fastDeck },
+        { seatIndex: 1, playerId: "u1", displayName: "P1", deck: fastDeck },
+      ],
+    };
+    const spAuthRes = AuthorityOwner.create({
+      module: spPack.module,
+      seed: spSeed,
+      format: spFmt.format,
+      catalog: spFmt.effectiveCatalog,
+      catalogAlreadyOverridden: true,
+      membership: [
+        { userId: "u0", seatIndex: 0 },
+        { userId: "u1", seatIndex: 1 },
+      ],
+    });
+    assert.equal(spAuthRes.ok, true);
+    if (!spAuthRes.ok) throw new Error("stride init failed");
+    for (let s = 0; s < 160; s++) {
+      spAuthRes.value.dispatch(`u${s % 2}`, {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: "m-stride",
+        requestId: `sr-${s}`,
+        expectedRevision: s,
+        intent: { kind: "step" },
+      });
+    }
+    const strideReplay: ReplayRecord = {
+      schema: "tcg-replay-1",
+      replayId: "rep-stride-160",
+      packId: "stride-pack",
+      packVersion: "1.0.0",
+      formatId: "fmt-1v1",
+      recordedAtMs: 50_000,
+      seed: spSeed,
+      actions: spAuthRes.value.getActionLog(),
+      gameOver: { reason: "ko", winningSeats: [0], losingSeats: [1] },
+    };
+    saveMatchReplay(h.nk, strideReplay, ["u0", "u1"]);
+    assert.equal(CHECKPOINT_BUCKET_STRIDE, 64);
+
+    // Populate forward bucket b1 (completedActions ~ 120) -> scrub back to 40 (populates b0) -> jump to 130 (hits b1!)
+    buildMatchReplayFrames(
+      h.nk,
+      "u0",
+      "rep-stride-160",
+      { kind: "seat", seatIndex: 0 },
+      { startStep: 110, maxFrames: 10 },
+    );
+    const hitsBeforeBack = getReplayCheckpointCacheStats().hits;
+    buildMatchReplayFrames(
+      h.nk,
+      "u0",
+      "rep-stride-160",
+      { kind: "seat", seatIndex: 0 },
+      { startStep: 40, maxFrames: 10 },
+    );
+    buildMatchReplayFrames(
+      h.nk,
+      "u0",
+      "rep-stride-160",
+      { kind: "seat", seatIndex: 0 },
+      { startStep: 130, maxFrames: 10 },
+    );
+    assert.ok(getReplayCheckpointCacheStats().hits > hitsBeforeBack);
+
+    // Page 1 (startStep = 0) -> Page 2 (startStep = 2) hits b0
+    const hitsBeforePage0 = getReplayCheckpointCacheStats().hits;
+    const p1 = buildMatchReplayFrames(
+      h.nk,
+      "u0",
+      "rep-stride-160",
+      { kind: "seat", seatIndex: 0 },
+      { startStep: 0, maxFrames: 2 },
+    );
+    const p2 = buildMatchReplayFrames(
+      h.nk,
+      "u0",
+      "rep-stride-160",
+      { kind: "seat", seatIndex: 0 },
+      { startStep: 2, maxFrames: 2 },
+    );
+    assert.equal(p1.frames.length, 2);
+    assert.equal(p2.frames.length, 2);
+    assert.ok(getReplayCheckpointCacheStats().hits > hitsBeforePage0);
+
+    // 3. saveMatchReplay enforces isIdentifier(160) & replayTooLargeRejections counter
+    for (const badRepId of ["bad id!", "r".repeat(161)]) {
+      assert.throws(
+        () =>
+          saveMatchReplay(
+            h.nk,
+            { ...strideReplay, replayId: badRepId, actions: [] },
+            ["u0", "u1"],
+          ),
+        /INVALID_REPLAY_ID/,
+      );
+    }
+    const bigActions = Array.from(
+      { length: MAX_REPLAY_ACTIONS + 1 },
+      () => strideReplay.actions[0]!,
+    );
+    assert.throws(
+      () =>
+        saveMatchReplay(
+          h.nk,
+          {
+            ...strideReplay,
+            replayId: "rep-too-many-actions",
+            actions: bigActions,
+          },
+          ["u0", "u1"],
+        ),
+      /REPLAY_TOO_LARGE/,
+    );
+    assert.ok(MAX_REPLAY_BYTES === 1024 * 1024);
+    assert.equal(getReplayServiceMetrics().replayTooLargeRejections, 1);
+
+    // 4. Health & Prometheus metrics forward packClientBytes, casExhaustions, replayTooLargeRejections, and tcg_rpc_errors_total
+    const origRead = h.nk.storageRead;
+    h.nk.storageRead = () => {
+      throw new Error("boom");
+    };
+    const internalOut = JSON.parse(
+      rpcDeckList(
+        createMockContext({ userId: "u0" }),
+        logger,
+        h.nk,
+        "{}",
+      ) as string,
+    ) as { ok: boolean; error: string };
+    h.nk.storageRead = origRead;
+    assert.equal(internalOut.error, "INTERNAL_ERROR");
+
+    const health = JSON.parse(
+      rpcHealth(createMockContext(), logger, h.nk, "") as string,
+    ) as {
+      ok: boolean;
+      value: {
+        caches: { packClientBytes: number };
+        metrics: { casExhaustions: number; replayTooLargeRejections: number };
+      };
+    };
+    assert.ok(health.value.caches.packClientBytes > 0);
+    assert.equal(health.value.metrics.casExhaustions, 0);
+    assert.equal(health.value.metrics.replayTooLargeRejections, 1);
+
+    const prom = rpcMetrics(createMockContext(), logger, h.nk, "") as string;
+    for (const expected of [
+      "tcg_pack_client_bytes ",
+      "tcg_cas_exhaustions_total 0",
+      "tcg_replay_too_large_rejections_total 1",
+      'tcg_rpc_errors_total{kind="client"} 2',
+      'tcg_rpc_errors_total{kind="internal"} 1',
+    ]) {
+      assert.equal(prom.includes(expected), true, expected);
+    }
   });
 });

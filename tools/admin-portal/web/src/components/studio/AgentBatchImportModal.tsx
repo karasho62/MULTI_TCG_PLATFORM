@@ -92,7 +92,7 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
             Array.isArray((parsed as { items?: unknown }).items)
           ? (parsed as { items: unknown[] }).items
           : null;
-      if (!items) {
+      if (!items || items.length === 0) {
         return {
           valid: false as const,
           error: t("studio.import_modal.err_expected_array"),

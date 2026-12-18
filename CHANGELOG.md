@@ -4,7 +4,15 @@ All notable changes to the Multi-TCG Platform Engine (`MULTI_TCG_PLATFORM`) are 
 
 The format follows Conventional Releases while keeping repository history 100% IP-free.
 
-## [Unreleased] — Wave 14
+## [Unreleased] — Wave 15
+
+- **Pack Staging Envelopes, Deploy Verifier Env Parity & Buildx CI**:
+  - Added `--json` (`schema: "tcg-ops-report-1"` success and `STAGE_CLI_ERROR` / `STAGE_PACKS_FAILED` / `STAGE_STRICT_WARNINGS_FAILED` envelopes) and `--strict-warnings` to `scripts/stage-packs.mjs`, and tightened `parseBundleSizeThresholds` to enforce `Number.isSafeInteger` (`> 0`) on CLI/env bundle-size warning overrides (`TCG_RULES_BUNDLE_WARN_BYTES`, `TCG_CLIENT_PACK_WARN_BYTES`).
+  - Defaulted `parseVerifyArgs` `backupDir` to `null` in `scripts/verify-deploy.mjs` so `NAS_BACKUP_DIR` in `.env.nas` acts as fallback before `"backups"`, and added `--nakama-prom-url <url>` (`verifyNakamaPromEndpoint`, verifying HTTP `200`, `process_resident_memory_bytes`, and secret-redaction).
+  - Updated `.github/workflows/ci.yml` to cache Studio Docker Buildx layers via `type=gha,scope=studio`, exercise `--nakama-prom-url` and `NAS_BACKUP_DIR` fallback in `live-docker-e2e`, and capture sanitized `docker inspect` state (`Status`, `ExitCode`, `Health`, `ReadonlyRootfs`, `State.Error` — zero env vars) in `ci-diagnostics/compose-ps.txt`.
+  - Added `PERF_SOFT_WARN_MULTIPLIER` (`resolveSoftWarnMultiplier`, defaulting to `1.0`) in `scripts/run-perf-bench.mjs` and documented [ADR-0009](docs/adr/0009-staging-envelopes-studio-budgets-and-stride-replay.md).
+
+## [0.2.7] — Wave 14 (PR [#40](https://github.com/karasho62/MULTI_TCG_PLATFORM/pull/40))
 
 - **TLS Edge Hardening, Backup Script Parity & Multi-Pack CI E2E**:
   - Hardened `docker-compose.tls.yml` `tls-proxy` with NGINX `limit_req_zone`/`limit_req` rate limiting (`30r/s`, `burst=60`) on `/studio/api/` and `/v2/rpc/` (keeping `/ws` and static `/studio/` assets unthrottled), defensive response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`), WAN edge `404` blocks on `/metrics` and `/studio/metrics`, and container sandboxing (`read_only: true`, `tmpfs`, `cap_drop: ["ALL"]`, `no-new-privileges:true`).

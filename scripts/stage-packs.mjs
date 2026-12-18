@@ -22,6 +22,8 @@ const DEFAULT_ROOT = path.resolve(
 export function parseStageArgs(argv) {
   const opts = {
     help: false,
+    json: false,
+    strictWarnings: false,
     skipDemo: false,
     outDir: null,
     scanDirs: [],
@@ -29,6 +31,8 @@ export function parseStageArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") opts.help = true;
+    else if (arg === "--json") opts.json = true;
+    else if (arg === "--strict-warnings") opts.strictWarnings = true;
     else if (arg === "--skip-demo") opts.skipDemo = true;
     else if (arg === "--out") {
       const val = argv[++i];
@@ -220,20 +224,20 @@ function walkDir(dir) {
 export function parseBundleSizeThresholds(options = {}, env = process.env) {
   const resolveThreshold = (optVal, envName, fallback) => {
     if (optVal !== undefined && optVal !== null) {
-      if (!Number.isFinite(optVal) || optVal <= 0) {
+      if (!Number.isSafeInteger(optVal) || optVal <= 0) {
         throw new Error(`Invalid bundle size warning threshold: ${optVal}`);
       }
-      return Math.floor(optVal);
+      return optVal;
     }
     const rawEnv = env?.[envName];
     if (rawEnv !== undefined && String(rawEnv).trim() !== "") {
       const parsed = Number(String(rawEnv).trim());
-      if (!Number.isFinite(parsed) || parsed <= 0) {
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
         throw new Error(
           `Invalid ${envName} "${rawEnv}": expected positive integer bytes`,
         );
       }
-      return Math.floor(parsed);
+      return parsed;
     }
     return fallback;
   };
@@ -629,17 +633,39 @@ const isMain =
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
+function emitStageJsonError(jsonEnabled, code, err, extra = {}) {
+  const message = String(err?.message || err);
+  console.error(`${code}: ${message}`);
+  if (jsonEnabled) {
+    console.log(
+      JSON.stringify(
+        {
+          schema: "tcg-ops-report-1",
+          ok: false,
+          code,
+          error: message,
+          ...extra,
+        },
+        null,
+        2,
+      ),
+    );
+  }
+}
+
 if (isMain) {
+  const rawArgv = process.argv.slice(2);
+  const wantJson = rawArgv.includes("--json");
   let opts;
   try {
-    opts = parseStageArgs(process.argv.slice(2));
+    opts = parseStageArgs(rawArgv);
   } catch (err) {
-    console.error(`STAGE_CLI_ERROR: ${err?.message || err}`);
+    emitStageJsonError(wantJson, "STAGE_CLI_ERROR", err);
     process.exit(2);
   }
   if (opts.help) {
     console.log(
-      "Usage: [TCG_PACKS=dir1,dir2] node scripts/stage-packs.mjs [--out <dir>] [--scan-dir <dir>] [--skip-demo] [--help]\n" +
+      "Usage: [TCG_PACKS=dir1,dir2] node scripts/stage-packs.mjs [--out <dir>] [--scan-dir <dir>] [--skip-demo] [--strict-warnings] [--json] [--help]\n" +
         "Stages built demo-elements plus optional external pack dist/ dirs (via TCG_PACKS or --scan-dir) into .local-packs/ (or --out).",
     );
     process.exit(0);
@@ -651,14 +677,45 @@ if (isMain) {
       scanDirs: opts.scanDirs.length > 0 ? opts.scanDirs : undefined,
     });
     const relOut = path.relative(DEFAULT_ROOT, result.outDir) || result.outDir;
-    for (const warning of result.warnings ?? []) {
-      console.warn(`WARN: ${warning}`);
+    const warnings = result.warnings ?? [];
+    if (opts.strictWarnings && warnings.length > 0) {
+      emitStageJsonError(
+        opts.json,
+        "STAGE_STRICT_WARNINGS_FAILED",
+        new Error(
+          `Strict bundle warning gate failed (${warnings.length}): ${warnings.join("; ")}`,
+        ),
+        {
+          outDir: relOut,
+          packs: result.packs,
+          warnings,
+        },
+      );
+      process.exitCode = 1;
+    } else if (opts.json) {
+      console.log(
+        JSON.stringify(
+          {
+            schema: "tcg-ops-report-1",
+            ok: true,
+            outDir: relOut,
+            packs: result.packs,
+            warnings,
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      for (const warning of warnings) {
+        console.warn(`WARN: ${warning}`);
+      }
+      console.log(
+        `Staged ${result.packs.length} pack(s) into ${relOut}/: ${result.packs.map((p) => p.packId).join(", ")}`,
+      );
     }
-    console.log(
-      `Staged ${result.packs.length} pack(s) into ${relOut}/: ${result.packs.map((p) => p.packId).join(", ")}`,
-    );
   } catch (err) {
-    console.error(`STAGE_PACKS_FAILED: ${err?.message || err}`);
+    emitStageJsonError(opts.json, "STAGE_PACKS_FAILED", err);
     process.exitCode = 1;
   }
 }

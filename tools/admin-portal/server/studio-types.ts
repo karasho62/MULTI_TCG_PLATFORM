@@ -280,6 +280,12 @@ export type LlmGenerateResult = {
   retryStats?: LlmRetryStats;
   tokenUsage?: LlmTokenUsage;
   resolvedModels?: string[];
+  summary?: {
+    requested: number;
+    succeeded: number;
+    failed: number;
+    stoppedByCircuit: boolean;
+  };
 };
 
 export type AgentBatchCardItem = {
@@ -422,6 +428,12 @@ export type StudioCacheCounts = {
   cardFiles: number;
   catalogIndexes: number;
   authoringStores: number;
+  cardFileBytes?: number;
+  distCaches?: {
+    distFreshness: number;
+    distContentSha256: number;
+    distStageSha256: number;
+  };
 };
 
 export type StudioLlmStats = {
@@ -450,6 +462,12 @@ export type StudioRuntimeInfo = {
   activeJobs?: number;
   historyJobs?: number;
   oldestRunningJobAgeMs?: number;
+  packMutex?: {
+    activeLocks: number;
+    waitingCount: number;
+  };
+  truncatedJobs?: number;
+  reapedOrphanJobs?: number;
   cacheCounts?: StudioCacheCounts;
   llmStats?: StudioLlmStats;
 };

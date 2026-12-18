@@ -476,4 +476,93 @@ describe("PacksTab accessibility, localization, and unmount recovery", () => {
       UI_STRINGS["packs.compare.prefix_removed"].zh,
     );
   });
+
+  it("guards boardDirty switches, validates active preset, and jumps from validation path diagnostics to target editors", async () => {
+    const user = userEvent.setup();
+    const packOne = makePackSummary({ packId: "demo-elements" });
+    const packTwo = makePackSummary({ packId: "demo-tactics" });
+    const detailOne = makePackDetail(packOne);
+    const detailTwo = makePackDetail(packTwo);
+    vi.spyOn(studioApi, "getPackDetail").mockImplementation(async (packId) =>
+      packId === "demo-tactics" ? detailTwo : detailOne,
+    );
+    const validateSpy = vi
+      .spyOn(studioApi, "validateDeck")
+      .mockResolvedValueOnce({
+        legal: false,
+        errors: [
+          {
+            code: "INVALID_FORMAT",
+            message: "Format missing rule",
+            path: "/formats/0/name",
+          },
+        ],
+      });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <PacksTab
+          packs={[packOne, packTwo]}
+          activePackId="demo-elements"
+          onSelectPack={vi.fn()}
+          onRefreshPacks={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    // Switch to Presets tab & click "Validate Active Preset"
+    await user.click(
+      await screen.findByRole("tab", {
+        name: UI_STRINGS["packs.subtab_label.presets"].en.replace(
+          "{count}",
+          "2",
+        ),
+      }),
+    );
+    await user.click(
+      screen.getByRole("button", {
+        name: UI_STRINGS["packs.presets.validate_active_btn"].en,
+      }),
+    );
+    expect(validateSpy).toHaveBeenCalledTimes(1);
+
+    // Click diagnostic path jump link -> switches to Formats tab & focuses #pack-format-json
+    const jumpBtn = await screen.findByRole("button", {
+      name: UI_STRINGS["packs.diag.jump_label"].en
+        .replace("{target}", UI_STRINGS["packs.diag.target_formats"].en)
+        .replace("{path}", "/formats/0/name"),
+    });
+    await user.click(jumpBtn);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Format JSON/i)).toHaveFocus();
+    });
+
+    // Switch to Board tab, dirty #pack-board-json, then attempt subtab switch -> alertdialog
+    await user.click(
+      screen.getByRole("tab", {
+        name: UI_STRINGS["packs.subtab_label.board"].en.replace("{count}", "0"),
+      }),
+    );
+    const boardArea = screen.getByLabelText(/Edit Board Topology JSON/i);
+    fireEvent.change(boardArea, { target: { value: '{"layoutMode":"2v2"}' } });
+
+    await user.click(
+      screen.getByRole("tab", {
+        name: UI_STRINGS["packs.subtab_label.formats"].en.replace(
+          "{count}",
+          "1",
+        ),
+      }),
+    );
+    const boardAlert = screen.getByRole("alertdialog");
+    expect(boardAlert).toHaveTextContent(
+      UI_STRINGS["packs.dirty.board_confirm"].en,
+    );
+    await user.click(
+      within(boardAlert).getByRole("button", {
+        name: UI_STRINGS["packs.dirty.discard_btn"].en,
+      }),
+    );
+    expect(screen.getByLabelText(/Format JSON/i)).toBeInTheDocument();
+  });
 });

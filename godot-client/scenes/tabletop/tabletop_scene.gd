@@ -70,7 +70,7 @@ func _sync_responsive_layout() -> void:
 		_inspector.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		_inspector.size_flags_vertical = Control.SIZE_FILL
 	else:
-		_inspector.custom_minimum_size = Vector2(330, 0)
+		_inspector.custom_minimum_size = Vector2(roundi(330.0 * maxf(1.0, TcgThemeFactory.ui_scale)), 0)
 		_inspector.size_flags_horizontal = Control.SIZE_FILL
 		_inspector.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_inspector.visible = not _inspector_collapsed
@@ -251,6 +251,7 @@ func bind_services(
 		cosmetics.cosmetics_changed.connect(_on_cosmetics_changed)
 	_fx_bus.cosmetics = cosmetics
 	_inspector.configure(i18n, assets, cosmetics)
+	_prompt_overlay.bind_cosmetics(cosmetics)
 
 	if session != null:
 		session.match_changed.connect(_on_session_match_changed)
@@ -294,6 +295,7 @@ func _on_cosmetics_changed() -> void:
 		TcgThemeFactory.apply_cosmetics(cosmetics)
 	if _inspector_toggle_btn != null:
 		TcgThemeFactory.style_button(_inspector_toggle_btn, _inspector_collapsed)
+	_sync_responsive_layout()
 	_inspector.refresh_locale()
 	_prompt_overlay.refresh_locale()
 	_rerender()

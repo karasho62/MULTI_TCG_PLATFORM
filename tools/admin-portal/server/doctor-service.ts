@@ -13,6 +13,7 @@ import { getAuthoringCacheStats } from "./authoring-service.js";
 import {
   isDirWritable,
   isPathWritableOrCreatable,
+  packMutex,
   resolveInsideDir,
   JobManager,
   StudioError,
@@ -508,6 +509,8 @@ export type DoctorRuntimeContext = {
     activeJobs: number;
     historyJobs: number;
     oldestRunningJobAgeMs?: number;
+    truncatedJobs?: number;
+    reapedOrphanJobs?: number;
   };
 };
 
@@ -1136,10 +1139,19 @@ export async function runDoctorReport(
           ),
         }
       : {}),
+    packMutex: packMutex.getStats(),
+    ...(jobStats.truncatedJobs !== undefined
+      ? { truncatedJobs: Math.max(0, Math.trunc(jobStats.truncatedJobs)) }
+      : {}),
+    ...(jobStats.reapedOrphanJobs !== undefined
+      ? { reapedOrphanJobs: Math.max(0, Math.trunc(jobStats.reapedOrphanJobs)) }
+      : {}),
     cacheCounts: {
       cardFiles: packCaches.cardFiles,
       catalogIndexes: packCaches.catalogIndexes,
       authoringStores: authoringCaches.authoringStores,
+      cardFileBytes: packCaches.cardFileBytes,
+      distCaches: packCaches.distCaches,
     },
     llmStats: getLlmRuntimeStats(),
   };
@@ -1189,6 +1201,13 @@ export type PlatformDoctorTask =
 export type PackDoctorTask =
   "pack:typecheck" | "pack:test" | "pack:build" | "pack:audit";
 
+export const PACK_TASK_NAMES: ReadonlyArray<PackDoctorTask> = [
+  "pack:typecheck",
+  "pack:test",
+  "pack:build",
+  "pack:audit",
+];
+
 const PLATFORM_TASK_SPECS: Record<
   PlatformDoctorTask,
   { label: string; executable: string; args: string[] }
@@ -1224,6 +1243,10 @@ const PLATFORM_TASK_SPECS: Record<
     args: ["run", "test:nakama-smoke"],
   },
 };
+
+export const PLATFORM_TASK_NAMES = Object.keys(
+  PLATFORM_TASK_SPECS,
+) as ReadonlyArray<PlatformDoctorTask>;
 
 export function runDoctorTask(
   registry: WorkspaceRegistry,

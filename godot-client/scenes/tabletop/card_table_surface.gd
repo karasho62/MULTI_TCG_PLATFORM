@@ -332,7 +332,7 @@ func _update_card_selection_states(selected_refs: Array, highlight_candidate_ids
 		if cv == null or not is_instance_valid(cv):
 			continue
 		var hid := TcgUtils.is_entity_hidden(cv.entity)
-		var is_hand := cv._face.visible and cv.custom_minimum_size == CardView.SIZE_HAND
+		var is_hand := cv._face.visible and cv.is_hand_size
 		var acts: Array = [] if _prompt_active else _current_legal_by_source.get(key, [])
 		var can_act := not hid and (acts.size() > 0 or _is_highlighted(cv.entity.get("ref"), highlight_candidate_ids))
 		var sel := not hid and selected_ids.has(key)

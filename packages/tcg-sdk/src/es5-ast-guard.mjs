@@ -438,6 +438,40 @@ function sanitizeSnippetSlice(text) {
   return text.replace(/[\x00-\x1f\x7f]+/g, " ");
 }
 
+function isHighSurrogate(code) {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code) {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function snapLeftBound(source, idx, maxExclusive) {
+  let out = idx;
+  while (
+    out > 0 &&
+    out < maxExclusive &&
+    isLowSurrogate(source.charCodeAt(out)) &&
+    isHighSurrogate(source.charCodeAt(out - 1))
+  ) {
+    out++;
+  }
+  return out;
+}
+
+function snapRightBound(source, idx, minExclusive) {
+  let out = idx;
+  while (
+    out > minExclusive &&
+    out < source.length &&
+    isHighSurrogate(source.charCodeAt(out - 1)) &&
+    isLowSurrogate(source.charCodeAt(out))
+  ) {
+    out--;
+  }
+  return out;
+}
+
 /**
  * Extracts a single-line source diagnostic snippet highlighting `[node.start, node.end]`.
  *
@@ -458,8 +492,16 @@ export function extractAstSnippet(source, node, snippetRadius) {
   ) {
     return null;
   }
-  const start = Math.max(0, Math.min(source.length, Math.floor(node.start)));
-  const end = Math.max(start, Math.min(source.length, Math.floor(node.end)));
+  const start = snapLeftBound(
+    source,
+    Math.max(0, Math.min(source.length, Math.floor(node.start))),
+    source.length,
+  );
+  const end = snapRightBound(
+    source,
+    Math.max(start, Math.min(source.length, Math.floor(node.end))),
+    start,
+  );
   if (end <= start) return null;
 
   const rawRadius =
@@ -471,18 +513,34 @@ export function extractAstSnippet(source, node, snippetRadius) {
     Math.min(MAX_SNIPPET_RADIUS, rawRadius),
   );
 
-  const sliceStart = Math.max(0, start - radius);
-  const sliceEnd = Math.min(source.length, end + radius);
+  const sliceStart = snapLeftBound(source, Math.max(0, start - radius), start);
+  const sliceEnd = snapRightBound(
+    source,
+    Math.min(source.length, end + radius),
+    end,
+  );
   const lead = sliceStart > 0 ? "..." : "";
   const trail = sliceEnd < source.length ? "..." : "";
   const before = sanitizeSnippetSlice(source.slice(sliceStart, start));
   const hitMax = radius * 2;
-  const hit =
-    end - start > hitMax
-      ? `${sanitizeSnippetSlice(source.slice(start, start + radius))}...${sanitizeSnippetSlice(
-          source.slice(end - Math.min(16, radius), end),
-        )}`
-      : sanitizeSnippetSlice(source.slice(start, end));
+  let hit;
+  if (end - start > hitMax) {
+    const leftEnd = snapRightBound(
+      source,
+      Math.min(end, start + radius),
+      start,
+    );
+    const rightStart = snapLeftBound(
+      source,
+      Math.max(start, end - Math.min(16, radius)),
+      end,
+    );
+    hit = `${sanitizeSnippetSlice(source.slice(start, leftEnd))}...${sanitizeSnippetSlice(
+      source.slice(rightStart, end),
+    )}`;
+  } else {
+    hit = sanitizeSnippetSlice(source.slice(start, end));
+  }
   const after = sanitizeSnippetSlice(source.slice(end, sliceEnd));
   return `${lead}${before}>>>${hit}<<<${after}${trail}`;
 }
@@ -504,22 +562,20 @@ function buildAstDiagnostic(label, message, node, source, snippetRadius) {
   return diagnostic;
 }
 
-class AstGuardViolation {
-  constructor(diagnostic) {
-    this.diagnostic = diagnostic;
-  }
-}
+class AstGuardLimitReached {}
+
+const DEFAULT_MAX_AST_ISSUES = 20;
 
 /**
- * Walks the compiled ES5 AST and returns a structured diagnostic result when
- * unguarded ES6+ runtime globals, static methods, prototype/instance methods,
- * or non-ES5 RegExp flags are found, without throwing on AST violations.
+ * Walks the compiled ES5 AST and collects up to `maxIssues` structured diagnostics
+ * for unguarded ES6+ runtime globals, static methods, prototype/instance methods,
+ * and non-ES5 RegExp flags.
  *
  * @param {import("acorn").Program} ast
- * @param {{ readonly label?: string; readonly source?: string; readonly snippetRadius?: number }} [options]
- * @returns {{ ok: true } | { ok: false; code: "ES5_STDLIB_FORBIDDEN"; message: string; line?: number; column?: number; snippet?: string }}
+ * @param {{ readonly label?: string; readonly source?: string; readonly snippetRadius?: number; readonly maxIssues?: number }} [options]
+ * @returns {{ ok: false; code: "ES5_STDLIB_FORBIDDEN"; message: string; line?: number; column?: number; snippet?: string }[]}
  */
-export function diagnoseEs5RuntimeStdlib(ast, options) {
+export function collectEs5RuntimeStdlibIssues(ast, options) {
   const label =
     options &&
     typeof options.label === "string" &&
@@ -529,10 +585,20 @@ export function diagnoseEs5RuntimeStdlib(ast, options) {
   const source =
     options && typeof options.source === "string" ? options.source : undefined;
   const snippetRadius = options?.snippetRadius;
-  const failAst = (message, node) =>
-    new AstGuardViolation(
+  const rawMax = options?.maxIssues;
+  const maxIssues =
+    typeof rawMax === "number" && Number.isFinite(rawMax) && rawMax >= 1
+      ? Math.floor(rawMax)
+      : DEFAULT_MAX_AST_ISSUES;
+  const issues = [];
+  const reportViolation = (message, node) => {
+    issues.push(
       buildAstDiagnostic(label, message, node, source, snippetRadius),
     );
+    if (issues.length >= maxIssues) {
+      throw new AstGuardLimitReached();
+    }
+  };
 
   function createFunctionScope(statements, extraParams, parent) {
     const locals = new Set(extraParams);
@@ -576,7 +642,7 @@ export function diagnoseEs5RuntimeStdlib(ast, options) {
           ES6_FORBIDDEN_STATIC_MEMBERS[objName] ||
           GLOBAL_HOST_ALIASES.has(objName)
         ) {
-          throw failAst(
+          reportViolation(
             `uses dynamic property lookup on '${objName}' which bypasses ES5 stdlib checks`,
             mem,
           );
@@ -587,7 +653,7 @@ export function diagnoseEs5RuntimeStdlib(ast, options) {
         if (getMemberName(inner) === "prototype") {
           for (const owner of getStaticAliases(inner.object, scope)) {
             if (BUILTIN_PROTOTYPE_OWNERS.has(owner)) {
-              throw failAst(
+              reportViolation(
                 `uses dynamic property lookup on '${owner}.prototype' which bypasses ES5 stdlib checks`,
                 mem,
               );
@@ -604,7 +670,7 @@ export function diagnoseEs5RuntimeStdlib(ast, options) {
         !isPredicate &&
         !guards.has(`member:${objName}.${prop}`)
       ) {
-        throw failAst(`uses unguarded ES6+ API '${objName}.${prop}'`, mem);
+        reportViolation(`uses unguarded ES6+ API '${objName}.${prop}'`, mem);
       }
       if (
         GLOBAL_HOST_ALIASES.has(objName) &&
@@ -613,7 +679,7 @@ export function diagnoseEs5RuntimeStdlib(ast, options) {
         !guards.has(`member:${objName}.${prop}`) &&
         !guards.has(`global:${prop}`)
       ) {
-        throw failAst(`uses unguarded ES6+ API '${objName}.${prop}'`, mem);
+        reportViolation(`uses unguarded ES6+ API '${objName}.${prop}'`, mem);
       }
     }
     if (mem.object.type === "MemberExpression") {
@@ -627,7 +693,7 @@ export function diagnoseEs5RuntimeStdlib(ast, options) {
             !guards.has(`proto:${owner}.${prop}`) &&
             !guards.has(`method:${prop}`)
           ) {
-            throw failAst(
+            reportViolation(
               `uses unguarded ES6+ API '${owner}.prototype.${prop}'`,
               mem,
             );
@@ -646,7 +712,7 @@ export function diagnoseEs5RuntimeStdlib(ast, options) {
           ES6_FORBIDDEN_GLOBALS.has(name) &&
           !guards.has(`global:${name}`)
         ) {
-          throw failAst(`uses unguarded ES6+ global '${name}'`, node);
+          reportViolation(`uses unguarded ES6+ global '${name}'`, node);
         }
         return;
       }
@@ -798,7 +864,7 @@ export function diagnoseEs5RuntimeStdlib(ast, options) {
             ES6_FORBIDDEN_INSTANCE_METHODS.has(prop) &&
             !guards.has(`method:${prop}`)
           ) {
-            throw failAst(`uses unguarded ES6+ method '.${prop}()'`, node);
+            reportViolation(`uses unguarded ES6+ method '.${prop}()'`, node);
           }
         } else {
           visitExpr(node.callee, scope, guards, false);
@@ -813,7 +879,7 @@ export function diagnoseEs5RuntimeStdlib(ast, options) {
             if (aliases.indexOf("RegExp") >= 0) {
               const flags = flagsArg.value;
               if (/[^gim]/.test(flags)) {
-                throw failAst(`uses non-ES5 RegExp flags '${flags}'`, node);
+                reportViolation(`uses non-ES5 RegExp flags '${flags}'`, node);
               }
             }
           }
@@ -990,13 +1056,124 @@ export function diagnoseEs5RuntimeStdlib(ast, options) {
   const rootScope = createFunctionScope(programStatements, [], null);
   try {
     visitStatements(programStatements, rootScope, new Set());
-    return { ok: true };
   } catch (err) {
-    if (err instanceof AstGuardViolation) {
-      return err.diagnostic;
+    if (!(err instanceof AstGuardLimitReached)) {
+      throw err;
     }
-    throw err;
   }
+  return issues;
+}
+
+/**
+ * Walks the compiled ES5 AST and returns a structured diagnostic result when
+ * unguarded ES6+ runtime globals, static methods, prototype/instance methods,
+ * or non-ES5 RegExp flags are found, without throwing on AST violations.
+ *
+ * @param {import("acorn").Program} ast
+ * @param {{ readonly label?: string; readonly source?: string; readonly snippetRadius?: number }} [options]
+ * @returns {{ ok: true } | { ok: false; code: "ES5_STDLIB_FORBIDDEN"; message: string; line?: number; column?: number; snippet?: string }}
+ */
+export function diagnoseEs5RuntimeStdlib(ast, options) {
+  const issues = collectEs5RuntimeStdlibIssues(
+    ast,
+    options && typeof options === "object"
+      ? {
+          label: options.label,
+          source: options.source,
+          snippetRadius: options.snippetRadius,
+          maxIssues: 1,
+        }
+      : { maxIssues: 1 },
+  );
+  return issues.length > 0 ? issues[0] : { ok: true };
+}
+
+/**
+ * Parses ES5 script source and collects structured ES5 syntax or Goja runtime
+ * stdlib diagnostics without throwing on invalid pack rules input.
+ *
+ * @param {string} code
+ * @param {(code: string, options: typeof ES5_PARSE_OPTIONS) => import("acorn").Program} parseFn
+ * @param {{ readonly label?: string; readonly source?: string; readonly snippetRadius?: number; readonly maxIssues?: number }} [options]
+ * @returns {{ ok: true; issues: [] } | { ok: false; code: "ES5_SYNTAX_ERROR"; message: string; line?: number; column?: number; snippet?: string; issues: [] } | { ok: false; code: "ES5_STDLIB_FORBIDDEN"; message: string; line?: number; column?: number; snippet?: string; issues: { ok: false; code: "ES5_STDLIB_FORBIDDEN"; message: string; line?: number; column?: number; snippet?: string }[] }}
+ */
+export function diagnoseEs5Source(code, parseFn, options) {
+  if (typeof parseFn !== "function") {
+    throw new TypeError(
+      "diagnoseEs5Source requires a parser function (for example acorn.parse)",
+    );
+  }
+  const label =
+    options &&
+    typeof options.label === "string" &&
+    options.label.trim().length > 0
+      ? options.label.trim()
+      : "Pack rules.es5.js";
+  const snippetRadius = options?.snippetRadius;
+  if (typeof code !== "string") {
+    return {
+      ok: false,
+      code: "ES5_SYNTAX_ERROR",
+      message: `${label} failed ES5 syntax parsing: expected string source`,
+      issues: [],
+    };
+  }
+  const sourceText =
+    options && typeof options.source === "string" ? options.source : code;
+  let ast;
+  try {
+    ast = parseFn(code, ES5_PARSE_OPTIONS);
+  } catch (err) {
+    const errObj = err && typeof err === "object" ? err : null;
+    const loc =
+      errObj && errObj.loc && typeof errObj.loc === "object"
+        ? errObj.loc
+        : null;
+    const line = typeof loc?.line === "number" ? loc.line : undefined;
+    const column = typeof loc?.column === "number" ? loc.column + 1 : undefined;
+    const pos = typeof errObj?.pos === "number" ? errObj.pos : undefined;
+    const locSuffix = line !== undefined ? ` (line ${line}:${column})` : "";
+    const snippet =
+      pos !== undefined
+        ? extractAstSnippet(
+            sourceText,
+            { start: pos, end: Math.min(sourceText.length, pos + 1) },
+            snippetRadius,
+          )
+        : null;
+    const rawMsg =
+      err instanceof Error ? err.message : String(err ?? "Syntax error");
+    const out = {
+      ok: false,
+      code: "ES5_SYNTAX_ERROR",
+      message: `${label} failed ES5 syntax parsing${locSuffix}: ${rawMsg}${snippet ? `; near "${snippet}"` : ""}`,
+      issues: [],
+    };
+    if (line !== undefined) out.line = line;
+    if (column !== undefined) out.column = column;
+    if (snippet !== null) out.snippet = snippet;
+    return out;
+  }
+  const issues = collectEs5RuntimeStdlibIssues(ast, {
+    label,
+    source: sourceText,
+    snippetRadius,
+    maxIssues: options?.maxIssues,
+  });
+  if (issues.length === 0) {
+    return { ok: true, issues: [] };
+  }
+  const first = issues[0];
+  const out = {
+    ok: false,
+    code: "ES5_STDLIB_FORBIDDEN",
+    message: first.message,
+    issues,
+  };
+  if (first.line !== undefined) out.line = first.line;
+  if (first.column !== undefined) out.column = first.column;
+  if (first.snippet !== undefined) out.snippet = first.snippet;
+  return out;
 }
 
 /**
