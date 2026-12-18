@@ -402,6 +402,12 @@ type CardFileEnvelope =
   | { shape: "array"; cards: CardMetadata[] }
   | { shape: "object"; raw: Record<string, unknown>; cards: CardMetadata[] };
 
+type CardFileFacets = {
+  setIds: string[];
+  cardTypes: string[];
+  colors: string[];
+};
+
 type CachedCardFile = {
   dev: number;
   ino: number;
@@ -410,10 +416,133 @@ type CachedCardFile = {
   size: number;
   envelope: CardFileEnvelope;
   digests?: Array<string | undefined>;
+  searchHaystacks?: Array<string | undefined>;
+  byCardId?: Map<string, number>;
+  facets?: CardFileFacets;
+};
+
+type CatalogLocation = {
+  relFile: string;
+  fullPath: string;
+  fileIndex: number;
+  index: number;
+};
+
+export type LazyCardEntry = {
+  card: CardMetadata;
+  cardFile: string;
+  getSourceDigest: () => string;
+  getSearchText: () => string;
+};
+
+type CatalogSearchIndex = {
+  texts: string[];
+  masks: Int32Array;
+};
+
+type CatalogIndexEntry = {
+  resolvedManifestPath: string;
+  manifestSig: string;
+  resolvedCardFiles: string[];
+  fileSigs: string[];
+  manifest: PackManifest;
+  totalCards: number;
+  sets: string[];
+  cardTypes: string[];
+  colors: string[];
+  locationByCardId: Map<string, CatalogLocation>;
+  lazyEntries?: LazyCardEntry[];
+  searchIndex?: CatalogSearchIndex;
+  catalog?: CardCatalog;
+  effectiveCatalogByFormat: Map<string, CardCatalog>;
+  presetValidations?: PresetValidationResult[];
 };
 
 const MAX_CARD_FILE_CACHE = 64;
 const cardFileCache = new Map<string, CachedCardFile>();
+const MAX_CATALOG_INDEX_CACHE = 16;
+const catalogIndexCache = new Map<string, CatalogIndexEntry>();
+
+function statSignature(filePath: string): string {
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.dev}:${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function computeCardSearchText(card: CardMetadata): string {
+  const traits = Array.isArray(card.traits) ? card.traits : [];
+  const keywords = Array.isArray(card.keywords) ? card.keywords : [];
+  return [
+    card.cardId,
+    card.setId,
+    card.name?.en ?? "",
+    card.name?.ja ?? "",
+    card.name?.zh ?? "",
+    card.text?.en ?? "",
+    card.text?.ja ?? "",
+    card.text?.zh ?? "",
+    ...traits,
+    ...keywords,
+  ]
+    .join(" ")
+    .toLowerCase();
+}
+
+function resolveSearchHaystackAt(
+  cached: CachedCardFile,
+  index: number,
+): string {
+  if (!cached.searchHaystacks) {
+    cached.searchHaystacks = new Array<string | undefined>(
+      cached.envelope.cards.length,
+    );
+  }
+  let text = cached.searchHaystacks[index];
+  if (text === undefined) {
+    text = computeCardSearchText(cached.envelope.cards[index]!);
+    cached.searchHaystacks[index] = text;
+  }
+  return text;
+}
+
+function resolveCardIndexMap(cached: CachedCardFile): Map<string, number> {
+  if (!cached.byCardId) {
+    const map = new Map<string, number>();
+    const cards = cached.envelope.cards;
+    for (let i = 0; i < cards.length; i++) {
+      const id = cards[i]?.cardId;
+      if (typeof id === "string" && !map.has(id)) {
+        map.set(id, i);
+      }
+    }
+    cached.byCardId = map;
+  }
+  return cached.byCardId;
+}
+
+function resolveCardFileFacets(cached: CachedCardFile): CardFileFacets {
+  if (!cached.facets) {
+    const setIds = new Set<string>();
+    const cardTypes = new Set<string>();
+    const colors = new Set<string>();
+    for (const card of cached.envelope.cards) {
+      if (typeof card.setId === "string") setIds.add(card.setId);
+      if (typeof card.cardType === "string") cardTypes.add(card.cardType);
+      if (Array.isArray(card.colors)) {
+        for (const c of card.colors) colors.add(c);
+      }
+    }
+    cached.facets = {
+      setIds: Array.from(setIds),
+      cardTypes: Array.from(cardTypes),
+      colors: Array.from(colors),
+    };
+  }
+  return cached.facets;
+}
 
 function parseCardFileEnvelope(filePath: string): CardFileEnvelope {
   let parsed: unknown;
@@ -508,6 +637,158 @@ function resolveDigestAt(cached: CachedCardFile, index: number): string {
   return digest;
 }
 
+function fillThreeGramMask(
+  text: string,
+  out: Int32Array,
+  baseOffset: number,
+): void {
+  let w0 = 0;
+  let w1 = 0;
+  let w2 = 0;
+  let w3 = 0;
+  for (let i = 0; i + 2 < text.length; i++) {
+    const h =
+      (Math.imul(text.charCodeAt(i), 131) +
+        Math.imul(text.charCodeAt(i + 1), 31) +
+        text.charCodeAt(i + 2)) &
+      127;
+    const bit = 1 << (h & 31);
+    const word = h >>> 5;
+    if (word === 0) w0 |= bit;
+    else if (word === 1) w1 |= bit;
+    else if (word === 2) w2 |= bit;
+    else w3 |= bit;
+  }
+  out[baseOffset] = w0;
+  out[baseOffset + 1] = w1;
+  out[baseOffset + 2] = w2;
+  out[baseOffset + 3] = w3;
+}
+
+const queryMaskScratch = new Int32Array(4);
+
+function getOrBuildCatalogIndex(pack: DiscoveredPack): CatalogIndexEntry {
+  const key = packLockKey(pack.packDir);
+  const existing = catalogIndexCache.get(key);
+  if (existing) {
+    const manifestSig = statSignature(existing.resolvedManifestPath);
+    if (manifestSig === existing.manifestSig) {
+      let filesMatch = true;
+      const resolvedFiles = existing.resolvedCardFiles;
+      for (let i = 0; i < resolvedFiles.length; i++) {
+        if (statSignature(resolvedFiles[i]!) !== existing.fileSigs[i]) {
+          filesMatch = false;
+          break;
+        }
+      }
+      if (filesMatch) {
+        catalogIndexCache.delete(key);
+        catalogIndexCache.set(key, existing);
+        return existing;
+      }
+    }
+  }
+
+  const resolvedManifestPath = resolveInsideDir(pack.packDir, "manifest.json");
+  const manifestSig = statSignature(resolvedManifestPath);
+  const manifest = readPackManifest(pack);
+  const resolvedCardFiles: string[] = [];
+  const fileSigs: string[] = [];
+  const locationByCardId = new Map<string, CatalogLocation>();
+  const setIds = new Set<string>();
+  const cardTypes = new Set<string>();
+  const colors = new Set<string>();
+  let totalCards = 0;
+
+  for (let fileIndex = 0; fileIndex < manifest.cardFiles.length; fileIndex++) {
+    const relFile = manifest.cardFiles[fileIndex]!;
+    const full = resolveInsideDir(pack.packDir, relFile);
+    resolvedCardFiles.push(full);
+    const sig = statSignature(full);
+    fileSigs.push(sig);
+    if (sig === "missing") continue;
+    const cached = getCachedCardFile(full);
+    const cards = cached.envelope.cards;
+    totalCards += cards.length;
+    for (let i = 0; i < cards.length; i++) {
+      const id = cards[i]?.cardId;
+      if (typeof id === "string") {
+        locationByCardId.set(id, {
+          relFile,
+          fullPath: full,
+          fileIndex,
+          index: i,
+        });
+      }
+    }
+    const facets = resolveCardFileFacets(cached);
+    for (const s of facets.setIds) setIds.add(s);
+    for (const t of facets.cardTypes) cardTypes.add(t);
+    for (const c of facets.colors) colors.add(c);
+  }
+
+  const entry: CatalogIndexEntry = {
+    resolvedManifestPath,
+    manifestSig,
+    resolvedCardFiles,
+    fileSigs,
+    manifest,
+    totalCards,
+    sets: Array.from(setIds).sort(),
+    cardTypes: Array.from(cardTypes).sort(),
+    colors: Array.from(colors).sort(),
+    locationByCardId,
+    effectiveCatalogByFormat: new Map(),
+  };
+  catalogIndexCache.delete(key);
+  catalogIndexCache.set(key, entry);
+  if (catalogIndexCache.size > MAX_CATALOG_INDEX_CACHE) {
+    const oldestKey = catalogIndexCache.keys().next().value;
+    if (oldestKey !== undefined) catalogIndexCache.delete(oldestKey);
+  }
+  return entry;
+}
+
+function getCachedPackCatalog(
+  pack: DiscoveredPack,
+  indexEntry: CatalogIndexEntry,
+): CardCatalog {
+  if (!indexEntry.catalog) {
+    const cards: Record<string, CardMetadata> = Object.create(null) as Record<
+      string,
+      CardMetadata
+    >;
+    for (const relFile of indexEntry.manifest.cardFiles) {
+      const full = resolveInsideDir(pack.packDir, relFile);
+      if (!fs.existsSync(full)) continue;
+      const { envelope } = getCachedCardFile(full);
+      for (const card of envelope.cards) {
+        cards[card.cardId] = card;
+      }
+    }
+    indexEntry.catalog = {
+      packId: indexEntry.manifest.packId,
+      packVersion: indexEntry.manifest.packVersion,
+      cards,
+    };
+  }
+  return indexEntry.catalog;
+}
+
+function getEffectiveCatalogForFormat(
+  pack: DiscoveredPack,
+  indexEntry: CatalogIndexEntry,
+  format: FormatPolicy,
+): CardCatalog {
+  let effective = indexEntry.effectiveCatalogByFormat.get(format.formatId);
+  if (!effective) {
+    const base = getCachedPackCatalog(pack, indexEntry);
+    effective = applyFormatOverrides(base, format.overrides);
+    indexEntry.effectiveCatalogByFormat.set(format.formatId, effective);
+  }
+  return effective;
+}
+
 export function loadPackCardMetadataEntries(
   pack: DiscoveredPack,
   manifest?: PackManifest,
@@ -528,26 +809,26 @@ export function loadPackCardMetadataEntries(
   return records;
 }
 
-/**
- * Returns card metadata entries with lazy, cache-backed SHA-256 digest lookup
- * so callers can filter/paginate without hashing and still reuse cached digests.
- */
-export function loadPackCardLazyEntries(
+function manifestsMatchCardFiles(a: PackManifest, b: PackManifest): boolean {
+  if (a === b) return true;
+  if (a.cardFiles.length !== b.cardFiles.length) return false;
+  for (let i = 0; i < a.cardFiles.length; i++) {
+    if (a.cardFiles[i] !== b.cardFiles[i]) return false;
+  }
+  return true;
+}
+
+function buildLazyEntriesFromFiles(
   pack: DiscoveredPack,
-  manifest?: PackManifest,
-): Array<{
-  card: CardMetadata;
-  cardFile: string;
-  getSourceDigest: () => string;
-}> {
-  const m = manifest ?? readPackManifest(pack);
-  const records: Array<{
-    card: CardMetadata;
-    cardFile: string;
-    getSourceDigest: () => string;
-  }> = [];
-  for (const relFile of m.cardFiles) {
-    const full = resolveInsideDir(pack.packDir, relFile);
+  cardFiles: string[],
+  resolvedFiles?: string[],
+): LazyCardEntry[] {
+  const records: LazyCardEntry[] = [];
+  for (let fileIdx = 0; fileIdx < cardFiles.length; fileIdx++) {
+    const relFile = cardFiles[fileIdx]!;
+    const full = resolvedFiles
+      ? resolvedFiles[fileIdx]!
+      : resolveInsideDir(pack.packDir, relFile);
     if (!fs.existsSync(full)) continue;
     const cached = getCachedCardFile(full);
     const { cards } = cached.envelope;
@@ -556,10 +837,144 @@ export function loadPackCardLazyEntries(
         card: cards[i]!,
         cardFile: relFile,
         getSourceDigest: () => resolveDigestAt(cached, i),
+        getSearchText: () => resolveSearchHaystackAt(cached, i),
       });
     }
   }
   return records;
+}
+
+function ensureIndexLazyEntries(
+  pack: DiscoveredPack,
+  indexEntry: CatalogIndexEntry,
+): LazyCardEntry[] {
+  if (!indexEntry.lazyEntries) {
+    indexEntry.lazyEntries = buildLazyEntriesFromFiles(
+      pack,
+      indexEntry.manifest.cardFiles,
+      indexEntry.resolvedCardFiles,
+    );
+  }
+  return indexEntry.lazyEntries;
+}
+
+function ensureIndexSearchData(
+  pack: DiscoveredPack,
+  indexEntry: CatalogIndexEntry,
+): CatalogSearchIndex {
+  if (!indexEntry.searchIndex) {
+    const entries = ensureIndexLazyEntries(pack, indexEntry);
+    const texts = new Array<string>(entries.length);
+    const masks = new Int32Array(entries.length * 4);
+    for (let i = 0; i < entries.length; i++) {
+      const text = entries[i]!.getSearchText();
+      texts[i] = text;
+      fillThreeGramMask(text, masks, i * 4);
+    }
+    indexEntry.searchIndex = { texts, masks };
+  }
+  return indexEntry.searchIndex;
+}
+
+/**
+ * Returns card metadata entries with lazy, cache-backed SHA-256 digest and search haystack lookup
+ * so callers can filter/paginate without hashing and still reuse cached digests.
+ */
+export function loadPackCardLazyEntries(
+  pack: DiscoveredPack,
+  manifest?: PackManifest,
+): LazyCardEntry[] {
+  const indexEntry = getOrBuildCatalogIndex(pack);
+  if (!manifest || manifestsMatchCardFiles(indexEntry.manifest, manifest)) {
+    return ensureIndexLazyEntries(pack, indexEntry).slice();
+  }
+  return buildLazyEntriesFromFiles(pack, manifest.cardFiles);
+}
+
+/**
+ * Filters cached card entries using a precomputed 2-gram signature bitmask for fast substring search.
+ */
+export function filterPackCardLazyEntries(
+  pack: DiscoveredPack,
+  options?: {
+    preloadedManifest?: PackManifest;
+    q?: string;
+    setId?: string;
+    cardType?: string;
+    color?: string;
+  },
+): LazyCardEntry[] {
+  const q = (options?.q ?? "").trim().toLowerCase();
+  const setId = (options?.setId ?? "").trim();
+  const cardType = (options?.cardType ?? "").trim();
+  const color = (options?.color ?? "").trim();
+
+  const indexEntry = getOrBuildCatalogIndex(pack);
+  const preloaded = options?.preloadedManifest;
+  const canUseIndex =
+    !preloaded || manifestsMatchCardFiles(indexEntry.manifest, preloaded);
+
+  if (!canUseIndex && preloaded) {
+    const entries = buildLazyEntriesFromFiles(pack, preloaded.cardFiles);
+    if (!q && !setId && !cardType && !color) return entries;
+    return entries.filter((rec) => {
+      const { card } = rec;
+      if (setId && card.setId !== setId) return false;
+      if (cardType && card.cardType !== cardType) return false;
+      const colors = Array.isArray(card.colors) ? card.colors : [];
+      if (color && !colors.includes(color)) return false;
+      if (q && !rec.getSearchText().includes(q)) return false;
+      return true;
+    });
+  }
+
+  const entries = ensureIndexLazyEntries(pack, indexEntry);
+  if (!q && !setId && !cardType && !color) {
+    return entries.slice();
+  }
+
+  const searchData = q ? ensureIndexSearchData(pack, indexEntry) : null;
+  const useTriMask = q.length >= 3;
+  let q0 = 0;
+  let q1 = 0;
+  let q2 = 0;
+  let q3 = 0;
+  if (useTriMask) {
+    fillThreeGramMask(q, queryMaskScratch, 0);
+    q0 = queryMaskScratch[0]!;
+    q1 = queryMaskScratch[1]!;
+    q2 = queryMaskScratch[2]!;
+    q3 = queryMaskScratch[3]!;
+  }
+  const out: LazyCardEntry[] = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const rec = entries[i]!;
+    const { card } = rec;
+    if (setId && card.setId !== setId) continue;
+    if (cardType && card.cardType !== cardType) continue;
+    if (color) {
+      const colors = Array.isArray(card.colors) ? card.colors : [];
+      if (!colors.includes(color)) continue;
+    }
+    if (searchData) {
+      if (useTriMask) {
+        const base = i * 4;
+        const masks = searchData.masks;
+        if (
+          (masks[base]! & q0) !== q0 ||
+          (masks[base + 1]! & q1) !== q1 ||
+          (masks[base + 2]! & q2) !== q2 ||
+          (masks[base + 3]! & q3) !== q3
+        ) {
+          continue;
+        }
+      }
+      if (!searchData.texts[i]!.includes(q)) continue;
+    }
+    out.push(rec);
+  }
+  return out;
 }
 
 export function loadPackCardRecords(
@@ -706,9 +1121,9 @@ export function buildPackSummary(
     cardCount: number;
   },
 ): PackSummary {
-  const manifest = preloaded?.manifest ?? readPackManifest(pack);
-  const cardCount =
-    preloaded?.cardCount ?? loadPackCardMetadataEntries(pack, manifest).length;
+  const indexEntry = preloaded ? null : getOrBuildCatalogIndex(pack);
+  const manifest = preloaded?.manifest ?? indexEntry!.manifest;
+  const cardCount = preloaded?.cardCount ?? indexEntry!.totalCards;
   const compat = checkEngineCompat(manifest.engineCompat);
   const { hasDist, distFreshness } = computeDistFreshness(pack, manifest);
   const assetNamespace =
@@ -836,33 +1251,71 @@ export function getPackDetail(
   pack: DiscoveredPack,
   registry: WorkspaceRegistry,
 ): PackDetail {
-  const manifest = readPackManifest(pack);
-  const board = readPackBoard(pack, manifest);
-  const records = loadPackCardMetadataEntries(pack, manifest);
-  const catalog = buildCardCatalog(manifest, records);
+  const preReadManifest = readPackManifest(pack);
+  const board = readPackBoard(pack, preReadManifest);
+  const indexEntry = getOrBuildCatalogIndex(pack);
+  const manifest = indexEntry.manifest;
   const summary = buildPackSummary(pack, registry, {
     manifest,
-    cardCount: records.length,
+    cardCount: indexEntry.totalCards,
   });
-  const presetValidations = validateAllPresets(manifest, catalog);
-
-  const setIds = new Set<string>();
-  const cardTypes = new Set<string>();
-  const colors = new Set<string>();
-  for (const { card } of records) {
-    setIds.add(card.setId);
-    cardTypes.add(card.cardType);
-    for (const c of card.colors) colors.add(c);
+  if (!indexEntry.presetValidations) {
+    const catalog = getCachedPackCatalog(pack, indexEntry);
+    const results: PresetValidationResult[] = [];
+    const formatMap = new Map<string, FormatPolicy>();
+    for (const fmt of manifest.formats) {
+      formatMap.set(fmt.formatId, fmt);
+    }
+    for (const preset of manifest.presets) {
+      const targetFormats =
+        preset.formatIds.length > 0
+          ? preset.formatIds
+          : manifest.formats.map((f) => f.formatId);
+      for (const formatId of targetFormats) {
+        const format = formatMap.get(formatId);
+        if (!format) {
+          results.push({
+            presetId: preset.id,
+            formatId,
+            legal: false,
+            errors: [
+              {
+                code: "UNKNOWN_FORMAT",
+                message: `Preset '${preset.id}' references missing format '${formatId}'`,
+              },
+            ],
+          });
+          continue;
+        }
+        const effectiveCatalog = getEffectiveCatalogForFormat(
+          pack,
+          indexEntry,
+          format,
+        );
+        const outcome = validateDeckAgainstFormat(
+          preset.deck,
+          format,
+          effectiveCatalog,
+        );
+        results.push({
+          presetId: preset.id,
+          formatId,
+          legal: outcome.ok,
+          errors: outcome.ok ? [] : outcome.errors,
+        });
+      }
+    }
+    indexEntry.presetValidations = results;
   }
 
   return {
     summary,
     manifest,
     board,
-    presetValidations,
-    sets: Array.from(setIds).sort(),
-    cardTypes: Array.from(cardTypes).sort(),
-    colors: Array.from(colors).sort(),
+    presetValidations: indexEntry.presetValidations,
+    sets: indexEntry.sets,
+    cardTypes: indexEntry.cardTypes,
+    colors: indexEntry.colors,
   };
 }
 
@@ -1237,6 +1690,7 @@ export async function updatePackManifest(
       resolveInsideDirForWrite(pack.packDir, "manifest.json"),
       JSON.stringify(next, null, 2) + "\n",
     );
+    catalogIndexCache.delete(packLockKey(pack.packDir));
     return getPackDetail(pack, registry);
   });
 }
@@ -1262,8 +1716,10 @@ export function validateDeckForPack(
       );
     }
   }
-  const manifest = readPackManifest(pack);
-  const format = manifest.formats.find((f) => f.formatId === formatId);
+  const indexEntry = getOrBuildCatalogIndex(pack);
+  const format = indexEntry.manifest.formats.find(
+    (f) => f.formatId === formatId,
+  );
   if (!format) {
     throw new StudioError(
       404,
@@ -1271,9 +1727,11 @@ export function validateDeckForPack(
       `Format '${formatId}' not found in pack '${pack.packId}'`,
     );
   }
-  const records = loadPackCardMetadataEntries(pack, manifest);
-  const catalog = buildCardCatalog(manifest, records);
-  const effectiveCatalog = applyFormatOverrides(catalog, format.overrides);
+  const effectiveCatalog = getEffectiveCatalogForFormat(
+    pack,
+    indexEntry,
+    format,
+  );
   const outcome = validateDeckAgainstFormat(deck, format, effectiveCatalog);
   return {
     legal: outcome.ok,
@@ -1426,13 +1884,22 @@ export async function updatePackCard(
 ): Promise<CardRecordWithSource> {
   return packMutex.withLock(packLockKey(pack.packDir), () => {
     const patch = validateCardPatch(rawPatch);
-    const manifest = readPackManifest(pack);
-    for (const relFile of manifest.cardFiles) {
+    const indexEntry = getOrBuildCatalogIndex(pack);
+    const located = indexEntry.locationByCardId.get(cardId);
+    const candidateFiles = located
+      ? [located.relFile]
+      : indexEntry.manifest.cardFiles;
+
+    for (const relFile of candidateFiles) {
       const full = resolveInsideDir(pack.packDir, relFile);
       if (!fs.existsSync(full)) continue;
-      const envelope = parseCardFileEnvelope(full);
-      const idx = envelope.cards.findIndex((c) => c.cardId === cardId);
-      if (idx < 0) continue;
+      const cached = getCachedCardFile(full);
+      const { envelope } = cached;
+      const idx =
+        located && located.relFile === relFile
+          ? located.index
+          : (resolveCardIndexMap(cached).get(cardId) ?? -1);
+      if (idx < 0 || idx >= envelope.cards.length) continue;
 
       const current = envelope.cards[idx]!;
       const updated: CardMetadata = {
@@ -1453,24 +1920,57 @@ export async function updatePackCard(
         cardId: current.cardId,
       };
 
-      envelope.cards[idx] = updated;
-      const serialized =
+      const nextCards = envelope.cards.slice();
+      nextCards[idx] = updated;
+      const nextEnvelope: CardFileEnvelope =
         envelope.shape === "array"
-          ? JSON.stringify(envelope.cards, null, 2) + "\n"
-          : JSON.stringify(
-              { ...envelope.raw, cards: envelope.cards },
-              null,
-              2,
-            ) + "\n";
+          ? { shape: "array", cards: nextCards }
+          : { shape: "object", raw: envelope.raw, cards: nextCards };
+      const pretty = nextCards.length <= 500;
+      const serialized =
+        (nextEnvelope.shape === "array"
+          ? pretty
+            ? JSON.stringify(nextCards, null, 2)
+            : JSON.stringify(nextCards)
+          : pretty
+            ? JSON.stringify({ ...nextEnvelope.raw, cards: nextCards }, null, 2)
+            : JSON.stringify({ ...nextEnvelope.raw, cards: nextCards })) + "\n";
       const writePath = resolveInsideDirForWrite(pack.packDir, relFile);
       atomicWriteFileSync(writePath, serialized);
-      cardFileCache.delete(full);
-      cardFileCache.delete(writePath);
+
+      const nextDigest = computeCardSourceDigest(updated);
+      try {
+        const st = fs.statSync(writePath);
+        const nextDigests = cached.digests ? cached.digests.slice() : undefined;
+        if (nextDigests) nextDigests[idx] = nextDigest;
+        const nextHaystacks = cached.searchHaystacks
+          ? cached.searchHaystacks.slice()
+          : undefined;
+        if (nextHaystacks) nextHaystacks[idx] = computeCardSearchText(updated);
+        const patchedEntry: CachedCardFile = {
+          dev: st.dev,
+          ino: st.ino,
+          mtimeMs: st.mtimeMs,
+          ctimeMs: st.ctimeMs,
+          size: st.size,
+          envelope: nextEnvelope,
+          ...(nextDigests ? { digests: nextDigests } : {}),
+          ...(nextHaystacks ? { searchHaystacks: nextHaystacks } : {}),
+          ...(cached.byCardId ? { byCardId: cached.byCardId } : {}),
+        };
+        if (full !== writePath) cardFileCache.delete(full);
+        cardFileCache.delete(writePath);
+        cardFileCache.set(writePath, patchedEntry);
+      } catch {
+        cardFileCache.delete(full);
+        cardFileCache.delete(writePath);
+      }
+      catalogIndexCache.delete(packLockKey(pack.packDir));
 
       return {
         card: updated,
         cardFile: relFile,
-        sourceDigest: computeCardSourceDigest(updated),
+        sourceDigest: nextDigest,
       };
     }
     throw new StudioError(
@@ -1501,12 +2001,26 @@ export function findPackCardMetadata(
   manifest: PackManifest,
   cardId: string,
 ): CardMetadata | undefined {
+  const indexEntry = getOrBuildCatalogIndex(pack);
+  if (manifestsMatchCardFiles(indexEntry.manifest, manifest)) {
+    const located = indexEntry.locationByCardId.get(cardId);
+    if (!located) return undefined;
+    const existingFile = cardFileCache.get(located.fullPath);
+    const cached =
+      existingFile &&
+      `${existingFile.dev}:${existingFile.ino}:${existingFile.mtimeMs}:${existingFile.ctimeMs}:${existingFile.size}` ===
+        indexEntry.fileSigs[located.fileIndex]
+        ? existingFile
+        : getCachedCardFile(located.fullPath);
+    const found = cached.envelope.cards[located.index];
+    if (found && found.cardId === cardId) return found;
+  }
   for (const relFile of manifest.cardFiles) {
     const full = resolveInsideDir(pack.packDir, relFile);
     if (!fs.existsSync(full)) continue;
-    const { envelope } = getCachedCardFile(full);
-    const found = envelope.cards.find((c) => c.cardId === cardId);
-    if (found) return found;
+    const cached = getCachedCardFile(full);
+    const idx = resolveCardIndexMap(cached).get(cardId);
+    if (idx !== undefined) return cached.envelope.cards[idx];
   }
   return undefined;
 }

@@ -22,6 +22,7 @@ import {
   buildReplayTimeline,
   buildReplayTimelineChunk,
   computeCardSourceDigest,
+  createRejectedReceipt,
   nextActiveSeat,
   nextTurnSeats,
   ok,
@@ -35,8 +36,11 @@ import {
   type GameModule,
   type PromptCandidateMeta,
   type PromptSpec,
+  type ReplayCheckpoint,
+  type ReplayTimelineChunk,
   type SeatStatus,
   type TeamConfig,
+  type Outcome,
 } from "../src/index.js";
 
 test("pure-JS sha256 matches standard NIST test vector", () => {
@@ -2971,4 +2975,345 @@ test("buildReplayTimelineChunk handles malformed replays and maxFrames/maxBuildM
   assert.equal(malformed.ok, false);
   if (!malformed.ok)
     assert.equal(malformed.errors[0]?.code, "INVALID_REPLAY_PARAMS");
+});
+
+test("Wave 7: AuthorityOwner validates seed/membership, clears terminal prioritySeats, gates replayMode/concede dispatch, and supports createRejectedReceipt + ClockFacts.eliminatedSeats", () => {
+  const base = miniFixture();
+
+  // Mismatched seed.packId / packVersion / formatId rejected
+  assert.equal(
+    AuthorityOwner.create({
+      module: base.miniModule,
+      seed: { ...base.seed, packId: "wrong" },
+      format: base.format,
+      catalog: base.catalog,
+      membership: [{ userId: "u0", seatIndex: 0 }],
+    }).ok,
+    false,
+  );
+  assert.equal(
+    AuthorityOwner.create({
+      module: base.miniModule,
+      seed: { ...base.seed, formatId: "wrong" },
+      format: base.format,
+      catalog: base.catalog,
+      membership: [{ userId: "u0", seatIndex: 0 }],
+    }).ok,
+    false,
+  );
+
+  // Invalid / duplicate / out-of-ring membership entries rejected
+  for (const badMembership of [
+    [{ userId: "", seatIndex: 0 }],
+    [
+      { userId: "u0", seatIndex: 0 },
+      { userId: "u0", seatIndex: 1 },
+    ],
+    [{ userId: "u0", seatIndex: 99 }],
+  ]) {
+    const res = AuthorityOwner.create({
+      module: base.miniModule,
+      seed: base.seed,
+      format: base.format,
+      catalog: base.catalog,
+      membership: badMembership,
+    });
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.errors[0]?.code, "INVALID_REQUEST");
+  }
+
+  // Empty membership allowed for hotseat-only setups
+  const hotseatOnly = AuthorityOwner.create({
+    module: base.miniModule,
+    seed: base.seed,
+    format: base.format,
+    catalog: base.catalog,
+    membership: [],
+    hotseatOwnerUserId: "host-1",
+  });
+  assert.equal(hotseatOnly.ok, true);
+
+  // forceTerminal clears proj.turn.prioritySeats even if module returned non-empty prioritySeats
+  const termAuthRes = AuthorityOwner.create({
+    module: base.miniModule,
+    seed: base.seed,
+    format: base.format,
+    catalog: base.catalog,
+    membership: [
+      { userId: "u0", seatIndex: 0 },
+      { userId: "u1", seatIndex: 1 },
+    ],
+  });
+  assert.ok(termAuthRes.ok);
+  const termAuth = termAuthRes.value;
+  termAuth.forceTerminal(
+    { reason: "timeout", winningSeats: [1], losingSeats: [0] },
+    100,
+  );
+  const termProj = termAuth.project({ kind: "seat", seatIndex: 0 });
+  assert.deepEqual(termProj.turn.prioritySeats, []);
+  assert.equal(termProj.phase, "terminal");
+  assert.equal(termProj.legalActions, null);
+
+  // project({ skipClone: true }) preserves module objects without mutating module.boardTopology or legalActions
+  const modProjRes = AuthorityOwner.create({
+    module: base.miniModule,
+    seed: base.seed,
+    format: base.format,
+    catalog: base.catalog,
+    membership: [
+      { userId: "u0", seatIndex: 0 },
+      { userId: "u1", seatIndex: 1 },
+    ],
+  });
+  assert.ok(modProjRes.ok);
+  const modProjAuth = modProjRes.value;
+  assert.ok(
+    modProjAuth.dispatch("u0", request("r1", 0, 0)).receipt.result ===
+      "accepted",
+  );
+  const fastProj = modProjAuth.project(
+    { kind: "seat", seatIndex: 0 },
+    { skipClone: true, omitTopology: true },
+  );
+  assert.equal("topology" in fastProj, false);
+  assert.equal(fastProj.legalActions?.revision, 1);
+  assert.equal(base.miniModule.boardTopology.cardZones.length, 0);
+
+  // dispatch in replayMode does not populate actionLog/allEvents, and concede ignores intent when module.concede exists
+  const modWithConcede: GameModule<
+    { turn: number; active: number; hp: [number, number] },
+    { kind: "hit" | "end" }
+  > = {
+    ...base.miniModule,
+    concede: (state, seatIndex) =>
+      ok({
+        state,
+        events: [
+          { seq: 0, kind: "conceded", actorSeat: seatIndex, payload: {} },
+        ],
+        gameOver: {
+          reason: "concede",
+          winningSeats: [seatIndex === 0 ? 1 : 0],
+          losingSeats: [seatIndex],
+        },
+      }),
+    extractClockFacts: (s) => ({
+      ...base.miniModule.extractClockFacts(s),
+      eliminatedSeats: [1],
+    }),
+  };
+  const replayAuthRes = AuthorityOwner.create({
+    module: modWithConcede,
+    seed: base.seed,
+    format: base.format,
+    catalog: base.catalog,
+    membership: [
+      { userId: "u0", seatIndex: 0 },
+      { userId: "u1", seatIndex: 1 },
+    ],
+    replayMode: true,
+  });
+  assert.ok(replayAuthRes.ok);
+  assert.equal(
+    replayAuthRes.value.dispatch("u0", request("rm-1")).receipt.result,
+    "accepted",
+  );
+  assert.equal(replayAuthRes.value.getActionLog().length, 0);
+  assert.equal(replayAuthRes.value.getAllEvents().length, 0);
+  assert.deepEqual(replayAuthRes.value.getClockFacts().eliminatedSeats, [1]);
+
+  const concedeAuthRes = AuthorityOwner.create({
+    module: modWithConcede,
+    seed: base.seed,
+    format: base.format,
+    catalog: base.catalog,
+    membership: [
+      { userId: "u0", seatIndex: 0 },
+      { userId: "u1", seatIndex: 1 },
+    ],
+  });
+  assert.ok(concedeAuthRes.ok);
+  const concedeOut = concedeAuthRes.value.dispatch("u0", {
+    ...request("c-1"),
+    concede: true,
+    intent: { kind: "hit" },
+  });
+  assert.equal(concedeOut.receipt.result, "accepted");
+  const logRec = concedeAuthRes.value.getActionLog()[0]!;
+  assert.equal(logRec.concede, true);
+  assert.equal("intent" in logRec, false);
+
+  // createRejectedReceipt helper
+  const rej = createRejectedReceipt({
+    code: "STALE_REVISION",
+    matchId: "m1",
+    requestId: "r-stale",
+    message: "stale",
+    serverRevision: 4,
+    details: [{ code: "STALE", message: "rev 4", path: "/expectedRevision" }],
+  });
+  assert.deepEqual(rej, {
+    protocolVersion: PLATFORM_PROTOCOL_VERSION,
+    result: "rejected",
+    code: "STALE_REVISION",
+    matchId: "m1",
+    requestId: "r-stale",
+    message: "stale",
+    serverRevision: 4,
+    details: [{ code: "STALE", message: "rev 4", path: "/expectedRevision" }],
+  });
+});
+
+test("Wave 7: buildReplayTimelineChunk ReplayCheckpoint resume matches full replay and canonicalJson handles special keys & cycles", () => {
+  const config = scenario();
+  const auth = start(config);
+  for (let i = 0; i < 20; i++) {
+    assert.equal(
+      auth.dispatch("u0", {
+        ...request(`cp-${i}`, i, i % 2),
+        intent: { kind: "end" },
+      }).receipt.result,
+      "accepted",
+    );
+  }
+  const replay = replayOf(auth);
+  const full = buildReplayTimeline({
+    ...config,
+    replay,
+    viewer: { kind: "seat", seatIndex: 1 },
+  });
+  assert.ok(full.ok);
+
+  // Sequential chunking via ReplayCheckpoint with maxFrames=1 (tests frame 0 checkpoint) then maxFrames=4
+  const stitched: ReplayFrame[] = [];
+  let cursor = 0;
+  let checkpoint: ReplayCheckpoint | undefined;
+  let firstChunk = true;
+  while (true) {
+    const chunkRes: Outcome<ReplayTimelineChunk> = buildReplayTimelineChunk({
+      ...config,
+      replay,
+      viewer: { kind: "seat", seatIndex: 1 },
+      startStep: cursor,
+      maxFrames: firstChunk ? 1 : 4,
+      includeLegalActions: true,
+      omitFrameTopology: true,
+      trustedPureModule: true,
+      ...(checkpoint ? { checkpoint } : {}),
+    });
+    firstChunk = false;
+    assert.ok(chunkRes.ok);
+    if (!chunkRes.ok) return;
+    for (const f of chunkRes.value.frames) {
+      const expected: ReplayFrame = full.value[f.stepIndex]!;
+      assert.deepEqual(f.action, expected.action);
+      assert.deepEqual(
+        { ...f.projection, topology: chunkRes.value.topology },
+        expected.projection,
+      );
+      stitched.push(f);
+    }
+    if (!chunkRes.value.truncated) {
+      assert.equal(chunkRes.value.checkpoint, undefined);
+      break;
+    }
+    assert.ok(chunkRes.value.checkpoint);
+    checkpoint = chunkRes.value.checkpoint;
+    cursor = chunkRes.value.nextStartStep;
+  }
+  assert.equal(stitched.length, full.value.length);
+
+  // Stale / mismatched / rewound checkpoints fall back cleanly without failing
+  const rewound = buildReplayTimelineChunk({
+    ...config,
+    replay,
+    viewer: spectator,
+    startStep: 0,
+    maxFrames: 3,
+    ...(checkpoint ? { checkpoint } : {}),
+  });
+  assert.ok(rewound.ok);
+  assert.equal(rewound.value.frames[0]?.stepIndex, 0);
+
+  // Checkpoint bound to seed/overrides/catalogAlreadyOverridden/actionsPrefix rejects mismatch & falls back cleanly
+  let fallbackCreates = 0;
+  const countingMod = {
+    ...config.module,
+    createInitialState: (
+      ...args: Parameters<typeof config.module.createInitialState>
+    ) => {
+      fallbackCreates++;
+      return config.module.createInitialState(...args);
+    },
+  };
+  const validHit = buildReplayTimelineChunk({
+    ...config,
+    module: countingMod,
+    replay,
+    viewer: { kind: "seat", seatIndex: 1 },
+    startStep: cursor,
+    maxFrames: 4,
+    ...(checkpoint ? { checkpoint } : {}),
+  });
+  assert.ok(validHit.ok);
+  assert.equal(fallbackCreates, 0);
+
+  const changedSeedChunk = buildReplayTimelineChunk({
+    ...config,
+    module: countingMod,
+    replay: {
+      ...replay,
+      seed: { ...replay.seed, randomSeed: "different-seed" },
+    },
+    viewer: { kind: "seat", seatIndex: 1 },
+    startStep: cursor,
+    maxFrames: 4,
+    ...(checkpoint ? { checkpoint } : {}),
+  });
+  assert.ok(changedSeedChunk.ok);
+  assert.equal(fallbackCreates, 1);
+
+  const changedActions = replay.actions.slice();
+  changedActions[0] = { ...changedActions[0]!, timestampMs: 999999 };
+  const changedActionChunk = buildReplayTimelineChunk({
+    ...config,
+    module: countingMod,
+    replay: { ...replay, actions: changedActions },
+    viewer: { kind: "seat", seatIndex: 1 },
+    startStep: cursor,
+    maxFrames: 4,
+    ...(checkpoint ? { checkpoint } : {}),
+  });
+  assert.ok(changedActionChunk.ok);
+  assert.equal(fallbackCreates, 2);
+
+  // Redacted replay seed fails fast with INVALID_REPLAY_PARAMS
+  const redactedSeedErr = buildReplayTimelineChunk({
+    ...config,
+    replay: {
+      ...replay,
+      seed: { ...replay.seed, randomSeed: "[REDACTED]" },
+    },
+    viewer: spectator,
+  });
+  assert.equal(redactedSeedErr.ok, false);
+  if (!redactedSeedErr.ok) {
+    assert.equal(redactedSeedErr.errors[0]?.code, "INVALID_REPLAY_PARAMS");
+  }
+
+  // canonicalJson ASCII fast path + escaped special-char keys + numeric keys + Set cycle check
+  assert.equal(
+    canonicalJson({ "b\n1": 2, a_1: 1, 'c"d': 3, __canonicalRaw: "raw" }),
+    '{"__canonicalRaw":"raw","a_1":1,"b\\n1":2,"c\\"d":3}',
+  );
+  assert.equal(
+    canonicalJson({ "2": "b", "10": "a", nested: { "9": 1, "10": 2 } }),
+    '{"10":"a","2":"b","nested":{"10":2,"9":1}}',
+  );
+  const shared = { k: 1 };
+  assert.equal(canonicalJson([shared, shared]), '[{"k":1},{"k":1}]');
+  const cyclic: Record<string, unknown> = {};
+  cyclic.self = cyclic;
+  assert.throws(() => canonicalJson(cyclic), TypeError);
 });

@@ -63,6 +63,25 @@ function packFile(root: string, file: string): string {
   return real;
 }
 
+function resolveNearestRealPath(targetPath: string): string {
+  const suffix: string[] = [];
+  let cur = path.resolve(targetPath);
+  for (;;) {
+    const lst = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (lst) {
+      if (lst.isSymbolicLink() && !fs.existsSync(cur)) {
+        throw new Error("Unsafe outDir");
+      }
+      const realBase = fs.realpathSync(cur);
+      return suffix.length > 0 ? path.join(realBase, ...suffix) : realBase;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return cur;
+    suffix.unshift(path.basename(cur));
+    cur = parent;
+  }
+}
+
 function validateOutput(packDir: string, outDir: string) {
   if (
     outDir === path.parse(outDir).root ||
@@ -70,6 +89,18 @@ function validateOutput(packDir: string, outDir: string) {
     inside(outDir, packDir)
   )
     throw new Error("Unsafe outDir");
+}
+
+function validateOutputPath(
+  rawPackDir: string,
+  realPackDir: string,
+  outDir: string,
+) {
+  validateOutput(rawPackDir, outDir);
+  validateOutput(realPackDir, outDir);
+  const resolvedOut = resolveNearestRealPath(outDir);
+  validateOutput(rawPackDir, resolvedOut);
+  validateOutput(realPackDir, resolvedOut);
 }
 
 const VALID_LOCALES = ["en", "ja", "zh"];
@@ -190,10 +221,10 @@ function checkExports(code: string, packId: string) {
 export async function buildGamePack(
   opts: BuildPackOptions,
 ): Promise<BuiltPackSummary> {
+  const rawPackDir = path.resolve(opts.packDir);
   const packDir = fs.realpathSync(opts.packDir);
   const outDir = path.resolve(opts.outDir);
-  validateOutput(path.resolve(opts.packDir), outDir);
-  validateOutput(packDir, outDir);
+  validateOutputPath(rawPackDir, packDir, outDir);
   const manifestPath = path.join(packDir, "manifest.json");
   if (!fs.existsSync(manifestPath)) {
     throw new Error(`Missing manifest.json in ${packDir}`);
@@ -482,13 +513,14 @@ export async function buildGamePack(
     const fmtTyped = fmt as unknown as Partial<FormatPolicy>;
     const formatLabel =
       typeof fmtTyped.formatId === "string" ? fmtTyped.formatId : "";
-    if (nonempty(fmtTyped.formatId)) {
-      if (seenFormatIds[fmtTyped.formatId]) {
-        throw new Error(`Duplicate formatId: ${fmtTyped.formatId}`);
-      }
-      seenFormatIds[fmtTyped.formatId] = true;
-      hasKnownFormatIds = true;
+    if (!nonempty(fmtTyped.formatId)) {
+      throw new Error(`Invalid or missing formatId at index ${i}`);
     }
+    if (seenFormatIds[fmtTyped.formatId]) {
+      throw new Error(`Duplicate formatId: ${fmtTyped.formatId}`);
+    }
+    seenFormatIds[fmtTyped.formatId] = true;
+    hasKnownFormatIds = true;
     if (fmt.name !== undefined) {
       validateLocalizedText(fmt.name, `format '${formatLabel}' name`);
     }
@@ -719,13 +751,14 @@ export async function buildGamePack(
       if (!isPlainObject(preset)) {
         throw new Error(`Invalid preset entry at index ${i}`);
       }
-      const presetLabel = nonempty(preset.id) ? preset.id : "";
-      if (nonempty(preset.id)) {
-        if (seenPresetIds[preset.id]) {
-          throw new Error(`Duplicate preset id: ${preset.id}`);
-        }
-        seenPresetIds[preset.id] = true;
+      if (!nonempty(preset.id)) {
+        throw new Error(`Invalid or missing preset id at index ${i}`);
       }
+      const presetLabel = preset.id;
+      if (seenPresetIds[preset.id]) {
+        throw new Error(`Duplicate preset id: ${preset.id}`);
+      }
+      seenPresetIds[preset.id] = true;
       if (preset.name !== undefined) {
         validateLocalizedText(preset.name, `preset '${presetLabel}' name`);
       }
@@ -865,8 +898,8 @@ export async function buildGamePack(
   acorn.parse(finalRules, { ecmaVersion: 5, sourceType: "script" });
 
   checkExports(finalRules, manifest.packId);
-  // Resolve existing symlink aliases before recursively replacing output.
-  if (fs.existsSync(outDir)) validateOutput(packDir, fs.realpathSync(outDir));
+  // Resolve existing symlink aliases & ancestor symlinks before recursively replacing output.
+  validateOutputPath(rawPackDir, packDir, outDir);
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
 
@@ -905,7 +938,7 @@ export async function buildGamePack(
     board,
     catalog,
   };
-  const clientPackJson = JSON.stringify(clientPack, null, 2) + "\n";
+  const clientPackJson = JSON.stringify(clientPack) + "\n";
   fs.writeFileSync(path.join(outDir, "client-pack.json"), clientPackJson);
 
   return {

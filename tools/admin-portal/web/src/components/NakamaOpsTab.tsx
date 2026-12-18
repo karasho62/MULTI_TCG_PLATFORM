@@ -1,16 +1,21 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { NakamaStatusReport } from "../../../server/studio-types.js";
 import { isAbortError, isSafeHttpUrl, studioApi } from "../api.js";
+import { ErrorBanner, type BannerState } from "./ErrorBanner.js";
+import { JsonPreviewPanel } from "./JsonPreviewPanel.js";
 
 type Props = {
   onStatusUpdated: (status: NakamaStatusReport) => void;
+  onOpenSettings?: () => void;
 };
 
-export function NakamaOpsTab({ onStatusUpdated }: Props) {
+export function NakamaOpsTab({ onStatusUpdated, onOpenSettings }: Props) {
   const [status, setStatus] = useState<NakamaStatusReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<BannerState | null>(null);
+  const [focusedReplayId, setFocusedReplayId] = useState<string | null>(null);
+  const replayRowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
 
   const [packId, setPackId] = useState("");
   const [formatId, setFormatId] = useState("");
@@ -65,7 +70,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
     }
     const signal = parentSignal ?? localController!.signal;
     if (fromAction) {
-      setError(null);
+      setErrorBanner(null);
       setActionBusy(true);
     }
     try {
@@ -73,7 +78,11 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
       if (mountedRef.current && !signal.aborted) setReplays(result.replays);
     } catch (err) {
       if (mountedRef.current && !signal.aborted && !isAbortError(err)) {
-        setError(err instanceof Error ? err.message : String(err));
+        setErrorBanner({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+          error: err,
+        });
       }
     } finally {
       if (fromAction && mountedRef.current && !signal.aborted)
@@ -87,7 +96,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
     loadRef.current = controller;
     const { signal } = controller;
     setLoading(true);
-    setError(null);
+    setErrorBanner(null);
     try {
       const s = await studioApi.getNakamaStatus(signal);
       if (!mountedRef.current || signal.aborted) return;
@@ -113,7 +122,11 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
       }
     } catch (err) {
       if (mountedRef.current && !signal.aborted && !isAbortError(err)) {
-        setError(err instanceof Error ? err.message : String(err));
+        setErrorBanner({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+          error: err,
+        });
       }
     } finally {
       if (mountedRef.current && !signal.aborted) setLoading(false);
@@ -132,7 +145,10 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
     };
   }, []);
 
-  const selectedPack = status?.packs.find((p) => p.packId === packId) ?? null;
+  const selectedPack = useMemo(
+    () => status?.packs.find((p) => p.packId === packId) ?? null,
+    [status?.packs, packId],
+  );
 
   const handlePackChange = (nextPackId: string) => {
     setPackId(nextPackId);
@@ -146,13 +162,17 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
     const controller = new AbortController();
     actionAbortRef.current = controller;
     const { signal } = controller;
-    setError(null);
+    setErrorBanner(null);
     setActionBusy(true);
     try {
       await fn(signal);
     } catch (err) {
       if (mountedRef.current && !signal.aborted && !isAbortError(err)) {
-        setError(err instanceof Error ? err.message : String(err));
+        setErrorBanner({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+          error: err,
+        });
       }
     } finally {
       if (mountedRef.current && !signal.aborted) setActionBusy(false);
@@ -224,33 +244,34 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
       }, 1500);
     } catch {
       if (mountedRef.current) {
-        setError(
-          "Clipboard unavailable — copy the value directly from the banner.",
-        );
+        setErrorBanner({
+          kind: "error",
+          text: "Clipboard unavailable — copy the value directly from the banner.",
+        });
       }
     }
   };
 
+  const selectedReplayId =
+    typeof selectedReplay?.replayId === "string"
+      ? selectedReplay.replayId
+      : null;
+  const effectiveFocusedReplayId =
+    focusedReplayId &&
+    replays.some((rep) => String(rep.replayId ?? "") === focusedReplayId)
+      ? focusedReplayId
+      : (selectedReplayId ??
+        (replays[0] ? String(replays[0].replayId ?? "") : null));
+
   return (
     <div className="stack">
-      {error && (
-        <div className="banner error row-between" role="alert">
-          <span>{error}</span>
-          <div className="row">
-            {!status && (
-              <button
-                type="button"
-                className="sm"
-                onClick={() => void refreshStatus()}
-              >
-                Retry
-              </button>
-            )}
-            <button type="button" className="sm" onClick={() => setError(null)}>
-              Dismiss
-            </button>
-          </div>
-        </div>
+      {errorBanner && (
+        <ErrorBanner
+          banner={errorBanner}
+          onDismiss={() => setErrorBanner(null)}
+          onRetry={!status ? () => void refreshStatus() : undefined}
+          onOpenSettings={onOpenSettings}
+        />
       )}
 
       <div className="panel">
@@ -516,17 +537,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               Inspect Room
             </button>
           </div>
-          {roomResult && (
-            <div
-              className="console"
-              role="region"
-              tabIndex={0}
-              aria-label="Room Inspection JSON"
-              aria-live="polite"
-            >
-              {JSON.stringify(roomResult, null, 2)}
-            </div>
-          )}
+          <JsonPreviewPanel data={roomResult} label="Room Inspection JSON" />
 
           <div className="row">
             <input
@@ -557,17 +568,10 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               Inspect Series
             </button>
           </div>
-          {seriesResult && (
-            <div
-              className="console"
-              role="region"
-              tabIndex={0}
-              aria-label="Team Series Inspection JSON"
-              aria-live="polite"
-            >
-              {JSON.stringify(seriesResult, null, 2)}
-            </div>
-          )}
+          <JsonPreviewPanel
+            data={seriesResult}
+            label="Team Series Inspection JSON"
+          />
         </div>
       </div>
 
@@ -599,17 +603,7 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
             ))}
           </div>
         </div>
-        {inspectedPack && (
-          <div
-            className="console"
-            role="region"
-            tabIndex={0}
-            aria-label="Mounted Pack JSON"
-            aria-live="polite"
-          >
-            {JSON.stringify(inspectedPack, null, 2)}
-          </div>
-        )}
+        <JsonPreviewPanel data={inspectedPack} label="Mounted Pack JSON" />
       </div>
 
       <div className="panel stack">
@@ -641,16 +635,21 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
                 </tr>
               </thead>
               <tbody>
-                {replays.map((rep) => {
+                {replays.map((rep, idx) => {
                   const id = String(rep.replayId ?? "");
                   const isSelected = selectedReplay?.replayId === id;
                   return (
                     <tr
                       key={id}
-                      tabIndex={0}
+                      ref={(el) => {
+                        replayRowRefs.current[idx] = el;
+                      }}
+                      tabIndex={id === effectiveFocusedReplayId ? 0 : -1}
                       aria-selected={isSelected}
                       className={`selectable ${isSelected ? "selected" : ""}`}
+                      onFocus={() => setFocusedReplayId(id)}
                       onClick={() => {
+                        setFocusedReplayId(id);
                         if (!actionBusy) void handleInspectReplay(id);
                       }}
                       onKeyDown={(e) => {
@@ -661,6 +660,25 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
                         ) {
                           e.preventDefault();
                           void handleInspectReplay(id);
+                          return;
+                        }
+                        let nextIdx = -1;
+                        if (e.key === "ArrowDown") {
+                          nextIdx = Math.min(replays.length - 1, idx + 1);
+                        } else if (e.key === "ArrowUp") {
+                          nextIdx = Math.max(0, idx - 1);
+                        } else if (e.key === "Home") {
+                          nextIdx = 0;
+                        } else if (e.key === "End") {
+                          nextIdx = replays.length - 1;
+                        }
+                        if (nextIdx >= 0 && replays[nextIdx]) {
+                          e.preventDefault();
+                          const nextId = String(
+                            replays[nextIdx]!.replayId ?? "",
+                          );
+                          setFocusedReplayId(nextId);
+                          replayRowRefs.current[nextIdx]?.focus();
                         }
                       }}
                     >
@@ -699,17 +717,11 @@ export function NakamaOpsTab({ onStatusUpdated }: Props) {
               </tbody>
             </table>
           </div>
-          <div
-            className="console"
-            role="region"
-            tabIndex={0}
-            aria-label="Selected Replay JSON"
-            aria-live="polite"
-          >
-            {selectedReplay
-              ? JSON.stringify(selectedReplay, null, 2)
-              : "Select a replay to inspect its deterministic seed and action stream."}
-          </div>
+          <JsonPreviewPanel
+            data={selectedReplay}
+            label="Selected Replay JSON"
+            emptyText="Select a replay to inspect its deterministic seed and action stream."
+          />
         </div>
       </div>
     </div>

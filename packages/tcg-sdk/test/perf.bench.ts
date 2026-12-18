@@ -1,0 +1,409 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { performance } from "node:perf_hooks";
+import { pathToFileURL } from "node:url";
+import {
+  advanceContinuation,
+  buildContinuousIndex,
+  chooseTriggerOrder,
+  completeRunningTrigger,
+  createContinuationFrame,
+  createTriggerQueue,
+  enqueueTriggerBatch,
+  getIndexedStatModifier,
+  resumeContinuation,
+  settleTriggerQueue,
+  suggestResourcePayment,
+  upsertModifiersBatch,
+  validateResourcePayment,
+  type StatModifier,
+} from "../src/index.js";
+import { buildGamePack } from "../src/pack-builder.js";
+import { generateSyntheticStressPack } from "./stress-pack.js";
+
+export type BenchStatus = "pass" | "warn" | "fail";
+
+export type BenchCaseResult = {
+  id: string;
+  label: string;
+  minMs: number;
+  medianMs: number;
+  p95Ms: number;
+  maxMs: number;
+  peakHeapDeltaKB: number;
+  softWarnMs: number;
+  hardFailMs: number;
+  status: BenchStatus;
+  details?: string;
+};
+
+type MeasureCaseOpts = {
+  id: string;
+  label: string;
+  softWarnMs: number;
+  hardFailMs: number;
+  warmupRuns?: number;
+  samples?: number;
+  run: () => void | Promise<void>;
+  checkInvariant?: () => string | null;
+};
+
+function percentile(sorted: readonly number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p));
+  return sorted[idx]!;
+}
+
+async function measureBenchCase(
+  opts: MeasureCaseOpts,
+  multiplier: number,
+): Promise<BenchCaseResult> {
+  const warmup = opts.warmupRuns ?? 2;
+  const samplesCount = opts.samples ?? 5;
+  for (let i = 0; i < warmup; i++) {
+    await opts.run();
+  }
+  const times: number[] = [];
+  let peakHeapDeltaKB = 0;
+  const gc = (globalThis as { gc?: () => void }).gc;
+  for (let i = 0; i < samplesCount; i++) {
+    if (gc) gc();
+    const heapBefore = process.memoryUsage().heapUsed;
+    const t0 = performance.now();
+    await opts.run();
+    const elapsed = performance.now() - t0;
+    const heapAfter = process.memoryUsage().heapUsed;
+    times.push(elapsed);
+    const deltaKB = Math.max(0, (heapAfter - heapBefore) / 1024);
+    if (deltaKB > peakHeapDeltaKB) peakHeapDeltaKB = deltaKB;
+  }
+  const sorted = times.slice().sort((a, b) => a - b);
+  const medianMs = +percentile(sorted, 0.5).toFixed(3);
+  const minMs = +sorted[0]!.toFixed(3);
+  const p95Ms = +percentile(sorted, 0.95).toFixed(3);
+  const maxMs = +sorted[sorted.length - 1]!.toFixed(3);
+  const invariantErr = opts.checkInvariant ? opts.checkInvariant() : null;
+
+  let status: BenchStatus = "pass";
+  if (invariantErr !== null || medianMs > opts.hardFailMs * multiplier) {
+    status = "fail";
+  } else if (medianMs > opts.softWarnMs) {
+    status = "warn";
+  }
+  return {
+    id: opts.id,
+    label: opts.label,
+    minMs,
+    medianMs,
+    p95Ms,
+    maxMs,
+    peakHeapDeltaKB: Math.round(peakHeapDeltaKB),
+    softWarnMs: opts.softWarnMs,
+    hardFailMs: opts.hardFailMs,
+    status,
+    ...(invariantErr !== null ? { details: invariantErr } : {}),
+  };
+}
+
+export async function runSdkBenchmarks(): Promise<{
+  suite: string;
+  nodeVersion: string;
+  cases: BenchCaseResult[];
+}> {
+  const args = process.argv.slice(2);
+  const jsonMode = args.includes("--json");
+  const strictMode =
+    args.includes("--strict") || process.env.PERF_STRICT === "1";
+  const skipMode =
+    args.includes("--skip") || process.env.SKIP_PERF_BENCH === "1";
+  if (skipMode) {
+    const empty = {
+      suite: "@tcg/sdk",
+      nodeVersion: process.version,
+      cases: [],
+    };
+    if (jsonMode) console.log(JSON.stringify(empty, null, 2));
+    return empty;
+  }
+
+  const rawMult = Number(process.env.PERF_BUDGET_MULTIPLIER ?? "1");
+  const multiplier = Number.isFinite(rawMult) && rawMult > 0 ? rawMult : 1;
+  let filter: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--filter" && i + 1 < args.length) {
+      filter = args[++i];
+    } else if (arg.startsWith("--filter=")) {
+      filter = arg.slice("--filter=".length);
+    }
+  }
+  const needle = filter ? filter.toLowerCase() : "";
+  const matchesFilter = (id: string): boolean =>
+    !needle || id.toLowerCase().includes(needle);
+  const cases: BenchCaseResult[] = [];
+
+  if (matchesFilter("B2a") || matchesFilter("B2b")) {
+    const mods2k: StatModifier[] = Array.from({ length: 2000 }, (_, i) => ({
+      id: `m-${i}`,
+      targetRef: { entityId: `u-${i % 40}`, generation: 1 },
+      stat: i % 2 === 0 ? "ap" : "hp",
+      delta: 1,
+      sourceRef: { entityId: "aura", generation: 1 },
+      abilityId: "aura",
+      expiry: { kind: "permanent" as const },
+    }));
+
+    if (matchesFilter("B2a")) {
+      cases.push(
+        await measureBenchCase(
+          {
+            id: "B2a",
+            label: "ContinuousLayer batch upsert (2,000 modifiers)",
+            softWarnMs: 8,
+            hardFailMs: 20,
+            run: () => {
+              const out = upsertModifiersBatch([], mods2k);
+              if (out.length !== 2000) throw new Error("Unexpected length");
+            },
+          },
+          multiplier,
+        ),
+      );
+    }
+
+    if (matchesFilter("B2b")) {
+      let indexedSum = 0;
+      cases.push(
+        await measureBenchCase(
+          {
+            id: "B2b",
+            label: "ContinuousLayer indexed query (2k mods, 40 entities x 50)",
+            softWarnMs: 35,
+            hardFailMs: 80,
+            run: () => {
+              const idx = buildContinuousIndex(mods2k);
+              let acc = 0;
+              for (let iter = 0; iter < 50; iter++) {
+                for (let e = 0; e < 40; e++) {
+                  const ref = { entityId: `u-${e}`, generation: 1 };
+                  acc += getIndexedStatModifier(idx, ref, "ap");
+                  acc += getIndexedStatModifier(idx, ref, "hp");
+                }
+              }
+              indexedSum = acc;
+            },
+            checkInvariant: () =>
+              indexedSum === 2000 * 50
+                ? null
+                : `Expected 100000, got ${indexedSum}`,
+          },
+          multiplier,
+        ),
+      );
+    }
+  }
+
+  if (matchesFilter("B2c") || matchesFilter("B2d")) {
+    const seats = [0, 1, 2, 3].map((seatIndex) => ({
+      seatIndex,
+      playerId: `p${seatIndex}`,
+      eliminated: false,
+    }));
+    const runSchedulerDrain = (batchCount: number, perBatch: number) => {
+      const q = createTriggerQueue(["burst", "ordinary"]);
+      for (let b = 0; b < batchCount; b++) {
+        const obs = Array.from({ length: perBatch }, (_, i) => ({
+          dedupKey: `k-${b}-${i}`,
+          tier: i === 0 ? "burst" : "ordinary",
+          controllerSeat: (b + i) % 4,
+          sourceRef: { entityId: `s-${b}-${i}`, generation: 0 },
+          cardId: "SYN-00001",
+          abilityId: "ab",
+        }));
+        enqueueTriggerBatch(q, `b-${b}`, obs);
+        let safety = 0;
+        while (q.frames.length > 0 && safety++ < perBatch * 4) {
+          const item = settleTriggerQueue(q, seats, 0);
+          if (item) {
+            if (b === 0 && safety === 1) {
+              enqueueTriggerBatch(q, "child", [
+                {
+                  dedupKey: "child-0",
+                  tier: "burst",
+                  controllerSeat: 0,
+                  sourceRef: { entityId: "sc", generation: 0 },
+                  cardId: "SYN-00002",
+                  abilityId: "sub",
+                },
+              ]);
+              const child = settleTriggerQueue(q, seats, 0);
+              if (child) completeRunningTrigger(q);
+            }
+            completeRunningTrigger(q);
+          } else if (q.pendingOrder) {
+            const id = q.pendingOrder.triggerIds[0]!;
+            if (!chooseTriggerOrder(q, id)) {
+              throw new Error(`chooseTriggerOrder failed for ${id}`);
+            }
+            completeRunningTrigger(q);
+          }
+        }
+      }
+      if (q.frames.length !== 0) throw new Error("Scheduler did not drain");
+    };
+
+    if (matchesFilter("B2c")) {
+      cases.push(
+        await measureBenchCase(
+          {
+            id: "B2c",
+            label: "TriggerScheduler drain (500 triggers, nested child)",
+            softWarnMs: 15,
+            hardFailMs: 30,
+            run: () => runSchedulerDrain(100, 5),
+          },
+          multiplier,
+        ),
+      );
+    }
+
+    if (matchesFilter("B2d")) {
+      cases.push(
+        await measureBenchCase(
+          {
+            id: "B2d",
+            label: "TriggerScheduler drain (1,000 triggers)",
+            softWarnMs: 30,
+            hardFailMs: 60,
+            run: () => runSchedulerDrain(200, 5),
+          },
+          multiplier,
+        ),
+      );
+    }
+  }
+
+  if (matchesFilter("B2e")) {
+    const bigPool = Array.from({ length: 500 }, (_, i) => ({
+      ref: { entityId: `r-${i}`, generation: 0 },
+      active: true,
+      consumable: false,
+    }));
+    const pick200 = suggestResourcePayment(bigPool, 200)!;
+    const baseFrame = createContinuationFrame({
+      frameId: "f-bench",
+      sourceRef: { entityId: "src", generation: 0 },
+      controllerSeat: 0,
+      cardId: "SYN-00001",
+      abilityId: "ab",
+      steps: [
+        {
+          step: "choose_entities",
+          bind: "x",
+          seatIndex: 0,
+          label: { en: "Pick 200" },
+          min: 200,
+          max: 200,
+          candidateRefs: bigPool.map((p) => p.ref),
+        },
+      ],
+    });
+    const pausedPrompt = advanceContinuation(baseFrame, {
+      state: {},
+      executeOp: () => null,
+      allocatePromptId: () => "p-bench",
+    }).prompt;
+
+    cases.push(
+      await measureBenchCase(
+        {
+          id: "B2e",
+          label: "Large-pool validation (500 pool, 200 pick x 25)",
+          softWarnMs: 100,
+          hardFailMs: 220,
+          run: () => {
+            for (let i = 0; i < 25; i++) {
+              if (!validateResourcePayment(bigPool, pick200, 200)) {
+                throw new Error("Payment validation failed");
+              }
+              const f = {
+                ...baseFrame,
+                bindings: {},
+                waitingPrompt: pausedPrompt,
+                waitingBind: "x",
+              };
+              if (!resumeContinuation(f, "p-bench", pick200)) {
+                throw new Error("Continuation resume failed");
+              }
+            }
+          },
+        },
+        multiplier,
+      ),
+    );
+  }
+
+  let tmpRoot: string | null = null;
+  try {
+    if (matchesFilter("B4a")) {
+      tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-bench-2k-"));
+      let clientPackBytes = 0;
+      const packDir = path.join(tmpRoot, "pack");
+      const outDir = path.join(tmpRoot, "dist");
+      generateSyntheticStressPack({ packDir, cardCount: 2000 });
+      cases.push(
+        await measureBenchCase(
+          {
+            id: "B4a",
+            label: "PackBuilder 2,000-card build (compact client-pack.json)",
+            softWarnMs: 650,
+            hardFailMs: 1100,
+            warmupRuns: 2,
+            samples: 5,
+            run: async () => {
+              const summary = await buildGamePack({ packDir, outDir });
+              clientPackBytes = summary.clientPackBytes;
+            },
+            checkInvariant: () =>
+              clientPackBytes > 0 && clientPackBytes <= 819200
+                ? null
+                : `client-pack.json ${clientPackBytes}B exceeds 819200B budget`,
+          },
+          multiplier,
+        ),
+      );
+    }
+
+    const report = {
+      suite: "@tcg/sdk",
+      nodeVersion: process.version,
+      cases,
+    };
+
+    if (jsonMode) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      for (const c of cases) {
+        console.log(
+          `[${c.status.toUpperCase()}] ${c.id} ${c.label}: median=${c.medianMs}ms (soft=${c.softWarnMs}ms, hard=${c.hardFailMs}ms, p95=${c.p95Ms}ms, heap+=${c.peakHeapDeltaKB}KB)${c.details ? ` — ${c.details}` : ""}`,
+        );
+      }
+    }
+
+    const failed = cases.some(
+      (c) => c.status === "fail" || (strictMode && c.status === "warn"),
+    );
+    if (failed) process.exitCode = 1;
+    return report;
+  } finally {
+    if (tmpRoot) fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  await runSdkBenchmarks();
+}

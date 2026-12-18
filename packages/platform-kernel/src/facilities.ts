@@ -217,47 +217,147 @@ export function isDeepStrictEqual(a: unknown, b: unknown): boolean {
   return countA === countB;
 }
 
-export function canonicalJson(value: unknown): string {
-  const seen: unknown[] = [];
-  function encode(item: unknown): string | undefined {
-    if (item === null) return "null";
-    const t = typeof item;
-    if (t === "string") return JSON.stringify(item);
-    if (t === "number") return Number.isFinite(item) ? String(item) : "null";
-    if (t === "boolean") return item ? "true" : "false";
-    if (t !== "object") return undefined;
-    if (seen.indexOf(item) >= 0)
-      throw new TypeError("Circular reference in canonical JSON");
-    seen.push(item);
-    if (Array.isArray(item)) {
-      const len = item.length;
-      if (len === 0) {
-        seen.pop();
-        return "[]";
-      }
-      const parts: string[] = new Array(len);
-      for (let i = 0; i < len; i++) parts[i] = encode(item[i]) ?? "null";
-      seen.pop();
-      return "[" + parts.join(",") + "]";
+const CANONICAL_KEY_CACHE_LIMIT = 4096;
+const canonicalKeyColonCache =
+  typeof Map === "function" ? new Map<string, string>() : null;
+
+function quoteCanonicalKeyColon(key: string): string {
+  if (canonicalKeyColonCache === null) return JSON.stringify(key) + ":";
+  let quoted = canonicalKeyColonCache.get(key);
+  if (quoted === undefined) {
+    quoted = JSON.stringify(key) + ":";
+    if (canonicalKeyColonCache.size < CANONICAL_KEY_CACHE_LIMIT) {
+      canonicalKeyColonCache.set(key, quoted);
     }
-    const obj = item as Record<string, unknown>;
-    const keys = Object.keys(obj);
-    if (keys.length === 0) {
-      seen.pop();
-      return "{}";
-    }
-    if (keys.length > 1) keys.sort();
-    const parts: string[] = [];
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i]!;
-      const encoded = encode(obj[key]);
-      if (encoded !== undefined)
-        parts.push(JSON.stringify(key) + ":" + encoded);
-    }
-    seen.pop();
-    return "{" + parts.join(",") + "}";
   }
-  return encode(value) ?? "undefined";
+  return quoted;
+}
+
+function sortKeysLex(keys: string[], len: number): void {
+  if (len === 2) {
+    if (keys[0]! > keys[1]!) {
+      const tmp = keys[0]!;
+      keys[0] = keys[1]!;
+      keys[1] = tmp;
+    }
+    return;
+  }
+  if (len <= 16) {
+    for (let i = 1; i < len; i++) {
+      const cur = keys[i]!;
+      let j = i - 1;
+      while (j >= 0 && keys[j]! > cur) {
+        keys[j + 1] = keys[j]!;
+        j--;
+      }
+      keys[j + 1] = cur;
+    }
+    return;
+  }
+  keys.sort();
+}
+
+type CycleTracker = {
+  arr: unknown[];
+  set: Set<unknown> | null;
+};
+
+const sharedCycleTracker: CycleTracker = { arr: [], set: null };
+let sharedCycleInUse = false;
+
+function enterCanonicalCycle(tracker: CycleTracker, item: unknown): void {
+  if (tracker.set !== null) {
+    if (tracker.set.has(item)) {
+      throw new TypeError("Circular reference in canonical JSON");
+    }
+    tracker.set.add(item);
+    return;
+  }
+  const arr = tracker.arr;
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i] === item) {
+      throw new TypeError("Circular reference in canonical JSON");
+    }
+  }
+  arr.push(item);
+  if (arr.length > 8 && typeof Set === "function") {
+    tracker.set = new Set(arr);
+  }
+}
+
+function leaveCanonicalCycle(tracker: CycleTracker, item: unknown): void {
+  if (tracker.set !== null) {
+    tracker.set.delete(item);
+  } else {
+    tracker.arr.pop();
+  }
+}
+
+function encodeCanonicalValue(
+  item: unknown,
+  tracker: CycleTracker,
+): string | undefined {
+  if (item === null) return "null";
+  const t = typeof item;
+  if (t === "string") return JSON.stringify(item);
+  if (t === "number") return Number.isFinite(item) ? String(item) : "null";
+  if (t === "boolean") return item ? "true" : "false";
+  if (t !== "object") return undefined;
+
+  enterCanonicalCycle(tracker, item);
+  if (Array.isArray(item)) {
+    const len = item.length;
+    if (len === 0) {
+      leaveCanonicalCycle(tracker, item);
+      return "[]";
+    }
+    let out = "[";
+    for (let i = 0; i < len; i++) {
+      if (i > 0) out += ",";
+      const encoded = encodeCanonicalValue(item[i], tracker);
+      out += encoded === undefined ? "null" : encoded;
+    }
+    leaveCanonicalCycle(tracker, item);
+    return out + "]";
+  }
+
+  const obj = item as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  const len = keys.length;
+  if (len === 0) {
+    leaveCanonicalCycle(tracker, item);
+    return "{}";
+  }
+  if (len > 1) sortKeysLex(keys, len);
+
+  let out = "{";
+  let first = true;
+  for (let i = 0; i < len; i++) {
+    const key = keys[i]!;
+    const encoded = encodeCanonicalValue(obj[key], tracker);
+    if (encoded !== undefined) {
+      if (first) first = false;
+      else out += ",";
+      out += quoteCanonicalKeyColon(key) + encoded;
+    }
+  }
+  leaveCanonicalCycle(tracker, item);
+  return out + "}";
+}
+
+export function canonicalJson(value: unknown): string {
+  const reuseShared = !sharedCycleInUse;
+  const tracker: CycleTracker = reuseShared
+    ? sharedCycleTracker
+    : { arr: [], set: null };
+  if (reuseShared) sharedCycleInUse = true;
+  try {
+    return encodeCanonicalValue(value, tracker) ?? "undefined";
+  } finally {
+    tracker.arr.length = 0;
+    tracker.set = null;
+    if (reuseShared) sharedCycleInUse = false;
+  }
 }
 
 export function contentDigest(value: unknown): string {

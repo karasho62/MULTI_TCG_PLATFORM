@@ -22,8 +22,10 @@ var _sleeve_opt: OptionButton
 var _square_check: CheckButton
 var _autopay_check: CheckButton
 var _mute_check: CheckButton
+var _reduced_motion_check: CheckButton
 var _asset_root_edit: LineEdit
 var _feedback_label: Label
+var _last_synced_asset_root: String = "user://asset-packs"
 
 func _init() -> void:
 	size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -31,25 +33,33 @@ func _init() -> void:
 	_build_ui()
 
 func _build_ui() -> void:
+	var scroll := ScrollContainer.new()
+	scroll.set_anchors_preset(Control.PRESET_FULL_RECT)
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.follow_focus = true
+	add_child(scroll)
+
 	var pad := MarginContainer.new()
-	pad.set_anchors_preset(Control.PRESET_FULL_RECT)
+	pad.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	pad.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	pad.add_theme_constant_override("margin_left", 24)
 	pad.add_theme_constant_override("margin_right", 24)
-	pad.add_theme_constant_override("margin_top", 18)
-	pad.add_theme_constant_override("margin_bottom", 18)
-	add_child(pad)
+	pad.add_theme_constant_override("margin_top", 10)
+	pad.add_theme_constant_override("margin_bottom", 10)
+	scroll.add_child(pad)
 
 	var panel := PanelContainer.new()
 	panel.custom_minimum_size = Vector2(560, 0)
 	panel.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	panel.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
 	panel.add_theme_stylebox_override(
 		"panel",
-		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL, TcgThemeFactory.BORDER_SUBTLE, 10, 1, 18),
+		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL, TcgThemeFactory.BORDER_SUBTLE, 10, 1, 12),
 	)
 	pad.add_child(panel)
 
 	var v := VBoxContainer.new()
-	v.add_theme_constant_override("separation", 12)
+	v.add_theme_constant_override("separation", 6)
 	panel.add_child(v)
 
 	_hdr_lbl = Label.new()
@@ -62,6 +72,9 @@ func _build_ui() -> void:
 	_pm_lbl.text = "Tabletop Playmat Theme"
 	v.add_child(_pm_lbl)
 	_playmat_opt = OptionButton.new()
+	_playmat_opt.clip_text = true
+	_playmat_opt.fit_to_longest_item = false
+	_playmat_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	for pid in TcgThemeFactory.PLAYMAT_THEMES.keys():
 		_playmat_opt.add_item(str(TcgThemeFactory.PLAYMAT_THEMES[pid]["name"]))
 		_playmat_opt.set_item_metadata(_playmat_opt.item_count - 1, pid)
@@ -72,6 +85,9 @@ func _build_ui() -> void:
 	_sl_lbl.text = "Card Sleeve Design"
 	v.add_child(_sl_lbl)
 	_sleeve_opt = OptionButton.new()
+	_sleeve_opt.clip_text = true
+	_sleeve_opt.fit_to_longest_item = false
+	_sleeve_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	for sid in TcgThemeFactory.SLEEVE_THEMES.keys():
 		_sleeve_opt.add_item(str(TcgThemeFactory.SLEEVE_THEMES[sid]["name"]))
 		_sleeve_opt.set_item_metadata(_sleeve_opt.item_count - 1, sid)
@@ -107,10 +123,20 @@ func _build_ui() -> void:
 	)
 	v.add_child(_mute_check)
 
+	_reduced_motion_check = CheckButton.new()
+	_reduced_motion_check.text = "Reduced Motion (Disable Hover Scale & Toast Fades)"
+	_reduced_motion_check.toggled.connect(func(on: bool) -> void:
+		if cosmetics:
+			cosmetics.set_reduced_motion(on)
+			cosmetics_updated.emit()
+	)
+	v.add_child(_reduced_motion_check)
+
 	v.add_child(HSeparator.new())
 
 	_art_lbl = Label.new()
 	_art_lbl.text = "Local Card Artwork Directory (Zero Bundled IP Art)"
+	_art_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	v.add_child(_art_lbl)
 
 	var row := HBoxContainer.new()
@@ -118,6 +144,7 @@ func _build_ui() -> void:
 	_asset_root_edit = LineEdit.new()
 	_asset_root_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_asset_root_edit.text = "user://asset-packs"
+	_asset_root_edit.text_submitted.connect(func(_t: String) -> void: _on_reload_art())
 	row.add_child(_asset_root_edit)
 
 	_reload_btn = Button.new()
@@ -128,6 +155,7 @@ func _build_ui() -> void:
 	v.add_child(row)
 
 	_feedback_label = Label.new()
+	_feedback_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_feedback_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 	v.add_child(_feedback_label)
 
@@ -150,6 +178,7 @@ func refresh_locale() -> void:
 		_square_check.text = i18n.tr_key("table.square_cards")
 		_autopay_check.text = i18n.tr_key("table.auto_pay")
 		_mute_check.text = i18n.tr_key("cosmetics.mute_sfx")
+		_reduced_motion_check.text = i18n.tr_key("cosmetics.reduced_motion")
 		_art_lbl.text = i18n.tr_key("cosmetics.art_dir")
 		_reload_btn.text = i18n.tr_key("cosmetics.reload_art")
 
@@ -167,7 +196,10 @@ func _sync_from_state() -> void:
 	_square_check.set_pressed_no_signal(cosmetics.square_cards_mode)
 	_autopay_check.set_pressed_no_signal(cosmetics.smart_auto_pay)
 	_mute_check.set_pressed_no_signal(cosmetics.sfx_muted)
-	_asset_root_edit.text = cosmetics.custom_asset_root
+	_reduced_motion_check.set_pressed_no_signal(cosmetics.reduced_motion)
+	if not _asset_root_edit.has_focus() and _asset_root_edit.text == _last_synced_asset_root:
+		_asset_root_edit.text = cosmetics.custom_asset_root
+	_last_synced_asset_root = cosmetics.custom_asset_root
 
 func _on_playmat_selected(idx: int) -> void:
 	if cosmetics:
@@ -181,11 +213,9 @@ func _on_sleeve_selected(idx: int) -> void:
 
 func _on_reload_art() -> void:
 	if cosmetics and assets:
-		var path := _asset_root_edit.text.strip_edges()
-		while path.length() > 1 and path.ends_with("/") and not path.ends_with("://"):
-			path = path.trim_suffix("/")
-		cosmetics.custom_asset_root = path if path != "" else "user://asset-packs"
+		cosmetics.custom_asset_root = CosmeticsManager._sanitize_asset_root(_asset_root_edit.text)
 		_asset_root_edit.text = cosmetics.custom_asset_root
+		_last_synced_asset_root = cosmetics.custom_asset_root
 		cosmetics.save_settings()
 		if cosmetics.last_save_error != OK:
 			var err_fmt := i18n.tr_key("cosmetics.save_failed") if i18n != null else "Settings save failed: %s"

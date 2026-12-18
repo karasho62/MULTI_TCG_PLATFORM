@@ -8,15 +8,36 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const OUT = path.join(ROOT, ".local-packs");
+const DEFAULT_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+);
 
-if (process.argv.includes("--help") || process.argv.includes("-h")) {
-  console.log(
-    "Usage: [TCG_PACKS=dir1,dir2] node scripts/stage-packs.mjs\n" +
-      "Stages built demo-elements plus optional comma-separated external pack dist/ dirs into .local-packs/.",
-  );
-  process.exit(0);
+export function parseStageArgs(argv) {
+  const opts = {
+    help: false,
+    skipDemo: false,
+    outDir: null,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") opts.help = true;
+    else if (arg === "--skip-demo") opts.skipDemo = true;
+    else if (arg === "--out") {
+      const val = argv[++i];
+      if (!val || val.startsWith("-")) {
+        throw new Error("Missing value for --out");
+      }
+      opts.outDir = val;
+    } else if (arg.startsWith("--out=")) {
+      const val = arg.slice(6);
+      if (!val) throw new Error("Missing value for --out");
+      opts.outDir = val;
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  return opts;
 }
 
 const SAFE_PACK_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -143,13 +164,15 @@ function walkDir(dir, dst) {
     if (!entry.isDirectory() && !entry.isFile())
       throw new Error(`Unsupported file type in pack: ${full}`);
     if (entry.name === ".DS_Store") continue;
+    if (entry.name.startsWith("."))
+      throw new Error(`Dotfile not allowed in pack: ${full}`);
     const target = dst && path.join(dst, entry.name);
     if (entry.isDirectory()) walkDir(full, target);
     else if (target) fs.copyFileSync(full, target, fs.constants.COPYFILE_EXCL);
   }
 }
 
-function preflightDir(src) {
+export function preflightDir(src) {
   walkDir(src);
   let manifest;
   let catalog;
@@ -230,30 +253,69 @@ function preflightDir(src) {
   return manifest;
 }
 
-function main() {
+function resolveNearestRealPath(targetPath) {
+  let current = path.resolve(targetPath);
+  const tail = [];
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    tail.unshift(path.basename(current));
+    current = parent;
+  }
+  const realBase = fs.existsSync(current) ? fs.realpathSync(current) : current;
+  return tail.length ? path.join(realBase, ...tail) : realBase;
+}
+
+function assertNoSymlinkInside(rootDir, targetPath) {
+  if (fs.lstatSync(targetPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new Error(`Symlink not allowed: ${targetPath}`);
+  }
+  const rel = path.relative(rootDir, targetPath);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return;
+  let current = rootDir;
+  for (const part of rel.split(path.sep)) {
+    if (!part || part === ".") continue;
+    current = path.join(current, part);
+    if (fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error(`Symlink not allowed: ${current}`);
+    }
+  }
+}
+
+export function stagePacks(options = {}) {
+  const root = path.resolve(options.root || DEFAULT_ROOT);
+  const outDir = path.resolve(root, options.outDir || ".local-packs");
+  const skipDemo = options.skipDemo === true;
+  const rawTcgPacks =
+    options.tcgPacks !== undefined
+      ? options.tcgPacks
+      : process.env.TCG_PACKS || "";
+
   const sources = [];
-  const builtinDemo = path.join(ROOT, "packs", "demo-elements", "dist");
-  if (fs.lstatSync(builtinDemo, { throwIfNoEntry: false }))
-    sources.push(builtinDemo);
-  for (const raw of (process.env.TCG_PACKS || "").split(",")) {
-    if (raw.trim()) sources.push(path.resolve(ROOT, raw.trim()));
+  if (!skipDemo) {
+    const builtinDemo = path.join(root, "packs", "demo-elements", "dist");
+    if (fs.lstatSync(builtinDemo, { throwIfNoEntry: false }))
+      sources.push(builtinDemo);
+  }
+  for (const raw of String(rawTcgPacks).split(",")) {
+    if (raw.trim()) sources.push(path.resolve(root, raw.trim()));
   }
   if (!sources.length)
     throw new Error(
-      "No built packs found to stage. Run 'npm run build:packs' first.",
+      "No built packs found to stage. Run 'npm run build:packs' first (or pass TCG_PACKS).",
     );
 
-  if (fs.lstatSync(OUT, { throwIfNoEntry: false })?.isSymbolicLink())
-    throw new Error(`Symlink not allowed: ${OUT}`);
+  assertNoSymlinkInside(root, outDir);
+  const outReal = resolveNearestRealPath(outDir);
   const seen = new Set();
   const packs = sources.map((src) => {
     if (!fs.lstatSync(src, { throwIfNoEntry: false }))
       throw new Error(`Pack source directory does not exist: ${src}`);
     const real = fs.realpathSync(src);
     if (
-      real === OUT ||
-      real.startsWith(OUT + path.sep) ||
-      OUT.startsWith(real + path.sep)
+      real === outReal ||
+      real.startsWith(outReal + path.sep) ||
+      outReal.startsWith(real + path.sep)
     )
       throw new Error(`Pack source overlaps staging directory: ${src}`);
     const manifest = preflightDir(src);
@@ -267,8 +329,8 @@ function main() {
       throw new Error(
         `Invalid packVersion "${String(packVersion)}" in ${src}: expected strict semver`,
       );
-    const dst = path.resolve(OUT, packId);
-    if (!dst.startsWith(OUT + path.sep))
+    const dst = path.resolve(outDir, packId);
+    if (!dst.startsWith(outDir + path.sep))
       throw new Error(`Unsafe pack destination: ${dst}`);
     const compat = checkEngineCompat(engineCompat);
     if (!compat.ok) throw new Error(`${src}: ${compat.errors.join("; ")}`);
@@ -276,11 +338,10 @@ function main() {
   });
 
   // Preserve the bind-mounted directory inode and publish the index last.
-  fs.mkdirSync(OUT, { recursive: true });
-  if (fs.lstatSync(OUT).isSymbolicLink())
-    throw new Error(`Symlink not allowed: ${OUT}`);
-  for (const entry of fs.readdirSync(OUT)) {
-    fs.rmSync(path.join(OUT, entry), { recursive: true, force: true });
+  fs.mkdirSync(outDir, { recursive: true });
+  assertNoSymlinkInside(root, outDir);
+  for (const entry of fs.readdirSync(outDir)) {
+    fs.rmSync(path.join(outDir, entry), { recursive: true, force: true });
   }
   const index = { schema: "tcg-packs-index-1", packs: [] };
   for (const { src, dst, packId, packVersion } of packs) {
@@ -292,23 +353,55 @@ function main() {
       rulesPath: `packs/${packId}/rules.es5.js`,
     });
   }
-  const tmp = path.join(OUT, ".index.json.tmp");
+  const tmp = path.join(outDir, ".index.json.tmp");
   try {
     fs.writeFileSync(tmp, JSON.stringify(index, null, 2) + "\n", {
       flag: "wx",
     });
-    fs.renameSync(tmp, path.join(OUT, "index.json"));
+    fs.renameSync(tmp, path.join(outDir, "index.json"));
   } finally {
     fs.rmSync(tmp, { force: true });
   }
-  console.log(
-    `Staged ${packs.length} pack(s) into .local-packs/: ${packs.map((p) => p.packId).join(", ")}`,
-  );
+  return {
+    outDir,
+    packs: packs.map((p) => ({
+      packId: p.packId,
+      packVersion: p.packVersion,
+    })),
+    index,
+  };
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(`STAGE_PACKS_FAILED: ${err?.message || err}`);
-  process.exitCode = 1;
+const isMain =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain) {
+  let opts;
+  try {
+    opts = parseStageArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`STAGE_CLI_ERROR: ${err?.message || err}`);
+    process.exit(2);
+  }
+  if (opts.help) {
+    console.log(
+      "Usage: [TCG_PACKS=dir1,dir2] node scripts/stage-packs.mjs [--out <dir>] [--skip-demo] [--help]\n" +
+        "Stages built demo-elements plus optional comma-separated external pack dist/ dirs into .local-packs/ (or --out).",
+    );
+    process.exit(0);
+  }
+  try {
+    const result = stagePacks({
+      outDir: opts.outDir,
+      skipDemo: opts.skipDemo,
+    });
+    const relOut = path.relative(DEFAULT_ROOT, result.outDir) || result.outDir;
+    console.log(
+      `Staged ${result.packs.length} pack(s) into ${relOut}/: ${result.packs.map((p) => p.packId).join(", ")}`,
+    );
+  } catch (err) {
+    console.error(`STAGE_PACKS_FAILED: ${err?.message || err}`);
+    process.exitCode = 1;
+  }
 }

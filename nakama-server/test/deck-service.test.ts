@@ -756,5 +756,105 @@ describe("deck versions and paging", () => {
     });
     assert.equal(mixPage.decks.length, 5);
     assert.equal(mixPage.cursor, undefined);
+
+    // Filtered listUserDecksPage executes <=1 storageList call with 190 other-pack decks
+    registerSecondaryPack(h, { packId: "other-bulk", withPreset: true });
+    for (let i = 0; i < 190; i++) {
+      saveUserDeck(h.nk, "u-perf", {
+        deckId: `ob-${i}`,
+        packId: "other-bulk",
+        formatId: "alt-1v1",
+        deck: { sections: { main: ["ALT-1"] } },
+      });
+    }
+    for (let i = 0; i < 10; i++) {
+      saveUserDeck(h.nk, "u-perf", {
+        deckId: `de-${i}`,
+        packId: "demo-elements",
+        formatId: "demo-1v1",
+        deck: ember,
+      });
+    }
+    let perfListCalls = 0;
+    const realList = h.nk.storageList;
+    h.nk.storageList = (...args) => {
+      perfListCalls++;
+      return realList(...args);
+    };
+    const perfPage = listUserDecksPage(h.nk, "u-perf", {
+      packId: "demo-elements",
+      limit: 50,
+    });
+    h.nk.storageList = realList;
+    assert.equal(perfPage.decks.length, 10);
+    assert.equal(perfListCalls, 1);
+
+    // Legacy tcg_decks rows remain readable, deletable, and CAS-migratable via expectedVersion
+    const legAck = h.nk.storageWrite([
+      {
+        collection: "tcg_decks",
+        key: "demo-elements__leg-1",
+        userId: "u-legacy",
+        value: {
+          deckId: "leg-1",
+          packId: "demo-elements",
+          formatId: "demo-1v1",
+          name: "Legacy",
+          deck: ember,
+          legal: true,
+          validationErrors: [],
+          updatedAtMs: 500,
+        },
+        permissionRead: 1,
+        permissionWrite: 0,
+      },
+    ])[0]!;
+    assert.deepEqual(
+      resolveDeckSelection(h.nk, "u-legacy", "demo-elements", "demo-1v1", {
+        deckId: "leg-1",
+      }),
+      ember,
+    );
+    const legList = listUserDecksPage(h.nk, "u-legacy", {
+      packId: "demo-elements",
+    });
+    assert.deepEqual(
+      legList.decks.map((d) => d.deckId),
+      ["leg-1"],
+    );
+    assert.throws(
+      () =>
+        saveUserDeck(h.nk, "u-legacy", {
+          deckId: "leg-1",
+          packId: "demo-elements",
+          formatId: "demo-1v1",
+          deck: ember,
+          expectedVersion: "wrong-ver",
+        }),
+      /version check failed/,
+    );
+    const migrated = saveUserDeck(h.nk, "u-legacy", {
+      deckId: "leg-1",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "Migrated",
+      deck: ember,
+      expectedVersion: legAck.version,
+    });
+    assert.equal(migrated.name, "Migrated");
+    assert.equal(
+      h.storage.has("u-legacy::tcg_decks::demo-elements__leg-1"),
+      false,
+    );
+    assert.equal(
+      deleteUserDeck(
+        h.nk,
+        "u-legacy",
+        "demo-elements",
+        "leg-1",
+        migrated.version,
+      ).deleted,
+      true,
+    );
   });
 });

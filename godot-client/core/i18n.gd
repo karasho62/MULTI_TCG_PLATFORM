@@ -191,6 +191,9 @@ const UI_STRINGS: Dictionary = {
 	"replay.initial_state": {"en": "Initial Match State", "ja": "初期盤面", "zh": "初始对局状态"},
 	"cosmetics.save_failed": {"en": "Settings save failed: %s", "ja": "設定の保存に失敗しました: %s", "zh": "保存设置失败: %s"},
 	"cosmetics.reloaded_art": {"en": "Cleared texture cache; loading art from: %s", "ja": "画像キャッシュを消去しました。読込先: %s", "zh": "已清除纹理缓存；正从此目录加载卡图: %s"},
+	"cosmetics.reduced_motion": {"en": "Reduce Tabletop Motion & Animations", "ja": "テーブル演出・アニメーションを軽減", "zh": "减弱桌面动效与动画"},
+	"app.dismiss_error": {"en": "Dismiss error", "ja": "エラーを閉じる", "zh": "关闭错误提示"},
+	"table.choose_action": {"en": "Choose action:", "ja": "アクションを選択:", "zh": "选择操作："},
 }
 
 func set_locale(locale: String) -> void:
@@ -204,14 +207,28 @@ func tr_key(key: String) -> String:
 	return key
 
 func resolve_text(val: Variant) -> String:
+	if val == null:
+		return ""
 	if val is String:
 		return val
 	if val is Dictionary:
 		var d: Dictionary = val
-		if current_locale == "ja" and d.has("ja") and str(d["ja"]) != "":
-			return str(d["ja"])
-		if current_locale == "zh" and d.has("zh") and str(d["zh"]) != "":
-			return str(d["zh"])
-		if d.has("en"):
-			return str(d["en"])
-	return str(val)
+		if current_locale == "ja":
+			var ja_s := TcgUtils.as_nonempty_string(d.get("ja"))
+			if ja_s != "":
+				return ja_s
+		if current_locale == "zh":
+			var zh_s := TcgUtils.as_nonempty_string(d.get("zh"))
+			if zh_s != "":
+				return zh_s
+		var en_s := TcgUtils.as_nonempty_string(d.get("en"))
+		if en_s != "":
+			return en_s
+		var keys := d.keys()
+		keys.sort()
+		for k in keys:
+			var fallback_s := TcgUtils.as_nonempty_string(d.get(k))
+			if fallback_s != "":
+				return fallback_s
+		return ""
+	return TcgUtils.as_string(val)

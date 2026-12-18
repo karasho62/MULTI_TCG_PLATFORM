@@ -262,6 +262,32 @@ func show_prompt(
 		_sync_checkboxes()
 		_update_submit_state()
 	_scroll.custom_minimum_size.y = minf(220, 44 * _options_box.get_child_count())
+	if not same and is_inside_tree():
+		call_deferred("_focus_default_control", pid)
+
+func _focus_default_control(expected_pid: String) -> void:
+	if not visible or not is_inside_tree() or not is_visible_in_tree():
+		return
+	if TcgUtils.as_nonempty_string(_prompt.get("promptId")) != expected_pid:
+		return
+	if _options_box.get_child_count() > 0:
+		var first_ctrl := _options_box.get_child(0) as Control
+		if first_ctrl != null and first_ctrl.visible:
+			first_ctrl.grab_focus()
+	elif _submit_btn.visible and not _submit_btn.disabled:
+		_submit_btn.grab_focus()
+	elif _cancel_btn.visible:
+		_cancel_btn.grab_focus()
+
+func _input(event: InputEvent) -> void:
+	if not visible or not is_visible_in_tree() or not _cancel_btn.visible or not (event is InputEventKey):
+		return
+	var key := event as InputEventKey
+	if key.pressed and not key.echo and key.keycode == KEY_ESCAPE:
+		prompt_cancelled.emit(TcgUtils.as_nonempty_string(_prompt.get("promptId")))
+		var vp := get_viewport()
+		if vp != null:
+			vp.set_input_as_handled()
 
 func toggle_board_candidate(ref: Dictionary) -> bool:
 	if not visible or not _allow_manual or _max_n <= 0 or _position(_candidates, ref) < 0:

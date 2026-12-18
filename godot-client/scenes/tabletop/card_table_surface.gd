@@ -33,11 +33,22 @@ var _last_highlight_ids: Dictionary = {}
 var _i18n: TcgI18n
 var _assets: PackAssetLoader
 var _cosmetics: CosmeticsManager
+var render_count: int = 0
+var _last_rendered_revision: int = -1
+var _last_rendered_match_id: String = ""
+var _last_rendered_viewer_key: String = ""
+var _card_views_by_key: Dictionary = {}
+var _pending_drop_actions: bool = false
+var _targeting_active: bool = false
 
 func _init() -> void:
 	size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_build_layout()
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_EXIT_TREE or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree()):
+		_clear_pending_selections()
 
 func set_interaction_locked(locked: bool) -> void:
 	_interaction_locked = locked
@@ -50,6 +61,10 @@ func clear_board() -> void:
 	_current_legal_by_source.clear()
 	_last_selected_refs.clear()
 	_last_highlight_ids.clear()
+	_card_views_by_key.clear()
+	_last_rendered_revision = -1
+	_last_rendered_match_id = ""
+	_last_rendered_viewer_key = ""
 	_prompt_active = false
 	_clear_pending_selections()
 	_direction_badge.text = ""
@@ -66,6 +81,15 @@ func _scroll_row(row: Control) -> ScrollContainer:
 	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scroll.follow_focus = true
 	scroll.add_child(row)
+	scroll.gui_input.connect(func(ev: InputEvent) -> void:
+		if ev is InputEventMouseButton and ev.pressed and (ev.button_index == MOUSE_BUTTON_WHEEL_UP or ev.button_index == MOUSE_BUTTON_WHEEL_DOWN):
+			var content_w := row.get_combined_minimum_size().x
+			if content_w > scroll.size.x + 1.0:
+				var step := 48
+				var delta := step if ev.button_index == MOUSE_BUTTON_WHEEL_DOWN else -step
+				scroll.scroll_horizontal = clampi(scroll.scroll_horizontal + delta, 0, int(maxf(0.0, content_w - scroll.size.x)))
+				scroll.accept_event()
+	)
 	return scroll
 
 func _build_layout() -> void:
@@ -145,8 +169,9 @@ func _build_layout() -> void:
 		TcgThemeFactory.make_panel_style(Color("#0c1422"), TcgThemeFactory.BORDER_SUBTLE, 8, 1, 6),
 	)
 	var hand_scroll := ScrollContainer.new()
-	hand_scroll.custom_minimum_size = Vector2(0, 178)
+	hand_scroll.custom_minimum_size = Vector2(0, 184)
 	hand_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	hand_scroll.follow_focus = true
 	_hand_row = HBoxContainer.new()
 	_hand_row.add_theme_constant_override("separation", 6)
 	hand_scroll.add_child(_hand_row)
@@ -165,6 +190,21 @@ func render_projection(
 	if projection.is_empty():
 		clear_board()
 		return
+	var rev := TcgUtils.as_int(projection.get("revision"), -1)
+	var mid := TcgUtils.as_string(projection.get("matchId", ""))
+	var viewer := TcgUtils.as_dict(projection.get("viewer"))
+	var viewer_key := "%s:%s" % [TcgUtils.as_string(viewer.get("kind", "")), str(viewer.get("seatIndex", ""))]
+	var same_rev_sync := (
+		not prompt_active
+		and not _prompt_active
+		and rev >= 0
+		and rev == _last_rendered_revision
+		and mid == _last_rendered_match_id
+		and viewer_key == _last_rendered_viewer_key
+	)
+	_last_rendered_revision = rev
+	_last_rendered_match_id = mid
+	_last_rendered_viewer_key = viewer_key
 	_current_projection = projection
 	_i18n = i18n
 	_assets = assets
@@ -172,14 +212,27 @@ func render_projection(
 	_prompt_active = prompt_active
 	_last_selected_refs = selected_refs.duplicate()
 	_last_highlight_ids = highlight_candidate_ids.duplicate()
-	_clear_pending_selections()
-
 	_index_legal_actions(projection)
+	if not same_rev_sync:
+		_clear_pending_selections()
+	elif not _pending_targeted_action.is_empty():
+		var src_key := TcgUtils.ref_key(_pending_targeted_action.get("sourceRef"))
+		var kind := TcgUtils.as_string(_pending_targeted_action.get("intentKind", ""))
+		var still_legal := false
+		for act in _current_legal_by_source.get(src_key, []):
+			if act is Dictionary and TcgUtils.as_string(act.get("intentKind", "")) == kind:
+				_pending_targeted_action = act
+				still_legal = true
+				break
+		if not still_legal:
+			_clear_pending_selections()
 	_rebuild_board_ui()
 
 func _rebuild_board_ui() -> void:
 	if _current_projection.is_empty() or _cosmetics == null or _i18n == null or _assets == null:
 		return
+	render_count += 1
+	_card_views_by_key.clear()
 	var projection := _current_projection
 	var mat := _cosmetics.get_playmat()
 	_bg.add_theme_stylebox_override("panel", TcgThemeFactory.make_panel_style(mat["bg"], mat["border"], 8, 1, 8))
@@ -296,6 +349,8 @@ func _rebuild_board_ui() -> void:
 							)
 							cv.card_hovered.connect(func(e: Dictionary, m: Dictionary) -> void: entity_hovered.emit(e, m))
 							cv.card_clicked.connect(_on_board_card_clicked)
+							if ref_id != "":
+								_card_views_by_key[ref_id] = cv
 							_teammate_hand_row.add_child(cv)
 	var title_lbl := _teammate_hand_panel.find_child("MateTitle", true, false) as Label
 	if title_lbl and not mate_summaries.is_empty():
@@ -334,6 +389,8 @@ func _rebuild_board_ui() -> void:
 					cv.card_hovered.connect(func(e: Dictionary, m: Dictionary) -> void: entity_hovered.emit(e, m))
 					cv.card_clicked.connect(_on_hand_card_clicked)
 					cv.card_dropped_on_entity.connect(_on_card_dropped_on_entity)
+					if ref_id != "":
+						_card_views_by_key[ref_id] = cv
 					_hand_row.add_child(cv)
 
 func _is_highlighted(ref: Variant, ids: Dictionary) -> bool:
@@ -362,9 +419,7 @@ func _is_team_eliminated(projection: Dictionary, team_seats: Array) -> bool:
 	return true
 
 func _team_base_info(projection: Dictionary, owner_seat: String, team_id: String, field_specs: Dictionary) -> Dictionary:
-	var base_zone := {} if field_specs.has("base") else _find_zone(projection, "base", owner_seat, team_id)
-	if base_zone.is_empty() and not field_specs.has("bastion"):
-		base_zone = _find_zone(projection, "bastion", owner_seat, team_id)
+	var base_zone := {} if field_specs.has("base") else _find_anchored_zone(projection, "base", ["base", "bastion"], owner_seat, team_id)
 	var base_hidden := TcgUtils.is_zone_concealed(projection, base_zone)
 	var base_ents := [] if base_hidden else TcgUtils.as_array(base_zone.get("entities")).filter(func(e: Variant) -> bool: return e is Dictionary)
 	var no_base_lbl := _i18n.tr_key("table.no_base") if _i18n != null else "No Base"
@@ -388,7 +443,7 @@ func _build_team_header(
 ) -> Dictionary:
 	var t_id := TcgUtils.as_string(team.get("teamId", ""))
 	var t_seats := TcgUtils.as_array(team.get("seats", []))
-	var shield_zone := _find_zone(projection, "shields", owner_seat, t_id)
+	var shield_zone := _find_anchored_zone(projection, "shields", ["shields"], owner_seat, t_id)
 	var base_zone: Dictionary = base_info["zone"]
 	var sh_count := TcgUtils.as_int(shield_zone.get("count", 0))
 
@@ -457,14 +512,11 @@ func _build_seat_trays(projection: Dictionary, team_seats: Array, field_specs: D
 	trays.add_theme_constant_override("separation", 12)
 	for s_idx in team_seats:
 		var seat_i := TcgUtils.as_int(s_idx)
-		var res_z := _find_zone(projection, "resources", TcgUtils.as_string(seat_i), "")
-		if res_z.is_empty():
-			res_z = _find_zone(projection, "mana", TcgUtils.as_string(seat_i), "")
-		var deck_z := _find_zone(projection, "deck", TcgUtils.as_string(seat_i), "")
-		var trash_z := _find_zone(projection, "trash", TcgUtils.as_string(seat_i), "")
-		if trash_z.is_empty():
-			trash_z = _find_zone(projection, "grave", TcgUtils.as_string(seat_i), "")
-		var hand_z := {} if field_specs.has("hand") else _find_zone(projection, "hand", TcgUtils.as_string(seat_i), "")
+		var seat_s := TcgUtils.as_string(seat_i)
+		var res_z := _find_anchored_zone(projection, "resources", ["resources", "mana"], seat_s, "")
+		var deck_z := _find_anchored_zone(projection, "deck", ["deck"], seat_s, "")
+		var trash_z := _find_anchored_zone(projection, "trash", ["trash", "grave"], seat_s, "")
+		var hand_z := {} if field_specs.has("hand") else _find_anchored_zone(projection, "hand", ["hand"], seat_s, "")
 
 		var active_res := 0
 		var ex_res := 0
@@ -557,7 +609,7 @@ func _build_field_row_group(
 		group.add_child(heading)
 	var strip := HBoxContainer.new()
 	strip.add_theme_constant_override("separation", 6)
-	strip.custom_minimum_size.y = 104 if _cosmetics.square_cards_mode else 162
+	strip.custom_minimum_size.y = 112 if _cosmetics.square_cards_mode else 172
 	for lead in leading_entities:
 		if lead is Dictionary:
 			strip.add_child(_field_card(lead, selected_ids, highlight_candidate_ids, false))
@@ -656,6 +708,8 @@ func _field_card(entity: Dictionary, selected: Dictionary, highlighted: Dictiona
 	card.card_hovered.connect(func(e: Dictionary, m: Dictionary) -> void: entity_hovered.emit(e, m))
 	card.card_clicked.connect(_on_board_card_clicked)
 	card.card_dropped_on_entity.connect(_on_card_dropped_on_entity)
+	if ref_id != "":
+		_card_views_by_key[ref_id] = card
 	return card
 
 func _index_legal_actions(projection: Dictionary) -> void:
@@ -706,6 +760,10 @@ func _clear_action_bar() -> void:
 func _clear_pending_selections() -> void:
 	_pending_attack_source = {}
 	_pending_targeted_action = {}
+	_pending_drop_actions = false
+	if _targeting_active:
+		_targeting_active = false
+		targeting_ended.emit()
 	_clear_action_bar()
 
 func _add_action_button(label: String, callback: Callable, primary: bool = true) -> void:
@@ -753,7 +811,18 @@ func begin_action_target_selection(act: Dictionary) -> void:
 		var idx := TcgUtils.as_int(seat)
 		_add_action_button((_i18n.tr_key("table.target_seat_named") if _i18n != null else "Target P%d") % (idx + 1), _submit_target.bind(act, "targetSeat", idx))
 	_add_cancel()
+	var source_key := TcgUtils.ref_key(act.get("sourceRef"))
+	var source_card: Control = _card_views_by_key.get(source_key) as Control if source_key != "" else null
+	if source_card != null and is_instance_valid(source_card):
+		var col := TcgThemeFactory.GLOW_ATTACK if act.get("intentKind") == "attack" else TcgThemeFactory.BORDER_ACCENT
+		_targeting_active = true
+		targeting_started.emit(source_card.get_global_rect().get_center(), col)
 	_rebuild_board_ui()
+	if _targeting_active and source_key != "":
+		var rebuilt_card: Control = _card_views_by_key.get(source_key) as Control
+		if rebuilt_card != null and is_instance_valid(rebuilt_card):
+			var col2 := TcgThemeFactory.GLOW_ATTACK if act.get("intentKind") == "attack" else TcgThemeFactory.BORDER_ACCENT
+			targeting_started.emit(rebuilt_card.get_global_rect().get_center(), col2)
 
 func _show_action_bar_choices(acts: Array) -> void:
 	_clear_pending_selections()
@@ -785,6 +854,8 @@ func _on_board_card_clicked(entity: Dictionary, meta: Dictionary) -> void:
 		if not _try_entity_target(_pending_actions(), ref):
 			_cancel_selection()
 		return
+	if _pending_drop_actions:
+		_clear_pending_selections()
 	var acts: Array = _current_legal_by_source.get(TcgUtils.ref_key(ref), [])
 	if acts.is_empty():
 		_clear_action_bar()
@@ -823,11 +894,17 @@ func _on_card_dropped_on_entity(drag_payload: Dictionary, target_entity: Diction
 		_submit_target(matches[0], "targetRef", target_ref)
 	elif matches.size() > 1:
 		_clear_pending_selections()
+		_pending_drop_actions = true
 		_action_bar.visible = true
 		for act in matches:
 			var kind := TcgUtils.as_string(act.get("intentKind"))
 			var label := _i18n.resolve_text(act.get("label", kind)) if _i18n else kind
 			_add_action_button(label, _submit_target.bind(act, "targetRef", target_ref))
+		var hint := Label.new()
+		hint.text = _i18n.tr_key("table.choose_action") if _i18n != null and _i18n.tr_key("table.choose_action") != "table.choose_action" else "Choose action:"
+		hint.add_theme_font_size_override("font_size", 11)
+		hint.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
+		_action_bar.add_child(hint)
 		_add_cancel()
 
 func trigger_attack_against_team(team_id: String) -> void:
@@ -845,15 +922,37 @@ func trigger_attack_against_team(team_id: String) -> void:
 func _build_intent(act: Dictionary) -> Dictionary:
 	return TcgUtils.build_action_intent(act, _cosmetics.smart_auto_pay if _cosmetics != null else true)
 
+func _find_anchored_zone(projection: Dictionary, anchor: String, fallback_ids: Array[String], seat_str: String, team_id: String) -> Dictionary:
+	var candidate_ids: Array[String] = []
+	for spec in TcgUtils.as_array(TcgUtils.as_dict(projection.get("topology")).get("cardZones")):
+		if not spec is Dictionary:
+			continue
+		if TcgUtils.as_string(spec.get("anchor", "")) == anchor:
+			var zid := TcgUtils.as_nonempty_string(spec.get("zoneId"))
+			if zid != "" and not candidate_ids.has(zid):
+				candidate_ids.append(zid)
+	for zid in candidate_ids:
+		var found := _find_zone(projection, zid, seat_str, team_id)
+		if not found.is_empty():
+			return found
+	for fid in fallback_ids:
+		if not candidate_ids.has(fid):
+			var found := _find_zone(projection, fid, seat_str, team_id)
+			if not found.is_empty():
+				return found
+	return {}
+
 func _find_zone(projection: Dictionary, zone_id: String, seat_str: String, team_id: String) -> Dictionary:
 	for z in TcgUtils.as_array(projection.get("zones", [])):
 		if not z is Dictionary:
 			continue
 		if TcgUtils.as_string(z.get("zoneId", "")) != zone_id:
 			continue
-		if team_id != "" and TcgUtils.as_string(z.get("teamId", "")) == team_id:
+		var z_team := TcgUtils.as_nonempty_string(z.get("teamId"))
+		var z_seat := TcgUtils.as_int(z.get("ownerSeat"), -1)
+		if team_id != "" and z_team == team_id and (seat_str == "" or z_seat < 0 or z_seat == TcgUtils.as_int(seat_str, -2)):
 			return z
-		if seat_str != "" and (team_id == "" or TcgUtils.as_nonempty_string(z.get("teamId")) == "") and TcgUtils.as_int(z.get("ownerSeat"), -1) == TcgUtils.as_int(seat_str, -2):
+		if seat_str != "" and (team_id == "" or z_team == "") and z_seat == TcgUtils.as_int(seat_str, -2):
 			return z
 	return {}
 

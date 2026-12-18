@@ -222,9 +222,11 @@ export function resumeContinuation(
       value = answer;
     else return false;
   } else {
-    const refs: EntityRef[] = [];
+    if (!canceled && !Array.isArray(answer)) return false;
+    const refs: EntityRef[] = canceled
+      ? []
+      : new Array((answer as unknown[]).length);
     if (!canceled) {
-      if (!Array.isArray(answer)) return false;
       const pool =
         prompt.kind === "pay_cost" ? prompt.poolRefs : prompt.candidateRefs;
       if (answer.length === 0) {
@@ -240,14 +242,51 @@ export function resumeContinuation(
           : answer.length < prompt.min || answer.length > prompt.max
       )
         return false;
-      const seen: Record<string, boolean> = Object.create(null);
-      for (const item of answer) {
-        if (!isEntityRef(item) || !pool.some((ref) => sameEntityRef(ref, item)))
-          return false;
+      const useMap = typeof Map === "function";
+      let poolMap: Map<string, boolean> | null = null;
+      let poolObj: Record<string, boolean> | null = null;
+      if (pool.length > 8) {
+        if (useMap) {
+          poolMap = new Map<string, boolean>();
+          for (let k = 0; k < pool.length; k++) {
+            const ref = pool[k]!;
+            poolMap.set(`${ref.entityId}@${ref.generation}`, true);
+          }
+        } else {
+          poolObj = Object.create(null);
+          for (let k = 0; k < pool.length; k++) {
+            const ref = pool[k]!;
+            poolObj![`${ref.entityId}@${ref.generation}`] = true;
+          }
+        }
+      }
+      const seenMap =
+        useMap && answer.length > 8 ? new Map<string, boolean>() : null;
+      const seenObj =
+        !seenMap && answer.length > 8 ? Object.create(null) : null;
+      for (let i = 0; i < answer.length; i++) {
+        const item = answer[i];
+        if (!isEntityRef(item)) return false;
         const key = `${item.entityId}@${item.generation}`;
-        if (seen[key]) return false;
-        seen[key] = true;
-        refs.push({ entityId: item.entityId, generation: item.generation });
+        if (poolMap) {
+          if (!poolMap.has(key)) return false;
+        } else if (poolObj) {
+          if (!poolObj[key]) return false;
+        } else if (!pool.some((ref) => sameEntityRef(ref, item))) {
+          return false;
+        }
+        if (seenMap) {
+          if (seenMap.has(key)) return false;
+          seenMap.set(key, true);
+        } else if (seenObj) {
+          if (seenObj[key]) return false;
+          seenObj[key] = true;
+        } else {
+          for (let j = 0; j < i; j++) {
+            if (sameEntityRef(refs[j]!, item)) return false;
+          }
+        }
+        refs[i] = { entityId: item.entityId, generation: item.generation };
       }
     }
     value = refs;

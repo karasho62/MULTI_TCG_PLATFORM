@@ -7,13 +7,16 @@ extends RefCounted
 
 signal textures_cleared
 
+const MIN_IMAGE_DIM := 48
 const MAX_IMAGE_DIM := 2048
+const MAX_PACK_FILE_BYTES := 33554432
 const TEXT_RENDER_PREFIX := "MultiTCG.local-render"
 
 var max_texture_cache_entries: int = 256
-var _cache_order: Array[String] = []
+var max_miss_cache_entries: int = 256
 var _packs: Dictionary = {} # packId -> clientPack dict
-var _texture_cache: Dictionary = {} # cacheKey -> Texture2D | null
+var _texture_cache: Dictionary = {} # cacheKey -> Texture2D (insertion-ordered LRU)
+var _miss_cache: Dictionary = {} # cacheKey -> true (isolated negative cache)
 var asset_root: String = "user://asset-packs"
 
 func register_client_pack(client_pack: Dictionary) -> bool:
@@ -21,17 +24,31 @@ func register_client_pack(client_pack: Dictionary) -> bool:
 	var pack_id := TcgUtils.as_nonempty_string(manifest.get("packId"))
 	if pack_id == "":
 		return false
+	if client_pack.has("catalog"):
+		var catalog: Variant = client_pack.get("catalog")
+		if not (catalog is Dictionary):
+			return false
+		if (catalog as Dictionary).has("cards") and not ((catalog as Dictionary).get("cards") is Dictionary):
+			return false
 	_packs[pack_id] = client_pack
 	return true
 
 func load_client_pack_file(file_path: String) -> Dictionary:
 	if not FileAccess.file_exists(file_path):
+		push_warning("Client pack file not found: %s" % file_path)
 		return {}
-	var raw := FileAccess.get_file_as_string(file_path)
+	var file := FileAccess.open(file_path, FileAccess.READ)
+	if file == null:
+		push_warning("Failed to open client pack file: %s" % file_path)
+		return {}
+	if file.get_length() > MAX_PACK_FILE_BYTES:
+		push_warning("Client pack file exceeds %d bytes: %s" % [MAX_PACK_FILE_BYTES, file_path])
+		return {}
+	var raw := file.get_as_text()
 	var parsed: Variant = JSON.parse_string(raw)
-	if parsed is Dictionary:
-		register_client_pack(parsed)
+	if parsed is Dictionary and register_client_pack(parsed):
 		return parsed
+	push_warning("Invalid client pack JSON structure: %s" % file_path)
 	return {}
 
 func get_pack(pack_id: String) -> Dictionary:
@@ -94,15 +111,31 @@ func get_card_texture(pack_id: String, card_id: String, alt_art_override: String
 	var root_abs := root_clean.simplify_path().trim_suffix("/")
 	var cache_key := "%s/%s/%s" % [root_abs, ns, art_key]
 	if _texture_cache.has(cache_key):
-		_cache_order.erase(cache_key)
-	else:
-		_texture_cache[cache_key] = _load_texture(root_abs, ns, art_key)
-	_cache_order.append(cache_key)
-	while _cache_order.size() > maxi(1, max_texture_cache_entries):
-		_texture_cache.erase(_cache_order.pop_front())
-	return _texture_cache[cache_key]
+		var cached_tex: Texture2D = _texture_cache[cache_key]
+		_texture_cache.erase(cache_key)
+		_texture_cache[cache_key] = cached_tex
+		return cached_tex
+	if _miss_cache.has(cache_key):
+		_miss_cache.erase(cache_key)
+		_miss_cache[cache_key] = true
+		return null
+	var loaded := _load_texture(root_abs, ns, art_key)
+	if loaded != null:
+		_texture_cache[cache_key] = loaded
+		while _texture_cache.size() > maxi(1, max_texture_cache_entries):
+			var oldest_key: Variant = _texture_cache.keys()[0]
+			_texture_cache.erase(oldest_key)
+		return loaded
+	_miss_cache[cache_key] = true
+	while _miss_cache.size() > maxi(1, max_miss_cache_entries):
+		var oldest_miss: Variant = _miss_cache.keys()[0]
+		_miss_cache.erase(oldest_miss)
+	return null
 
 func _load_texture(root_abs: String, ns: String, art_key: String) -> Texture2D:
+	var parent_dir := DirAccess.open(root_abs.get_base_dir())
+	if parent_dir != null and parent_dir.is_link(root_abs.get_file()):
+		return null
 	var dir := DirAccess.open(root_abs)
 	if dir == null:
 		return null
@@ -112,22 +145,74 @@ func _load_texture(root_abs: String, ns: String, art_key: String) -> Texture2D:
 		if dir.is_link(parent):
 			return null
 		parent = parent.path_join(segment)
-	for ext in [".png", ".webp", ".jpg"]:
+	for ext in [".png", ".webp", ".jpg", ".jpeg"]:
 		var candidate_abs := ("%s/%s/%s%s" % [root_abs, ns, art_key, ext]).simplify_path()
 		if not candidate_abs.begins_with(root_abs + "/") or dir.is_link(candidate_abs):
 			continue
 		if not FileAccess.file_exists(candidate_abs):
 			continue
+		var header_dims := _peek_image_dimensions(candidate_abs, ext)
+		if header_dims != Vector2i.ZERO:
+			if (header_dims.x < MIN_IMAGE_DIM or header_dims.x > MAX_IMAGE_DIM
+					or header_dims.y < MIN_IMAGE_DIM or header_dims.y > MAX_IMAGE_DIM):
+				continue
 		var img := Image.new()
 		if img.load(candidate_abs) != OK:
 			continue
-		if (img.get_width() > 0 and img.get_width() <= MAX_IMAGE_DIM
-				and img.get_height() > 0 and img.get_height() <= MAX_IMAGE_DIM):
+		if (img.get_width() >= MIN_IMAGE_DIM and img.get_width() <= MAX_IMAGE_DIM
+				and img.get_height() >= MIN_IMAGE_DIM and img.get_height() <= MAX_IMAGE_DIM):
 			var texture := ImageTexture.create_from_image(img)
-			if ext == ".jpg" and _has_text_render_comment(candidate_abs):
+			if ext in [".jpg", ".jpeg"] and _has_text_render_comment(candidate_abs):
 				texture.set_meta(&"text_render", true)
 			return texture
 	return null
+
+func _peek_image_dimensions(path: String, ext: String) -> Vector2i:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return Vector2i.ZERO
+	var length := file.get_length()
+	if ext == ".png":
+		if length < 24:
+			return Vector2i.ZERO
+		file.big_endian = true
+		var sig := file.get_buffer(8)
+		if sig != PackedByteArray([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]):
+			return Vector2i.ZERO
+		var ihdr_len := file.get_32()
+		var ihdr_tag := file.get_buffer(4)
+		if ihdr_len < 8 or ihdr_tag != "IHDR".to_ascii_buffer():
+			return Vector2i.ZERO
+		return Vector2i(int(file.get_32()), int(file.get_32()))
+	if ext in [".jpg", ".jpeg"]:
+		if length < 4:
+			return Vector2i.ZERO
+		file.big_endian = true
+		if file.get_16() != 0xffd8:
+			return Vector2i.ZERO
+		while file.get_position() + 2 <= length:
+			if file.get_8() != 0xff:
+				break
+			var marker := file.get_8()
+			while marker == 0xff and file.get_position() < length:
+				marker = file.get_8()
+			if marker == 0xff or marker == 0xda or marker == 0xd9:
+				break
+			if marker == 0x01 or (marker >= 0xd0 and marker <= 0xd8):
+				continue
+			if file.get_position() + 2 > length:
+				break
+			var size := file.get_16() - 2
+			var next := file.get_position() + size
+			if size < 0 or next > length:
+				break
+			if marker in [0xc0, 0xc1, 0xc2, 0xc3] and size >= 5:
+				file.get_8() # precision
+				var h := int(file.get_16())
+				var w := int(file.get_16())
+				return Vector2i(w, h)
+			file.seek(next)
+	return Vector2i.ZERO
 
 static func is_text_render(texture: Texture2D) -> bool:
 	return texture != null and texture.has_meta(&"text_render")
@@ -159,13 +244,20 @@ func _has_text_render_comment(path: String) -> bool:
 		var next := file.get_position() + size
 		if size < 0 or next > length:
 			break
-		if marker == 0xfe and size >= TEXT_RENDER_PREFIX.length():
-			if file.get_buffer(TEXT_RENDER_PREFIX.length()) == TEXT_RENDER_PREFIX.to_ascii_buffer():
-				return true
+		var marker_prefix := TEXT_RENDER_PREFIX + ".v1:"
+		if marker_prefix == "":
+			return false
+		if marker == 0xfe and size >= marker_prefix.length():
+			var comment_bytes := file.get_buffer(size)
+			var comment_str := comment_bytes.get_string_from_utf8()
+			if comment_str.begins_with(marker_prefix):
+				var tail := comment_str.substr(marker_prefix.length()).strip_edges()
+				if tail != "":
+					return true
 		file.seek(next)
 	return false
 
 func clear_texture_cache() -> void:
 	_texture_cache.clear()
-	_cache_order.clear()
+	_miss_cache.clear()
 	textures_cleared.emit()

@@ -13,33 +13,65 @@ var last_save_error: int = OK
 
 var locale: String = "en"
 var square_cards_mode: bool = false
+var reduced_motion: bool = false
 var playmat_id: String = "midnight_grid"
 var sleeve_id: String = "obsidian_hex"
 var smart_auto_pay: bool = true
 var sfx_muted: bool = false
 var custom_asset_root: String = "user://asset-packs"
 
+func _reset_defaults() -> void:
+	locale = "en"
+	square_cards_mode = false
+	reduced_motion = false
+	playmat_id = "midnight_grid"
+	sleeve_id = "obsidian_hex"
+	smart_auto_pay = true
+	sfx_muted = false
+	custom_asset_root = "user://asset-packs"
+
+static func _sanitize_asset_root(raw_path: String) -> String:
+	var cleaned := raw_path.strip_edges()
+	while cleaned.length() > 1 and cleaned.ends_with("/") and not cleaned.ends_with("://"):
+		cleaned = cleaned.trim_suffix("/")
+	if cleaned == "":
+		return "user://asset-packs"
+	for i in cleaned.length():
+		var code := cleaned.unicode_at(i)
+		if code < 32 or (code >= 127 and code <= 159):
+			return "user://asset-packs"
+	var check_body := cleaned
+	if check_body.begins_with("user://"):
+		check_body = check_body.substr(7)
+	elif check_body.begins_with("res://"):
+		check_body = check_body.substr(6)
+	for seg in check_body.replace("\\", "/").split("/", false):
+		if seg == "..":
+			return "user://asset-packs"
+	return cleaned
+
 func load_settings() -> void:
+	_reset_defaults()
 	var cfg := ConfigFile.new()
 	if cfg.load(settings_path) != OK:
 		return
-	var loc := TcgUtils.as_nonempty_string(cfg.get_value("ui", "locale", "en"))
+	var loc := TcgUtils.as_nonempty_string(cfg.get_value("ui", "locale", "en")).strip_edges().to_lower()
 	var pm := TcgUtils.as_nonempty_string(cfg.get_value("cosmetics", "playmat_id", "midnight_grid"))
 	var sl := TcgUtils.as_nonempty_string(cfg.get_value("cosmetics", "sleeve_id", "obsidian_hex"))
 	locale = loc if TcgI18n.LOCALES.has(loc) else "en"
 	playmat_id = pm if TcgThemeFactory.PLAYMAT_THEMES.has(pm) else "midnight_grid"
 	sleeve_id = sl if TcgThemeFactory.SLEEVE_THEMES.has(sl) else "obsidian_hex"
 	square_cards_mode = TcgUtils.as_bool(cfg.get_value("ui", "square_cards_mode", false))
+	reduced_motion = TcgUtils.as_bool(cfg.get_value("ui", "reduced_motion", false))
 	smart_auto_pay = TcgUtils.as_bool(cfg.get_value("gameplay", "smart_auto_pay", true), true)
 	sfx_muted = TcgUtils.as_bool(cfg.get_value("audio", "sfx_muted", false))
-	custom_asset_root = TcgUtils.as_nonempty_string(cfg.get_value("assets", "root", "")).strip_edges()
-	if custom_asset_root == "":
-		custom_asset_root = "user://asset-packs"
+	custom_asset_root = _sanitize_asset_root(TcgUtils.as_nonempty_string(cfg.get_value("assets", "root", "")))
 
 func save_settings() -> void:
 	var cfg := ConfigFile.new()
 	cfg.set_value("ui", "locale", locale)
 	cfg.set_value("ui", "square_cards_mode", square_cards_mode)
+	cfg.set_value("ui", "reduced_motion", reduced_motion)
 	cfg.set_value("cosmetics", "playmat_id", playmat_id)
 	cfg.set_value("cosmetics", "sleeve_id", sleeve_id)
 	cfg.set_value("gameplay", "smart_auto_pay", smart_auto_pay)
@@ -48,19 +80,28 @@ func save_settings() -> void:
 	last_save_error = cfg.save(settings_path)
 	if last_save_error != OK:
 		push_warning("Failed to save settings to %s (err=%d)" % [settings_path, last_save_error])
+		return
 	cosmetics_changed.emit()
 
 func set_square_cards(enabled: bool) -> void:
+	if square_cards_mode == enabled:
+		return
 	square_cards_mode = enabled
 	save_settings()
 
+func set_reduced_motion(enabled: bool) -> void:
+	if reduced_motion == enabled:
+		return
+	reduced_motion = enabled
+	save_settings()
+
 func set_playmat(id: String) -> void:
-	if TcgThemeFactory.PLAYMAT_THEMES.has(id):
+	if TcgThemeFactory.PLAYMAT_THEMES.has(id) and playmat_id != id:
 		playmat_id = id
 		save_settings()
 
 func set_sleeve(id: String) -> void:
-	if TcgThemeFactory.SLEEVE_THEMES.has(id):
+	if TcgThemeFactory.SLEEVE_THEMES.has(id) and sleeve_id != id:
 		sleeve_id = id
 		save_settings()
 

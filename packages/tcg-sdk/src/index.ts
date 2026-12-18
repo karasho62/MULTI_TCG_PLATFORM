@@ -77,8 +77,12 @@ export function compareSemver(a: string, b: string): number {
   return x.length < y.length ? -1 : 1;
 }
 
+export type CompatSpec = EngineCompatSpec & {
+  maxSdkVersion?: string;
+};
+
 export function checkEngineCompat(
-  compat: EngineCompatSpec | undefined,
+  compat: CompatSpec | undefined,
   currentProtocol = PLATFORM_PROTOCOL_VERSION,
   currentSdk = SDK_API_VERSION,
 ): CompatCheckResult {
@@ -97,13 +101,17 @@ export function checkEngineCompat(
         `Protocol mismatch: pack requires ${compat.protocolVersion}, host provides ${currentProtocol}.`,
       );
     }
+    const minValid =
+      typeof compat.minSdkVersion === "string" &&
+      compat.minSdkVersion.trim().length > 0 &&
+      isValidSemver(compat.minSdkVersion);
     if (
       typeof compat.minSdkVersion !== "string" ||
       !compat.minSdkVersion.trim()
     )
       errors.push("Missing engineCompat.minSdkVersion");
     else {
-      if (!isValidSemver(compat.minSdkVersion)) {
+      if (!minValid) {
         errors.push(
           `Invalid minSdkVersion "${compat.minSdkVersion}": expected strict semver (e.g. "1.0.0").`,
         );
@@ -112,6 +120,33 @@ export function checkEngineCompat(
       } else if (compareSemver(currentSdk, compat.minSdkVersion) < 0) {
         errors.push(
           `SDK version too old: pack requires >= ${compat.minSdkVersion}, host provides ${currentSdk}.`,
+        );
+      }
+    }
+    if (compat.maxSdkVersion !== undefined) {
+      if (
+        typeof compat.maxSdkVersion !== "string" ||
+        !compat.maxSdkVersion.trim()
+      ) {
+        errors.push("Invalid engineCompat.maxSdkVersion");
+      } else if (!isValidSemver(compat.maxSdkVersion)) {
+        errors.push(
+          `Invalid maxSdkVersion "${compat.maxSdkVersion}": expected strict semver (e.g. "1.0.0").`,
+        );
+      } else if (
+        minValid &&
+        compareSemver(compat.maxSdkVersion, compat.minSdkVersion!) < 0
+      ) {
+        errors.push(
+          `Invalid SDK bounds: maxSdkVersion "${compat.maxSdkVersion}" is lower than minSdkVersion "${compat.minSdkVersion}".`,
+        );
+      } else if (!isValidSemver(currentSdk)) {
+        if (errors.indexOf("Invalid host SDK version") < 0) {
+          errors.push("Invalid host SDK version");
+        }
+      } else if (compareSemver(currentSdk, compat.maxSdkVersion) > 0) {
+        errors.push(
+          `SDK version too new: pack supports <= ${compat.maxSdkVersion}, host provides ${currentSdk}.`,
         );
       }
     }

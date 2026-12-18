@@ -54,11 +54,53 @@ export function findGodotBinary() {
   return null;
 }
 
+const GODOT_WATCHED_EXTS = new Set([
+  ".gd",
+  ".tscn",
+  ".tres",
+  ".import",
+  ".svg",
+]);
+
+function hasNewerProjectInput(dir, thresholdMs) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".")) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (hasNewerProjectInput(full, thresholdMs)) return true;
+    } else if (entry.isFile()) {
+      if (
+        entry.name === "project.godot" ||
+        GODOT_WATCHED_EXTS.has(path.extname(entry.name).toLowerCase())
+      ) {
+        if (fs.statSync(full).mtimeMs > thresholdMs) return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function needsGodotImport(projectDir = GODOT_PROJECT) {
+  if (process.env.GODOT_FORCE_IMPORT === "1") return true;
+  const classCache = path.join(
+    projectDir,
+    ".godot",
+    "global_script_class_cache.cfg",
+  );
+  const uidCache = path.join(projectDir, ".godot", "uid_cache.bin");
+  const classStat = fs.statSync(classCache, { throwIfNoEntry: false });
+  const uidStat = fs.statSync(uidCache, { throwIfNoEntry: false });
+  if (!classStat || !uidStat) return true;
+  const thresholdMs = Math.min(classStat.mtimeMs, uidStat.mtimeMs);
+  return hasNewerProjectInput(projectDir, thresholdMs);
+}
+
 export function runGodotScript({
   scriptResPath,
   expectedBanner,
   suiteName,
   timeoutMs = 120_000,
+  projectDir = GODOT_PROJECT,
 }) {
   if (
     typeof scriptResPath !== "string" ||
@@ -71,8 +113,8 @@ export function runGodotScript({
     console.error(`Invalid Godot timeoutMs: ${String(timeoutMs)}`);
     process.exit(1);
   }
-  if (!fs.existsSync(GODOT_PROJECT)) {
-    console.error(`Godot project directory not found: ${GODOT_PROJECT}`);
+  if (!fs.existsSync(projectDir)) {
+    console.error(`Godot project directory not found: ${projectDir}`);
     process.exit(1);
   }
   const found = findGodotBinary();
@@ -85,39 +127,44 @@ export function runGodotScript({
 
   console.log(`Using Godot: ${found.bin} (${found.version})`);
 
-  // Ensure class_name global script cache is imported on fresh checkouts.
-  const imp = spawnSync(
-    found.bin,
-    [
-      "--headless",
-      "--import",
-      "--quit",
-      "--path",
-      GODOT_PROJECT,
-      // Avoid macOS font lookup flooding the import pipe in headless environments.
-      ...(process.platform === "darwin" ? ["--text-driver", "Dummy"] : []),
-    ],
-    {
-      stdio: "pipe",
-      encoding: "utf8",
-      timeout: 60_000,
-    },
-  );
-  if (imp.error || imp.status !== 0) {
-    process.stdout.write(imp.stdout || "");
-    process.stderr.write(imp.stderr || "");
-    const reason =
-      imp.error?.code === "ETIMEDOUT"
-        ? "timed out after 60s"
-        : imp.error?.message || imp.signal || imp.status;
-    console.error(`Godot import failed (${reason}).`);
-    process.exit(imp.status || 1);
+  // Ensure class_name global script cache is imported when missing or stale.
+  if (needsGodotImport(projectDir)) {
+    const imp = spawnSync(
+      found.bin,
+      [
+        "--headless",
+        "--import",
+        "--quit",
+        "--path",
+        projectDir,
+        // Avoid macOS font lookup flooding the import pipe in headless environments.
+        ...(process.platform === "darwin" ? ["--text-driver", "Dummy"] : []),
+      ],
+      {
+        stdio: "pipe",
+        encoding: "utf8",
+        timeout: 60_000,
+        maxBuffer: 10 * 1024 * 1024,
+      },
+    );
+    if (imp.error || imp.status !== 0) {
+      process.stdout.write(imp.stdout || "");
+      process.stderr.write(imp.stderr || "");
+      const reason =
+        imp.error?.code === "ETIMEDOUT"
+          ? "timed out after 60s"
+          : imp.error?.message || imp.signal || imp.status;
+      console.error(`Godot import failed (${reason}).`);
+      process.exit(imp.status || 1);
+    }
+  } else {
+    console.log("Skipping Godot --import (.godot cache is up to date)");
   }
 
   const run = spawnSync(
     found.bin,
-    ["--headless", "--path", GODOT_PROJECT, "--script", scriptResPath],
-    { encoding: "utf8", timeout: timeoutMs },
+    ["--headless", "--path", projectDir, "--script", scriptResPath],
+    { encoding: "utf8", timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 },
   );
 
   process.stdout.write(run.stdout || "");

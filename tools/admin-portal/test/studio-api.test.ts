@@ -3457,4 +3457,630 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
       await new Promise<void>((r) => mockNk.close(() => r()));
     }
   });
+
+  test("Wave 7 (#312, #120, #278 Group A/B): authoring correctness, cache invalidation, paginated /drafts, and SSE ?offset=/Last-Event-ID resume", async () => {
+    const w7Dir = path.join(tmpRoot, "w7-authoring-pack");
+    createFixturePack(w7Dir, { packId: "fixture-w7" });
+
+    // Configure hooks and a targeted test command without any *.test.ts files on disk.
+    const hookScript = path.join(w7Dir, "hooks.mjs");
+    fs.writeFileSync(
+      hookScript,
+      [
+        'import fs from "node:fs";',
+        "const mode = process.argv[2];",
+        'if (mode === "unlink-drafts") {',
+        '  try { fs.unlinkSync("authoring/drafts.json"); } catch {}',
+        '  process.stdout.write("compile-hook-ran\\n");',
+        "  process.exit(0);",
+        "}",
+        'if (mode === "targeted-test") {',
+        '  fs.writeFileSync("targeted-test-ok.txt", "ok\\n");',
+        '  process.stdout.write("targeted-test-passed\\n");',
+        "  process.exit(0);",
+        "}",
+        'if (mode === "stream-fetch") {',
+        '  process.stdout.write("chunk-alpha-01\\n");',
+        "  setTimeout(() => {",
+        '    process.stdout.write("chunk-beta-02\\n");',
+        "    setTimeout(() => {",
+        '      process.stdout.write("chunk-gamma-03\\n");',
+        "      process.exit(0);",
+        "    }, 120);",
+        "  }, 120);",
+        "}",
+      ].join("\n"),
+    );
+    fs.writeFileSync(
+      path.join(w7Dir, "studio.config.json"),
+      JSON.stringify(
+        {
+          schema: "tcg-pack-studio-1",
+          packId: "fixture-w7",
+          commands: {
+            test: "node hooks.mjs targeted-test",
+          },
+          hooks: {
+            fetch: {
+              command: "node hooks.mjs stream-fetch",
+              outputMode: "stream",
+            },
+            compile: {
+              command: "node hooks.mjs unlink-drafts",
+              outputMode: "stream",
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    const mountRes = await fetchJson<{ packId: string }>(
+      baseUrl,
+      "/api/packs/mount",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: w7Dir }),
+      },
+    );
+    assert.equal(mountRes.status, 201);
+    const pack = app.registry.getDiscoveredPack("fixture-w7");
+    assert.ok(pack);
+
+    try {
+      // 1. PUT /drafts/:cardId returns revision, currentDigest, staleDigest
+      const saveRes = await fetchJson<{
+        cardId: string;
+        status: string;
+        revision: number;
+        currentDigest: string;
+        staleDigest: boolean;
+        sourceDigest: string;
+      }>(baseUrl, "/api/packs/fixture-w7/drafts/FX-001", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          status: "verified",
+          declarativeSpec: { triggers: [] },
+          scriptSnippet: "export const FX_001 = {};",
+        }),
+      });
+      assert.equal(saveRes.status, 200);
+      assert.equal(saveRes.data.cardId, "FX-001");
+      assert.equal(typeof saveRes.data.revision, "number");
+      assert.ok(saveRes.data.revision >= 1);
+      assert.equal(saveRes.data.staleDigest, false);
+      assert.equal(saveRes.data.currentDigest, saveRes.data.sourceDigest);
+
+      // 2. #312 item 1: batchVerifyDrafts normalizes missing manualOverrides on disk
+      const draftsPath = path.join(w7Dir, "authoring", "drafts.json");
+      const rawStore = JSON.parse(fs.readFileSync(draftsPath, "utf8")) as {
+        schema: string;
+        packId: string;
+        updatedAt: string;
+        revision: number;
+        drafts: Record<string, Record<string, unknown>>;
+      };
+      const existingDraft = rawStore.drafts["FX-001"]!;
+      const noManualOverrides = { ...existingDraft };
+      delete noManualOverrides.manualOverrides;
+      noManualOverrides.status = "draft";
+      rawStore.drafts["FX-001"] = noManualOverrides;
+      fs.writeFileSync(draftsPath, JSON.stringify(rawStore, null, 2));
+      const future = new Date(Date.now() + 2000);
+      fs.utimesSync(draftsPath, future, future);
+
+      const bvResult = await batchVerifyDrafts(pack, {
+        cardIds: ["FX-001"],
+      });
+      assert.deepEqual(bvResult.verified, ["FX-001"]);
+      assert.deepEqual(bvResult.rejected, []);
+      const reloadedStore = JSON.parse(fs.readFileSync(draftsPath, "utf8")) as {
+        drafts: Record<
+          string,
+          { manualOverrides?: { lockedFields?: string[] }; status?: string }
+        >;
+      };
+      assert.equal(reloadedStore.drafts["FX-001"]?.status, "verified");
+      assert.deepEqual(
+        reloadedStore.drafts["FX-001"]?.manualOverrides?.lockedFields,
+        ["status"],
+      );
+
+      // 3. #312 item 2: importAgentBatch rejects non-array raw.items with 422
+      const batchesDir = path.join(w7Dir, "authoring", "agent-batches");
+      fs.mkdirSync(batchesDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(batchesDir, "bad-items.json"),
+        JSON.stringify({
+          schema: "tcg-agent-batch-1",
+          batchId: "bad-items",
+          items: { notAnArray: true },
+        }),
+      );
+      await assert.rejects(
+        importAgentBatch(pack, { batchId: "bad-items" }),
+        (err: unknown) => {
+          assert.ok(
+            err instanceof Error && "statusCode" in err && "code" in err,
+          );
+          assert.equal((err as { statusCode: number }).statusCode, 422);
+          assert.equal((err as { code: string }).code, "INVALID_BATCH_PAYLOAD");
+          return true;
+        },
+      );
+
+      // 4. #312 item 4: runTargetedCardTest checks commands.test BEFORE discoverPackTestFiles
+      const untrustedTestRes = await fetchJson<{ error: { code: string } }>(
+        baseUrl,
+        "/api/packs/fixture-w7/authoring/test-card",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cardId: "FX-001" }),
+        },
+      );
+      assert.equal(untrustedTestRes.status, 403);
+
+      const trustRes = await fetchJson<{
+        packId: string;
+        trust: { trusted: boolean };
+      }>(baseUrl, "/api/packs/fixture-w7/trust", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ trusted: true }),
+      });
+      assert.equal(trustRes.status, 200);
+      assert.equal(trustRes.data.trust.trusted, true);
+
+      const targetedRes = await fetchJson<{
+        status: string;
+        exitCode: number | null;
+        stdout: string;
+      }>(baseUrl, "/api/packs/fixture-w7/authoring/test-card", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cardId: "FX-001" }),
+      });
+      assert.equal(targetedRes.status, 200);
+      assert.equal(targetedRes.data.exitCode, 0);
+      assert.match(targetedRes.data.stdout, /targeted-test-passed/);
+      assert.equal(
+        fs.existsSync(path.join(w7Dir, "targeted-test-ok.txt")),
+        true,
+      );
+
+      // 5. #312 item 3: compilePackCards restores drafts.json if hook deletes it
+      const compileRes = await compilePackCards(pack, app.registry, {});
+      assert.equal(compileRes.exitCode, 0);
+      assert.equal(fs.existsSync(draftsPath), true);
+      const afterCompileStore = JSON.parse(
+        fs.readFileSync(draftsPath, "utf8"),
+      ) as {
+        drafts: Record<string, { status?: string }>;
+      };
+      assert.equal(afterCompileStore.drafts["FX-001"]?.status, "verified");
+
+      // 6. Paginated & filtered GET /api/packs/:packId/drafts + validation + cache patch
+      for (const badQs of [
+        "status=unknown",
+        "flag=unknown",
+        "offset=-1",
+        "limit=abc",
+        "includeStoreDrafts=maybe",
+      ]) {
+        const badRes = await fetchJson<{ error: { code: string } }>(
+          baseUrl,
+          `/api/packs/fixture-w7/drafts?${badQs}`,
+        );
+        assert.equal(badRes.status, 422, `Expected 422 for ?${badQs}`);
+        assert.equal(badRes.data.error.code, "VALIDATION_ERROR");
+      }
+
+      const fullDrafts = await fetchJson<{
+        total: number;
+        filteredTotal: number;
+        offset?: number;
+        limit?: number;
+        cards: Array<{ card: { cardId: string }; staleDigest: boolean }>;
+      }>(baseUrl, "/api/packs/fixture-w7/drafts");
+      assert.equal(fullDrafts.status, 200);
+      assert.equal(fullDrafts.data.offset, undefined);
+      assert.equal(fullDrafts.data.limit, undefined);
+      assert.equal(fullDrafts.data.total, fullDrafts.data.cards.length);
+      assert.equal(fullDrafts.data.filteredTotal, fullDrafts.data.total);
+      assert.ok(fullDrafts.data.total >= 2);
+
+      const pagedDrafts = await fetchJson<{
+        total: number;
+        filteredTotal: number;
+        offset: number;
+        limit: number;
+        cards: Array<{ card: { cardId: string }; staleDigest: boolean }>;
+      }>(
+        baseUrl,
+        "/api/packs/fixture-w7/drafts?status=verified&offset=0&limit=1",
+      );
+      assert.equal(pagedDrafts.status, 200);
+      assert.equal(pagedDrafts.data.offset, 0);
+      assert.equal(pagedDrafts.data.limit, 1);
+      assert.equal(pagedDrafts.data.filteredTotal, 1);
+      assert.equal(pagedDrafts.data.cards[0]?.card.cardId, "FX-001");
+
+      // updatePackCard patches in-memory CachedCardFile + CatalogIndex immediately
+      const putCardRes = await fetchJson<{
+        card: { cardId: string; text: { en: string } };
+        sourceDigest: string;
+      }>(baseUrl, "/api/packs/fixture-w7/cards/FX-001", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: { en: "Wave 7 indexed card text marker" },
+        }),
+      });
+      assert.equal(putCardRes.status, 200);
+      assert.equal(
+        putCardRes.data.card.text.en,
+        "Wave 7 indexed card text marker",
+      );
+
+      const searchCards = await fetchJson<{
+        cards: Array<{ card: { cardId: string } }>;
+      }>(baseUrl, "/api/packs/fixture-w7/cards?q=indexed+card+text+marker");
+      assert.equal(searchCards.status, 200);
+      assert.deepEqual(
+        searchCards.data.cards.map((c) => c.card.cardId),
+        ["FX-001"],
+      );
+
+      const staleDrafts = await fetchJson<{
+        filteredTotal: number;
+        cards: Array<{ card: { cardId: string }; staleDigest: boolean }>;
+      }>(baseUrl, "/api/packs/fixture-w7/drafts?flag=stale");
+      assert.equal(staleDrafts.status, 200);
+      assert.equal(staleDrafts.data.filteredTotal, 1);
+      assert.equal(staleDrafts.data.cards[0]?.card.cardId, "FX-001");
+      assert.equal(staleDrafts.data.cards[0]?.staleDigest, true);
+
+      // 7. SSE ?offset= & Last-Event-ID resume on running fetch hook
+      const invalidOffsetSse = await fetchJson<{ error: { code: string } }>(
+        baseUrl,
+        "/api/jobs/nonexistent/stream",
+      );
+      assert.equal(invalidOffsetSse.status, 404);
+
+      const startJob = await fetchJson<{ jobId: string }>(
+        baseUrl,
+        "/api/packs/fixture-w7/hooks/fetch",
+        { method: "POST" },
+      );
+      assert.equal(startJob.status, 202);
+      const jobId = startJob.data.jobId;
+
+      const badOffsetRes = await fetchJson<{ error: { code: string } }>(
+        baseUrl,
+        `/api/jobs/${jobId}/stream?offset=bad`,
+      );
+      assert.equal(badOffsetRes.status, 422);
+      assert.equal(badOffsetRes.data.error.code, "VALIDATION_ERROR");
+
+      // Read first SSE event only, then close connection cleanly
+      const readFirstSseFrame = (
+        streamPath: string,
+        headers?: Record<string, string>,
+      ) =>
+        new Promise<{
+          status: number;
+          raw: string;
+        }>((resolve, reject) => {
+          const parsed = new URL(baseUrl);
+          const req = http.get(
+            {
+              hostname: parsed.hostname,
+              port: parsed.port,
+              path: streamPath,
+              headers,
+            },
+            (res) => {
+              let buf = "";
+              res.on("data", (chunk: Buffer) => {
+                buf += chunk.toString("utf8");
+                if (buf.includes("\n\n")) {
+                  req.destroy();
+                  resolve({ status: res.statusCode ?? 0, raw: buf });
+                }
+              });
+              res.on("end", () =>
+                resolve({ status: res.statusCode ?? 0, raw: buf }),
+              );
+              res.on("error", () =>
+                resolve({ status: res.statusCode ?? 0, raw: buf }),
+              );
+            },
+          );
+          req.on("error", reject);
+        });
+
+      const readAllSseFrames = (
+        streamPath: string,
+        headers?: Record<string, string>,
+      ) =>
+        new Promise<{ status: number; raw: string }>((resolve, reject) => {
+          const parsed = new URL(baseUrl);
+          const req = http.get(
+            {
+              hostname: parsed.hostname,
+              port: parsed.port,
+              path: streamPath,
+              headers,
+            },
+            (res) => {
+              let buf = "";
+              res.on("data", (chunk: Buffer) => {
+                buf += chunk.toString("utf8");
+              });
+              res.on("end", () =>
+                resolve({ status: res.statusCode ?? 0, raw: buf }),
+              );
+            },
+          );
+          req.on("error", reject);
+        });
+
+      const waitUntilHasOutput = async () => {
+        for (let i = 0; i < 80; i++) {
+          const st = await fetchJson<{ output: string; status: string }>(
+            baseUrl,
+            `/api/jobs/${jobId}`,
+          );
+          if (st.data.output.includes("chunk-alpha-01")) return st.data.output;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        return "";
+      };
+
+      const initialOut = await waitUntilHasOutput();
+      assert.ok(initialOut.includes("chunk-alpha-01"));
+
+      const firstProbe = await readFirstSseFrame(`/api/jobs/${jobId}/stream`);
+      assert.equal(firstProbe.status, 200);
+      assert.match(firstProbe.raw, /^id: \d+\nevent: snapshot\n/);
+
+      const snapshotMatch = firstProbe.raw.match(/data: (.+)\n/);
+      assert.ok(snapshotMatch);
+      const snapPayload = JSON.parse(snapshotMatch[1]!) as {
+        offset: number;
+        resumed: boolean;
+        output: string;
+      };
+      assert.equal(snapPayload.resumed, false);
+      assert.ok(snapPayload.offset > 0);
+
+      // Resume using ?offset= and Last-Event-ID
+      const resumedQuery = await readAllSseFrames(
+        `/api/jobs/${jobId}/stream?offset=${snapPayload.offset}`,
+      );
+      assert.equal(resumedQuery.status, 200);
+      const resumedHeader = await readAllSseFrames(
+        `/api/jobs/${jobId}/stream`,
+        { "Last-Event-ID": String(snapPayload.offset) },
+      );
+      assert.equal(resumedHeader.status, 200);
+
+      const parseSsePayload = (raw: string) => {
+        const frames = raw
+          .split("\n\n")
+          .map((f) => f.trim())
+          .filter(Boolean);
+        let assembled = "";
+        let lastOffset = -1;
+        let sawResumedTrue = false;
+        let sawDone = false;
+        for (const frame of frames) {
+          const eventLine = frame
+            .split("\n")
+            .find((l) => l.startsWith("event: "));
+          const dataLine = frame
+            .split("\n")
+            .find((l) => l.startsWith("data: "));
+          if (!eventLine || !dataLine) continue;
+          const ev = eventLine.slice("event: ".length);
+          const data = JSON.parse(dataLine.slice("data: ".length)) as {
+            output?: string;
+            chunk?: string;
+            offset?: number;
+            resumed?: boolean;
+          };
+          if (ev === "snapshot") {
+            sawResumedTrue = data.resumed === true;
+            assembled += data.output ?? "";
+            lastOffset = data.offset ?? -1;
+          } else if (ev === "chunk") {
+            assembled += data.chunk ?? "";
+            assert.ok((data.offset ?? 0) >= lastOffset);
+            lastOffset = data.offset ?? lastOffset;
+          } else if (ev === "done") {
+            sawDone = true;
+          }
+        }
+        return { assembled, sawResumedTrue, sawDone };
+      };
+
+      const finalJob = await fetchJson<{ output: string; status: string }>(
+        baseUrl,
+        `/api/jobs/${jobId}`,
+      );
+      assert.equal(finalJob.data.status, "succeeded");
+      const qParsed = parseSsePayload(resumedQuery.raw);
+      const hParsed = parseSsePayload(resumedHeader.raw);
+      assert.equal(qParsed.sawResumedTrue, true);
+      assert.equal(qParsed.sawDone, true);
+      assert.equal(
+        snapPayload.output + qParsed.assembled,
+        finalJob.data.output,
+      );
+      assert.equal(hParsed.sawResumedTrue, true);
+      assert.equal(hParsed.sawDone, true);
+      assert.equal(
+        snapPayload.output + hParsed.assembled,
+        finalJob.data.output,
+      );
+    } finally {
+      await fetchJson(baseUrl, "/api/packs/fixture-w7/mount", {
+        method: "DELETE",
+      });
+    }
+  });
+
+  test("Wave 7 (#278 Group C/D/E): raw encoded traversal, mount validation, JobManager caps, deck validation, and LLM/Nakama error sanitization", async () => {
+    // 1. Raw HTTP %2e. path traversal & malformed %zz URL rejection
+    const rawGet = (rawPath: string) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const parsed = new URL(baseUrl);
+        const req = http.request(
+          {
+            hostname: parsed.hostname,
+            port: parsed.port,
+            method: "GET",
+            path: rawPath,
+            headers: { Host: parsed.host },
+          },
+          (res) => {
+            let buf = "";
+            res.on("data", (d: Buffer) => {
+              buf += d.toString("utf8");
+            });
+            res.on("end", () =>
+              resolve({ status: res.statusCode ?? 0, body: buf }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+    const travRes = await rawGet(
+      "/api/packs/fixture-core/art/%2e.%2fmanifest.json",
+    );
+    assert.ok(travRes.status >= 400 && travRes.status < 500);
+    assert.equal(travRes.body.includes('"packId"'), false);
+
+    const badPctRes = await rawGet("/api/packs/fixture-core%zz");
+    assert.equal(badPctRes.status, 400);
+    assert.match(badPctRes.body, /INVALID_PATH_ENCODING/);
+
+    // 2. Mount rejects missing directory / missing manifest
+    const mountMissing = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/mount",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: path.join(tmpRoot, "missing-dir") }),
+      },
+    );
+    assert.equal(mountMissing.status, 400);
+
+    // 3. JobManager unknown cancel
+    const jm = new JobManager();
+    assert.equal(jm.cancelJob("unknown-job-id"), null);
+
+    // 4. validate-deck edge cases
+    const badFormatDeck = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-core/validate-deck",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          formatId: "nonexistent-format",
+          deck: { sections: { main: [] } },
+        }),
+      },
+    );
+    assert.ok(badFormatDeck.status === 404 || badFormatDeck.status === 422);
+
+    const nonObjectDeck = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/packs/fixture-core/validate-deck",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          formatId: "standard",
+          deck: "not-an-object",
+        }),
+      },
+    );
+    assert.equal(nonObjectDeck.status, 422);
+
+    // 5. LLM & Nakama error sanitization on upstream 500/502 with secret leak
+    const secretToken = "sk-w7-secret-redact-9999";
+    const errServer = http.createServer((_req, res) => {
+      res.writeHead(502, { "Content-Type": "text/plain" });
+      res.end(`upstream failed with token ${secretToken} and key=nk-key-w7`);
+    });
+    await new Promise<void>((r) => errServer.listen(0, "127.0.0.1", () => r()));
+    try {
+      const addr = errServer.address() as AddressInfo;
+      const coreManifest = JSON.parse(
+        fs.readFileSync(
+          path.join(platformRoot, "packs", "fixture-core", "manifest.json"),
+          "utf8",
+        ),
+      );
+      await assert.rejects(
+        generateCardRulesWithLlm({
+          config: {
+            provider: "openai-compatible",
+            baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+            model: "gpt-test",
+            apiKey: secretToken,
+          },
+          manifest: coreManifest,
+          board: { layoutMode: "1v1", cardZones: [] },
+          card: {
+            cardId: "FX-001",
+            setId: "FX",
+            name: { en: "FX 001" },
+            cardType: "unit",
+            colors: ["red"],
+            cost: 1,
+            stats: { attack: 2, defense: 2 },
+            traits: [],
+            keywords: [],
+            text: { en: "Draw 1" },
+          },
+        }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.equal(err.message.includes(secretToken), false);
+          assert.match(err.message, /\[REDACTED\]/);
+          return true;
+        },
+      );
+
+      await assert.rejects(
+        callNakamaRpc(
+          {
+            httpUrl: `http://127.0.0.1:${addr.port}`,
+            consoleUrl: `http://127.0.0.1:${addr.port}`,
+            serverKey: "nk-key-w7",
+          },
+          "tcg_health",
+        ),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.equal(err.message.includes("nk-key-w7"), false);
+          assert.match(err.message, /\[REDACTED\]/);
+          return true;
+        },
+      );
+    } finally {
+      errServer.closeAllConnections();
+      await new Promise<void>((r) => errServer.close(() => r()));
+    }
+  });
 });

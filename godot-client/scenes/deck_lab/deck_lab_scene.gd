@@ -67,6 +67,10 @@ func _init() -> void:
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_build_ui()
 
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_EXIT_TREE and _search_timer != null:
+		_search_timer.stop()
+
 func _build_ui() -> void:
 	var root := HBoxContainer.new()
 	root.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -94,16 +98,28 @@ func _build_ui() -> void:
 	filter_bar.add_child(_search_edit)
 
 	_color_opt = OptionButton.new()
+	_color_opt.clip_text = true
+	_color_opt.fit_to_longest_item = false
+	_color_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_color_opt.custom_minimum_size = Vector2(92, 0)
 	_color_opt.add_item("All Colors")
 	_color_opt.item_selected.connect(func(_i: int) -> void: _reset_catalog())
 	filter_bar.add_child(_color_opt)
 
 	_type_opt = OptionButton.new()
+	_type_opt.clip_text = true
+	_type_opt.fit_to_longest_item = false
+	_type_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_type_opt.custom_minimum_size = Vector2(92, 0)
 	_type_opt.add_item("All Types")
 	_type_opt.item_selected.connect(func(_i: int) -> void: _reset_catalog())
 	filter_bar.add_child(_type_opt)
 
 	_section_opt = OptionButton.new()
+	_section_opt.clip_text = true
+	_section_opt.fit_to_longest_item = false
+	_section_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_section_opt.custom_minimum_size = Vector2(92, 0)
 	_section_opt.item_selected.connect(_on_section_changed)
 	filter_bar.add_child(_section_opt)
 
@@ -111,6 +127,8 @@ func _build_ui() -> void:
 	var pages := HBoxContainer.new()
 	_prev_btn.text = "Prev"
 	_next_btn.text = "Next"
+	TcgThemeFactory.style_button(_prev_btn, false)
+	TcgThemeFactory.style_button(_next_btn, false)
 	_prev_btn.pressed.connect(_change_page.bind(-1))
 	_next_btn.pressed.connect(_change_page.bind(1))
 	pages.add_child(_prev_btn)
@@ -170,6 +188,7 @@ func _build_ui() -> void:
 	dv.add_child(_status_label)
 
 	_curve_label = Label.new()
+	_curve_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_curve_label.add_theme_font_size_override("font_size", 11)
 	_curve_label.add_theme_color_override("font_color", Color("#93c5fd"))
 	dv.add_child(_curve_label)
@@ -187,6 +206,8 @@ func _build_ui() -> void:
 	var save_btn := Button.new()
 	save_btn.text = "Save Deck"
 	save_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	save_btn.clip_text = true
+	save_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(save_btn, true)
 	save_btn.pressed.connect(save_current_deck)
 	save_row.add_child(save_btn)
@@ -199,6 +220,7 @@ func _build_ui() -> void:
 	save_row.add_child(clear_btn)
 	_delete_btn.text = "Delete Deck"
 	_delete_btn.disabled = true
+	TcgThemeFactory.style_button(_delete_btn, false)
 	_delete_btn.pressed.connect(delete_current_deck)
 	save_row.add_child(_delete_btn)
 	dv.add_child(save_row)
@@ -208,6 +230,8 @@ func _build_ui() -> void:
 	var exp_btn := Button.new()
 	exp_btn.text = "Export JSON"
 	exp_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	exp_btn.clip_text = true
+	exp_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(exp_btn, false)
 	exp_btn.pressed.connect(_open_export_dialog)
 	io_row.add_child(exp_btn)
@@ -215,6 +239,8 @@ func _build_ui() -> void:
 	var imp_btn := Button.new()
 	imp_btn.text = "Import JSON"
 	imp_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	imp_btn.clip_text = true
+	imp_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(imp_btn, false)
 	imp_btn.pressed.connect(_open_import_dialog)
 	io_row.add_child(imp_btn)
@@ -225,6 +251,8 @@ func _build_ui() -> void:
 	var bot_btn := Button.new()
 	bot_btn.text = "Test vs Bot"
 	bot_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	bot_btn.clip_text = true
+	bot_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(bot_btn, true)
 	bot_btn.pressed.connect(func() -> void: _launch_test("bot"))
 	play_row.add_child(bot_btn)
@@ -232,6 +260,8 @@ func _build_ui() -> void:
 	var hs_btn := Button.new()
 	hs_btn.text = "Test Hotseat"
 	hs_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	hs_btn.clip_text = true
+	hs_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(hs_btn, false)
 	hs_btn.pressed.connect(func() -> void: _launch_test("hotseat"))
 	_hs_btn = hs_btn
@@ -751,6 +781,7 @@ func _render_deck_list() -> void:
 
 			var minus_btn := Button.new()
 			minus_btn.text = "-"
+			TcgThemeFactory.style_button(minus_btn, false)
 			var cap_cid := str(cid)
 			var cap_sec := str(sec_id)
 			minus_btn.pressed.connect(func() -> void: remove_card_from_deck(cap_cid, cap_sec))
@@ -758,6 +789,7 @@ func _render_deck_list() -> void:
 
 			var plus_btn := Button.new()
 			plus_btn.text = "+"
+			TcgThemeFactory.style_button(plus_btn, false)
 			plus_btn.pressed.connect(func() -> void: add_card_to_deck(cap_cid, cap_sec))
 			row.add_child(plus_btn)
 			_deck_list_box.add_child(row)

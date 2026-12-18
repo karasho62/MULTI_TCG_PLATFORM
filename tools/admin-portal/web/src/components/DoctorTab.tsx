@@ -1,38 +1,362 @@
-import { useEffect, useRef, useState } from "react";
-import type { DoctorReport, JobRecord } from "../../../server/studio-types.js";
-import {
-  appendBoundedLog,
-  isAbortError,
-  studioApi,
-  subscribeToJobStream,
-} from "../api.js";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  DoctorPackCheck,
+  DoctorReport,
+  JobRecord,
+} from "../../../server/studio-types.js";
+import { isAbortError, studioApi } from "../api.js";
+import { useJobStream } from "../useJobStream.js";
+import { ErrorBanner, type BannerState } from "./ErrorBanner.js";
 
 type Props = {
   activePackId: string | null;
   onPacksChanged: () => void;
+  onOpenSettings?: () => void;
 };
 
-export function DoctorTab({ activePackId, onPacksChanged }: Props) {
+type PackMatrixRowProps = {
+  pack: DoctorPackCheck;
+  trustUpdating: boolean;
+  anyTrustUpdating: boolean;
+  taskBusy: boolean;
+  onToggleTrust: (packId: string, trusted: boolean) => void;
+  onTriggerTask: (task: string, packId: string) => void;
+};
+
+const PackMatrixRow = memo(function PackMatrixRow({
+  pack: p,
+  trustUpdating,
+  anyTrustUpdating,
+  taskBusy,
+  onToggleTrust,
+  onTriggerTask,
+}: PackMatrixRowProps) {
+  return (
+    <tr>
+      <td>
+        <div style={{ fontWeight: 600 }}>{p.packId}</div>
+        <div className="muted mono">v{p.packVersion}</div>
+        <div className="row" style={{ gap: 6, marginTop: 4 }}>
+          <span className={p.trust.trusted ? "pill ok" : "pill warn"}>
+            {p.trust.trusted ? "Trusted" : "Untrusted"}
+          </span>
+          <button
+            type="button"
+            className="sm"
+            aria-label={`${p.trust.trusted ? "Revoke trust for" : "Trust scripts for"} ${p.packId}`}
+            disabled={anyTrustUpdating}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleTrust(p.packId, !p.trust.trusted);
+            }}
+          >
+            {trustUpdating
+              ? "Updating..."
+              : p.trust.trusted
+                ? "Revoke Trust"
+                : "Trust Pack Scripts"}
+          </button>
+        </div>
+        {p.studioConfigError && (
+          <div className="banner warn" style={{ marginTop: 6 }}>
+            {p.studioConfigError}
+          </div>
+        )}
+      </td>
+      <td>
+        <span className="pill">{p.source}</span>
+      </td>
+      <td>
+        <span className={`pill ${p.compat.ok ? "ok" : "error"}`}>
+          {p.compat.ok ? "COMPATIBLE" : "INCOMPATIBLE"}
+        </span>
+      </td>
+      <td>
+        <span
+          className={`pill ${
+            p.distFreshness === "fresh"
+              ? "ok"
+              : p.distFreshness === "stale"
+                ? "warn"
+                : "error"
+          }`}
+        >
+          {p.distFreshness}
+        </span>
+      </td>
+      <td>
+        <span
+          className={`pill ${
+            p.stagingStatus === "fresh"
+              ? "ok"
+              : p.stagingStatus === "stale"
+                ? "warn"
+                : ""
+          }`}
+          title={p.stagingDetails ?? ""}
+        >
+          {p.stagingStatus}
+          {p.stagedVersion ? ` (v${p.stagedVersion})` : ""}
+        </span>
+      </td>
+      <td style={{ maxWidth: 340 }}>
+        {p.compat.errors.map((e, i) => (
+          <div key={i} style={{ color: "var(--err)", fontSize: 12 }}>
+            {e}
+          </div>
+        ))}
+        {p.compat.warnings.map((w, i) => (
+          <div key={i} style={{ color: "var(--warn)", fontSize: 12 }}>
+            {w}
+          </div>
+        ))}
+        {p.stagingDetails && p.stagingStatus === "stale" && (
+          <div style={{ color: "var(--warn)", fontSize: 12 }}>
+            {p.stagingDetails}
+          </div>
+        )}
+        {!p.trust.trusted && (
+          <div style={{ color: "var(--warn)", fontSize: 12 }}>
+            Untrusted:{" "}
+            {p.trust.reason ?? "Click Trust Pack Scripts to enable pack gates."}
+          </div>
+        )}
+        {p.distFreshness !== "fresh" && (
+          <div style={{ color: "var(--warn)", fontSize: 12 }}>
+            dist/ {p.distFreshness}: run pack:build
+            {p.trust.trusted ? "" : " (after trusting scripts)"}.
+          </div>
+        )}
+        {p.stagingStatus === "unstaged" && p.hasDist && (
+          <div className="muted" style={{ fontSize: 12 }}>
+            Built dist/ is unstaged: run stage:packs above.
+          </div>
+        )}
+        {p.compat.errors.length === 0 &&
+          p.compat.warnings.length === 0 &&
+          p.trust.trusted &&
+          p.distFreshness === "fresh" &&
+          p.stagingStatus === "fresh" && (
+            <span className="muted">
+              Matches {p.compat.protocolVersion} / SDK {p.compat.sdkApiVersion}
+            </span>
+          )}
+      </td>
+      <td>
+        <div className="row">
+          <button
+            type="button"
+            className="sm"
+            aria-label={`Run typecheck for ${p.packId}`}
+            disabled={!p.trust.trusted || taskBusy}
+            title={
+              !p.trust.trusted
+                ? "Trust pack scripts to run pack gates"
+                : taskBusy
+                  ? "Wait for the active job to finish"
+                  : "Run pack typecheck"
+            }
+            onClick={() => onTriggerTask("pack:typecheck", p.packId)}
+          >
+            typecheck
+          </button>
+          <button
+            type="button"
+            className="sm"
+            aria-label={`Run test for ${p.packId}`}
+            disabled={!p.trust.trusted || taskBusy}
+            title={
+              !p.trust.trusted
+                ? "Trust pack scripts to run pack gates"
+                : taskBusy
+                  ? "Wait for the active job to finish"
+                  : "Run pack tests"
+            }
+            onClick={() => onTriggerTask("pack:test", p.packId)}
+          >
+            test
+          </button>
+          <button
+            type="button"
+            className="sm"
+            aria-label={`Run build for ${p.packId}`}
+            disabled={!p.trust.trusted || taskBusy}
+            title={
+              !p.trust.trusted
+                ? "Trust pack scripts to run pack gates"
+                : taskBusy
+                  ? "Wait for the active job to finish"
+                  : "Build pack"
+            }
+            onClick={() => onTriggerTask("pack:build", p.packId)}
+          >
+            build
+          </button>
+        </div>
+      </td>
+    </tr>
+  );
+});
+
+type LiveJobConsoleProps = {
+  jobs: JobRecord[];
+  activeJobId: string | null;
+  cancelingJob: boolean;
+  onSelectJob: (jobId: string | null) => void;
+  onCancelJob: () => void;
+  onJobDone: (done: {
+    jobId: string;
+    status: JobRecord["status"];
+    exitCode: number;
+  }) => void;
+  onStreamError: (err: Error) => void;
+};
+
+const LiveJobConsole = memo(function LiveJobConsole({
+  jobs,
+  activeJobId,
+  cancelingJob,
+  onSelectJob,
+  onCancelJob,
+  onJobDone,
+  onStreamError,
+}: LiveJobConsoleProps) {
+  const activeJob = useMemo(
+    () => jobs.find((j) => j.jobId === activeJobId) ?? null,
+    [jobs, activeJobId],
+  );
+  const {
+    output,
+    status,
+    reconnectingAttempt,
+    streamError,
+    isAtBottom,
+    announcement,
+    scrollRef,
+    handleScroll,
+    jumpToLatest,
+    reconnect,
+  } = useJobStream({
+    job: activeJob,
+    onDone: onJobDone,
+    onError: onStreamError,
+  });
+
+  const displayStatus = status ?? activeJob?.status ?? null;
+
+  return (
+    <div className="panel">
+      <div className="panel-header">
+        <div className="row">
+          <h3 className="panel-title">Live Job Console</h3>
+          {activeJobId && displayStatus === "running" && (
+            <button
+              type="button"
+              className="sm danger"
+              disabled={cancelingJob}
+              onClick={onCancelJob}
+            >
+              {cancelingJob ? "Cancelling..." : "Cancel Job"}
+            </button>
+          )}
+          {reconnectingAttempt > 0 && (
+            <span className="pill warn">
+              Reconnecting ({reconnectingAttempt}/3)...
+            </span>
+          )}
+          {streamError && (
+            <button type="button" className="sm" onClick={reconnect}>
+              Reconnect Stream
+            </button>
+          )}
+          {!isAtBottom && output && (
+            <button type="button" className="sm ghost" onClick={jumpToLatest}>
+              Jump to Latest
+            </button>
+          )}
+          {displayStatus && (
+            <span
+              className={`pill ${
+                displayStatus === "succeeded"
+                  ? "ok"
+                  : displayStatus === "failed"
+                    ? "error"
+                    : "info"
+              }`}
+            >
+              {displayStatus.toUpperCase()}
+            </span>
+          )}
+        </div>
+        <div className="row">
+          <select
+            aria-label="Job History"
+            style={{ width: "min(280px, 100%)" }}
+            value={activeJobId ?? ""}
+            onChange={(e) => onSelectJob(e.target.value || null)}
+          >
+            <option value="">Select a job run...</option>
+            {jobs.map((j) => (
+              <option key={j.jobId} value={j.jobId}>
+                [{j.status}] {j.label} ({j.startedAt.slice(11, 19)})
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+      <div
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {announcement}
+      </div>
+      {activeJob && (
+        <div className="muted mono" style={{ marginBottom: 8 }}>
+          cwd: {activeJob.cwd}
+        </div>
+      )}
+      <div
+        className="console"
+        ref={scrollRef}
+        onScroll={handleScroll}
+        role="log"
+        tabIndex={0}
+        aria-label="Live Job Output Console"
+        aria-live="off"
+        aria-busy={displayStatus === "running"}
+      >
+        {output ||
+          "Run any check or pack task above to stream live stdout/stderr here."}
+      </div>
+    </div>
+  );
+});
+
+export function DoctorTab({
+  activePackId,
+  onPacksChanged,
+  onOpenSettings,
+}: Props) {
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
-  const [streamOutput, setStreamOutput] = useState<string>("");
-  const [streamStatus, setStreamStatus] = useState<JobRecord["status"] | null>(
-    null,
-  );
   const [loading, setLoading] = useState(false);
   const [startingTask, setStartingTask] = useState(false);
   const [cancelingJob, setCancelingJob] = useState(false);
   const [trustingPackId, setTrustingPackId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const consoleRef = useRef<HTMLDivElement | null>(null);
+  const [errorBanner, setErrorBanner] = useState<BannerState | null>(null);
 
   const mountedRef = useRef(false);
   const loadRef = useRef<AbortController | null>(null);
   const loadGenRef = useRef(0);
   const jobRef = useRef(activeJobId);
   jobRef.current = activeJobId;
-  const loadDoctor = async () => {
+  const onPacksChangedRef = useRef(onPacksChanged);
+  onPacksChangedRef.current = onPacksChanged;
+
+  const loadDoctor = useCallback(async () => {
     loadRef.current?.abort();
     const controller = new AbortController();
     loadRef.current = controller;
@@ -41,7 +365,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
     const stale = () =>
       !mountedRef.current || signal.aborted || gen !== loadGenRef.current;
     setLoading(true);
-    setError(null);
+    setErrorBanner(null);
     try {
       const [doc, jobList] = await Promise.all([
         studioApi.getDoctor(signal),
@@ -52,16 +376,18 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
       setJobs(jobList.jobs);
       if (!jobRef.current && jobList.jobs[0]) {
         setActiveJobId(jobList.jobs[0].jobId);
-        setStreamOutput(appendBoundedLog("", jobList.jobs[0].output));
-        setStreamStatus(jobList.jobs[0].status);
       }
     } catch (err) {
       if (stale() || isAbortError(err)) return;
-      setError(err instanceof Error ? err.message : String(err));
+      setErrorBanner({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+        error: err,
+      });
     } finally {
       if (mountedRef.current && gen === loadGenRef.current) setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -70,105 +396,122 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
       mountedRef.current = false;
       loadRef.current?.abort();
     };
-  }, []);
+  }, [loadDoctor]);
 
-  useEffect(() => {
-    if (!activeJobId) return;
-    const selected = jobs.find((j) => j.jobId === activeJobId);
-    if (selected && selected.status !== "running") return;
-    const unsub = subscribeToJobStream(activeJobId, {
-      onSnapshot: (snap) => {
-        if (!mountedRef.current || jobRef.current !== activeJobId) return;
-        setStreamOutput(appendBoundedLog("", snap.output));
-        setStreamStatus(snap.status);
-      },
-      onChunk: (chunk) => {
-        if (!mountedRef.current || jobRef.current !== activeJobId) return;
-        setStreamOutput((prev) => appendBoundedLog(prev, chunk));
-      },
-      onError: (err) => {
-        if (mountedRef.current && jobRef.current === activeJobId)
-          setError(err.message);
-      },
-      onDone: (done) => {
-        if (!mountedRef.current || jobRef.current !== activeJobId) return;
-        setStreamStatus(done.status);
-        void loadDoctor();
-        onPacksChanged();
-      },
-    });
-    return unsub;
-  }, [activeJobId]);
+  const activeJob = useMemo(
+    () => jobs.find((j) => j.jobId === activeJobId) ?? null,
+    [jobs, activeJobId],
+  );
+  const taskBusy = startingTask || activeJob?.status === "running";
 
-  useEffect(() => {
-    if (consoleRef.current) {
-      consoleRef.current.scrollTop = consoleRef.current.scrollHeight;
-    }
-  }, [streamOutput]);
+  const triggerTask = useCallback(
+    async (task: string, packId?: string) => {
+      if (startingTask || activeJob?.status === "running") return;
+      loadGenRef.current++;
+      loadRef.current?.abort();
+      setLoading(false);
+      setErrorBanner(null);
+      setStartingTask(true);
+      try {
+        const job = await studioApi.runDoctorTask(task, packId);
+        if (!mountedRef.current) return;
+        setJobs((prev) => [job, ...prev.filter((j) => j.jobId !== job.jobId)]);
+        setActiveJobId(job.jobId);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setErrorBanner({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+          error: err,
+        });
+      } finally {
+        if (mountedRef.current) setStartingTask(false);
+      }
+    },
+    [startingTask, activeJob?.status],
+  );
 
-  const taskBusy = startingTask || streamStatus === "running";
-
-  const triggerTask = async (task: string, packId?: string) => {
-    if (taskBusy) return;
-    loadGenRef.current++;
-    loadRef.current?.abort();
-    setLoading(false);
-    setError(null);
-    setStartingTask(true);
-    try {
-      const job = await studioApi.runDoctorTask(task, packId);
-      if (!mountedRef.current) return;
-      setJobs((prev) => [job, ...prev.filter((j) => j.jobId !== job.jobId)]);
-      setActiveJobId(job.jobId);
-      setStreamOutput(appendBoundedLog("", job.output));
-      setStreamStatus(job.status);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (mountedRef.current) setStartingTask(false);
-    }
-  };
-
-  const handleCancelActiveJob = async () => {
+  const handleCancelActiveJob = useCallback(async () => {
     if (!activeJobId || cancelingJob) return;
     setCancelingJob(true);
     try {
       const job = await studioApi.cancelJob(activeJobId);
-      if (mountedRef.current && jobRef.current === job.jobId) {
-        setStreamStatus(job.status);
+      if (mountedRef.current) {
         setJobs((prev) => prev.map((j) => (j.jobId === job.jobId ? job : j)));
       }
     } catch (err) {
-      if (mountedRef.current)
-        setError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current) {
+        setErrorBanner({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+          error: err,
+        });
+      }
     } finally {
       if (mountedRef.current) setCancelingJob(false);
     }
-  };
+  }, [activeJobId, cancelingJob]);
 
-  const activeJob = jobs.find((j) => j.jobId === activeJobId) ?? null;
+  const handleToggleTrust = useCallback(
+    async (targetPackId: string, trusted: boolean) => {
+      setTrustingPackId(targetPackId);
+      try {
+        await studioApi.setPackTrust(targetPackId, trusted);
+        if (mountedRef.current) {
+          onPacksChangedRef.current();
+          void loadDoctor();
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          setErrorBanner({
+            kind: "error",
+            text: err instanceof Error ? err.message : String(err),
+            error: err,
+          });
+        }
+      } finally {
+        if (mountedRef.current) setTrustingPackId(null);
+      }
+    },
+    [loadDoctor],
+  );
+
+  const handleJobDone = useCallback(
+    (done: {
+      jobId: string;
+      status: JobRecord["status"];
+      exitCode: number;
+    }) => {
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.jobId === done.jobId
+            ? { ...j, status: done.status, exitCode: done.exitCode }
+            : j,
+        ),
+      );
+      void loadDoctor();
+      onPacksChangedRef.current();
+    },
+    [loadDoctor],
+  );
+
+  const handleStreamError = useCallback((err: Error) => {
+    setErrorBanner({
+      kind: "error",
+      text: err.message,
+      error: err,
+    });
+  }, []);
 
   return (
     <div className="stack">
-      {error && (
-        <div className="banner error row-between" role="alert">
-          <span>{error}</span>
-          <div className="row">
-            {!report && (
-              <button
-                type="button"
-                className="sm"
-                onClick={() => void loadDoctor()}
-              >
-                Retry
-              </button>
-            )}
-            <button type="button" className="sm" onClick={() => setError(null)}>
-              Dismiss
-            </button>
-          </div>
-        </div>
+      {errorBanner && (
+        <ErrorBanner
+          banner={errorBanner}
+          onDismiss={() => setErrorBanner(null)}
+          onRetry={!report ? () => void loadDoctor() : undefined}
+          onOpenSettings={onOpenSettings}
+        />
       )}
 
       <div className="panel">
@@ -284,7 +627,7 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
           >
             test:nakama-smoke
           </button>
-          {activeJobId && streamStatus === "running" && (
+          {activeJobId && activeJob?.status === "running" && (
             <button
               type="button"
               className="danger"
@@ -321,200 +664,15 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
             </thead>
             <tbody>
               {(report?.packs ?? []).map((p) => (
-                <tr key={p.packId}>
-                  <td>
-                    <div style={{ fontWeight: 600 }}>{p.packId}</div>
-                    <div className="muted mono">v{p.packVersion}</div>
-                    <div className="row" style={{ gap: 6, marginTop: 4 }}>
-                      <span
-                        className={p.trust.trusted ? "pill ok" : "pill warn"}
-                      >
-                        {p.trust.trusted ? "Trusted" : "Untrusted"}
-                      </span>
-                      <button
-                        type="button"
-                        className="sm"
-                        aria-label={`${p.trust.trusted ? "Revoke trust for" : "Trust scripts for"} ${p.packId}`}
-                        disabled={trustingPackId !== null}
-                        onClick={async (e) => {
-                          e.stopPropagation();
-                          setTrustingPackId(p.packId);
-                          try {
-                            await studioApi.setPackTrust(
-                              p.packId,
-                              !p.trust.trusted,
-                            );
-                            if (mountedRef.current) {
-                              onPacksChanged();
-                              void loadDoctor();
-                            }
-                          } catch (err) {
-                            if (mountedRef.current)
-                              setError(
-                                err instanceof Error
-                                  ? err.message
-                                  : String(err),
-                              );
-                          } finally {
-                            if (mountedRef.current) setTrustingPackId(null);
-                          }
-                        }}
-                      >
-                        {trustingPackId === p.packId
-                          ? "Updating..."
-                          : p.trust.trusted
-                            ? "Revoke Trust"
-                            : "Trust Pack Scripts"}
-                      </button>
-                    </div>
-                    {p.studioConfigError && (
-                      <div className="banner warn" style={{ marginTop: 6 }}>
-                        {p.studioConfigError}
-                      </div>
-                    )}
-                  </td>
-                  <td>
-                    <span className="pill">{p.source}</span>
-                  </td>
-                  <td>
-                    <span className={`pill ${p.compat.ok ? "ok" : "error"}`}>
-                      {p.compat.ok ? "COMPATIBLE" : "INCOMPATIBLE"}
-                    </span>
-                  </td>
-                  <td>
-                    <span
-                      className={`pill ${
-                        p.distFreshness === "fresh"
-                          ? "ok"
-                          : p.distFreshness === "stale"
-                            ? "warn"
-                            : "error"
-                      }`}
-                    >
-                      {p.distFreshness}
-                    </span>
-                  </td>
-                  <td>
-                    <span
-                      className={`pill ${
-                        p.stagingStatus === "fresh"
-                          ? "ok"
-                          : p.stagingStatus === "stale"
-                            ? "warn"
-                            : ""
-                      }`}
-                      title={p.stagingDetails ?? ""}
-                    >
-                      {p.stagingStatus}
-                      {p.stagedVersion ? ` (v${p.stagedVersion})` : ""}
-                    </span>
-                  </td>
-                  <td style={{ maxWidth: 340 }}>
-                    {p.compat.errors.map((e, i) => (
-                      <div
-                        key={i}
-                        style={{ color: "var(--err)", fontSize: 12 }}
-                      >
-                        {e}
-                      </div>
-                    ))}
-                    {p.compat.warnings.map((w, i) => (
-                      <div
-                        key={i}
-                        style={{ color: "var(--warn)", fontSize: 12 }}
-                      >
-                        {w}
-                      </div>
-                    ))}
-                    {p.stagingDetails && p.stagingStatus === "stale" && (
-                      <div style={{ color: "var(--warn)", fontSize: 12 }}>
-                        {p.stagingDetails}
-                      </div>
-                    )}
-                    {!p.trust.trusted && (
-                      <div style={{ color: "var(--warn)", fontSize: 12 }}>
-                        Untrusted:{" "}
-                        {p.trust.reason ??
-                          "Click Trust Pack Scripts to enable pack gates."}
-                      </div>
-                    )}
-                    {p.distFreshness !== "fresh" && (
-                      <div style={{ color: "var(--warn)", fontSize: 12 }}>
-                        dist/ {p.distFreshness}: run pack:build
-                        {p.trust.trusted ? "" : " (after trusting scripts)"}.
-                      </div>
-                    )}
-                    {p.stagingStatus === "unstaged" && p.hasDist && (
-                      <div className="muted" style={{ fontSize: 12 }}>
-                        Built dist/ is unstaged: run stage:packs above.
-                      </div>
-                    )}
-                    {p.compat.errors.length === 0 &&
-                      p.compat.warnings.length === 0 &&
-                      p.trust.trusted &&
-                      p.distFreshness === "fresh" &&
-                      p.stagingStatus === "fresh" && (
-                        <span className="muted">
-                          Matches {p.compat.protocolVersion} / SDK{" "}
-                          {p.compat.sdkApiVersion}
-                        </span>
-                      )}
-                  </td>
-                  <td>
-                    <div className="row">
-                      <button
-                        type="button"
-                        className="sm"
-                        aria-label={`Run typecheck for ${p.packId}`}
-                        disabled={!p.trust.trusted || taskBusy}
-                        title={
-                          !p.trust.trusted
-                            ? "Trust pack scripts to run pack gates"
-                            : taskBusy
-                              ? "Wait for the active job to finish"
-                              : "Run pack typecheck"
-                        }
-                        onClick={() =>
-                          void triggerTask("pack:typecheck", p.packId)
-                        }
-                      >
-                        typecheck
-                      </button>
-                      <button
-                        type="button"
-                        className="sm"
-                        aria-label={`Run test for ${p.packId}`}
-                        disabled={!p.trust.trusted || taskBusy}
-                        title={
-                          !p.trust.trusted
-                            ? "Trust pack scripts to run pack gates"
-                            : taskBusy
-                              ? "Wait for the active job to finish"
-                              : "Run pack tests"
-                        }
-                        onClick={() => void triggerTask("pack:test", p.packId)}
-                      >
-                        test
-                      </button>
-                      <button
-                        type="button"
-                        className="sm"
-                        aria-label={`Run build for ${p.packId}`}
-                        disabled={!p.trust.trusted || taskBusy}
-                        title={
-                          !p.trust.trusted
-                            ? "Trust pack scripts to run pack gates"
-                            : taskBusy
-                              ? "Wait for the active job to finish"
-                              : "Build pack"
-                        }
-                        onClick={() => void triggerTask("pack:build", p.packId)}
-                      >
-                        build
-                      </button>
-                    </div>
-                  </td>
-                </tr>
+                <PackMatrixRow
+                  key={p.packId}
+                  pack={p}
+                  trustUpdating={trustingPackId === p.packId}
+                  anyTrustUpdating={trustingPackId !== null}
+                  taskBusy={taskBusy}
+                  onToggleTrust={(id, next) => void handleToggleTrust(id, next)}
+                  onTriggerTask={(task, id) => void triggerTask(task, id)}
+                />
               ))}
               {report && report.packs.length === 0 && (
                 <tr>
@@ -529,80 +687,15 @@ export function DoctorTab({ activePackId, onPacksChanged }: Props) {
         </div>
       </div>
 
-      <div className="panel">
-        <div className="panel-header">
-          <div className="row">
-            <h3 className="panel-title">Live Job Console</h3>
-            {activeJobId && streamStatus === "running" && (
-              <button
-                type="button"
-                className="sm danger"
-                disabled={cancelingJob}
-                onClick={() => void handleCancelActiveJob()}
-              >
-                {cancelingJob ? "Cancelling..." : "Cancel Job"}
-              </button>
-            )}
-            {streamStatus && (
-              <span
-                role="status"
-                aria-live="polite"
-                className={`pill ${
-                  streamStatus === "succeeded"
-                    ? "ok"
-                    : streamStatus === "failed"
-                      ? "error"
-                      : "info"
-                }`}
-              >
-                {streamStatus.toUpperCase()}
-              </span>
-            )}
-          </div>
-          <div className="row">
-            <select
-              aria-label="Job History"
-              style={{ width: "min(280px, 100%)" }}
-              value={activeJobId ?? ""}
-              onChange={(e) => {
-                const id = e.target.value || null;
-                setActiveJobId(id);
-                const found = jobs.find((j) => j.jobId === id);
-                if (found) {
-                  setStreamOutput(appendBoundedLog("", found.output));
-                  setStreamStatus(found.status);
-                } else {
-                  setStreamOutput("");
-                  setStreamStatus(null);
-                }
-              }}
-            >
-              <option value="">Select a job run...</option>
-              {jobs.map((j) => (
-                <option key={j.jobId} value={j.jobId}>
-                  [{j.status}] {j.label} ({j.startedAt.slice(11, 19)})
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-        {activeJob && (
-          <div className="muted mono" style={{ marginBottom: 8 }}>
-            cwd: {activeJob.cwd}
-          </div>
-        )}
-        <div
-          className="console"
-          ref={consoleRef}
-          role="log"
-          tabIndex={0}
-          aria-label="Live Job Output Console"
-          aria-live="polite"
-        >
-          {streamOutput ||
-            "Run any check or pack task above to stream live stdout/stderr here."}
-        </div>
-      </div>
+      <LiveJobConsole
+        jobs={jobs}
+        activeJobId={activeJobId}
+        cancelingJob={cancelingJob}
+        onSelectJob={setActiveJobId}
+        onCancelJob={() => void handleCancelActiveJob()}
+        onJobDone={handleJobDone}
+        onStreamError={handleStreamError}
+      />
     </div>
   );
 }

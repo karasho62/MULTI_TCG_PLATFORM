@@ -50,6 +50,7 @@ export type ClockFacts = {
   decisionSeats: number[];
   turnClockRunning: boolean;
   decisionClockRunning: boolean;
+  eliminatedSeats?: number[];
 };
 
 export type DispatchContext = {

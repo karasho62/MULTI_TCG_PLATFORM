@@ -20,6 +20,7 @@ import {
   matchTerminate,
 } from "./match-handler.js";
 import {
+  getClientPackRpcResponse,
   getFormatOrThrow,
   listInstalledPacksSummary,
   loadPack,
@@ -160,7 +161,7 @@ function rpcErr(error: unknown, logger?: nkruntime.Logger): string {
     return JSON.stringify({ ok: false, error: "VERSION_CONFLICT" });
   const code = message.split(":")[0]!;
   if (
-    /^(?:(?:INVALID|ROOM|SERIES|REPLAY)_[A-Z0-9_]+|UNAUTHENTICATED|PACK_NOT_FOUND|PACK_VERSION_MISMATCH|INCOMPATIBLE_PACK|FORMAT_NOT_FOUND|DECK_NOT_FOUND|PRESET_NOT_FOUND|SEAT_UNAVAILABLE|ALREADY_SEATED|NOT_ROOM_MEMBER|NOT_SERIES_MEMBER|MATCH_STILL_ACTIVE|REMATCH_IN_PROGRESS|VERSION_CONFLICT)$/.test(
+    /^(?:(?:INVALID|ROOM|SERIES|REPLAY)_[A-Z0-9_]+|UNAUTHENTICATED|PACK_NOT_FOUND|PACK_VERSION_MISMATCH|INCOMPATIBLE_PACK|FORMAT_NOT_FOUND|DECK_NOT_FOUND|PRESET_NOT_FOUND|SEAT_UNAVAILABLE|ALREADY_SEATED|BOARD_ALREADY_LAUNCHED|NOT_ROOM_MEMBER|NOT_SERIES_MEMBER|MATCH_STILL_ACTIVE|REMATCH_IN_PROGRESS|MATCH_INIT_FAILED|VERSION_CONFLICT)$/.test(
       code,
     )
   )
@@ -201,7 +202,7 @@ export const rpcGetPack: nkruntime.RpcFunction = (
     const body = parseJsonPayload(payload);
     const packId = requireString(body, "packId");
     const pack = loadPack(nk, packId);
-    return pack.clientPackRpcResponse;
+    return getClientPackRpcResponse(pack);
   } catch (err) {
     return rpcErr(err, _logger);
   }

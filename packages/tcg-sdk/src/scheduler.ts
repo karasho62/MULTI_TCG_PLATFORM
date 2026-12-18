@@ -57,6 +57,77 @@ export function createTriggerQueue(
   };
 }
 
+type QueueByIdCache = {
+  itemsRef: TriggerItem[];
+  len: number;
+  first: TriggerItem | undefined;
+  last: TriggerItem | undefined;
+  byId: Map<string, TriggerItem> | Record<string, TriggerItem>;
+};
+
+const HAS_MAP = typeof Map === "function";
+const triggerQueueCache =
+  typeof WeakMap === "function"
+    ? new WeakMap<TriggerQueueState, QueueByIdCache>()
+    : null;
+
+function buildById(
+  items: TriggerItem[],
+): Map<string, TriggerItem> | Record<string, TriggerItem> {
+  const len = items.length;
+  if (HAS_MAP) {
+    const map = new Map<string, TriggerItem>();
+    for (let i = 0; i < len; i++) {
+      const item = items[i]!;
+      map.set(item.id, item);
+    }
+    return map;
+  }
+  const byId: Record<string, TriggerItem> = Object.create(null);
+  for (let i = 0; i < len; i++) {
+    const item = items[i]!;
+    byId[item.id] = item;
+  }
+  return byId;
+}
+
+function getById(
+  byId: Map<string, TriggerItem> | Record<string, TriggerItem>,
+  id: string,
+): TriggerItem | undefined {
+  return byId instanceof Map ? byId.get(id) : byId[id];
+}
+
+function getByIdMap(
+  queue: TriggerQueueState,
+): Map<string, TriggerItem> | Record<string, TriggerItem> {
+  const items = queue.items;
+  const len = items.length;
+  const first = len > 0 ? items[0] : undefined;
+  const last = len > 0 ? items[len - 1] : undefined;
+  if (triggerQueueCache) {
+    const cached = triggerQueueCache.get(queue);
+    if (
+      cached &&
+      cached.itemsRef === items &&
+      cached.len === len &&
+      cached.first === first &&
+      cached.last === last
+    ) {
+      return cached.byId;
+    }
+  }
+  const byId = buildById(items);
+  if (triggerQueueCache) {
+    triggerQueueCache.set(queue, { itemsRef: items, len, first, last, byId });
+  }
+  return byId;
+}
+
+function invalidateByIdCache(queue: TriggerQueueState): void {
+  if (triggerQueueCache) triggerQueueCache.delete(queue);
+}
+
 export function enqueueTriggerBatch(
   queue: TriggerQueueState,
   batchId: string,
@@ -114,6 +185,7 @@ function pruneTerminalItems(queue: TriggerQueueState): void {
           (item) => item.status !== "resolved" && item.status !== "cancelled",
         )
       : [];
+    invalidateByIdCache(queue);
     return;
   }
   const activeBatches: Record<string, boolean> = Object.create(null);
@@ -125,10 +197,17 @@ function pruneTerminalItems(queue: TriggerQueueState): void {
       (item.status !== "resolved" && item.status !== "cancelled") ||
       activeBatches[item.batchId] === true,
   );
+  invalidateByIdCache(queue);
 }
 
 function lookup(queue: TriggerQueueState, id: string) {
-  for (const item of queue.items) if (item.id === id) return item;
+  if (triggerQueueCache) {
+    return getById(getByIdMap(queue), id) ?? null;
+  }
+  for (let i = 0; i < queue.items.length; i++) {
+    const item = queue.items[i]!;
+    if (item.id === id) return item;
+  }
   return null;
 }
 export function getRunningTrigger(
@@ -198,11 +277,27 @@ export function settleTriggerQueue(
   activeSeat: number,
   direction: TurnDirection = "clockwise",
 ): TriggerItem | null {
-  const byId: Record<string, TriggerItem> = Object.create(null);
-  for (let i = 0; i < queue.items.length; i++) {
-    const item = queue.items[i]!;
-    byId[item.id] = item;
+  if (queue.frames.length === 0) {
+    queue.pendingOrder = null;
+    pruneTerminalItems(queue);
+    return null;
   }
+
+  const byId = getByIdMap(queue);
+  const tiers = queue.tiers;
+  const fallbackRank = tiers.length;
+  const useTierMap = fallbackRank > 4;
+  let tierRankMap: Record<string, number> | null = null;
+  if (useTierMap) {
+    tierRankMap = Object.create(null);
+    for (let i = 0; i < fallbackRank; i++) {
+      tierRankMap![tiers[i]!] = i;
+    }
+  }
+  let cachedRing: number[] | null = null;
+  let ringPosBySeat: Record<number, number> | null = null;
+  let ringLen = 0;
+
   while (queue.frames.length > 0) {
     const top = queue.frames[queue.frames.length - 1]!;
     if (!top.runningId && top.waitingIds.length === 0) {
@@ -211,74 +306,127 @@ export function settleTriggerQueue(
       continue;
     }
     if (top.runningId) {
-      const running = byId[top.runningId];
+      const running = getById(byId, top.runningId);
       if (running && running.status === "running") {
         return running;
       }
       // Recover cleanly if the running item disappeared or was cancelled/resolved externally.
       top.runningId = null;
     }
-    const waiting: TriggerItem[] = [];
-    for (let i = 0; i < top.waitingIds.length; i++) {
-      const t = byId[top.waitingIds[i]!];
-      if (t && t.status === "waiting") waiting.push(t);
+
+    if (!cachedRing) {
+      cachedRing = orderedPriorityRing(seats, activeSeat, direction, true);
+      if (cachedRing.length === 0) {
+        const firstAlive = seats.find((s) => !s.eliminated);
+        if (firstAlive) {
+          cachedRing = orderedPriorityRing(
+            seats,
+            firstAlive.seatIndex,
+            direction,
+            true,
+          );
+        }
+      }
+      ringLen = cachedRing.length;
+      if (ringLen > 8) {
+        ringPosBySeat = Object.create(null);
+        for (let i = 0; i < ringLen; i++) {
+          ringPosBySeat![cachedRing[i]!] = i;
+        }
+      }
     }
 
-    if (waiting.length === 0) {
+    // Single pass over waitingIds tracking best (tierRank, ringPos) without per-seat dictionaries.
+    let bestRank = fallbackRank + 1;
+    let bestTier = "";
+    let bestRingPos = ringLen + 1;
+    let waitingCount = 0;
+    let candidates: TriggerItem[] = [];
+    let hasEliminatedAtBestRank = false;
+
+    for (let i = 0; i < top.waitingIds.length; i++) {
+      const t = getById(byId, top.waitingIds[i]!);
+      if (!t || t.status !== "waiting") continue;
+      waitingCount++;
+      let r: number;
+      if (tierRankMap) {
+        r = tierRankMap[t.tier] ?? fallbackRank;
+      } else {
+        const idx = tiers.indexOf(t.tier);
+        r = idx >= 0 ? idx : fallbackRank;
+      }
+      const ringPos = ringPosBySeat
+        ? ringPosBySeat[t.controllerSeat]
+        : cachedRing.indexOf(t.controllerSeat);
+      const effRingPos =
+        ringPos !== undefined && ringPos >= 0 ? ringPos : ringLen + 1;
+      const inRing = ringPos !== undefined && ringPos >= 0;
+
+      if (r < bestRank) {
+        bestRank = r;
+        bestTier = t.tier;
+        bestRingPos = effRingPos;
+        hasEliminatedAtBestRank = !inRing;
+        candidates = inRing ? [t] : [];
+      } else if (
+        r === bestRank &&
+        (bestRank < fallbackRank || t.tier === bestTier)
+      ) {
+        if (!inRing) {
+          hasEliminatedAtBestRank = true;
+        } else if (effRingPos < bestRingPos) {
+          bestRingPos = effRingPos;
+          candidates = [t];
+        } else if (effRingPos === bestRingPos) {
+          candidates.push(t);
+        }
+      }
+    }
+
+    if (waitingCount === 0) {
       queue.frames.pop();
       pruneTerminalItems(queue);
       continue;
     }
 
-    // Pick highest priority tier present
-    let selectedTier = waiting[0]!.tier;
-    for (let i = 0; i < queue.tiers.length; i++) {
-      const tier = queue.tiers[i]!;
-      if (waiting.some((w) => w.tier === tier)) {
-        selectedTier = tier;
-        break;
+    if (candidates.length === 0 && hasEliminatedAtBestRank) {
+      const nextWaiting: string[] = [];
+      for (let i = 0; i < top.waitingIds.length; i++) {
+        const id = top.waitingIds[i]!;
+        const t = getById(byId, id);
+        if (!t || t.status !== "waiting") continue;
+        let r: number;
+        if (tierRankMap) {
+          r = tierRankMap[t.tier] ?? fallbackRank;
+        } else {
+          const idx = tiers.indexOf(t.tier);
+          r = idx >= 0 ? idx : fallbackRank;
+        }
+        if (
+          r === bestRank &&
+          (bestRank < fallbackRank || t.tier === bestTier)
+        ) {
+          t.status = "cancelled";
+        } else {
+          nextWaiting.push(id);
+        }
       }
-    }
-    const tierGroup = waiting.filter((w) => w.tier === selectedTier);
-
-    // Pick earliest seat in priority ring starting from activeSeat
-    let ring = orderedPriorityRing(seats, activeSeat, direction, true);
-    if (ring.length === 0) {
-      const firstAlive = seats.find((s) => !s.eliminated);
-      if (firstAlive) {
-        ring = orderedPriorityRing(
-          seats,
-          firstAlive.seatIndex,
-          direction,
-          true,
-        );
-      }
-    }
-    let chosenSeat: number | undefined;
-    for (let i = 0; i < ring.length; i++) {
-      const s = ring[i]!;
-      if (tierGroup.some((w) => w.controllerSeat === s)) {
-        chosenSeat = s;
-        break;
-      }
-    }
-    if (chosenSeat === undefined) {
-      for (const item of tierGroup) item.status = "cancelled";
-      top.waitingIds = waiting
-        .filter((item) => item.status === "waiting")
-        .map((item) => item.id);
+      top.waitingIds = nextWaiting;
       queue.pendingOrder = null;
       continue;
     }
-    const candidates = tierGroup.filter((w) => w.controllerSeat === chosenSeat);
+
     if (candidates.length === 1) {
       const chosen = candidates[0]!;
-      top.waitingIds = top.waitingIds.filter((id) => id !== chosen.id);
+      const pos = top.waitingIds.indexOf(chosen.id);
+      if (pos >= 0) top.waitingIds.splice(pos, 1);
       top.runningId = chosen.id;
       chosen.status = "running";
       queue.pendingOrder = null;
       return chosen;
     }
+
+    const chosenSeat = cachedRing[bestRingPos]!;
     const pending = queue.pendingOrder;
     if (
       pending &&
@@ -288,11 +436,15 @@ export function settleTriggerQueue(
       candidates.every((item, i) => pending.triggerIds[i] === item.id)
     )
       return null;
+    const triggerIds = new Array<string>(candidates.length);
+    for (let i = 0; i < candidates.length; i++) {
+      triggerIds[i] = candidates[i]!.id;
+    }
     queue.pendingOrder = {
       batchId: top.batchId,
       promptId: `order-${queue.nextId++}`,
       seatIndex: chosenSeat,
-      triggerIds: candidates.map((c) => c.id),
+      triggerIds,
     };
     return null;
   }
@@ -312,10 +464,11 @@ export function chooseTriggerOrder(
     !top ||
     top.runningId !== null ||
     (queue.pendingOrder.batchId !== undefined &&
-      queue.pendingOrder.batchId !== top.batchId) ||
-    top.waitingIds.indexOf(triggerId) < 0
+      queue.pendingOrder.batchId !== top.batchId)
   )
     return null;
+  const pos = top.waitingIds.indexOf(triggerId);
+  if (pos < 0) return null;
   const chosen = lookup(queue, triggerId);
   if (
     !chosen ||
@@ -324,7 +477,7 @@ export function chooseTriggerOrder(
     chosen.controllerSeat !== queue.pendingOrder.seatIndex
   )
     return null;
-  top.waitingIds = top.waitingIds.filter((id) => id !== chosen.id);
+  top.waitingIds.splice(pos, 1);
   top.runningId = chosen.id;
   chosen.status = "running";
   queue.pendingOrder = null;

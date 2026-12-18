@@ -61,6 +61,10 @@ func _init() -> void:
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_build_ui()
 
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_EXIT_TREE:
+		cancel_room_polling()
+
 func _build_ui() -> void:
 	var pad := MarginContainer.new()
 	pad.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -78,26 +82,32 @@ func _build_ui() -> void:
 	var col1 := _make_card_panel("1. SERVER & GAME PACK")
 	_col1_lbl = col1.get_meta("title_label") as Label
 	cols.add_child(col1)
-	var v1 := col1.get_child(0) as VBoxContainer
+	var v1 := col1.get_meta("body") as VBoxContainer
 
 	_endpoint_edit = LineEdit.new()
 	_endpoint_edit.text = "http://127.0.0.1:7350"
 	_endpoint_edit.placeholder_text = "Nakama Endpoint URL"
+	_endpoint_edit.text_submitted.connect(func(_t: String) -> void: _on_connect())
 	v1.add_child(_endpoint_edit)
 
 	_key_edit = LineEdit.new()
 	_key_edit.text = "defaultkey"
 	_key_edit.placeholder_text = "Server Key"
+	_key_edit.text_submitted.connect(func(_t: String) -> void: _on_connect())
 	v1.add_child(_key_edit)
 
 	_connect_btn = Button.new()
 	_connect_btn.text = "Connect Server"
+	_connect_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_connect_btn.clip_text = true
+	_connect_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(_connect_btn, true)
 	_connect_btn.pressed.connect(_on_connect)
 	v1.add_child(_connect_btn)
 
 	_status_label = Label.new()
 	_status_label.text = "Disconnected"
+	_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_status_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 	v1.add_child(_status_label)
 
@@ -118,16 +128,22 @@ func _build_ui() -> void:
 	var col2 := _make_card_panel("2. PLAY & SELF-TEST")
 	_col2_lbl = col2.get_meta("title_label") as Label
 	cols.add_child(col2)
-	var v2 := col2.get_child(0) as VBoxContainer
+	var v2 := col2.get_meta("body") as VBoxContainer
 
 	var hotseat_btn := Button.new()
 	hotseat_btn.text = "🎮 Launch Hotseat Self-Test (1 Window)"
+	hotseat_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	hotseat_btn.clip_text = true
+	hotseat_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(hotseat_btn, true)
 	hotseat_btn.pressed.connect(func() -> void: _create_room("hotseat"))
 	v2.add_child(hotseat_btn)
 
 	var bot_btn := Button.new()
 	bot_btn.text = "🤖 Play Solo vs Practice Bot"
+	bot_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	bot_btn.clip_text = true
+	bot_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(bot_btn, true)
 	bot_btn.pressed.connect(func() -> void: _create_room("bot"))
 	v2.add_child(bot_btn)
@@ -136,6 +152,9 @@ func _build_ui() -> void:
 
 	var create_priv_btn := Button.new()
 	create_priv_btn.text = "Create Private Room (6-Char Code)"
+	create_priv_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	create_priv_btn.clip_text = true
+	create_priv_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(create_priv_btn, false)
 	create_priv_btn.pressed.connect(func() -> void: _create_room("multiplayer"))
 	v2.add_child(create_priv_btn)
@@ -144,6 +163,7 @@ func _build_ui() -> void:
 	_room_code_edit = LineEdit.new()
 	_room_code_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_room_code_edit.placeholder_text = "Enter 6-char room code..."
+	_room_code_edit.text_submitted.connect(func(_t: String) -> void: _on_join_room())
 	join_row.add_child(_room_code_edit)
 	var join_btn := Button.new()
 	join_btn.text = "Join"
@@ -177,6 +197,10 @@ func _build_ui() -> void:
 	_room_poll_timer.timeout.connect(_poll_room)
 	add_child(_room_poll_timer)
 	_leave_room_btn.hide()
+	_leave_room_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_leave_room_btn.clip_text = true
+	_leave_room_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	TcgThemeFactory.style_button(_leave_room_btn, false)
 	_leave_room_btn.pressed.connect(func() -> void:
 		cancel_room_polling()
 		_room_info_state = "left"
@@ -189,8 +213,12 @@ func _build_ui() -> void:
 	var col3 := _make_card_panel("3. TEAM SERIES (2on2 / 3on3)")
 	_col3_lbl = col3.get_meta("title_label") as Label
 	cols.add_child(col3)
-	var v3 := col3.get_child(0) as VBoxContainer
+	var v3 := col3.get_meta("body") as VBoxContainer
 
+	_series_board_count_opt.clip_text = true
+	_series_board_count_opt.fit_to_longest_item = false
+	_series_board_count_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_series_board_count_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	for count in [2, 3]:
 		_series_board_count_opt.add_item("%don%d (%d Boards)" % [count, count, count])
 		_series_board_count_opt.set_item_metadata(count - 2, count)
@@ -198,6 +226,9 @@ func _build_ui() -> void:
 	v3.add_child(_series_board_count_opt)
 	var create_s_btn := Button.new()
 	create_s_btn.text = "Create Team Series"
+	create_s_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	create_s_btn.clip_text = true
+	create_s_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(create_s_btn, false)
 	create_s_btn.pressed.connect(_on_create_series)
 	v3.add_child(create_s_btn)
@@ -206,6 +237,7 @@ func _build_ui() -> void:
 	_series_code_edit = LineEdit.new()
 	_series_code_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_series_code_edit.placeholder_text = "Series code..."
+	_series_code_edit.text_submitted.connect(func(_t: String) -> void: _on_inspect_series())
 	s_row.add_child(_series_code_edit)
 	var s_check_btn := Button.new()
 	s_check_btn.text = "Inspect"
@@ -219,9 +251,17 @@ func _build_ui() -> void:
 	_series_info_label.text = "Create a Team Series, or enter a code and click Join Team Series first (Inspect requires membership)."
 	_series_info_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_series_info_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
+	_series_team_opt.clip_text = true
+	_series_team_opt.fit_to_longest_item = false
+	_series_team_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_series_team_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	for team in ["A", "B"]:
 		_series_team_opt.add_item("Team " + team)
 		_series_team_opt.set_item_metadata(_series_team_opt.item_count - 1, team)
+	_series_board_idx_opt.clip_text = true
+	_series_board_idx_opt.fit_to_longest_item = false
+	_series_board_idx_opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_series_board_idx_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	for idx in range(3):
 		_series_board_idx_opt.add_item("Board %d" % (idx + 1))
 		_series_board_idx_opt.set_item_metadata(idx, idx)
@@ -229,6 +269,10 @@ func _build_ui() -> void:
 	signup.add_child(_series_team_opt)
 	signup.add_child(_series_board_idx_opt)
 	v3.add_child(signup)
+	_join_series_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_join_series_btn.clip_text = true
+	_join_series_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	TcgThemeFactory.style_button(_join_series_btn, false)
 	_join_series_btn.pressed.connect(_on_join_series)
 	v3.add_child(_join_series_btn)
 	v3.add_child(_series_info_label)
@@ -381,15 +425,23 @@ func _make_card_panel(title: String) -> PanelContainer:
 		"panel",
 		TcgThemeFactory.make_panel_style(TcgThemeFactory.BG_PANEL, TcgThemeFactory.BORDER_SUBTLE, 10, 1, 12),
 	)
+	var scroll := ScrollContainer.new()
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	var v := VBoxContainer.new()
+	v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	v.add_theme_constant_override("separation", 10)
 	var lbl := Label.new()
 	lbl.text = title
+	lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	lbl.add_theme_font_size_override("font_size", 12)
 	lbl.add_theme_color_override("font_color", TcgThemeFactory.BORDER_ACCENT)
 	v.add_child(lbl)
 	p.set_meta("title_label", lbl)
-	p.add_child(v)
+	p.set_meta("body", v)
+	scroll.add_child(v)
+	p.add_child(scroll)
 	return p
 
 func bind_services(p_session: TcgSession, p_i18n: TcgI18n, p_assets: PackAssetLoader) -> void:
@@ -688,7 +740,8 @@ func _render_series_status(val: Dictionary) -> void:
 		TcgUtils.as_int(val.get("scoreA")), TcgUtils.as_int(val.get("scoreB"))]
 	_series_info_label.text = banner
 	for child in _series_boards_box.get_children():
-		child.free()
+		_series_boards_box.remove_child(child)
+		child.queue_free()
 	var taken_lbl := _tr("lobby.slot_taken", "taken")
 	var open_lbl := _tr("lobby.slot_open", "open")
 	for board in TcgUtils.as_array(val.get("boards")):
@@ -700,6 +753,8 @@ func _render_series_status(val: Dictionary) -> void:
 		var row := HBoxContainer.new()
 		_series_boards_box.add_child(row)
 		var label := Label.new()
+		label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		label.text = _tr("lobby.series_board_row", "Board %d · A: %s · B: %s · Winner: %s") % [number,
 			taken_lbl if a else open_lbl, taken_lbl if b else open_lbl, TcgUtils.as_string(board.get("winnerTeam"), "-")]
 		row.add_child(label)
@@ -708,6 +763,7 @@ func _render_series_status(val: Dictionary) -> void:
 			var spectate := session == null or session.user_id == "" or session.user_id not in [a, b]
 			var btn := Button.new()
 			btn.text = _tr("lobby.spectate_short", "Spectate") if spectate else _tr("lobby.join_short", "Join")
+			TcgThemeFactory.style_button(btn, false)
 			btn.pressed.connect(func() -> void:
 				enter_match.emit(mid, spectate, false, "")
 				series_banner_updated.emit(_tr("lobby.series_banner_board", "%s · Board %d") % [banner, number])

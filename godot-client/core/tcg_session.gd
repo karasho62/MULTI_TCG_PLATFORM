@@ -61,6 +61,7 @@ var _refresh_in_flight: bool = false
 var _proactive_refresh_cooldown_until: int = 0
 var _force_refresh_before_ws: bool = false
 var _pending_rpcs: Array = []
+var _human_prompt_seats: Dictionary = {}
 var _pending_ws_connect: bool = false
 var _request_executor: Callable = Callable()
 var last_error_req_id: int = 0
@@ -111,6 +112,8 @@ func _execute_http_request(
 	add_child(http)
 	http.request_completed.connect(func(res: int, code: int, hdrs: PackedStringArray, raw: PackedByteArray) -> void:
 		http.queue_free()
+		if not is_instance_valid(self):
+			return
 		on_complete.call(res, code, hdrs, raw)
 	)
 	var err := http.request(url, headers, method, body)
@@ -190,11 +193,11 @@ func authenticate_device(endpoint: String, key: String, custom_device: String = 
 func refresh_session() -> void:
 	if _refresh_in_flight:
 		return
+	var attempt_id := _auth_attempt_id
 	if not _has_renewal_credentials():
-		_fail_refresh("Session expired")
+		_fail_refresh("Session expired", false, attempt_id)
 		return
 	_refresh_in_flight = true
-	var attempt_id := _auth_attempt_id
 	if refresh_token != "":
 		_refresh_via_token(attempt_id)
 	else:
@@ -234,12 +237,12 @@ func _refresh_via_token(attempt_id: int) -> void:
 		if device_id != "" and user_id != "":
 			_refresh_via_device(attempt_id)
 		else:
-			_fail_refresh(err_reason, transient)
+			_fail_refresh(err_reason, transient, attempt_id)
 	)
 
 func _refresh_via_device(attempt_id: int) -> void:
 	if device_id == "" or user_id == "":
-		_fail_refresh("Missing device credentials")
+		_fail_refresh("Missing device credentials", false, attempt_id)
 		return
 	var target_url := base_http_url.strip_edges().trim_suffix("/")
 	var url := "%s/v2/account/authenticate/device?create=true" % target_url
@@ -253,16 +256,16 @@ func _refresh_via_device(attempt_id: int) -> void:
 		if attempt_id != _auth_attempt_id:
 			return
 		if res != HTTPRequest.RESULT_SUCCESS:
-			_fail_refresh("Network error %d" % res, true)
+			_fail_refresh("Network error %d" % res, true, attempt_id)
 			return
 		var text := raw.get_string_from_utf8()
 		if code != 200:
-			_fail_refresh("HTTP %d: %s" % [code, text], code >= 500 or code == 429)
+			_fail_refresh("HTTP %d: %s" % [code, text], code >= 500 or code == 429, attempt_id)
 			return
 		var parsed := TcgUtils.as_dict(JSON.parse_string(text))
 		var token := TcgUtils.as_nonempty_string(parsed.get("token"))
 		if token == "":
-			_fail_refresh("Invalid auth response", false)
+			_fail_refresh("Invalid auth response", false, attempt_id)
 			return
 		_complete_refresh(attempt_id, token, TcgUtils.as_nonempty_string(parsed.get("refresh_token")))
 	)
@@ -289,7 +292,9 @@ func _complete_refresh(attempt_id: int, token: String, next_refresh: String) -> 
 	if want_ws and not _ws_connected and not _ws_connecting:
 		connect_socket()
 
-func _fail_refresh(reason: String, transient: bool = false) -> void:
+func _fail_refresh(reason: String, transient: bool = false, attempt_id: int = -1) -> void:
+	if attempt_id >= 0 and attempt_id != _auth_attempt_id:
+		return
 	_refresh_in_flight = false
 	if not transient:
 		auth_token = ""
@@ -299,8 +304,12 @@ func _fail_refresh(reason: String, transient: bool = false) -> void:
 	_pending_ws_connect = false
 	if not transient:
 		auth_failed.emit(reason)
+	if attempt_id >= 0 and attempt_id != _auth_attempt_id:
+		return
 	for req in queued:
 		_emit_rpc_error(TcgUtils.as_string(req.get("rpc_id")), reason, TcgUtils.as_int(req.get("req_id")))
+	if attempt_id >= 0 and attempt_id != _auth_attempt_id:
+		return
 	if want_ws:
 		if transient and _can_reconnect():
 			_schedule_reconnect()
@@ -511,6 +520,7 @@ func join_match(match_id: String, spectate: bool = false, hotseat: bool = false)
 		last_projection_revision = -1
 		has_received_human_prompt = false
 		awaiting_opening_opponent = false
+		_human_prompt_seats.clear()
 	active_match_id = match_id
 	is_spectating = spectate
 	is_hotseat_mode = hotseat
@@ -547,6 +557,7 @@ func _reset_match() -> void:
 	last_projection_revision = -1
 	has_received_human_prompt = false
 	awaiting_opening_opponent = false
+	_human_prompt_seats.clear()
 	if had_match:
 		match_changed.emit("", false, false)
 
@@ -587,13 +598,14 @@ func _process(delta: float) -> void:
 			var was_connected := _ws_connected
 			_ws_connected = false
 			_ws_connecting = false
-			if not was_connected and _has_renewal_credentials():
+			var close_code := _ws.get_close_code()
+			if (not was_connected or close_code in [1008, 4001, 4401] or is_token_expiring_soon()) and _has_renewal_credentials():
 				_force_refresh_before_ws = true
 			_schedule_reconnect()
 			if was_connected:
 				socket_disconnected.emit()
 			else:
-				ws_error.emit(_ws.get_close_code(), "WebSocket connect failed")
+				ws_error.emit(close_code, "WebSocket connect failed")
 		return
 	if state != WebSocketPeer.STATE_OPEN:
 		return
@@ -619,6 +631,9 @@ func _handle_ws_frame(raw: String) -> void:
 	var parsed := TcgUtils.as_dict(JSON.parse_string(raw))
 	if parsed.get("error") is Dictionary:
 		var err_d: Dictionary = parsed["error"]
+		if is_hotseat_mode and pending_hotseat_seat >= 0:
+			pending_hotseat_seat = -1
+			hotseat_seat_confirmed.emit(hotseat_view_seat)
 		ws_error.emit(TcgUtils.as_int(err_d.get("code"), -1),
 			TcgUtils.as_string(err_d.get("message"), "WebSocket error"))
 		return
@@ -639,6 +654,11 @@ func _handle_ws_frame(raw: String) -> void:
 		return
 	match TcgUtils.as_int(md.get("op_code")):
 		OP_RECEIPT:
+			if is_hotseat_mode and pending_hotseat_seat >= 0 and TcgUtils.as_string(body.get("result")) == "rejected":
+				var code := TcgUtils.as_string(body.get("code"))
+				if code in ["NOT_MEMBER", "INVALID_REQUEST", "MATCH_GONE", "MATCH_CLOSING"]:
+					pending_hotseat_seat = -1
+					hotseat_seat_confirmed.emit(hotseat_view_seat)
 			receipt_received.emit(body)
 		OP_PROJECTION:
 			var body_dict: Dictionary = body
@@ -657,15 +677,24 @@ func _handle_ws_frame(raw: String) -> void:
 				var legal := TcgUtils.as_dict(body_dict.get("legalActions"))
 				var has_prompt := not TcgUtils.as_dict(legal.get("prompt")).is_empty()
 				var has_actions := not TcgUtils.as_array(legal.get("actions")).is_empty()
-				if has_prompt:
-					has_received_human_prompt = true
-					awaiting_opening_opponent = false
-				elif has_actions or body_dict.get("gameOver") is Dictionary:
-					awaiting_opening_opponent = false
-				elif not has_received_human_prompt:
-					awaiting_opening_opponent = true
+				var v_seat := TcgUtils.as_int(viewer.get("seatIndex"), 0)
+				if is_hotseat_mode:
+					var seat_prompted := bool(_human_prompt_seats.get(v_seat, false))
+					if has_prompt:
+						_human_prompt_seats[v_seat] = true
+						seat_prompted = true
+					has_received_human_prompt = seat_prompted
+					awaiting_opening_opponent = not has_prompt and not has_actions and not (body_dict.get("gameOver") is Dictionary) and not seat_prompted
 				else:
-					awaiting_opening_opponent = false
+					if has_prompt:
+						has_received_human_prompt = true
+						awaiting_opening_opponent = false
+					elif has_actions or body_dict.get("gameOver") is Dictionary:
+						awaiting_opening_opponent = false
+					elif not has_received_human_prompt:
+						awaiting_opening_opponent = true
+					else:
+						awaiting_opening_opponent = false
 			else:
 				awaiting_opening_opponent = false
 			projection_received.emit(body_dict)

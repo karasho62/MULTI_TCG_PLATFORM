@@ -85,12 +85,14 @@ func _build_ui() -> void:
 	var hud_v := VBoxContainer.new()
 	hud_v.add_theme_constant_override("separation", 4)
 	_phase_label = Label.new()
+	_phase_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_phase_label.add_theme_font_size_override("font_size", 13)
 	_phase_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_PRIMARY)
 	_phase_label.text = "WAITING FOR MATCH"
 	hud_v.add_child(_phase_label)
 
 	_clock_label = Label.new()
+	_clock_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_clock_label.add_theme_font_size_override("font_size", 11)
 	_clock_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 	_clock_label.text = "Clocks: --"
@@ -118,7 +120,7 @@ func _build_ui() -> void:
 	vbox.add_child(heading)
 
 	var art_box := PanelContainer.new()
-	art_box.custom_minimum_size = Vector2(0, 175)
+	art_box.custom_minimum_size = Vector2(0, 128)
 	art_box.add_theme_stylebox_override(
 		"panel",
 		TcgThemeFactory.make_panel_style(Color("#0a101c"), TcgThemeFactory.BORDER_SUBTLE, 6, 1, 4),
@@ -159,7 +161,7 @@ func _build_ui() -> void:
 	vbox.add_child(_card_meta_line)
 
 	_card_text = RichTextLabel.new()
-	_card_text.custom_minimum_size = Vector2(0, 88)
+	_card_text.custom_minimum_size = Vector2(0, 60)
 	_card_text.fit_content = false
 	_card_text.bbcode_enabled = true
 	_card_text.add_theme_font_size_override("normal_font_size", 12)
@@ -167,7 +169,7 @@ func _build_ui() -> void:
 
 	# Legal Quick Actions list (supports 1-click plays/activations without hunting menus)
 	var act_scroll := ScrollContainer.new()
-	act_scroll.custom_minimum_size = Vector2(0, 120)
+	act_scroll.custom_minimum_size = Vector2(0, 80)
 	act_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_quick_actions_box = VBoxContainer.new()
 	_quick_actions_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -187,6 +189,8 @@ func _build_ui() -> void:
 	_end_btn = Button.new()
 	_end_btn.text = "End Phase"
 	_end_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_end_btn.clip_text = true
+	_end_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(_end_btn, true)
 	_end_btn.pressed.connect(func() -> void: end_phase_pressed.emit())
 	ctrl_row.add_child(_end_btn)
@@ -194,6 +198,8 @@ func _build_ui() -> void:
 	_pass_btn = Button.new()
 	_pass_btn.text = "Pass"
 	_pass_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_pass_btn.clip_text = true
+	_pass_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(_pass_btn, false)
 	_pass_btn.pressed.connect(func() -> void: pass_pressed.emit())
 	ctrl_row.add_child(_pass_btn)
@@ -204,6 +210,8 @@ func _build_ui() -> void:
 	_concede_btn = Button.new()
 	_concede_btn.text = "Concede"
 	_concede_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_concede_btn.clip_text = true
+	_concede_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(_concede_btn, false)
 	_concede_btn.pressed.connect(func() -> void: concede_pressed.emit())
 	ctrl_row2.add_child(_concede_btn)
@@ -212,6 +220,8 @@ func _build_ui() -> void:
 	_rematch_btn.text = "Rematch"
 	_rematch_btn.visible = false
 	_rematch_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_rematch_btn.clip_text = true
+	_rematch_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	TcgThemeFactory.style_button(_rematch_btn, true)
 	_rematch_btn.pressed.connect(func() -> void: rematch_pressed.emit())
 	ctrl_row2.add_child(_rematch_btn)
@@ -225,7 +235,7 @@ func _build_ui() -> void:
 	vbox.add_child(_log_title)
 
 	_log_box = RichTextLabel.new()
-	_log_box.custom_minimum_size = Vector2(0, 100)
+	_log_box.custom_minimum_size = Vector2(0, 68)
 	_log_box.scroll_following = true
 	_log_box.add_theme_font_size_override("normal_font_size", 11)
 	vbox.add_child(_log_box)
@@ -515,6 +525,10 @@ func update_match_state(projection: Dictionary, is_hotseat: bool, hotseat_seat: 
 				continue
 			var btn := Button.new()
 			btn.text = _i18n.resolve_text(act.get("label", ik)) if _i18n else ik
+			btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			btn.clip_text = true
+			btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+			btn.tooltip_text = btn.text
 			btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
 			TcgThemeFactory.style_button(btn, false)
 			btn.pressed.connect(_on_quick_action.bind(act))

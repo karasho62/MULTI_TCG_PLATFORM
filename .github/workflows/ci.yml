@@ -9,11 +9,13 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  fast-checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -22,6 +24,14 @@ jobs:
         run: npm ci
       - name: Check code formatting
         run: npm run format:check
+      - name: Check IP hygiene, markdown links, and API compatibility
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node scripts/check-ip-hygiene.mjs --base "origin/${{ github.base_ref }}"
+          else
+            npm run check:hygiene
+          fi
       - name: Typecheck, unit tests, and bundle build
         run: npm run ci:fast
       - name: Assert core Nakama bundle stays under 1.5 MB
@@ -29,29 +39,104 @@ jobs:
           SIZE=$(wc -c < nakama-server/dist/index.js)
           echo "nakama-server/dist/index.js = ${SIZE} bytes"
           test "$SIZE" -lt 1572864
-      - name: Validate platform scripts and Docker Compose config
+      - name: Validate platform scripts, script unit tests, and Docker Compose config
         run: |
-          node --check scripts/*.mjs
+          node --check scripts/*.mjs scripts/test/*.mjs
+          npm run test:scripts
           docker compose config --quiet
-      - name: Live Nakama Docker smoke test (demo-elements)
-        run: |
-          docker compose up -d --wait
-          npm run test:nakama-smoke
-      - name: Install Godot 4.3 headless & run client tests + live E2E
+      - name: Run performance benchmark gates
+        run: PERF_BUDGET_MULTIPLIER=1.5 npm run bench
+      - name: Upload Nakama runtime and staged packs
+        uses: actions/upload-artifact@v4
+        with:
+          name: nakama-runtime
+          retention-days: 1
+          include-hidden-files: true
+          path: |
+            nakama-server/dist/
+            .local-packs/
+            packs/demo-elements/dist/
+
+  godot-headless:
+    needs: [fast-checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Download Nakama runtime and staged packs
+        uses: actions/download-artifact@v4
+        with:
+          name: nakama-runtime
+      - name: Restore Godot 4.3 headless cache
+        id: godot-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/godot-4.3-stable
+          key: godot-4.3-stable-linux-x86_64
+      - name: Install and verify Godot 4.3 headless
+        if: steps.godot-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           release=https://github.com/godotengine/godot-builds/releases/download/4.3-stable
           zip=Godot_v4.3-stable_linux.x86_64.zip
           (
             cd /tmp
-            curl -fsSL -o "$zip" "$release/$zip"
-            curl -fsSL -o SHA512-SUMS.txt "$release/SHA512-SUMS.txt"
+            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o "$zip" "$release/$zip"
+            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o SHA512-SUMS.txt "$release/SHA512-SUMS.txt"
             awk -v zip="$zip" '$2 == zip || $2 == "*" zip {print}' SHA512-SUMS.txt | sha512sum -c -
-            unzip -qo "$zip" -d godot
+            unzip -qo "$zip" -d godot-4.3-stable
+            rm -f "$zip" SHA512-SUMS.txt
           )
-          export GODOT_BIN=/tmp/godot/Godot_v4.3-stable_linux.x86_64
-          npm run test:godot
-          npm run test:godot-live
+      - name: Run Godot headless client tests
+        run: GODOT_BIN=/tmp/godot-4.3-stable/Godot_v4.3-stable_linux.x86_64 npm run test:godot
+
+  live-docker-e2e:
+    needs: [fast-checks, godot-headless]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Download Nakama runtime and staged packs
+        uses: actions/download-artifact@v4
+        with:
+          name: nakama-runtime
+      - name: Restore Godot 4.3 headless cache
+        id: godot-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/godot-4.3-stable
+          key: godot-4.3-stable-linux-x86_64
+      - name: Install and verify Godot 4.3 headless
+        if: steps.godot-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          release=https://github.com/godotengine/godot-builds/releases/download/4.3-stable
+          zip=Godot_v4.3-stable_linux.x86_64.zip
+          (
+            cd /tmp
+            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o "$zip" "$release/$zip"
+            curl --retry 3 --retry-delay 5 --retry-all-errors -fsSL -o SHA512-SUMS.txt "$release/SHA512-SUMS.txt"
+            awk -v zip="$zip" '$2 == zip || $2 == "*" zip {print}' SHA512-SUMS.txt | sha512sum -c -
+            unzip -qo "$zip" -d godot-4.3-stable
+            rm -f "$zip" SHA512-SUMS.txt
+          )
+      - name: Live Nakama Docker smoke test (demo-elements)
+        run: |
+          docker compose up -d --wait
+          npm run test:nakama-smoke
+      - name: Run Godot live E2E suite
+        run: GODOT_BIN=/tmp/godot-4.3-stable/Godot_v4.3-stable_linux.x86_64 npm run test:godot-live
+      - name: Capture Docker logs on failure
+        if: failure()
+        run: |
+          docker compose ps
+          docker compose logs --tail=120 nakama postgres
       - name: Tear down Docker stack
         if: always()
         run: docker compose down -v

@@ -11,7 +11,7 @@ import {
   emitPackCode,
   exportAgentBatch,
   generatePackCardsWithLlm,
-  getDraftCardViews,
+  getDraftCardViewsPaged,
   importAgentBatch,
   listAgentBatches,
   runArtExtractHook,
@@ -21,6 +21,7 @@ import {
   scanInbox,
   uploadInboxFile,
   upsertCardDraft,
+  type DraftCardFlagFilter,
   type UpsertDraftInput,
 } from "./authoring-service.js";
 import {
@@ -40,9 +41,9 @@ import {
   listNakamaReplays,
 } from "./nakama-ops-service.js";
 import {
+  filterPackCardLazyEntries,
   getPackDetail,
   listPackSummaries,
-  loadPackCardLazyEntries,
   resolveCardArtFile,
   updatePackBoard,
   updatePackCard,
@@ -419,8 +420,27 @@ export function createStudioApp(
       if (!job) {
         throw new StudioError(404, "JOB_NOT_FOUND", `Job '${jobId}' not found`);
       }
+      const rawOffset = url.searchParams.get("offset");
+      let resumeOffset = 0;
+      if (rawOffset !== null) {
+        if (!/^\d+$/.test(rawOffset.trim())) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "offset must be a non-negative integer",
+          );
+        }
+        resumeOffset = Number.parseInt(rawOffset.trim(), 10);
+      } else {
+        const lastEventIdHeader = req.headers["last-event-id"];
+        const lastId =
+          typeof lastEventIdHeader === "string" ? lastEventIdHeader.trim() : "";
+        if (/^\d+$/.test(lastId)) {
+          resumeOffset = Number.parseInt(lastId, 10);
+        }
+      }
+
       streams.add(res);
-      res.once("close", () => streams.delete(res));
       const writeEvent = (data: string) => {
         if (!res.destroyed && !res.writableEnded) res.write(data);
       };
@@ -429,12 +449,23 @@ export function createStudioApp(
         "Cache-Control": "no-cache",
         Connection: "keep-alive",
       });
+
+      const snapshotOffset = job.output.length;
+      const resumed = resumeOffset > 0;
+      const snapshotOutput = !resumed
+        ? job.output
+        : resumeOffset <= snapshotOffset
+          ? job.output.slice(resumeOffset)
+          : "";
+
       writeEvent(
-        `event: snapshot\ndata: ${JSON.stringify({
+        `id: ${snapshotOffset}\nevent: snapshot\ndata: ${JSON.stringify({
           jobId: job.jobId,
           status: job.status,
           exitCode: job.exitCode,
-          output: job.output,
+          output: snapshotOutput,
+          offset: snapshotOffset,
+          resumed,
         })}\n\n`,
       );
       if (job.status !== "running") {
@@ -444,15 +475,32 @@ export function createStudioApp(
             exitCode: job.exitCode ?? 0,
           })}\n\n`,
         );
+        streams.delete(res);
         res.end();
         return;
       }
 
-      const unsubscribe = jobManager.subscribe(jobId, (event) => {
+      const keepalive = setInterval(() => {
+        writeEvent(": keepalive\n\n");
+      }, 15_000);
+      keepalive.unref();
+
+      let unsubscribe = () => {};
+      const cleanup = () => {
+        clearInterval(keepalive);
+        streams.delete(res);
+        unsubscribe();
+        res.off("close", cleanup);
+      };
+
+      unsubscribe = jobManager.subscribe(jobId, (event) => {
         if (res.destroyed || res.writableEnded) return;
         if (event.type === "chunk") {
           writeEvent(
-            `event: chunk\ndata: ${JSON.stringify({ chunk: event.chunk })}\n\n`,
+            `id: ${event.offset}\nevent: chunk\ndata: ${JSON.stringify({
+              chunk: event.chunk,
+              offset: event.offset,
+            })}\n\n`,
           );
         } else {
           writeEvent(
@@ -461,13 +509,11 @@ export function createStudioApp(
               exitCode: event.exitCode,
             })}\n\n`,
           );
-          unsubscribe();
+          cleanup();
           res.end();
         }
       });
-      res.on("close", () => {
-        unsubscribe();
-      });
+      res.on("close", cleanup);
       return;
     }
 
@@ -580,31 +626,11 @@ export function createStudioApp(
           );
         }
 
-        const records = loadPackCardLazyEntries(pack).filter(({ card }) => {
-          if (setId && card.setId !== setId) return false;
-          if (cardType && card.cardType !== cardType) return false;
-          const colors = Array.isArray(card.colors) ? card.colors : [];
-          if (color && !colors.includes(color)) return false;
-          if (q) {
-            const traits = Array.isArray(card.traits) ? card.traits : [];
-            const keywords = Array.isArray(card.keywords) ? card.keywords : [];
-            const hay = [
-              card.cardId,
-              card.setId,
-              card.name?.en ?? "",
-              card.name?.ja ?? "",
-              card.name?.zh ?? "",
-              card.text?.en ?? "",
-              card.text?.ja ?? "",
-              card.text?.zh ?? "",
-              ...traits,
-              ...keywords,
-            ]
-              .join(" ")
-              .toLowerCase();
-            if (!hay.includes(q)) return false;
-          }
-          return true;
+        const records = filterPackCardLazyEntries(pack, {
+          ...(q ? { q } : {}),
+          ...(setId ? { setId } : {}),
+          ...(cardType ? { cardType } : {}),
+          ...(color ? { color } : {}),
         });
 
         let paged = records;
@@ -790,8 +816,74 @@ export function createStudioApp(
             "includeStoreDrafts must be 1, true, 0, or false",
           );
         }
+        const q = (url.searchParams.get("q") ?? "").trim();
+        const setId = (url.searchParams.get("setId") ?? "").trim();
+        const cardType = (url.searchParams.get("cardType") ?? "").trim();
+        const color = (url.searchParams.get("color") ?? "").trim();
+        const statusRaw = (url.searchParams.get("status") ?? "").trim();
+        let status: ReviewStatus | undefined;
+        if (statusRaw !== "") {
+          if (!VALID_REVIEW_STATUSES.has(statusRaw as ReviewStatus)) {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              `status must be one of ${[...VALID_REVIEW_STATUSES].join(", ")}`,
+            );
+          }
+          status = statusRaw as ReviewStatus;
+        }
+        const flagRaw = (url.searchParams.get("flag") ?? "").trim();
+        const VALID_DRAFT_FLAGS: readonly DraftCardFlagFilter[] = [
+          "stale",
+          "staleDigest",
+          "pending",
+          "pendingProposals",
+          "unparsed",
+          "unparsedClauses",
+          "locked",
+        ];
+        let flag: DraftCardFlagFilter | undefined;
+        if (flagRaw !== "") {
+          if (!VALID_DRAFT_FLAGS.includes(flagRaw as DraftCardFlagFilter)) {
+            throw new StudioError(
+              422,
+              "VALIDATION_ERROR",
+              `flag must be one of ${VALID_DRAFT_FLAGS.join(", ")}`,
+            );
+          }
+          flag = flagRaw as DraftCardFlagFilter;
+        }
+        const offsetRaw = url.searchParams.get("offset");
+        const limitRaw = url.searchParams.get("limit");
+        if (offsetRaw !== null && !/^\d+$/.test(offsetRaw.trim())) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "offset must be a non-negative integer",
+          );
+        }
+        if (limitRaw !== null && !/^\d+$/.test(limitRaw.trim())) {
+          throw new StudioError(
+            422,
+            "VALIDATION_ERROR",
+            "limit must be a non-negative integer",
+          );
+        }
         const includeStoreDrafts = includeRaw === "1" || includeRaw === "true";
-        const result = getDraftCardViews(pack);
+        const result = getDraftCardViewsPaged(pack, {
+          ...(q ? { q } : {}),
+          ...(setId ? { setId } : {}),
+          ...(cardType ? { cardType } : {}),
+          ...(color ? { color } : {}),
+          ...(status !== undefined ? { status } : {}),
+          ...(flag !== undefined ? { flag } : {}),
+          ...(offsetRaw !== null
+            ? { offset: Number.parseInt(offsetRaw.trim(), 10) }
+            : {}),
+          ...(limitRaw !== null
+            ? { limit: Number.parseInt(limitRaw.trim(), 10) }
+            : {}),
+        });
         sendJson(
           res,
           200,
@@ -805,6 +897,12 @@ export function createStudioApp(
                   revision: result.store.revision ?? 0,
                 },
                 cards: result.cards,
+                total: result.total,
+                filteredTotal: result.filteredTotal,
+                ...(result.offset !== undefined
+                  ? { offset: result.offset }
+                  : {}),
+                ...(result.limit !== undefined ? { limit: result.limit } : {}),
               },
         );
         return;
