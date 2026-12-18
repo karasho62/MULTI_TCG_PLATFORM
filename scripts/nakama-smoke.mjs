@@ -513,9 +513,15 @@ export async function main(env = process.env) {
     promText.includes("# TYPE tcg_match_loop_duration_seconds histogram"),
     "tcg_metrics must expose tcg_match_loop_duration_seconds histogram",
   );
-  assert.ok(
-    promText.includes('tcg_pack_loaded{pack_id="demo-elements"} 1'),
-    "tcg_metrics must report demo-elements loaded",
+  assert.match(
+    promText,
+    /^tcg_installed_packs [1-9]\d*$/m,
+    "tcg_metrics must report at least one installed pack",
+  );
+  assert.match(
+    promText,
+    /^tcg_pack_loaded\{pack_id="demo-elements"\} [01]$/m,
+    "tcg_metrics must expose demo-elements pack_loaded gauge (0 or 1 per Goja VM)",
   );
   assert.ok(
     !promText.includes(tokA) &&
