@@ -226,43 +226,83 @@ export function connectSocket(
     const inbox = [];
     const waiters = [];
     let opened = false;
-    const deadline = setTimeout(
-      () =>
-        fail(
-          new Error(
-            `WebSocket connect timeout after ${connectTimeoutMs}ms at ${config.wsBase}`,
-          ),
-        ),
-      connectTimeoutMs,
-    );
+    let failed = false;
+    let lastConnectError = null;
+    let closeFallbackTimer = null;
+
+    function cleanupHandlers() {
+      ws.onopen = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.onmessage = null;
+    }
+
     function fail(error) {
+      if (failed) return;
+      failed = true;
       clearTimeout(deadline);
+      if (closeFallbackTimer !== null) {
+        clearTimeout(closeFallbackTimer);
+        closeFallbackTimer = null;
+      }
+      activeSockets.delete(ws);
+      cleanupHandlers();
       if (!opened) reject(error);
       for (const waiter of waiters.splice(0)) {
         clearTimeout(waiter.timer);
         waiter.reject(error);
       }
-      if (ws.readyState < WebSocket.CLOSING) ws.close();
+      try {
+        if (ws.readyState < WebSocket.CLOSING) ws.close();
+      } catch {
+        /* ignore close errors */
+      }
     }
+
+    const deadline = setTimeout(() => {
+      const timeoutErr = new Error(
+        `WebSocket connect timeout after ${connectTimeoutMs}ms at ${config.wsBase}`,
+      );
+      if (!opened && ws.readyState < WebSocket.CLOSED) {
+        lastConnectError = timeoutErr;
+        try {
+          if (ws.readyState < WebSocket.CLOSING) ws.close();
+        } catch {
+          /* ignore close errors */
+        }
+        closeFallbackTimer = setTimeout(() => fail(timeoutErr), 100);
+        closeFallbackTimer.unref?.();
+        return;
+      }
+      fail(timeoutErr);
+    }, connectTimeoutMs);
+
     ws.onerror = (ev) => {
       const detail = ev?.error?.message || ev?.message;
       const suffix = detail ? ` (${detail})` : "";
-      fail(
-        new Error(
-          `WebSocket error at ${config.wsBase}${suffix}`,
-          ev?.error ? { cause: ev.error } : undefined,
-        ),
+      const err = new Error(
+        `WebSocket error at ${config.wsBase}${suffix}`,
+        ev?.error ? { cause: ev.error } : undefined,
       );
+      // During initial handshake, wait for the paired close event so undici
+      // finishes tearing down the socket before the caller continues.
+      if (!opened) {
+        if (!lastConnectError) lastConnectError = err;
+        return;
+      }
+      fail(err);
     };
+
     ws.onclose = (event) => {
-      activeSockets.delete(ws);
       const reason = event.reason ? `: ${event.reason}` : "";
       fail(
-        new Error(
-          `WebSocket closed at ${config.wsBase} (${event.code}${reason})`,
-        ),
+        lastConnectError ??
+          new Error(
+            `WebSocket closed at ${config.wsBase} (${event.code}${reason})`,
+          ),
       );
     };
+
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(String(ev.data));
@@ -277,6 +317,7 @@ export function connectSocket(
         fail(err);
       }
     };
+
     ws.onopen = () => {
       opened = true;
       clearTimeout(deadline);

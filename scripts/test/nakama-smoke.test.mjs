@@ -228,7 +228,7 @@ test("authDevice, rpc, and withStartupRetry enforce auth, timeouts, and clean er
   );
 });
 
-test("connectSocket reports connection failures cleanly without leaking token", async (t) => {
+test("connectSocket reports connection failures and timeouts cleanly without leaking token", async (t) => {
   t.after(() => closeActiveSockets());
   const closedPort = await getUnusedPort();
   const cfg = resolveSmokeConfig({
@@ -239,6 +239,33 @@ test("connectSocket reports connection failures cleanly without leaking token", 
     () => connectSocket("super-secret-jwt-token", cfg, 500),
     (err) =>
       err.message.includes(cfg.wsBase) &&
+      !err.message.includes("super-secret-jwt-token"),
+  );
+
+  // Also test connectTimeoutMs against a silent TCP listener that stalls handshake.
+  const sockets = new Set();
+  const silentSrv = await new Promise((resolve, reject) => {
+    const srv = net.createServer((sock) => {
+      sockets.add(sock);
+      sock.on("close", () => sockets.delete(sock));
+    });
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => resolve(srv));
+  });
+  t.after(async () => {
+    for (const sock of sockets) sock.destroy();
+    await new Promise((res) => silentSrv.close(() => res()));
+  });
+  const silentPort = silentSrv.address().port;
+  const timeoutCfg = resolveSmokeConfig({
+    NAKAMA_HTTP_URL: `http://127.0.0.1:${silentPort}`,
+    NAKAMA_WS_TIMEOUT_MS: "100",
+  });
+  await assert.rejects(
+    () => connectSocket("super-secret-jwt-token", timeoutCfg, 100),
+    (err) =>
+      /WebSocket connect timeout after 100ms/.test(err.message) &&
+      err.message.includes(timeoutCfg.wsBase) &&
       !err.message.includes("super-secret-jwt-token"),
   );
 });
