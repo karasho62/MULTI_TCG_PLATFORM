@@ -45,6 +45,7 @@ var _type_opt: OptionButton
 var _format_opt: OptionButton
 var _section_opt: OptionButton
 var _deck_name_edit: LineEdit
+var _catalog_scroll: ScrollContainer
 var _catalog_grid: GridContainer
 var _deck_list_box: VBoxContainer
 var _saved_list: ItemList
@@ -110,15 +111,16 @@ func _build_ui() -> void:
 	pages.add_child(_next_btn)
 	left_v.add_child(pages)
 
-	var scroll := ScrollContainer.new()
-	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_catalog_scroll = ScrollContainer.new()
+	_catalog_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_catalog_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_catalog_scroll.resized.connect(_update_catalog_columns)
 	_catalog_grid = GridContainer.new()
-	_catalog_grid.columns = 5
+	_catalog_grid.columns = 4
 	_catalog_grid.add_theme_constant_override("h_separation", 8)
 	_catalog_grid.add_theme_constant_override("v_separation", 8)
-	scroll.add_child(_catalog_grid)
-	left_v.add_child(scroll)
+	_catalog_scroll.add_child(_catalog_grid)
+	left_v.add_child(_catalog_scroll)
 
 	# Middle: Current Deck List + Curve + Actions
 	var deck_panel := PanelContainer.new()
@@ -427,7 +429,18 @@ func _build_search_blob(card: Dictionary, cid: String) -> String:
 		parts.append(str(tr).to_lower())
 	return "\n".join(parts)
 
+func _update_catalog_columns() -> void:
+	if _catalog_scroll == null or _catalog_grid == null:
+		return
+	var w := _catalog_scroll.size.x
+	if w <= 0.0:
+		return
+	var cols := maxi(2, int(floor((w - 6.0) / 124.0)))
+	if _catalog_grid.columns != cols:
+		_catalog_grid.columns = cols
+
 func _render_catalog() -> void:
+	_update_catalog_columns()
 	for c in _catalog_grid.get_children():
 		_catalog_grid.remove_child(c)
 		c.queue_free()
@@ -454,7 +467,10 @@ func _render_catalog() -> void:
 	_catalog_page = clampi(_catalog_page, 0, pages - 1)
 	_prev_btn.disabled = _catalog_page == 0
 	_next_btn.disabled = _catalog_page == pages - 1
-	_page_label.text = "%d / %d" % [_catalog_page + 1, pages]
+	_page_label.text = "%d / %d (%d)" % [_catalog_page + 1, pages, _filtered_entries.size()]
+	var scroll := _catalog_grid.get_parent() as ScrollContainer
+	if scroll != null:
+		scroll.scroll_vertical = 0
 	var start := _catalog_page * CATALOG_PAGE_SIZE
 	for entry in _filtered_entries.slice(start, start + CATALOG_PAGE_SIZE):
 		var card: Dictionary = entry["card"]
@@ -694,18 +710,20 @@ func save_current_deck() -> void:
 			_update_delete_btn()
 			var is_legal := TcgUtils.as_bool(val.get("legal", false))
 			if is_legal:
-				_status_label.text = "Saved [%s] — LEGAL" % _deck_id
+				var legal_tag := i18n.tr_key("deck.legal") if i18n != null else "LEGAL"
+				_status_label.text = "Saved [%s] — %s" % [_deck_id, legal_tag]
 				_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
 			else:
 				var errs := TcgUtils.as_array(val.get("validationErrors"))
 				var first_msg := TcgUtils.as_string(TcgUtils.as_dict(errs[0]).get("message"), "Incomplete") if errs.size() > 0 else "Incomplete"
-				_status_label.text = "Saved as DRAFT: %s" % first_msg
+				var draft_tag := i18n.tr_key("deck.draft") if i18n != null else "DRAFT"
+				_status_label.text = "%s: %s" % [draft_tag, first_msg]
 				_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LINK)
 			refresh_saved_decks()
 	)
 
 func refresh_saved_decks() -> void:
-	if session == null or session.auth_token == "" or _pack_id == "":
+	if session == null or not session.has_active_session() or _pack_id == "":
 		return
 	var token := _pack_load_token
 	_list_token += 1
@@ -731,7 +749,9 @@ func _on_saved_deck_selected(idx: int) -> void:
 	_deck_name_edit.text = TcgUtils.as_string(d.get("name"))
 	_apply_sections(TcgUtils.as_dict(TcgUtils.as_dict(d.get("deck")).get("sections")))
 	var legal := TcgUtils.as_bool(d.get("legal"))
-	_status_label.text = "Saved [%s] — LEGAL" % _deck_id if legal else "Saved as DRAFT"
+	var legal_tag := i18n.tr_key("deck.legal") if i18n != null else "LEGAL"
+	var draft_tag := i18n.tr_key("deck.draft") if i18n != null else "DRAFT"
+	_status_label.text = ("Saved [%s] — %s" % [_deck_id, legal_tag]) if legal else ("Saved — %s" % draft_tag)
 	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL if legal else TcgThemeFactory.GLOW_LINK)
 	_render_deck_list()
 	_update_delete_btn()

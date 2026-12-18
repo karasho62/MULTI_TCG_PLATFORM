@@ -54,6 +54,9 @@ var _refresh_in_flight: bool = false
 var _pending_rpcs: Array = []
 var _pending_ws_connect: bool = false
 var _request_executor: Callable = Callable()
+var last_error_req_id: int = 0
+var _next_rpc_req_id: int = 0
+var _pending_rpc_req_id: int = 0
 var _reconnect_attempts: int = 0
 var _reconnect_countdown: float = 0.0
 var _reconnect_scheduled: bool = false
@@ -127,7 +130,7 @@ func authenticate_device(endpoint: String, key: String, custom_device: String = 
 	var stale_rpcs := _pending_rpcs.duplicate()
 	_pending_rpcs.clear()
 	for req in stale_rpcs:
-		rpc_error.emit(TcgUtils.as_string(req.get("rpc_id")), "Session replaced")
+		_emit_rpc_error(TcgUtils.as_string(req.get("rpc_id")), "Session replaced", TcgUtils.as_int(req.get("req_id")))
 	var target_url := endpoint.strip_edges().trim_suffix("/")
 	var target_key := key.strip_edges()
 	var target_device := custom_device.strip_edges() if custom_device.strip_edges() != "" else device_id
@@ -199,8 +202,13 @@ func _refresh_via_token(attempt_id: int) -> void:
 		if attempt_id != _auth_attempt_id:
 			return
 		var err_reason := ""
+		var transient := false
 		if res != HTTPRequest.RESULT_SUCCESS:
 			err_reason = "Network error %d" % res
+			transient = true
+		elif code >= 500 or code == 429:
+			err_reason = "HTTP %d: %s" % [code, raw.get_string_from_utf8()]
+			transient = true
 		elif code != 200:
 			err_reason = "HTTP %d: %s" % [code, raw.get_string_from_utf8()]
 		else:
@@ -210,11 +218,12 @@ func _refresh_via_token(attempt_id: int) -> void:
 				_complete_refresh(attempt_id, token, TcgUtils.as_nonempty_string(parsed.get("refresh_token")))
 				return
 			err_reason = "Invalid refresh response"
-		refresh_token = ""
+		if not transient:
+			refresh_token = ""
 		if device_id != "" and user_id != "":
 			_refresh_via_device(attempt_id)
 		else:
-			_fail_refresh(err_reason)
+			_fail_refresh(err_reason, transient)
 	)
 
 func _refresh_via_device(attempt_id: int) -> void:
@@ -233,16 +242,16 @@ func _refresh_via_device(attempt_id: int) -> void:
 		if attempt_id != _auth_attempt_id:
 			return
 		if res != HTTPRequest.RESULT_SUCCESS:
-			_fail_refresh("Network error %d" % res)
+			_fail_refresh("Network error %d" % res, true)
 			return
 		var text := raw.get_string_from_utf8()
 		if code != 200:
-			_fail_refresh("HTTP %d: %s" % [code, text])
+			_fail_refresh("HTTP %d: %s" % [code, text], code >= 500 or code == 429)
 			return
 		var parsed := TcgUtils.as_dict(JSON.parse_string(text))
 		var token := TcgUtils.as_nonempty_string(parsed.get("token"))
 		if token == "":
-			_fail_refresh("Invalid auth response")
+			_fail_refresh("Invalid auth response", false)
 			return
 		_complete_refresh(attempt_id, token, TcgUtils.as_nonempty_string(parsed.get("refresh_token")))
 	)
@@ -263,22 +272,27 @@ func _complete_refresh(attempt_id: int, token: String, next_refresh: String) -> 
 	if attempt_id != _auth_attempt_id:
 		return
 	for req in queued:
-		_dispatch_rpc(req["rpc_id"], req["payload"], req["callback"], TcgUtils.as_bool(req.get("retried")))
+		_dispatch_rpc(req["rpc_id"], req["payload"], req["callback"], TcgUtils.as_bool(req.get("retried")), TcgUtils.as_int(req.get("req_id")))
 	if want_ws and not _ws_connected and not _ws_connecting:
 		connect_socket()
 
-func _fail_refresh(reason: String) -> void:
+func _fail_refresh(reason: String, transient: bool = false) -> void:
 	_refresh_in_flight = false
-	auth_token = ""
+	if not transient:
+		auth_token = ""
 	var queued := _pending_rpcs.duplicate()
 	_pending_rpcs.clear()
 	var want_ws := _pending_ws_connect
 	_pending_ws_connect = false
-	auth_failed.emit(reason)
+	if not transient:
+		auth_failed.emit(reason)
 	for req in queued:
-		rpc_error.emit(TcgUtils.as_string(req.get("rpc_id")), reason)
+		_emit_rpc_error(TcgUtils.as_string(req.get("rpc_id")), reason, TcgUtils.as_int(req.get("req_id")))
 	if want_ws:
-		ws_error.emit(ERR_UNAUTHORIZED, reason)
+		if transient:
+			_schedule_reconnect()
+		else:
+			ws_error.emit(ERR_UNAUTHORIZED, reason)
 
 func _decode_jwt_identity(token: String) -> void:
 	auth_expires_at_unix = 0
@@ -295,21 +309,36 @@ func _decode_jwt_identity(token: String) -> void:
 		username = TcgUtils.as_string(claims.get("usn"), "Player")
 		auth_expires_at_unix = TcgUtils.as_int(claims.get("exp"))
 
+func _emit_rpc_error(rpc_id: String, msg: String, req_id: int = 0) -> void:
+	last_error_req_id = req_id
+	rpc_error.emit(rpc_id, msg)
+	last_error_req_id = 0
+
+func call_rpc_seq(rpc_id: String, payload: Dictionary, callback: Callable) -> int:
+	_next_rpc_req_id += 1
+	var req_id := _next_rpc_req_id
+	_pending_rpc_req_id = req_id
+	call_rpc(rpc_id, payload, callback)
+	_pending_rpc_req_id = 0
+	return req_id
+
 func call_rpc(rpc_id: String, payload: Dictionary, callback: Callable) -> void:
+	var req_id := _pending_rpc_req_id
+	_pending_rpc_req_id = 0
 	if (auth_token == "" or is_token_expiring_soon()) and _has_renewal_credentials():
-		_pending_rpcs.append({"rpc_id": rpc_id, "payload": payload, "callback": callback, "retried": false})
+		_pending_rpcs.append({"rpc_id": rpc_id, "payload": payload, "callback": callback, "retried": false, "req_id": req_id})
 		refresh_session()
 		return
 	if auth_token == "":
-		rpc_error.emit(rpc_id, "Not authenticated")
+		_emit_rpc_error(rpc_id, "Not authenticated", req_id)
 		return
 	if auth_expires_at_unix > 0 and int(Time.get_unix_time_from_system()) >= auth_expires_at_unix:
 		auth_token = ""
-		rpc_error.emit(rpc_id, "Session token expired")
+		_emit_rpc_error(rpc_id, "Session token expired", req_id)
 		return
-	_dispatch_rpc(rpc_id, payload, callback, false)
+	_dispatch_rpc(rpc_id, payload, callback, false, req_id)
 
-func _dispatch_rpc(rpc_id: String, payload: Dictionary, callback: Callable, retried: bool) -> void:
+func _dispatch_rpc(rpc_id: String, payload: Dictionary, callback: Callable, retried: bool, req_id: int = 0) -> void:
 	var attempt_id := _auth_attempt_id
 	var target_url := base_http_url.strip_edges().trim_suffix("/")
 	var token := auth_token
@@ -323,32 +352,32 @@ func _dispatch_rpc(rpc_id: String, payload: Dictionary, callback: Callable, retr
 		if attempt_id != _auth_attempt_id:
 			return
 		if res != HTTPRequest.RESULT_SUCCESS:
-			rpc_error.emit(rpc_id, "Network/timeout error %d" % res)
+			_emit_rpc_error(rpc_id, "Network/timeout error %d" % res, req_id)
 			return
 		if code == 401:
 			if not retried and _has_renewal_credentials():
 				if token != auth_token and auth_token != "" and not is_token_expiring_soon():
-					_dispatch_rpc(rpc_id, payload, callback, true)
+					_dispatch_rpc(rpc_id, payload, callback, true, req_id)
 					return
 				if auth_token == token:
 					auth_token = ""
-				_pending_rpcs.append({"rpc_id": rpc_id, "payload": payload, "callback": callback, "retried": true})
+				_pending_rpcs.append({"rpc_id": rpc_id, "payload": payload, "callback": callback, "retried": true, "req_id": req_id})
 				refresh_session()
 				return
 			if auth_token == token:
 				auth_token = ""
 		var text := raw.get_string_from_utf8()
 		if code != 200:
-			rpc_error.emit(rpc_id, "HTTP %d: %s" % [code, text])
+			_emit_rpc_error(rpc_id, "HTTP %d: %s" % [code, text], req_id)
 			return
 		var outer := TcgUtils.as_dict(JSON.parse_string(text))
 		var encoded := TcgUtils.as_nonempty_string(outer.get("payload"))
 		if encoded == "":
-			rpc_error.emit(rpc_id, "Malformed RPC envelope")
+			_emit_rpc_error(rpc_id, "Malformed RPC envelope", req_id)
 			return
 		var inner := TcgUtils.as_dict(JSON.parse_string(encoded))
 		if not TcgUtils.as_bool(inner.get("ok")):
-			rpc_error.emit(rpc_id, TcgUtils.as_string(inner.get("error"), "Unknown RPC error"))
+			_emit_rpc_error(rpc_id, TcgUtils.as_string(inner.get("error"), "Unknown RPC error"), req_id)
 		elif callback.is_valid():
 			callback.call(inner.get("value"))
 	)
@@ -380,6 +409,8 @@ func request_sync(switch_hotseat_seat: int = -1) -> void:
 		pending_hotseat_seat = switch_hotseat_seat
 		payload["hotseatViewSeat"] = switch_hotseat_seat
 		hotseat_switch_pending.emit(switch_hotseat_seat)
+	elif is_hotseat_mode and pending_hotseat_seat >= 0:
+		payload["hotseatViewSeat"] = pending_hotseat_seat
 	_send_match_data(OP_SYNC, payload)
 
 func _send_match_data(opcode: int, payload: Dictionary) -> bool:
@@ -403,6 +434,7 @@ func _close_socket(intentional: bool) -> void:
 	_reconnect_scheduled = false
 	_reconnect_countdown = 0.0
 	if intentional:
+		_pending_ws_connect = false
 		_reconnect_attempts = 0
 
 func _can_reconnect() -> bool:
@@ -411,9 +443,12 @@ func _can_reconnect() -> bool:
 		and _reconnect_attempts < max_reconnect_attempts)
 
 func _schedule_reconnect() -> void:
+	if _reconnect_scheduled:
+		return
 	if _can_reconnect():
 		_reconnect_scheduled = true
-		_reconnect_countdown = minf(30.0, pow(2.0, _reconnect_attempts))
+		var base := minf(30.0, pow(2.0, _reconnect_attempts))
+		_reconnect_countdown = clampf(base * randf_range(0.85, 1.15), 0.2, 30.0)
 
 func connect_socket() -> void:
 	if auth_token == "" or is_token_expiring_soon():
@@ -531,7 +566,7 @@ func _process(delta: float) -> void:
 				if pending_hotseat_seat >= 0:
 					_send_match_data(OP_SYNC, {"hotseatViewSeat": pending_hotseat_seat})
 				elif hotseat_view_seat > 0:
-					request_sync(hotseat_view_seat)
+					_send_match_data(OP_SYNC, {"hotseatViewSeat": hotseat_view_seat})
 	while _ws_connected and _ws.get_available_packet_count() > 0:
 		_handle_ws_frame(_ws.get_packet().get_string_from_utf8())
 

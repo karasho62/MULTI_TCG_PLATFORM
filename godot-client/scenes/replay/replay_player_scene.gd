@@ -27,6 +27,8 @@ const REPLAY_CHUNK_SIZE := 50
 
 var _list_req_token := 0
 var _load_seq := 0
+var _expected_list_req_id := 0
+var _expected_frames_req_id := 0
 var _chunk_topology: Dictionary = {}
 var _replays: Array = []
 var _active_replay_id: String = ""
@@ -206,11 +208,16 @@ func refresh_locale() -> void:
 
 func _on_rpc_error(id: String, msg: String) -> void:
 	if id == "tcg_replay_list":
+		if session != null and session.last_error_req_id > 0 and _expected_list_req_id != 0 and session.last_error_req_id != _expected_list_req_id:
+			return
 		_list_req_token += 1
 		_replays = []
 		_replay_list.clear()
 		_active_replay_id = ""
-	if id in ["tcg_replay_list", "tcg_replay_frames"]:
+		_clear_replay_view("Replay error: " + msg)
+	elif id == "tcg_replay_frames":
+		if session != null and session.last_error_req_id > 0 and _expected_frames_req_id != 0 and session.last_error_req_id != _expected_frames_req_id:
+			return
 		_clear_replay_view("Replay error: " + msg)
 
 func _rebuild_viewer_options(count: int) -> void:
@@ -226,7 +233,7 @@ func refresh_replays() -> void:
 		return
 	_list_req_token += 1
 	var token := _list_req_token
-	session.call_rpc("tcg_replay_list", {}, func(val: Variant) -> void:
+	_expected_list_req_id = session.call_rpc_seq("tcg_replay_list", {}, func(val: Variant) -> void:
 		if token != _list_req_token:
 			return
 		if not TcgUtils.as_dict(val).get("replays") is Array:
@@ -280,7 +287,7 @@ func _fetch_replay_chunk(replay_id: String, viewer_seat: int, start_step: int, s
 		"includeLegalActions": false,
 		"compactTopology": true,
 	}
-	session.call_rpc(
+	_expected_frames_req_id = session.call_rpc_seq(
 		"tcg_replay_frames",
 		payload,
 		func(val: Variant) -> void:
@@ -333,6 +340,7 @@ func pause_playback() -> void:
 
 func _clear_replay_view(message: String) -> void:
 	_load_seq += 1
+	_expected_frames_req_id = -1
 	_chunk_topology = {}
 	_total_frames = 0
 	_loading_chunks = false
@@ -399,9 +407,17 @@ func _unhandled_input(event: InputEvent) -> void:
 		return
 	var vp := get_viewport()
 	if vp != null:
-		var focus_owner := vp.gui_get_focus_owner()
-		if focus_owner is LineEdit or focus_owner is TextEdit:
+		if _viewer_opt.get_popup().visible:
 			return
+		var focus_owner := vp.gui_get_focus_owner()
+		if focus_owner != null:
+			if focus_owner is LineEdit or focus_owner is TextEdit or focus_owner is SpinBox or focus_owner is OptionButton or focus_owner is ItemList or focus_owner.get_parent() is SpinBox:
+				return
+			var p: Node = focus_owner
+			while p != null:
+				if p is Popup or p is AcceptDialog:
+					return
+				p = p.get_parent()
 	match key.keycode:
 		KEY_SPACE:
 			toggle_play()
@@ -442,7 +458,7 @@ func _process(delta: float) -> void:
 		_accum = 0.0
 		if _current_index + 1 < _frames.size():
 			step_forward()
-		else:
+		elif not _loading_chunks:
 			_playing = false
 			if i18n != null:
 				_play_btn.text = i18n.tr_key("replay.play")
@@ -456,9 +472,15 @@ func _render_current_frame() -> void:
 	_update_transport_controls()
 	var act: Variant = frame.get("action")
 	if act is Dictionary:
-		var intent: Variant = act.get("intent")
-		var kind := "CONCEDE" if TcgUtils.as_bool(act.get("concede", false)) else (TcgUtils.as_string(intent.get("kind", "action")) if intent is Dictionary else "action")
-		_action_label.text = "P%d -> %s" % [TcgUtils.as_int(act.get("seatIndex", 0)) + 1, kind]
+		if act.get("terminate") is Dictionary:
+			var term := TcgUtils.as_dict(act.get("terminate"))
+			var reason := TcgUtils.as_nonempty_string(term.get("reason"))
+			_action_label.text = "Match Terminated (%s)" % reason if reason != "" else "Match Terminated"
+		else:
+			var seat_idx := TcgUtils.as_int(act.get("seatIndex", 0), -1)
+			var intent: Variant = act.get("intent")
+			var kind := "CONCEDE" if TcgUtils.as_bool(act.get("concede", false)) else (TcgUtils.as_string(intent.get("kind", "action")) if intent is Dictionary else "action")
+			_action_label.text = ("System -> %s" % kind) if seat_idx < 0 else ("P%d -> %s" % [seat_idx + 1, kind])
 	else:
 		_action_label.text = "Initial Match State"
 

@@ -92,15 +92,15 @@ func _build_ui() -> void:
 
 	v1.add_child(HSeparator.new())
 
-	_pack_opt = OptionButton.new()
+	_pack_opt = _make_dropdown()
 	_pack_opt.item_selected.connect(_on_pack_changed)
 	v1.add_child(_pack_opt)
 
-	_format_opt = OptionButton.new()
+	_format_opt = _make_dropdown()
 	_format_opt.item_selected.connect(_on_format_changed)
 	v1.add_child(_format_opt)
 
-	_deck_opt = OptionButton.new()
+	_deck_opt = _make_dropdown()
 	v1.add_child(_deck_opt)
 
 	# Column 2: Play Modes (Private Room / Hotseat / Practice Bot / Spectate)
@@ -223,10 +223,52 @@ func _build_ui() -> void:
 		"team_series": create_s_btn, "leave_room": _leave_room_btn, "join_series": _join_series_btn,
 	}
 
+func _make_dropdown() -> OptionButton:
+	var opt := OptionButton.new()
+	opt.clip_text = true
+	opt.fit_to_longest_item = false
+	opt.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	return opt
+
+func _refresh_dropdown_locales() -> void:
+	if i18n == null or _packs_summary.is_empty():
+		return
+	var prev_pack := _pack_opt.selected
+	_pack_opt.clear()
+	for p in _packs_summary:
+		var pd := TcgUtils.as_dict(p)
+		_pack_opt.add_item(i18n.resolve_text(pd.get("name", pd.get("packId", ""))))
+	if prev_pack >= 0 and prev_pack < _pack_opt.item_count:
+		_pack_opt.select(prev_pack)
+	var p_idx := _pack_opt.selected
+	if p_idx < 0 or p_idx >= _packs_summary.size():
+		return
+	var pack_summary := TcgUtils.as_dict(_packs_summary[p_idx])
+	var prev_fmt := _format_opt.selected
+	_format_opt.clear()
+	for item in TcgUtils.as_array(pack_summary.get("formats")):
+		var f := TcgUtils.as_dict(item)
+		_format_opt.add_item(i18n.resolve_text(f.get("name", f.get("formatId", ""))))
+	if prev_fmt >= 0 and prev_fmt < _format_opt.item_count:
+		_format_opt.select(prev_fmt)
+	var prev_deck := _deck_opt.selected
+	var prev_meta: Variant = _deck_opt.get_item_metadata(prev_deck) if prev_deck >= 0 else null
+	_rebuild_deck_options(pack_summary)
+	if prev_meta is Dictionary:
+		for i in range(_deck_opt.item_count):
+			var meta: Variant = _deck_opt.get_item_metadata(i)
+			if meta is Dictionary and meta.get("kind") == prev_meta.get("kind") and meta.get("id") == prev_meta.get("id"):
+				_deck_opt.select(i)
+				break
+	elif prev_deck >= 0 and prev_deck < _deck_opt.item_count:
+		_deck_opt.select(prev_deck)
+
 func refresh_locale() -> void:
 	if i18n:
 		for key in _localized_buttons:
 			_localized_buttons[key].text = i18n.tr_key("lobby." + key)
+		_refresh_dropdown_locales()
 
 func _make_card_panel(title: String) -> PanelContainer:
 	var p := PanelContainer.new()
@@ -273,17 +315,20 @@ func bind_services(p_session: TcgSession, p_i18n: TcgI18n, p_assets: PackAssetLo
 		session.rpc_error.connect(_on_session_rpc_error)
 
 func _on_session_authenticated(_uid: String, uname: String) -> void:
-	_status_label.text = "Connected as %s" % uname
+	var conn_lbl := i18n.tr_key("lobby.connected") if i18n != null else "Connected"
+	_status_label.text = "%s (%s)" % [conn_lbl, uname]
 	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
 	refresh_packs()
 
 func _on_session_refreshed(_uid: String, uname: String) -> void:
-	_status_label.text = "Session refreshed (%s)" % (uname if uname != "" else "Connected")
+	var conn_lbl := i18n.tr_key("lobby.connected") if i18n != null else "Connected"
+	_status_label.text = "%s (%s)" % [conn_lbl, uname if uname != "" else "Refreshed"]
 	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
 
 func _on_socket_connected() -> void:
-	var tag := session.username if session != null and session.username != "" else "Connected"
-	_status_label.text = "Connected as %s" % tag
+	var conn_lbl := i18n.tr_key("lobby.connected") if i18n != null else "Connected"
+	var tag := session.username if session != null and session.username != "" else ""
+	_status_label.text = "%s (%s)" % [conn_lbl, tag] if tag != "" else conn_lbl
 	_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LEGAL)
 
 func _on_socket_disconnected() -> void:
@@ -336,6 +381,7 @@ func _on_pack_changed(idx: int) -> void:
 		_format_opt.add_item(i18n.resolve_text(f.get("name", f.get("formatId", ""))))
 	if formats.size() > 0:
 		_selected_format_id = TcgUtils.as_nonempty_string(TcgUtils.as_dict(formats[0]).get("formatId"))
+	_rebuild_deck_options(p)
 
 	# Fetch client-safe presentation pack JSON + user's saved decks
 	session.call_rpc("tcg_get_pack", {"packId": _selected_pack_id}, func(pack_val: Variant) -> void:
@@ -448,7 +494,8 @@ func _handle_room_response(val: Variant, fallback_mode: String, fallback_code: S
 		for seat in seats:
 			if TcgUtils.as_bool(TcgUtils.as_dict(seat).get("ready")):
 				ready_count += 1
-		_room_info_label.text = "Room Code: %s\nSeats: %d/%d ready" % [code, ready_count, seats.size()]
+		var wait_lbl := i18n.tr_key("lobby.waiting") if i18n != null else "Waiting for players…"
+		_room_info_label.text = "%s\nRoom Code: %s\nSeats: %d/%d ready" % [wait_lbl, code, ready_count, seats.size()]
 		_leave_room_btn.show()
 		if is_inside_tree():
 			_room_poll_timer.start()

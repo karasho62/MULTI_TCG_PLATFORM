@@ -168,7 +168,13 @@ func show_prompt(
 			var proj_hit := TcgUtils.find_projection_entity(projection, cand)
 			var zone_ent := TcgUtils.as_dict(proj_hit.get("entity", {}))
 
-			var meta_identifies_card := TcgUtils.as_nonempty_string(c_meta.get("cardId")) != "" or c_meta.has("label")
+			var raw_label: Variant = c_meta.get("label")
+			var resolved_label := ""
+			if raw_label is String:
+				resolved_label = TcgUtils.as_nonempty_string(raw_label)
+			elif raw_label is Dictionary and not raw_label.is_empty():
+				resolved_label = i18n.resolve_text(raw_label)
+			var meta_identifies_card := TcgUtils.as_nonempty_string(c_meta.get("cardId")) != "" or resolved_label != ""
 			var has_visible_meta := meta_identifies_card and not TcgUtils.as_bool(c_meta.get("hidden"))
 			var concealed_attachment := TcgUtils.as_bool(proj_hit.get("isAttachment")) and TcgUtils.is_entity_hidden(zone_ent)
 			var hidden := TcgUtils.as_bool(c_meta.get("hidden")) or concealed_attachment or (not has_visible_meta and (TcgUtils.is_entity_hidden(c_meta) or TcgUtils.is_entity_hidden(zone_ent)))
@@ -196,8 +202,8 @@ func show_prompt(
 			var display_name := cid
 			if hidden:
 				display_name = "Face-Down Card"
-			elif c_meta.has("label"):
-				display_name = i18n.resolve_text(c_meta["label"])
+			elif resolved_label != "":
+				display_name = resolved_label
 			elif not card_meta.is_empty() and card_meta.has("name"):
 				display_name = i18n.resolve_text(card_meta["name"])
 			elif card_id != "":
