@@ -9,7 +9,7 @@ This repository contains **only the generic game-agnostic engine** plus one orig
 - **`packages/platform-kernel`**: Game-agnostic `GameModule` contract, `SeatRing` (1v1, 2v2 simultaneous & N-pattern teams, 3–4P FFA clockwise/counterclockwise & adjacency), declarative `BoardTopologySpec` (card zones + reserved optional hex/track/dice surface slots), generic `LegalAction` / `Prompt` envelope, authoritative `AuthorityOwner` (idempotency ledgers, cursors, hidden-info projection), `LifecycleClock`, `ReplayStream`, `FormatPolicy` (banlists + stat overrides), `en`/`ja`/`zh` localization, and heuristic `PracticeBot`.
 - **`packages/tcg-sdk`**: Composable TypeScript Effect Primitives DSL (`ContinuationStack`, `ContinuousLayer`, `TriggerScheduler`, deterministic SHA-256 RNG, `EntityRef`), opt-in horizontal mechanics kits (`ResourceShieldKit`, `StackKit`), and external pack build/validation tooling.
 - **`packs/demo-elements`**: 16 original IP-free cards (`en`/`ja`/`zh`) verifying 1v1, 2v2, FFA, Deck Lab, Nakama dynamic pack loading, and Godot UI end-to-end.
-- **`nakama-server`**: Unified slim ES5 Nakama 3.34 host (`< 1 MB`) dynamically loading external packs via `nk.fileRead`, featuring OCC queue matchmaking, Private 6-char Room Codes, Multi-Table `2on2`/`3on3` Team Series rooms, Spectator streams, Hotseat multi-seat self-test rooms, 120s reconnect/turn clocks, Deck Storage, and Event-Stream Replay persistence.
+- **`nakama-server`**: Unified slim ES5 Nakama 3.34 host (`< 1.5 MB`) dynamically loading external packs via `nk.fileRead`, featuring OCC queue matchmaking, Private 6-char Room Codes, Multi-Table `2on2`/`3on3` Team Series rooms, Spectator streams, Hotseat multi-seat self-test rooms, 120s reconnect/turn clocks, Deck Storage, and Event-Stream Replay persistence.
 - **`tools/admin-portal`**: Local 100% IP-free **Pack Studio & Ops Dashboard** (`npm run studio`) supporting Upgrade Doctor checks, Pack/Format/Banlist/Preset editing, generic Card Inbox & Dual-Entry Authoring Studio (via external pack `studio.config.json` hooks), and Live Nakama Ops.
 - **`godot-client`**: Thin server-driven Godot 4.3 desktop tabletop client (zero duplicated game rules), supporting external local Asset Packs (`user://asset-packs/`) with programmatic `CardView` fallback, drag-to-play & curved targeting arrows, smart auto-pay, responsive 1v1 / 2v2 / 3–4P FFA layouts, Square-Cards mode, cosmetics, Inspector (`en`/`ja`/`zh`), Deck Lab, and Visual Replay Player with step rewind.
 
@@ -31,6 +31,10 @@ docker compose up -d --wait
 # 4. Run live Nakama smoke test
 npm run test:nakama-smoke
 
-# 5. Open godot-client/ in Godot 4.3 (or run headless suite)
+# 5. Open godot-client/ in Godot 4.3 (or run headless / live E2E suites)
 GODOT_BIN=~/.local/bin/godot43 npm run test:godot
+GODOT_BIN=~/.local/bin/godot43 npm run test:godot-live
+
+# 6. Launch Pack Studio & Ops Dashboard
+npm run studio
 ```
