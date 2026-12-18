@@ -4,6 +4,8 @@ extends Control
 ## Non-blocking Tween toast banners (Burst / Link / Turn Start / Damage) +
 ## lightweight procedural tabletop SFX with mute toggle.
 
+const MAX_BANNER_QUEUE := 6
+
 var cosmetics: CosmeticsManager:
 	set(val):
 		if cosmetics != null and cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
@@ -15,6 +17,8 @@ var _banner_tween: Tween
 var _banner: PanelContainer
 var _banner_label: Label
 var _sfx_player: AudioStreamPlayer
+var _banner_queue: Array[Dictionary] = []
+var _banner_active: bool = false
 
 func _init() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -49,6 +53,8 @@ func _notification(what: int) -> void:
 		if _banner_tween != null and _banner_tween.is_valid():
 			_banner_tween.kill()
 		_banner_tween = null
+		_banner_active = false
+		_banner_queue.clear()
 		if _banner != null:
 			_banner.visible = false
 			_banner.modulate = Color.WHITE
@@ -62,9 +68,16 @@ func _on_cosmetics_changed() -> void:
 		if is_inside_tree():
 			_banner_tween = create_tween()
 			_banner_tween.tween_interval(0.9)
-			_banner_tween.tween_callback(func() -> void: _banner.visible = false)
+			_banner_tween.tween_callback(_on_banner_finished)
 
 func show_banner(text: String, accent: Color = TcgThemeFactory.BORDER_ACCENT) -> void:
+	if is_inside_tree() and _banner_active:
+		if _banner_queue.size() < MAX_BANNER_QUEUE:
+			_banner_queue.append({"text": text, "accent": accent})
+		return
+	_display_banner(text, accent)
+
+func _display_banner(text: String, accent: Color) -> void:
 	_banner_label.text = text
 	_banner.add_theme_stylebox_override(
 		"panel",
@@ -72,23 +85,34 @@ func show_banner(text: String, accent: Color = TcgThemeFactory.BORDER_ACCENT) ->
 	)
 	if _banner_tween != null and _banner_tween.is_valid():
 		_banner_tween.kill()
+	_banner_tween = null
 	_banner.visible = true
 	var reduced := cosmetics != null and cosmetics.reduced_motion
 	if not is_inside_tree():
+		_banner_active = false
 		_banner.modulate = Color.WHITE
 		return
+	_banner_active = true
 	if reduced:
 		_banner.modulate = Color.WHITE
 		_banner_tween = create_tween()
 		_banner_tween.tween_interval(0.9)
-		_banner_tween.tween_callback(func() -> void: _banner.visible = false)
+		_banner_tween.tween_callback(_on_banner_finished)
 		return
 	_banner.modulate = Color(1, 1, 1, 0)
 	_banner_tween = create_tween()
 	_banner_tween.tween_property(_banner, "modulate:a", 1.0, 0.14)
 	_banner_tween.tween_interval(0.75)
 	_banner_tween.tween_property(_banner, "modulate:a", 0.0, 0.25)
-	_banner_tween.tween_callback(func() -> void: _banner.visible = false)
+	_banner_tween.tween_callback(_on_banner_finished)
+
+func _on_banner_finished() -> void:
+	_banner_active = false
+	_banner.visible = false
+	_banner.modulate = Color.WHITE
+	if not _banner_queue.is_empty() and is_inside_tree() and is_visible_in_tree():
+		var next: Dictionary = _banner_queue.pop_front()
+		_display_banner(TcgUtils.as_string(next.get("text", "")), next.get("accent", TcgThemeFactory.BORDER_ACCENT))
 
 func play_tone(freq_hz: float = 520.0, duration_sec: float = 0.07) -> void:
 	if cosmetics != null and cosmetics.sfx_muted:

@@ -1,5 +1,10 @@
-import type { DeckSubmission, GameOverSummary } from "@tcg/platform-kernel";
+import {
+  isSafeNonNegativeInt,
+  type DeckSubmission,
+  type GameOverSummary,
+} from "@tcg/platform-kernel";
 import { resolveDeckSelection } from "./deck-service.js";
+import { isSafeInt, logStructured } from "./log-utils.js";
 import { getFormatOrThrow, loadPack } from "./pack-registry.js";
 
 const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000000";
@@ -70,6 +75,7 @@ function generateRoomCode(nk: nkruntime.Nakama): string {
 }
 
 const MAX_CAS_RETRIES = 6;
+const SERIES_CAS_RETRIES = 8;
 function isVersionConflictError(err: unknown) {
   return /version check failed|VERSION_CONFLICT/i.test(String(err));
 }
@@ -251,7 +257,7 @@ export function createPrivateRoom(
   const mode = input.roomMode === undefined ? "multiplayer" : input.roomMode;
   if (mode !== "multiplayer" && mode !== "hotseat" && mode !== "bot")
     throw new Error("INVALID_ROOM_MODE");
-  if (input.seatCount !== undefined && !Number.isInteger(input.seatCount))
+  if (input.seatCount !== undefined && !isSafeInt(input.seatCount))
     throw new Error("INVALID_SEAT_COUNT");
   const requestedSeats = input.seatCount ?? format.seatCount;
   const seatCount = Math.max(
@@ -371,7 +377,7 @@ export function joinPrivateRoom(
       if (!isRoomMember(room, userId)) throw new Error("ROOM_ALREADY_STARTED");
       return { room };
     }
-    if (input.seatIndex !== undefined && !Number.isInteger(input.seatIndex))
+    if (input.seatIndex !== undefined && !isSafeInt(input.seatIndex))
       throw new Error("SEAT_UNAVAILABLE");
     const existing = room.seats.find((s) => s.userId === userId);
     const deck = resolveSeatDeck(
@@ -527,7 +533,7 @@ export function createTeamSeries(
   const { format } = getFormatOrThrow(pack, input.formatId);
   if (format.roomKind !== "team_series" || format.seatCount !== 2)
     throw new Error("INVALID_FORMAT_KIND");
-  if (input.boardCount !== undefined && !Number.isInteger(input.boardCount))
+  if (input.boardCount !== undefined && !isSafeInt(input.boardCount))
     throw new Error("INVALID_BOARD_COUNT");
   const boardCount = Math.max(
     2,
@@ -597,8 +603,7 @@ export function joinTeamSeries(
     }
     if (input.team !== "A" && input.team !== "B")
       throw new Error("INVALID_TEAM");
-    if (!Number.isInteger(input.boardIndex))
-      throw new Error("INVALID_BOARD_INDEX");
+    if (!isSafeInt(input.boardIndex)) throw new Error("INVALID_BOARD_INDEX");
     const board = series.boards[input.boardIndex];
     if (!board) throw new Error("INVALID_BOARD_INDEX");
     const occupant = input.team === "A" ? board.teamAUserId : board.teamBUserId;
@@ -651,9 +656,50 @@ export function joinTeamSeries(
   const participants: string[] = [];
   for (const b of series.boards)
     participants.push(b.teamAUserId!, b.teamBUserId!);
+  function isSeriesBoardMatchAlive(
+    nk: nkruntime.Nakama,
+    matchId: string,
+  ): boolean {
+    if (typeof nk.matchSignal !== "function") return true;
+    let signal: string;
+    try {
+      signal = nk.matchSignal(matchId, "");
+    } catch {
+      return false;
+    }
+    if (!signal) return true;
+    try {
+      const parsed = JSON.parse(signal) as { gameOver?: unknown } | null;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        parsed.gameOver !== undefined
+      ) {
+        return parsed.gameOver === null;
+      }
+    } catch {
+      /* Ignore malformed signals. */
+    }
+    return true;
+  }
+
+  function abortOrphanMatch(nk: nkruntime.Nakama, matchId: string): void {
+    if (typeof nk.matchSignal !== "function") return;
+    try {
+      nk.matchSignal(matchId, "abort_unjoined");
+    } catch {
+      /* Best-effort orphan cleanup. */
+    }
+  }
+
   try {
     for (const b of series.boards) {
-      if (b.matchId) continue;
+      if (b.matchId) {
+        if (isSeriesBoardMatchAlive(nk, b.matchId)) continue;
+        updateSeries(nk, series.seriesCode, (current) => {
+          current.boards[b.boardIndex]!.matchId = null;
+        });
+      }
       const subRoom: PrivateRoomRecord = {
         roomCode: `${series.seriesCode}-B${b.boardIndex + 1}`,
         packId: series.packId,
@@ -687,9 +733,14 @@ export function joinTeamSeries(
         createdAtMs: Date.now(),
       };
       const matchId = launchMatchFromRoom(nk, subRoom, participants);
-      updateSeries(nk, series.seriesCode, (current) => {
-        current.boards[b.boardIndex]!.matchId = matchId;
-      });
+      try {
+        updateSeries(nk, series.seriesCode, (current) => {
+          current.boards[b.boardIndex]!.matchId = matchId;
+        });
+      } catch (err) {
+        abortOrphanMatch(nk, matchId);
+        throw err;
+      }
     }
     return updateSeries(nk, series.seriesCode, (current) => {
       if (current.status === "launching") current.status = "running";
@@ -717,7 +768,7 @@ function updateSeries(
     update(entry.value);
     writeSeries(nk, entry.value, entry.version);
     return entry.value;
-  });
+  }, SERIES_CAS_RETRIES);
 }
 
 export function getTeamSeries(
@@ -735,52 +786,62 @@ export function reportTeamSeriesBoardResult(
   boardIndex: number,
   gameOver: GameOverSummary,
   expectedMatchId?: string,
+  logger?: nkruntime.Logger,
 ): void {
   if (
-    !Number.isInteger(boardIndex) ||
-    boardIndex < 0 ||
+    !isSafeNonNegativeInt(boardIndex) ||
     !gameOver ||
     !Array.isArray(gameOver.winningSeats)
   )
     return;
-  retryCas(() => {
-    const entry = readSeriesEntry(nk, seriesCode);
-    if (!entry) return;
-    const series = entry.value;
-    const board = series.boards[boardIndex];
-    if (!board || board.winnerTeam !== null) return;
-    if (series.status === "recruiting" && !board.matchId) return;
+  try {
+    retryCas(() => {
+      const entry = readSeriesEntry(nk, seriesCode);
+      if (!entry) return;
+      const series = entry.value;
+      const board = series.boards[boardIndex];
+      if (!board || board.winnerTeam !== null) return;
+      if (series.status === "recruiting" && !board.matchId) return;
 
-    if (expectedMatchId !== undefined && board.matchId !== expectedMatchId)
-      return;
-    const aWon = gameOver.winningSeats.indexOf(0) >= 0;
-    const bWon = gameOver.winningSeats.indexOf(1) >= 0;
-    if (aWon && !bWon) board.winnerTeam = "A";
-    else if (bWon && !aWon) board.winnerTeam = "B";
-    else board.winnerTeam = "draw";
+      if (expectedMatchId !== undefined && board.matchId !== expectedMatchId)
+        return;
+      const aWon = gameOver.winningSeats.indexOf(0) >= 0;
+      const bWon = gameOver.winningSeats.indexOf(1) >= 0;
+      if (aWon && !bWon) board.winnerTeam = "A";
+      else if (bWon && !aWon) board.winnerTeam = "B";
+      else board.winnerTeam = "draw";
 
-    series.scoreA = series.boards.filter((b) => b.winnerTeam === "A").length;
-    series.scoreB = series.boards.filter((b) => b.winnerTeam === "B").length;
-    const majority = Math.floor(series.boardCount / 2) + 1;
-    const allDone = series.boards.every((b) => b.winnerTeam !== null);
+      series.scoreA = series.boards.filter((b) => b.winnerTeam === "A").length;
+      series.scoreB = series.boards.filter((b) => b.winnerTeam === "B").length;
+      const majority = Math.floor(series.boardCount / 2) + 1;
+      const allDone = series.boards.every((b) => b.winnerTeam !== null);
 
-    if (series.scoreA >= majority) {
-      series.status = "finished";
-      series.winnerTeam = "A";
-    } else if (series.scoreB >= majority) {
-      series.status = "finished";
-      series.winnerTeam = "B";
-    } else if (allDone) {
-      series.status = "finished";
-      series.winnerTeam =
-        series.scoreA > series.scoreB
-          ? "A"
-          : series.scoreB > series.scoreA
-            ? "B"
-            : "draw";
-    }
-    writeSeries(nk, series, entry.version);
-  });
+      if (series.scoreA >= majority) {
+        series.status = "finished";
+        series.winnerTeam = "A";
+      } else if (series.scoreB >= majority) {
+        series.status = "finished";
+        series.winnerTeam = "B";
+      } else if (allDone) {
+        series.status = "finished";
+        series.winnerTeam =
+          series.scoreA > series.scoreB
+            ? "A"
+            : series.scoreB > series.scoreA
+              ? "B"
+              : "draw";
+      }
+      writeSeries(nk, series, entry.version);
+    }, SERIES_CAS_RETRIES);
+  } catch (error) {
+    logStructured(logger, "error", "series_board_report_failed", {
+      seriesCode,
+      boardIndex,
+      expectedMatchId: expectedMatchId ?? null,
+      error: String(error),
+    });
+    throw error;
+  }
 }
 
 export type RoomSeatView = Omit<RoomSeatSlot, "deck"> & {

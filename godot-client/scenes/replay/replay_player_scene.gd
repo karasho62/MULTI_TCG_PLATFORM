@@ -24,6 +24,7 @@ var _surface: CardTableSurface
 var _inspector: InspectorPanel
 var _title_lbl: Label
 var _refresh_btn: Button
+var _retry_chunk_btn: Button
 var _viewer_lbl: Label
 var _action_state := "select_prompt"
 var _action_arg: Variant = null
@@ -35,6 +36,8 @@ var _list_req_token := 0
 var _load_seq := 0
 var _expected_list_req_id := 0
 var _expected_frames_req_id := 0
+var _next_chunk_start := -1
+var _refresh_in_flight := false
 var _chunk_topology: Dictionary = {}
 var _replays: Array = []
 var _active_replay_id: String = ""
@@ -90,6 +93,16 @@ func _build_ui() -> void:
 	refresh_btn.pressed.connect(refresh_replays)
 	_refresh_btn = refresh_btn
 	left_v.add_child(refresh_btn)
+
+	_retry_chunk_btn = Button.new()
+	_retry_chunk_btn.text = "Retry Missing Frames"
+	_retry_chunk_btn.visible = false
+	_retry_chunk_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_retry_chunk_btn.clip_text = true
+	_retry_chunk_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	TcgThemeFactory.style_button(_retry_chunk_btn, true)
+	_retry_chunk_btn.pressed.connect(_retry_failed_chunks)
+	left_v.add_child(_retry_chunk_btn)
 
 	_replay_list = ItemList.new()
 	_replay_list.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -203,6 +216,7 @@ func _build_ui() -> void:
 	_scrubber.scrollable = true
 	_scrubber.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_scrubber.focus_mode = Control.FOCUS_ALL
+	TcgThemeFactory.style_slider(_scrubber)
 	_scrubber.value_changed.connect(_on_scrubber_changed)
 	ctrl_v.add_child(_scrubber)
 	controls.add_child(ctrl_v)
@@ -261,6 +275,8 @@ func _refresh_action_label() -> void:
 			_action_label.text = _tr("replay.no_frames", "No replay frames available")
 		"loading":
 			_action_label.text = _tr("replay.loading", "Loading replay frames...")
+		"loading_list":
+			_action_label.text = _tr("replay.loading_list", "Loading replay list...")
 		"error":
 			_action_label.text = _tr("replay.error_fmt", "Replay error: %s") % str(_action_arg)
 			action_col = Color("#fca5a5")
@@ -295,6 +311,8 @@ func refresh_locale() -> void:
 		return
 	_title_lbl.text = i18n.tr_key("replay.title")
 	_refresh_btn.text = i18n.tr_key("replay.refresh")
+	if _retry_chunk_btn != null:
+		_retry_chunk_btn.text = i18n.tr_key("replay.retry_chunks")
 	_viewer_lbl.text = i18n.tr_key("replay.perspective")
 	_step_back_btn.text = i18n.tr_key("replay.step_back")
 	_step_fwd_btn.text = i18n.tr_key("replay.step_fwd")
@@ -312,6 +330,8 @@ func _on_rpc_error(id: String, msg: String) -> void:
 	if id == "tcg_replay_list":
 		if session != null and session.last_error_req_id > 0 and _expected_list_req_id != 0 and session.last_error_req_id != _expected_list_req_id:
 			return
+		_refresh_in_flight = false
+		_refresh_btn.disabled = false
 		_list_req_token += 1
 		_replays = []
 		_replay_list.clear()
@@ -327,6 +347,8 @@ func _on_rpc_error(id: String, msg: String) -> void:
 			_load_seq += 1
 			_action_state = "error"
 			_action_arg = msg
+			if _retry_chunk_btn != null:
+				_retry_chunk_btn.visible = _next_chunk_start > 0 and _active_replay_id != ""
 			_refresh_action_label()
 			_update_status_label()
 			_update_transport_controls()
@@ -343,16 +365,27 @@ func _rebuild_viewer_options(count: int) -> void:
 func refresh_replays() -> void:
 	if session == null or not session.has_active_session():
 		return
+	_refresh_in_flight = true
+	_refresh_btn.disabled = true
+	if _frames.is_empty():
+		_action_state = "loading_list"
+		_action_arg = null
+		_refresh_action_label()
 	_list_req_token += 1
 	var token := _list_req_token
 	_expected_list_req_id = session.call_rpc_seq("tcg_replay_list", {}, func(val: Variant) -> void:
 		if token != _list_req_token:
 			return
+		_refresh_in_flight = false
+		_refresh_btn.disabled = false
 		if not TcgUtils.as_dict(val).get("replays") is Array:
 			_on_rpc_error("tcg_replay_list", _tr("replay.err_invalid_list", "Invalid replay list"))
 			return
 		_replays = val["replays"].filter(func(r): return r is Dictionary)
 		_rebuild_replay_list()
+		if _frames.is_empty() and _action_state == "loading_list":
+			_action_state = "select_prompt"
+			_refresh_action_label()
 	)
 
 func _on_replay_selected(idx: int) -> void:
@@ -381,7 +414,19 @@ func _fetch_replay_frames(replay_id: String) -> void:
 	var seq := _load_seq
 	_fetch_replay_chunk(replay_id, viewer_seat, 0, seq)
 
+func _retry_failed_chunks() -> void:
+	if session == null or _active_replay_id == "" or _next_chunk_start <= 0 or _loading_chunks:
+		return
+	if _retry_chunk_btn != null:
+		_retry_chunk_btn.visible = false
+	_loading_chunks = true
+	_load_seq += 1
+	var seq := _load_seq
+	var viewer_seat := _viewer_opt.selected - 1
+	_fetch_replay_chunk(_active_replay_id, viewer_seat, _next_chunk_start, seq)
+
 func _fetch_replay_chunk(replay_id: String, viewer_seat: int, start_step: int, seq: int) -> void:
+	_next_chunk_start = start_step
 	var payload := {
 		"replayId": replay_id,
 		"viewerKind": "spectator" if viewer_seat < 0 else "seat",
@@ -403,6 +448,8 @@ func _fetch_replay_chunk(replay_id: String, viewer_seat: int, start_step: int, s
 					_load_seq += 1
 					_action_state = "err_invalid_frames"
 					_action_arg = ""
+					if _retry_chunk_btn != null:
+						_retry_chunk_btn.visible = _next_chunk_start > 0 and _active_replay_id != ""
 					_refresh_action_label()
 					_update_status_label()
 					_update_transport_controls()
@@ -429,6 +476,9 @@ func _fetch_replay_chunk(replay_id: String, viewer_seat: int, start_step: int, s
 			var has_more := is_truncated and (next_start is int or next_start is float) and int(next_start) > start_step
 			_total_frames = maxi(_total_frames, maxi(total_frames, _frames.size()))
 			_loading_chunks = has_more
+			_next_chunk_start = int(next_start) if has_more else -1
+			if _retry_chunk_btn != null and not has_more:
+				_retry_chunk_btn.visible = false
 			if _frames.is_empty() and not has_more:
 				_clear_replay_view_state("no_frames")
 				return
@@ -456,6 +506,9 @@ func _clear_replay_view_state(state: String, arg: Variant = null) -> void:
 	_action_arg = arg
 	_load_seq += 1
 	_expected_frames_req_id = -1
+	_next_chunk_start = -1
+	if _retry_chunk_btn != null:
+		_retry_chunk_btn.visible = false
 	_chunk_topology = {}
 	_total_frames = 0
 	_loading_chunks = false
@@ -567,12 +620,12 @@ func _handle_shortcut_key(event: InputEvent) -> void:
 		match jb.button_index:
 			JOY_BUTTON_Y:
 				toggle_play()
-			JOY_BUTTON_LEFT_SHOULDER:
+			JOY_BUTTON_X:
 				if Input.is_key_pressed(KEY_SHIFT):
 					seek_step(_current_index - 10)
 				else:
 					step_back()
-			JOY_BUTTON_RIGHT_SHOULDER:
+			JOY_BUTTON_B:
 				if Input.is_key_pressed(KEY_SHIFT):
 					seek_step(_current_index + 10)
 				else:

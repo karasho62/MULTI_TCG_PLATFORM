@@ -10,6 +10,7 @@ extends PanelContainer
 signal card_hovered(entity: Dictionary, meta: Dictionary)
 signal card_clicked(entity: Dictionary, meta: Dictionary)
 signal card_dropped_on_entity(drag_payload: Dictionary, target_entity: Dictionary)
+signal drag_ended
 
 const SIZE_STANDARD := Vector2(116, 162)
 const SIZE_HAND := Vector2(124, 174)
@@ -59,7 +60,22 @@ func _init() -> void:
 	_build_visual_tree()
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_EXIT_TREE or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree()):
+	if what == NOTIFICATION_ENTER_TREE:
+		if _cosmetics != null and not _cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+			_cosmetics.cosmetics_changed.connect(_on_cosmetics_changed)
+	elif what == NOTIFICATION_DRAG_END:
+		_pointer_down = false
+		if _drag_started:
+			_drag_started = false
+			drag_ended.emit()
+	elif what == NOTIFICATION_EXIT_TREE or (what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree()):
+		if what == NOTIFICATION_EXIT_TREE:
+			if _cosmetics != null and _cosmetics.cosmetics_changed.is_connected(_on_cosmetics_changed):
+				_cosmetics.cosmetics_changed.disconnect(_on_cosmetics_changed)
+			_pointer_down = false
+			if _drag_started:
+				_drag_started = false
+				drag_ended.emit()
 		if _hover_tween != null and _hover_tween.is_valid():
 			_hover_tween.kill()
 		_hover_tween = null
@@ -258,6 +274,7 @@ func setup(
 		_sleeve_crest.add_theme_color_override("font_color", slv["border"])
 		_base_panel_style = TcgThemeFactory.make_panel_style(slv["bg"], slv["border"], 8, 1, 2)
 		add_theme_stylebox_override("panel", _base_panel_style)
+		tooltip_text = _i18n.tr_key("common.face_down_card") if _i18n != null else "Face-Down Card"
 		return
 
 	var card_id := TcgUtils.as_string(entity.get("cardId", ""))

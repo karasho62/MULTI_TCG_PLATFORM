@@ -11,9 +11,12 @@ import {
 } from "@tcg/platform-kernel";
 import { SDK_API_VERSION } from "@tcg/sdk";
 import {
+  MAX_CACHED_PACKS,
   clearPackCacheForTests,
   getClientPackRpcResponse,
   getFormatOrThrow,
+  getPackCacheStats,
+  listInstalledPacksReport,
   listInstalledPacksSummary,
   loadPack,
   readPackIndex,
@@ -581,5 +584,103 @@ describe("pack boundaries", () => {
       value: JSON.parse(b1.clientPackJson),
     });
     assert.equal(b1.clientPackRpcResponse, rpcJson);
+  });
+
+  it("caches healthy pack summaries per nk instance, evicts LRU packs past MAX_CACHED_PACKS, and classifies corrupt pack JSON/modules", () => {
+    const h1 = createMockNakama();
+    const h2 = createMockNakama();
+    const logger = createMockLogger();
+
+    // 1. Summary caching (skippedCount === 0) isolated per nk + invalidatePackCache
+    let reads1 = 0;
+    const origRead1 = h1.nk.fileRead;
+    h1.nk.fileRead = (p) => {
+      reads1++;
+      return origRead1(p);
+    };
+    const r1 = listInstalledPacksReport(h1.nk, logger);
+    assert.equal(r1.skippedCount, 0);
+    assert.ok(reads1 > 0);
+    const readsAfterFirst = reads1;
+    const r1Cached = listInstalledPacksReport(h1.nk, logger);
+    // Only packs/index.json freshness check is read on summary cache hit (no manifest/board/catalog re-reads)
+    assert.equal(reads1, readsAfterFirst + 1);
+    assert.deepEqual(r1Cached, r1);
+
+    // Different nk instance does not reuse h1's summary cache
+    const r2 = listInstalledPacksSummary(h2.nk, logger);
+    assert.equal(r2.length, r1.packs.length);
+    invalidatePackCache();
+    listInstalledPacksReport(h1.nk, logger);
+    assert.ok(reads1 > readsAfterFirst + 2);
+
+    // 2. MAX_CACHED_PACKS LRU eviction + active match rules function stays live
+    clearPackCacheForTests();
+    const hLru = createMockNakama({ includeDemoElements: false });
+    const packIds: string[] = [];
+    for (let i = 0; i < MAX_CACHED_PACKS + 2; i++) {
+      const pid = `lru-pack-${i}`;
+      packIds.push(pid);
+      const fx = makeVirtualPackFixture({ packId: pid });
+      hLru.registerVirtualPack(fx);
+    }
+
+    const loadedZero = loadPack(hLru.nk, packIds[0]!);
+    for (let i = 1; i < packIds.length; i++) {
+      loadPack(hLru.nk, packIds[i]!);
+    }
+    const stats = getPackCacheStats();
+    assert.equal(stats.max, MAX_CACHED_PACKS);
+    assert.equal(stats.count, MAX_CACHED_PACKS);
+    assert.equal(stats.evictions, 2);
+
+    // Touch pack-2 so it moves to MRU, then reload evicted pack-0 (evicts pack-3)
+    const cachedTwo = loadPack(hLru.nk, packIds[2]!);
+    loadPack(hLru.nk, packIds[0]!);
+    assert.equal(loadPack(hLru.nk, packIds[2]!), cachedTwo);
+    assert.equal(getPackCacheStats().evictions, 3);
+    // Rules module captured prior to eviction still executes cleanly
+    assert.equal(typeof loadedZero.module.createInitialState, "function");
+
+    // 3. Corrupt JSON / rules classification
+    hLru.setFile("packs/index.json", "{not-json");
+    assert.throws(
+      () => readPackIndex(hLru.nk),
+      (e: Error) => e.message.startsWith("INVALID_PACK_INDEX"),
+    );
+
+    const hErr = createMockNakama({ includeDemoElements: false });
+    const fxValid = makeVirtualPackFixture({ packId: "bad-sub" });
+    hErr.registerVirtualPack(fxValid);
+
+    hErr.setFile("packs/bad-sub/manifest.json", "{bad");
+    assert.throws(
+      () => loadPack(hErr.nk, "bad-sub"),
+      (e: Error) => e.message.startsWith("INVALID_PACK_MANIFEST"),
+    );
+
+    hErr.setFile(
+      "packs/bad-sub/manifest.json",
+      JSON.stringify(fxValid.manifest),
+    );
+    hErr.setFile("packs/bad-sub/board.json", "{bad");
+    assert.throws(
+      () => loadPack(hErr.nk, "bad-sub"),
+      (e: Error) => e.message.startsWith("INVALID_PACK_BOARD"),
+    );
+
+    hErr.setFile("packs/bad-sub/board.json", JSON.stringify(fxValid.board));
+    hErr.setFile("packs/bad-sub/catalog.json", "{bad");
+    assert.throws(
+      () => loadPack(hErr.nk, "bad-sub"),
+      (e: Error) => e.message.startsWith("INVALID_PACK_CATALOG"),
+    );
+
+    hErr.setFile("packs/bad-sub/catalog.json", JSON.stringify(fxValid.catalog));
+    hErr.setFile("packs/bad-sub/rules.es5.js", "syntax error {{{");
+    assert.throws(
+      () => loadPack(hErr.nk, "bad-sub"),
+      (e: Error) => e.message.startsWith("INVALID_PACK_MODULE"),
+    );
   });
 });

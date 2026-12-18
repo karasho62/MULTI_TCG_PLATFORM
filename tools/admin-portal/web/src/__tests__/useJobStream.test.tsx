@@ -232,8 +232,8 @@ describe("useJobStream", () => {
     expect(screen.getByTestId("at-bottom")).toHaveTextContent("true");
     expect(consoleEl.scrollTop).toBe(500);
 
-    // Trigger stream reconnect failure
-    for (const delay of [500, 1500, 3000]) {
+    // Trigger stream reconnect failure across all 4 backoff steps
+    for (const delay of [500, 1500, 3000, 5000]) {
       await act(async () => {
         MockEventSource.instances.at(-1)!.triggerError();
         await vi.advanceTimersByTimeAsync(0);
@@ -262,5 +262,49 @@ describe("useJobStream", () => {
     fireEvent.click(screen.getByRole("button", { name: "ManualFail" }));
     expect(screen.getByTestId("status")).toHaveTextContent("failed");
     expect(screen.getByTestId("console").textContent).toBe("manual output\n");
+  });
+
+  it("preserves buffered output and resumes from lastOffset on manual reconnect", () => {
+    const { rerender } = render(<JobStreamHarness job={makeJob()} />);
+    const es1 = MockEventSource.instances[0]!;
+    expect(es1.url).toBe("/api/jobs/job-100/stream");
+
+    act(() => {
+      es1.emit("snapshot", {
+        jobId: "job-100",
+        status: "running",
+        exitCode: null,
+        output: "boot\n",
+        offset: 10,
+        resumed: false,
+      });
+      es1.emit("chunk", { chunk: "step-1\n", offset: 17 });
+      vi.advanceTimersByTime(60);
+    });
+    expect(screen.getByTestId("console").textContent).toBe("boot\nstep-1\n");
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    expect(MockEventSource.instances).toHaveLength(2);
+    const es2 = MockEventSource.instances[1]!;
+    expect(es2.url).toBe("/api/jobs/job-100/stream?offset=17");
+    expect(screen.getByTestId("console").textContent).toBe("boot\nstep-1\n");
+
+    act(() => {
+      es2.emit("snapshot", {
+        jobId: "job-100",
+        status: "running",
+        exitCode: null,
+        output: "step-2\n",
+        offset: 24,
+        resumed: true,
+      });
+    });
+    expect(screen.getByTestId("console").textContent).toBe(
+      "boot\nstep-1\nstep-2\n",
+    );
+
+    rerender(<JobStreamHarness job={makeJob({ jobId: "job-101" })} />);
+    expect(screen.getByTestId("console").textContent).toBe("");
+    expect(MockEventSource.instances[2]!.url).toBe("/api/jobs/job-101/stream");
   });
 });

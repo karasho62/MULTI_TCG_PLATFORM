@@ -855,4 +855,49 @@ tr.selected td:first-child {
   tr.selected td:first-child {
     outline: 2px solid Highlight;
   }
+
+  .nav-tab.active,
+  .subtab.active {
+    border: 2px solid Highlight;
+    font-weight: 700;
+  }
+
+  button[aria-disabled="true"] {
+    color: GrayText;
+    border: 1px solid GrayText;
+  }
+
+  .modal {
+    border: 2px solid CanvasText;
+  }
+
+  .banner {
+    border: 1px solid CanvasText;
+    border-left: 4px solid Highlight;
+  }
+
+  .banner.error {
+    border-left-color: Mark;
+  }
+
+  .pill {
+    border: 1px solid CanvasText;
+  }
+
+  .pill.error {
+    border-color: Mark;
+  }
+
+  .pill.ok,
+  .pill.info {
+    border-color: Highlight;
+  }
+
+  .dot {
+    border: 2px solid currentColor;
+  }
+
+  .brand-mark {
+    border: 1px solid CanvasText;
+  }
 }

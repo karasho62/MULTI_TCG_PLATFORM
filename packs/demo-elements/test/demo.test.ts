@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import {
   AuthorityOwner,
@@ -1642,4 +1643,176 @@ test("Wave 7: chunked replay boundary sweep (maxFrames=1,2,200, maxBuildMs, past
     }).receipt,
     "STALE_REVISION",
   );
+});
+
+test("Wave 9: compiled ES5 bundle runs under ES5-only VM without ES6+ globals across 1v1/2v2/FFA and prunes EL-015 support", () => {
+  const code = fs.readFileSync(path.join(DIR, "dist/rules.es5.js"), "utf8");
+  const clientPackBytes = fs.statSync(
+    path.join(DIR, "dist/client-pack.json"),
+  ).size;
+  assert.ok(Buffer.byteLength(code, "utf8") < 48 * 1024, "rules.es5.js budget");
+  assert.ok(clientPackBytes < 20 * 1024, "client-pack.json budget");
+
+  const vmMod = { exports: {} as { default: typeof rules } };
+  // Evaluate directly in VM context with ES6+ runtime globals blanked out
+  const sandbox: Record<string, unknown> = {
+    module: vmMod,
+    exports: vmMod.exports,
+    sdk: createRuntimeSdk(),
+    Set: undefined,
+    Map: undefined,
+    WeakMap: undefined,
+    WeakSet: undefined,
+    Promise: undefined,
+    Symbol: undefined,
+    globalThis: undefined,
+  };
+  vm.runInNewContext(
+    "Set=undefined;Map=undefined;WeakMap=undefined;WeakSet=undefined;Promise=undefined;Symbol=undefined;" +
+      "Object.assign=undefined;Object.entries=undefined;Object.values=undefined;Array.from=undefined;" +
+      "Math.trunc=undefined;Number.isInteger=undefined;Number.isFinite=undefined;Number.isNaN=undefined;\n" +
+      code,
+    sandbox,
+  );
+  const es5Pack = vmMod.exports.default;
+
+  // Full TS-vs-ES5 parity across 1v1, 2v2, and 4P-FFA bot matches
+  for (const mode of ["1v1", "2v2", "ffa"] as const) {
+    const fTs = fixture(mode);
+    const tsAuth = fTs.owner();
+    const es5Auth = unwrap(
+      AuthorityOwner.create({
+        module: es5Pack,
+        seed: fTs.seed,
+        ...fTs.ctx,
+        membership: fTs.seed.seats.map((s) => ({
+          seatIndex: s.seatIndex,
+          userId: s.playerId,
+        })),
+      }),
+    );
+    const order = fTs.seed.seats.map((s) => s.seatIndex);
+    let steps = 0;
+    while (!tsAuth.getGameOver() && steps < 1000) {
+      let acted = false;
+      for (const seat of order) {
+        const proj = tsAuth.project({ kind: "seat", seatIndex: seat });
+        if (
+          !proj.legalActions ||
+          (!proj.legalActions.prompt && proj.legalActions.actions.length === 0)
+        ) {
+          continue;
+        }
+        const decision = chooseDefaultBotAction(
+          proj,
+          proj.legalActions,
+          `vm-${mode}-${seat}:${steps}`,
+        );
+        if (!decision) continue;
+        const env = {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION as "tcg-platform-v1",
+          matchId: fTs.seed.matchId,
+          requestId: `vm-req-${steps}`,
+          expectedRevision: tsAuth.getRevision(),
+          intent: decision.intent,
+        };
+        const stepNowMs = 1000 + steps;
+        const rTs = tsAuth.dispatch(`bot-${seat}`, env, stepNowMs);
+        const rEs5 = es5Auth.dispatch(`bot-${seat}`, env, stepNowMs);
+        assert.equal(rTs.receipt.result, "accepted");
+        assert.equal(rEs5.receipt.result, "accepted");
+        assert.deepEqual(rEs5.events, rTs.events);
+        acted = true;
+        break;
+      }
+      assert.ok(acted, `Stuck in ${mode} at step ${steps}`);
+      steps++;
+    }
+    assert.ok(tsAuth.getGameOver() !== null);
+    assert.deepEqual(es5Auth.getGameOver(), tsAuth.getGameOver());
+    assert.deepEqual(es5Auth.getActionLog(), tsAuth.getActionLog());
+  }
+
+  // EL-015 support modifier pruning across turn-end, spell destruction, and concede
+  // 1) Turn-end & spell destruction (EL-010 deals 2 damage to buffed 2-HP ally on enemy turn)
+  {
+    const { state } = fixture("1v1", 2);
+    const sup = unit(state, 0, "EL-015");
+    const ally = unit(state, 0, "EL-001");
+    const sBuffed = unwrap(
+      play(state, 0, {
+        kind: "support",
+        sourceRef: sup.ref,
+        targetRef: ally.ref,
+      }),
+    ).state;
+    assert.ok(sBuffed.modifiers.length > 0);
+    const afterEnd = unwrap(play(sBuffed, 0, { kind: "end_turn" })).state;
+    assert.equal(afterEnd.modifiers.length, 0, "support pruned on turn-end");
+
+    const { state: s2, ctx: ctx2 } = fixture("1v1", 2);
+    const sup1 = unit(s2, 1, "EL-015");
+    const ally1 = unit(s2, 1, "EL-001");
+    s2.activeSeats = [1];
+    s2.phase = "main";
+    const s2Buffed = unwrap(
+      rules.dispatch(
+        s2,
+        1,
+        { kind: "support", sourceRef: sup1.ref, targetRef: ally1.ref },
+        ctx2,
+      ),
+    ).state;
+    assert.ok(s2Buffed.modifiers.length > 0);
+    s2Buffed.activeSeats = [0];
+    const spellRef = give(s2Buffed, "EL-010");
+    const afterSpell = unwrap(
+      rules.dispatch(
+        s2Buffed,
+        0,
+        { kind: "cast_spell", sourceRef: spellRef },
+        ctx2,
+      ),
+    );
+    const nextState = afterSpell.state.pending
+      ? unwrap(
+          rules.dispatch(
+            afterSpell.state,
+            0,
+            {
+              kind: "prompt_response",
+              promptId: afterSpell.state.pending.promptId,
+              selectedRefs: [ally1.ref],
+            },
+            ctx2,
+          ),
+        ).state
+      : afterSpell.state;
+    assert.equal(nextState.modifiers.length, 0, "support pruned on spell kill");
+  }
+
+  // 2) Concede removes eliminated seat's support modifiers
+  {
+    const fFfa = fixture("ffa", 3);
+    fFfa.state.phase = "main";
+    fFfa.state.pending = null;
+    fFfa.state.activeSeats = [0];
+    const sup = unit(fFfa.state, 0, "EL-015");
+    const ally = unit(fFfa.state, 0, "EL-001");
+    const ffaBuffed = unwrap(
+      rules.dispatch(
+        fFfa.state,
+        0,
+        { kind: "support", sourceRef: sup.ref, targetRef: ally.ref },
+        fFfa.ctx,
+      ),
+    ).state;
+    assert.ok(ffaBuffed.modifiers.length > 0);
+    const afterConcede = unwrap(rules.concede!(ffaBuffed, 0, fFfa.ctx));
+    assert.equal(
+      afterConcede.state.modifiers.length,
+      0,
+      "support pruned on concede",
+    );
+  }
 });

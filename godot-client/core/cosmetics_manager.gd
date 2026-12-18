@@ -7,6 +7,7 @@ extends RefCounted
 signal cosmetics_changed
 
 const SETTINGS_PATH := "user://tabletop_settings.cfg"
+const CONNECTION_PRESETS: PackedStringArray = ["localhost", "remote", "custom"]
 
 var settings_path: String = SETTINGS_PATH
 var last_save_error: int = OK
@@ -19,6 +20,8 @@ var sleeve_id: String = "obsidian_hex"
 var smart_auto_pay: bool = true
 var sfx_muted: bool = false
 var custom_asset_root: String = "user://asset-packs"
+var connection_preset: String = "localhost"
+var remote_url: String = ""
 
 func _reset_defaults() -> void:
 	locale = "en"
@@ -29,6 +32,32 @@ func _reset_defaults() -> void:
 	smart_auto_pay = true
 	sfx_muted = false
 	custom_asset_root = "user://asset-packs"
+	connection_preset = "localhost"
+	remote_url = ""
+
+static func _sanitize_remote_url(raw_url: String) -> String:
+	var cleaned := raw_url.strip_edges()
+	while cleaned.length() > 1 and cleaned.ends_with("/") and not cleaned.ends_with("://"):
+		cleaned = cleaned.trim_suffix("/")
+	if cleaned == "" or cleaned.length() > 256:
+		return ""
+	for i in cleaned.length():
+		var code := cleaned.unicode_at(i)
+		if code <= 32 or (code >= 127 and code <= 159):
+			return ""
+	var lower := cleaned.to_lower()
+	if lower.begins_with("https://"):
+		cleaned = "https://" + cleaned.substr(8)
+	elif lower.begins_with("http://"):
+		cleaned = "http://" + cleaned.substr(7)
+	else:
+		return ""
+	if "?" in cleaned or "#" in cleaned:
+		return ""
+	var authority := cleaned.get_slice("://", 1).get_slice("/", 0)
+	if authority == "" or "@" in authority:
+		return ""
+	return cleaned
 
 static func _sanitize_asset_root(raw_path: String) -> String:
 	var cleaned := raw_path.strip_edges()
@@ -66,6 +95,9 @@ func load_settings() -> void:
 	smart_auto_pay = TcgUtils.as_bool(cfg.get_value("gameplay", "smart_auto_pay", true), true)
 	sfx_muted = TcgUtils.as_bool(cfg.get_value("audio", "sfx_muted", false))
 	custom_asset_root = _sanitize_asset_root(TcgUtils.as_nonempty_string(cfg.get_value("assets", "root", "")))
+	var cp := TcgUtils.as_nonempty_string(cfg.get_value("connection", "preset", "localhost")).strip_edges().to_lower()
+	connection_preset = cp if CONNECTION_PRESETS.has(cp) else "localhost"
+	remote_url = _sanitize_remote_url(TcgUtils.as_nonempty_string(cfg.get_value("connection", "remote_url", "")))
 
 func save_settings() -> void:
 	var cfg := ConfigFile.new()
@@ -77,6 +109,8 @@ func save_settings() -> void:
 	cfg.set_value("gameplay", "smart_auto_pay", smart_auto_pay)
 	cfg.set_value("audio", "sfx_muted", sfx_muted)
 	cfg.set_value("assets", "root", custom_asset_root)
+	cfg.set_value("connection", "preset", connection_preset)
+	cfg.set_value("connection", "remote_url", remote_url)
 	last_save_error = cfg.save(settings_path)
 	if last_save_error != OK:
 		push_warning("Failed to save settings to %s (err=%d)" % [settings_path, last_save_error])
@@ -116,6 +150,18 @@ func set_sleeve(id: String) -> void:
 	if TcgThemeFactory.SLEEVE_THEMES.has(id) and sleeve_id != id:
 		sleeve_id = id
 		save_settings()
+
+func set_connection(preset: String, url: String = "") -> void:
+	var next_preset := preset.strip_edges().to_lower()
+	if not CONNECTION_PRESETS.has(next_preset):
+		next_preset = "localhost"
+	var sanitized := _sanitize_remote_url(url)
+	var next_url := sanitized if sanitized != "" else remote_url
+	if connection_preset == next_preset and remote_url == next_url:
+		return
+	connection_preset = next_preset
+	remote_url = next_url
+	save_settings()
 
 func get_playmat() -> Dictionary:
 	return TcgThemeFactory.PLAYMAT_THEMES.get(playmat_id, TcgThemeFactory.PLAYMAT_THEMES["midnight_grid"])

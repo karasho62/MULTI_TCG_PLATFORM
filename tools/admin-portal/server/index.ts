@@ -64,29 +64,156 @@ import {
 const MAX_JSON_BODY_BYTES = 25 * 1024 * 1024; // 25 MB to support inbox file drops
 const MAX_DEFAULT_JSON_BODY_BYTES = 1024 * 1024; // 1 MB default for general JSON mutations
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+type AllowedHostRule = {
+  hostname: string;
+  port: number | null;
+};
+
+function splitAllowlistEntries(
+  envValue: string | undefined,
+  extra?: ReadonlyArray<string>,
+): string[] {
+  const out: string[] = [];
+  if (envValue) {
+    for (const part of envValue.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed) out.push(trimmed);
+    }
+  }
+  if (extra) {
+    for (const part of extra) {
+      const trimmed = part.trim();
+      if (trimmed) out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function parseHostHeaderLike(raw: string): {
+  hostname: string;
+  port: number | null;
+} | null {
+  if (!raw || /[\s\r\n\0/?#@*]/.test(raw) || raw.includes("://")) {
+    return null;
+  }
+  const hostPortMatch = /^(\[[^\]]+\]|[^:\[\]]+)(?::(\d+))?$/.exec(raw);
+  if (!hostPortMatch) return null;
+  let explicitPort: number | null = null;
+  if (hostPortMatch[2] !== undefined) {
+    const p = Number(hostPortMatch[2]);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+    explicitPort = p;
+  }
+  try {
+    const parsed = new URL("http://" + raw);
+    if (
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    return {
+      hostname: parsed.hostname.toLowerCase(),
+      port: explicitPort,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseAllowedHosts(
+  envValue: string | undefined,
+  extra?: ReadonlyArray<string>,
+): AllowedHostRule[] {
+  const rules: AllowedHostRule[] = [];
+  for (const entry of splitAllowlistEntries(envValue, extra)) {
+    const parsed = parseHostHeaderLike(entry);
+    if (!parsed) {
+      throw new StudioError(
+        500,
+        "INVALID_STUDIO_CONFIG",
+        "Invalid STUDIO_ALLOWED_HOSTS entry",
+      );
+    }
+    rules.push(parsed);
+  }
+  return rules;
+}
+
+function parseAllowedOrigins(
+  envValue: string | undefined,
+  extra?: ReadonlyArray<string>,
+): Set<string> {
+  const origins = new Set<string>();
+  for (const entry of splitAllowlistEntries(envValue, extra)) {
+    if (entry.includes("*") || /[\s\r\n\0]/.test(entry)) {
+      throw new StudioError(
+        500,
+        "INVALID_STUDIO_CONFIG",
+        "Invalid STUDIO_ALLOWED_ORIGINS entry",
+      );
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(entry);
+    } catch {
+      throw new StudioError(
+        500,
+        "INVALID_STUDIO_CONFIG",
+        "Invalid STUDIO_ALLOWED_ORIGINS entry",
+      );
+    }
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      throw new StudioError(
+        500,
+        "INVALID_STUDIO_CONFIG",
+        "Invalid STUDIO_ALLOWED_ORIGINS entry",
+      );
+    }
+    origins.add(parsed.origin.toLowerCase());
+  }
+  return origins;
+}
+
 function assertLocalhostHost(
   req: http.IncomingMessage,
   boundPort: number | null,
+  allowedHosts: ReadonlyArray<AllowedHostRule>,
 ) {
   const raw = req.headers.host;
-  if (
-    raw &&
-    req.headersDistinct.host?.length === 1 &&
-    /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(raw)
-  ) {
-    try {
-      const parsed = new URL("http://" + raw);
-      if (
-        LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) &&
-        Number(parsed.port || 80) === boundPort
-      )
+  if (raw && req.headersDistinct.host?.length === 1) {
+    const parsed = parseHostHeaderLike(raw);
+    if (parsed) {
+      const effectivePort = parsed.port ?? 80;
+      if (LOOPBACK_HOSTS.has(parsed.hostname) && effectivePort === boundPort) {
         return;
-    } catch {}
+      }
+      if (
+        allowedHosts.some(
+          (rule) =>
+            rule.hostname === parsed.hostname &&
+            (rule.port === null || rule.port === effectivePort),
+        )
+      ) {
+        return;
+      }
+    }
   }
   throw new StudioError(
     403,
     "INVALID_HOST",
-    "Invalid Host header; only local loopback access is permitted",
+    "Invalid Host header; only local loopback or configured Studio hosts are permitted",
   );
 }
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -155,6 +282,7 @@ function sendError(res: http.ServerResponse, err: unknown): void {
 function assertLocalhostMutationSafety(
   req: http.IncomingMessage,
   method: string,
+  allowedOrigins: ReadonlySet<string>,
 ): void {
   if (!MUTATING_METHODS.has(method)) return;
 
@@ -173,7 +301,8 @@ function assertLocalhostMutationSafety(
     const isHttp =
       parsedOrigin.protocol === "http:" || parsedOrigin.protocol === "https:";
     const isLoopback = LOOPBACK_HOSTS.has(parsedOrigin.hostname.toLowerCase());
-    if (!isHttp || !isLoopback) {
+    const isAllowlisted = allowedOrigins.has(parsedOrigin.origin.toLowerCase());
+    if (!isHttp || (!isLoopback && !isAllowlisted)) {
       throw new StudioError(
         403,
         "CSRF_ORIGIN_REJECTED",
@@ -329,6 +458,8 @@ function serveStaticFile(
 
 export type CreateStudioAppOptions = WorkspaceRegistryOptions & {
   webDistDir?: string;
+  allowedHosts?: ReadonlyArray<string>;
+  allowedOrigins?: ReadonlyArray<string>;
 };
 
 export type StudioAppHandle = {
@@ -346,6 +477,14 @@ export function createStudioApp(
   options?: CreateStudioAppOptions,
 ): StudioAppHandle {
   const registry = new WorkspaceRegistry(options);
+  const allowedHosts = parseAllowedHosts(
+    process.env.STUDIO_ALLOWED_HOSTS,
+    options?.allowedHosts,
+  );
+  const allowedOrigins = parseAllowedOrigins(
+    process.env.STUDIO_ALLOWED_ORIGINS,
+    options?.allowedOrigins,
+  );
   const jobManager = new JobManager();
   const assertNoFetchRunning = (packDir: string): void => {
     const key = packLockKey(packDir);
@@ -377,7 +516,7 @@ export function createStudioApp(
     url: URL,
   ): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
-    assertLocalhostMutationSafety(req, method);
+    assertLocalhostMutationSafety(req, method, allowedOrigins);
 
     const pathname = url.pathname;
     const segments = pathname.split("/").filter(Boolean); // ["api", ...]
@@ -1390,7 +1529,7 @@ export function createStudioApp(
   const server = http.createServer((req, res) => {
     void (async () => {
       try {
-        assertLocalhostHost(req, boundPort);
+        assertLocalhostHost(req, boundPort, allowedHosts);
         const rawUrl = req.url ?? "/";
         const qIdx = rawUrl.indexOf("?");
         const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
@@ -1447,33 +1586,48 @@ export function createStudioApp(
     server,
     registry,
     jobManager,
-    start(port?: number, host = "127.0.0.1") {
+    start(port?: number, host?: string) {
       const targetPort =
         port !== undefined
           ? port
           : Number.parseInt(process.env.STUDIO_PORT || "4173", 10);
+      const targetHost =
+        host !== undefined
+          ? host
+          : process.env.STUDIO_BIND_HOST?.trim() || "127.0.0.1";
       return new Promise((resolve, reject) => {
         server.once("error", reject);
-        server.listen(targetPort, host, () => {
+        server.listen(targetPort, targetHost, () => {
           server.off("error", reject);
           const addr = server.address() as AddressInfo;
           boundPort = addr.port;
-          const url = `http://${host === "::1" ? "[::1]" : host}:${addr.port}`;
-          resolve({ host, port: addr.port, url });
+          const displayHost = targetHost === "::1" ? "[::1]" : targetHost;
+          const url = `http://${displayHost}:${addr.port}`;
+          resolve({ host: targetHost, port: addr.port, url });
         });
       });
     },
     close() {
       return new Promise((resolve, reject) => {
         boundPort = null;
-        for (const stream of streams)
-          if (!stream.destroyed && !stream.writableEnded) stream.end();
         jobManager.shutdown();
+        for (const stream of Array.from(streams)) {
+          if (!stream.destroyed && !stream.writableEnded) stream.end();
+        }
         if (!server.listening) {
           resolve();
           return;
         }
-        server.close((err) => (err ? reject(err) : resolve()));
+        const forceTimer = setTimeout(() => {
+          server.closeAllConnections?.();
+        }, 2000);
+        forceTimer.unref();
+        server.close((err) => {
+          clearTimeout(forceTimer);
+          if (err) reject(err);
+          else resolve();
+        });
+        server.closeIdleConnections?.();
       });
     },
   };
@@ -1486,6 +1640,19 @@ const isDirectEntry =
 
 if (isDirectEntry) {
   const app = createStudioApp();
+  let shuttingDown = false;
+  const shutdown = (signal: NodeJS.Signals) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}, shutting down Pack Studio...`);
+    void app
+      .close()
+      .then(() => process.exit(0))
+      .catch(() => process.exit(1));
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
+
   app
     .start()
     .then(({ url }) => {

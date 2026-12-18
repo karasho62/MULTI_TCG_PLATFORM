@@ -1,6 +1,7 @@
 import {
   isIdentifier,
   isPlainObject,
+  isSafeNonNegativeInt,
   type DeckSubmission,
   type DiagnosticError,
 } from "@tcg/platform-kernel";
@@ -9,6 +10,7 @@ import { getFormatOrThrow, loadPack } from "./pack-registry.js";
 const DECK_COLLECTION = "tcg_decks";
 const DECK_PACKS_COLLECTION = "tcg_deck_packs";
 const DECK_PACKS_KEY = "packs";
+export const MAX_USER_DECKS_PER_PACK = 500;
 
 function packDeckCollection(packId: string): string {
   return `${DECK_COLLECTION}__${packId}`;
@@ -118,6 +120,10 @@ export function saveUserDeck(
     updatedAtMs: Date.now(),
   };
   const collection = packDeckCollection(input.packId);
+  const hasExplicitDeckId = Boolean(
+    input.deckId && isIdentifier(input.deckId, 80),
+  );
+  let isNewDeck = true;
   let writeVersion = input.expectedVersion;
   let legacyToDelete: { version: string; key: string } | null = null;
   if (input.expectedVersion !== undefined) {
@@ -131,12 +137,37 @@ export function saveUserDeck(
     ]);
     const partitionedRow = current.find((r) => r.collection === collection);
     const legacyRow = current.find((r) => r.collection === DECK_COLLECTION);
+    if (partitionedRow || legacyRow) isNewDeck = false;
     if (!partitionedRow && legacyRow) {
       if (legacyRow.version !== input.expectedVersion) {
         throw new Error("Storage write rejected: version check failed");
       }
       writeVersion = "*";
       legacyToDelete = { version: legacyRow.version, key: legacyRow.key };
+    }
+  } else if (hasExplicitDeckId) {
+    const existing = nk.storageRead([
+      { collection, key: deckId, userId },
+      {
+        collection: DECK_COLLECTION,
+        key: `${input.packId}__${deckId}`,
+        userId,
+      },
+    ]);
+    if (existing.length > 0) isNewDeck = false;
+  }
+  if (isNewDeck) {
+    let deckCount = 0;
+    let cursor: string | undefined;
+    for (let page = 0; page < 10; page++) {
+      const prev = cursor;
+      const list = nk.storageList(userId, collection, 100, cursor);
+      deckCount += (list.objects ?? []).length;
+      if (deckCount >= MAX_USER_DECKS_PER_PACK) {
+        throw new Error("DECK_LIMIT_REACHED");
+      }
+      cursor = list.cursor;
+      if (!cursor || cursor === prev) break;
     }
   }
   const acks = nk.storageWrite([
@@ -282,7 +313,7 @@ export function listUserDecksPage(
     const rest = options.cursor.slice(2);
     const sep = rest.indexOf(":");
     const parsedIdx = sep >= 0 ? Number(rest.slice(0, sep)) : Number(rest);
-    if (Number.isInteger(parsedIdx) && parsedIdx >= 0) {
+    if (isSafeNonNegativeInt(parsedIdx)) {
       sourceIdx = parsedIdx;
       rawCursor = sep >= 0 ? rest.slice(sep + 1) || undefined : undefined;
     }
@@ -382,7 +413,10 @@ export function resolveDeckSelection(
   if (selection.deck !== undefined) {
     if (!isPlainObject(selection.deck)) throw new Error("INVALID_DECK");
     chosen = selection.deck;
-  } else if (selection.deckId) {
+  } else if (selection.deckId !== undefined) {
+    if (!isIdentifier(selection.deckId, 80)) {
+      throw new Error("INVALID_DECK_ID");
+    }
     const partCol = packDeckCollection(packId);
     const rows = nk.storageRead([
       {

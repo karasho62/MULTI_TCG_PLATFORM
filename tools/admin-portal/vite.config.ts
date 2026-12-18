@@ -7,6 +7,7 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const STUDIO_PORT = process.env.STUDIO_PORT || "4173";
 
 export default defineConfig({
+  base: process.env.VITE_BASE_PATH || "./",
   root: path.join(ROOT, "web"),
   plugins: [react()],
   build: {

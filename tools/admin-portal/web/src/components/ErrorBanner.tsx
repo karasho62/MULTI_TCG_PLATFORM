@@ -40,13 +40,17 @@ export function ErrorBanner({
       info.code === "REVISION_CONFLICT" ||
       info.code === "STALE_DIGEST");
   const isUntrusted =
-    info !== null && (info.status === 403 || info.code === "PACK_NOT_TRUSTED");
-  const isLlmConfig = info !== null && info.code === "LLM_NOT_CONFIGURED";
-  const isUpstreamOrRetryable =
     info !== null &&
-    (info.retryable ||
-      info.code.startsWith("NAKAMA_") ||
-      info.code.startsWith("LLM_"));
+    (info.code === "PACK_NOT_TRUSTED" ||
+      (info.status === 403 &&
+        info.code !== "READ_ONLY_PACK" &&
+        info.code !== "CSRF_ORIGIN_REJECTED"));
+  const isLlmConfig = info !== null && info.code === "LLM_NOT_CONFIGURED";
+  const isServiceSettingsError =
+    info !== null &&
+    (info.code.startsWith("NAKAMA_") || info.code.startsWith("LLM_"));
+  const isUpstreamOrRetryable =
+    info !== null && (info.retryable || isServiceSettingsError);
 
   const displayText =
     info?.code && info.code !== "CLIENT_ERROR" && info.code !== "HTTP_ERROR"
@@ -72,7 +76,7 @@ export function ErrorBanner({
               {t("err.cta.trust_pack")}
             </button>
           )}
-          {(isLlmConfig || isUpstreamOrRetryable) && onOpenSettings && (
+          {(isLlmConfig || isServiceSettingsError) && onOpenSettings && (
             <button type="button" className="sm" onClick={onOpenSettings}>
               {t("err.cta.open_settings")}
             </button>

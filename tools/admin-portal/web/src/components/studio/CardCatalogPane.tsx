@@ -30,6 +30,7 @@ type Props = {
   detail: PackDetail | null;
   settings: PublicStudioSettings | null;
   trusted: boolean;
+  writable?: boolean;
   busy: boolean;
   loading: boolean;
   pagedCards: DraftCardView[];
@@ -85,6 +86,7 @@ export const CardCatalogPane = memo(function CardCatalogPane({
   detail,
   settings,
   trusted,
+  writable = true,
   busy,
   loading,
   pagedCards,
@@ -134,8 +136,33 @@ export const CardCatalogPane = memo(function CardCatalogPane({
   const { t } = useI18n();
   const compileHook = detail?.summary.studioConfig?.hooks?.compile;
   const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const rowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
   const [focusedCardId, setFocusedCardId] = useState<string | null>(null);
+  const [pageInput, setPageInput] = useState(() => String(page + 1));
+
+  useEffect(() => {
+    setPageInput(String(page + 1));
+  }, [page]);
+
+  useEffect(() => {
+    rowRefs.current.length = pagedCards.length;
+  }, [pagedCards.length]);
+
+  const commitPageJump = useCallback(() => {
+    const trimmed = pageInput.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      setPageInput(String(page + 1));
+      return;
+    }
+    const maxPages = Math.max(1, totalPages);
+    const target = Math.max(
+      0,
+      Math.min(maxPages - 1, Number.parseInt(trimmed, 10) - 1),
+    );
+    setPageInput(String(target + 1));
+    if (target !== page) onPageChange(target);
+  }, [pageInput, page, totalPages, onPageChange]);
 
   const allPageSelected = useMemo(
     () =>
@@ -169,6 +196,16 @@ export const CardCatalogPane = memo(function CardCatalogPane({
         onSelectCard(cardId);
         return;
       }
+      if (e.key === "PageDown" && page + 1 < totalPages) {
+        e.preventDefault();
+        onPageChange(page + 1);
+        return;
+      }
+      if (e.key === "PageUp" && page > 0) {
+        e.preventDefault();
+        onPageChange(page - 1);
+        return;
+      }
       let nextIdx = -1;
       if (e.key === "ArrowDown" && rowIdx + 1 < pagedCards.length) {
         nextIdx = rowIdx + 1;
@@ -183,30 +220,62 @@ export const CardCatalogPane = memo(function CardCatalogPane({
         e.preventDefault();
         const nextId = pagedCards[nextIdx]!.card.cardId;
         setFocusedCardId(nextId);
-        rowRefs.current[nextIdx]?.focus();
+        const nextRow = rowRefs.current[nextIdx];
+        nextRow?.focus();
+        nextRow?.scrollIntoView?.({ block: "nearest" });
       }
     },
-    [pagedCards, onSelectCard],
+    [pagedCards, onSelectCard, page, totalPages, onPageChange],
   );
 
   return (
     <div className="panel stack">
       <div className="row">
-        <input
-          type="text"
-          aria-label="Search Cards"
-          placeholder="Search ID, name (EN/JA/ZH), text, traits, keywords..."
-          value={query}
-          onChange={(e) => onQueryChange(e.target.value)}
-          style={{ flex: "2 1 180px", minWidth: 160 }}
-        />
+        <div
+          className="row"
+          style={{
+            flex: "2 1 200px",
+            minWidth: 170,
+            gap: 4,
+            flexWrap: "nowrap",
+          }}
+        >
+          <input
+            ref={searchInputRef}
+            type="text"
+            aria-label={t("studio.catalog.search_aria")}
+            placeholder={t("studio.catalog.search_placeholder")}
+            value={query}
+            onChange={(e) => onQueryChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && query) {
+                e.preventDefault();
+                onQueryChange("");
+              }
+            }}
+            style={{ flex: 1, minWidth: 140 }}
+          />
+          {query && (
+            <button
+              type="button"
+              className="sm ghost"
+              aria-label={t("studio.catalog.clear_search")}
+              onClick={() => {
+                onQueryChange("");
+                searchInputRef.current?.focus();
+              }}
+            >
+              ×
+            </button>
+          )}
+        </div>
         <select
-          aria-label="Filter by Set"
+          aria-label={t("studio.catalog.filter_set")}
           style={{ flex: "1 1 105px", minWidth: 100 }}
           value={setFilter}
           onChange={(e) => onSetFilterChange(e.target.value)}
         >
-          <option value="">All Sets</option>
+          <option value="">{t("studio.catalog.all_sets")}</option>
           {(detail?.sets ?? []).map((s) => (
             <option key={s} value={s}>
               {s}
@@ -214,25 +283,25 @@ export const CardCatalogPane = memo(function CardCatalogPane({
           ))}
         </select>
         <select
-          aria-label="Filter by Type"
+          aria-label={t("studio.catalog.filter_type")}
           style={{ flex: "1 1 105px", minWidth: 100 }}
           value={typeFilter}
           onChange={(e) => onTypeFilterChange(e.target.value)}
         >
-          <option value="">All Types</option>
-          {(detail?.cardTypes ?? []).map((t) => (
-            <option key={t} value={t}>
-              {t}
+          <option value="">{t("studio.catalog.all_types")}</option>
+          {(detail?.cardTypes ?? []).map((tp) => (
+            <option key={tp} value={tp}>
+              {tp}
             </option>
           ))}
         </select>
         <select
-          aria-label="Filter by Color"
+          aria-label={t("studio.catalog.filter_color")}
           style={{ flex: "1 1 105px", minWidth: 100 }}
           value={colorFilter}
           onChange={(e) => onColorFilterChange(e.target.value)}
         >
-          <option value="">All Colors</option>
+          <option value="">{t("studio.catalog.all_colors")}</option>
           {(detail?.colors ?? []).map((c) => (
             <option key={c} value={c}>
               {c}
@@ -240,22 +309,22 @@ export const CardCatalogPane = memo(function CardCatalogPane({
           ))}
         </select>
         <select
-          aria-label="Filter by Review Status"
+          aria-label={t("studio.catalog.filter_status")}
           style={{ flex: "1 1 115px", minWidth: 110 }}
           value={statusFilter}
           onChange={(e) =>
             onStatusFilterChange(e.target.value as "" | ReviewStatus)
           }
         >
-          <option value="">All Statuses</option>
+          <option value="">{t("studio.catalog.all_statuses")}</option>
           {ALL_STATUSES.map((st) => (
             <option key={st} value={st}>
-              {st}
+              {t(`studio.status.${st}` as Parameters<typeof t>[0])}
             </option>
           ))}
         </select>
         <select
-          aria-label="Filter by Attention Flag"
+          aria-label={t("studio.catalog.filter_flag")}
           style={{ flex: "1 1 120px", minWidth: 115 }}
           value={flagFilter}
           onChange={(e) =>
@@ -264,14 +333,16 @@ export const CardCatalogPane = memo(function CardCatalogPane({
             )
           }
         >
-          <option value="">All Flags</option>
-          <option value="proposals">Has Proposals</option>
-          <option value="stale">Stale Digest</option>
-          <option value="locked">Locked Fields</option>
+          <option value="">{t("studio.catalog.all_flags")}</option>
+          <option value="proposals">
+            {t("studio.catalog.flag_proposals")}
+          </option>
+          <option value="stale">{t("studio.catalog.flag_stale")}</option>
+          <option value="locked">{t("studio.catalog.flag_locked")}</option>
         </select>
         {hasActiveFilters && (
           <button type="button" className="sm ghost" onClick={onResetFilters}>
-            Reset
+            {t("studio.catalog.reset")}
           </button>
         )}
       </div>
@@ -282,38 +353,61 @@ export const CardCatalogPane = memo(function CardCatalogPane({
           <button
             type="button"
             className="sm primary"
-            disabled={
-              busy || batchCount === 0 || (Boolean(compileHook) && !trusted)
+            aria-disabled={
+              !writable ||
+              busy ||
+              batchCount === 0 ||
+              (Boolean(compileHook) && !trusted)
             }
             title={
-              batchCount === 0
-                ? "No target cards available"
-                : compileHook && !trusted
-                  ? "Trust pack scripts to run hooks.compile"
-                  : compileHook
-                    ? `Uses hooks.compile (${compileHook.command})`
-                    : "Uses built-in deterministic compiler scaffold"
+              !writable
+                ? t("studio.readonly_action_hint")
+                : batchCount === 0
+                  ? "No target cards available"
+                  : compileHook && !trusted
+                    ? "Trust pack scripts to run hooks.compile"
+                    : compileHook
+                      ? `Uses hooks.compile (${compileHook.command})`
+                      : "Uses built-in deterministic compiler scaffold"
             }
-            onClick={onCompile}
+            onClick={() => {
+              if (
+                writable &&
+                !busy &&
+                batchCount > 0 &&
+                (!compileHook || trusted)
+              ) {
+                onCompile();
+              }
+            }}
           >
-            {compileHook ? "Compile Hook" : "Deterministic Compile"} (
-            {batchCount})
+            {compileHook
+              ? t("studio.catalog.compile_hook", { count: batchCount })
+              : t("studio.catalog.compile_builtin", { count: batchCount })}
           </button>
           <button
             id="catalog-llm-generate-btn"
             type="button"
             className="sm"
-            disabled={busy || batchCount === 0}
-            onClick={onLlmGenerate}
+            aria-disabled={
+              (!writable && !llmDryRun) || busy || batchCount === 0
+            }
+            onClick={() => {
+              if ((writable || llmDryRun) && !busy && batchCount > 0) {
+                onLlmGenerate();
+              }
+            }}
             title={
-              batchCount === 0
-                ? "No target cards available"
-                : settings?.llm.hasEffectiveApiKey
-                  ? `Using ${settings.llm.provider}/${settings.llm.model}`
-                  : "Configure LLM API key in Settings"
+              !writable && !llmDryRun
+                ? t("studio.readonly_action_hint")
+                : batchCount === 0
+                  ? "No target cards available"
+                  : settings?.llm.hasEffectiveApiKey
+                    ? `Using ${settings.llm.provider}/${settings.llm.model}`
+                    : "Configure LLM API key in Settings"
             }
           >
-            LLM Generate
+            {t("studio.catalog.llm_generate")}
           </button>
           <label className="row" style={{ gap: 4, fontSize: 11.5 }}>
             <input
@@ -325,86 +419,117 @@ export const CardCatalogPane = memo(function CardCatalogPane({
             {t("studio.dry_run_label")}
           </label>
           <button type="button" className="sm ghost" onClick={onOpenSettings}>
-            LLM Settings
+            {t("studio.catalog.llm_settings")}
           </button>
         </div>
         <div className="row">
           <button
             type="button"
             className="sm"
-            disabled={busy || batchCount === 0}
-            onClick={onExportAgentBatch}
+            aria-disabled={!writable || busy || batchCount === 0}
+            title={!writable ? t("studio.readonly_action_hint") : undefined}
+            onClick={() => {
+              if (writable && !busy && batchCount > 0) onExportAgentBatch();
+            }}
           >
-            Export Agent Batch
+            {t("studio.catalog.export_batch")}
           </button>
           <button
             ref={importTriggerRef}
             type="button"
             className="sm"
-            disabled={busy}
-            onClick={onOpenImportModal}
+            aria-disabled={!writable || busy}
+            title={!writable ? t("studio.readonly_action_hint") : undefined}
+            onClick={() => {
+              if (writable && !busy) onOpenImportModal();
+            }}
           >
-            Import Agent Batch
+            {t("studio.catalog.import_batch")}
           </button>
           <button
             type="button"
             className="sm ok"
-            disabled={busy || batchCount === 0}
-            onClick={onBatchVerify}
+            aria-disabled={!writable || busy || batchCount === 0}
+            title={!writable ? t("studio.readonly_action_hint") : undefined}
+            onClick={() => {
+              if (writable && !busy && batchCount > 0) onBatchVerify();
+            }}
           >
-            Mark Verified
+            {t("studio.catalog.mark_verified")}
           </button>
           <button
             ref={emitTriggerRef}
             type="button"
             className="sm primary"
-            disabled={busy || totalCardsCount === 0}
-            onClick={onEmitPackCode}
-            title="Emit verified (or selected) drafts into authoring/generated-cards.ts"
+            aria-disabled={!writable || busy || totalCardsCount === 0}
+            title={
+              !writable
+                ? t("studio.readonly_action_hint")
+                : "Emit verified (or selected) drafts into authoring/generated-cards.ts"
+            }
+            onClick={() => {
+              if (writable && !busy && totalCardsCount > 0) onEmitPackCode();
+            }}
           >
-            Emit Pack Code
+            {t("studio.catalog.emit_code")}
           </button>
         </div>
       </div>
 
       <div className="row-between muted" style={{ fontSize: 12 }}>
         <span>
-          Showing{" "}
-          {filteredTotalCount === 0 || pagedCards.length === 0
-            ? 0
-            : `${page * pageSize + 1}–${page * pageSize + pagedCards.length}`}{" "}
-          of {filteredTotalCount} matching ({totalCardsCount} total ·{" "}
-          {selectedIds.size} selected)
+          {t("studio.catalog.showing_summary", {
+            range:
+              filteredTotalCount === 0 || pagedCards.length === 0
+                ? "0"
+                : `${page * pageSize + 1}–${page * pageSize + pagedCards.length}`,
+            filtered: filteredTotalCount,
+            total: totalCardsCount,
+            selected: selectedIds.size,
+          })}
         </span>
         <div className="row">
           <button
             type="button"
             className="sm ghost"
-            disabled={pagedCards.length === 0}
-            onClick={onSelectPage}
+            aria-disabled={pagedCards.length === 0}
+            onClick={() => {
+              if (pagedCards.length > 0) onSelectPage();
+            }}
           >
-            Select Page ({pagedCards.length})
+            {t("studio.catalog.select_page", { count: pagedCards.length })}
           </button>
           <button
             type="button"
             className="sm ghost"
-            disabled={busy || filteredTotalCount === 0}
-            onClick={onSelectAllFiltered}
+            aria-disabled={busy || filteredTotalCount === 0}
+            onClick={() => {
+              if (!busy && filteredTotalCount > 0) onSelectAllFiltered();
+            }}
           >
-            Select All Filtered ({filteredTotalCount})
+            {t("studio.catalog.select_filtered", {
+              count: filteredTotalCount,
+            })}
           </button>
           <button
             type="button"
             className="sm ghost"
-            disabled={selectedIds.size === 0}
-            onClick={onClearSelection}
+            aria-disabled={selectedIds.size === 0}
+            onClick={() => {
+              if (selectedIds.size > 0) onClearSelection();
+            }}
           >
-            Clear
+            {t("studio.catalog.clear")}
           </button>
         </div>
       </div>
 
-      <div className="sr-only" role="status" aria-live="polite">
+      <div
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
         {loading
           ? t("common.loading")
           : t("studio.results_announced", {
@@ -416,14 +541,14 @@ export const CardCatalogPane = memo(function CardCatalogPane({
       </div>
 
       <div className="card-list-scroll">
-        <table aria-label="Pack Card Catalog">
+        <table aria-label={t("studio.catalog.table_aria")}>
           <thead>
             <tr>
               <th scope="col" style={{ width: 28 }}>
                 <input
                   ref={selectAllRef}
                   type="checkbox"
-                  aria-label="Toggle Select Current Page"
+                  aria-label={t("studio.catalog.select_page_aria")}
                   aria-checked={
                     allPageSelected
                       ? "true"
@@ -436,9 +561,9 @@ export const CardCatalogPane = memo(function CardCatalogPane({
                   onChange={(e) => onToggleSelectPage(e.target.checked)}
                 />
               </th>
-              <th scope="col">Card</th>
-              <th scope="col">Type / Color</th>
-              <th scope="col">Status &amp; Flags</th>
+              <th scope="col">{t("studio.catalog.th_card")}</th>
+              <th scope="col">{t("studio.catalog.th_type_color")}</th>
+              <th scope="col">{t("studio.catalog.th_status_flags")}</th>
             </tr>
           </thead>
           <tbody>
@@ -468,7 +593,7 @@ export const CardCatalogPane = memo(function CardCatalogPane({
                   role="status"
                   aria-live="polite"
                 >
-                  Loading pack catalog and authoring drafts...
+                  {t("studio.catalog.loading_rows")}
                 </td>
               </tr>
             )}
@@ -476,8 +601,8 @@ export const CardCatalogPane = memo(function CardCatalogPane({
               <tr>
                 <td colSpan={4} className="muted">
                   {totalCardsCount === 0
-                    ? "This pack has no cards defined yet."
-                    : "No cards match the current filter."}
+                    ? t("studio.catalog.empty_pack")
+                    : t("studio.catalog.empty_filtered")}
                   {hasActiveFilters && (
                     <button
                       type="button"
@@ -485,7 +610,7 @@ export const CardCatalogPane = memo(function CardCatalogPane({
                       style={{ marginLeft: 8 }}
                       onClick={onResetFilters}
                     >
-                      Reset Filters
+                      {t("studio.catalog.reset_filters")}
                     </button>
                   )}
                 </td>
@@ -497,56 +622,86 @@ export const CardCatalogPane = memo(function CardCatalogPane({
 
       <nav
         className="row-between muted"
-        aria-label="Card catalog pagination"
+        aria-label={t("studio.catalog.nav_aria")}
         style={{ fontSize: 12 }}
       >
         <div className="row">
           <button
             type="button"
             className="sm"
-            disabled={page === 0}
-            onClick={() => onPageChange(0)}
+            aria-disabled={page === 0}
+            onClick={() => {
+              if (page > 0) onPageChange(0);
+            }}
           >
-            First
+            {t("studio.catalog.first")}
           </button>
           <button
             type="button"
             className="sm"
-            disabled={page === 0}
-            onClick={() => onPageChange(Math.max(0, page - 1))}
+            aria-disabled={page === 0}
+            onClick={() => {
+              if (page > 0) onPageChange(Math.max(0, page - 1));
+            }}
           >
-            Prev
+            {t("studio.catalog.prev")}
           </button>
-          <span>
-            Page {page + 1} / {totalPages}
+          <span className="row" style={{ gap: 4 }}>
+            <input
+              type="number"
+              min={1}
+              max={Math.max(1, totalPages)}
+              aria-label={t("studio.catalog.page_jump_aria", {
+                total: Math.max(1, totalPages),
+              })}
+              disabled={totalPages <= 1}
+              value={pageInput}
+              onChange={(e) => setPageInput(e.target.value)}
+              onBlur={commitPageJump}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  commitPageJump();
+                }
+              }}
+              style={{ width: 64 }}
+            />
+            <span>
+              {t("studio.catalog.page_of", { total: Math.max(1, totalPages) })}
+            </span>
           </span>
           <button
             type="button"
             className="sm"
-            disabled={page + 1 >= totalPages}
-            onClick={() => onPageChange(Math.min(totalPages - 1, page + 1))}
+            aria-disabled={page + 1 >= totalPages}
+            onClick={() => {
+              if (page + 1 < totalPages)
+                onPageChange(Math.min(totalPages - 1, page + 1));
+            }}
           >
-            Next
+            {t("studio.catalog.next")}
           </button>
           <button
             type="button"
             className="sm"
-            disabled={page + 1 >= totalPages}
-            onClick={() => onPageChange(totalPages - 1)}
+            aria-disabled={page + 1 >= totalPages}
+            onClick={() => {
+              if (page + 1 < totalPages) onPageChange(totalPages - 1);
+            }}
           >
-            Last
+            {t("studio.catalog.last")}
           </button>
         </div>
         <div className="row">
           <select
-            aria-label="Cards per page"
+            aria-label={t("studio.catalog.per_page_aria")}
             style={{ width: "auto", minWidth: 100 }}
             value={pageSize}
             onChange={(e) => onPageSizeChange(Number(e.target.value))}
           >
             {[25, 50, 100, 200, 500].map((size) => (
               <option key={size} value={size}>
-                {size} / page
+                {t("studio.catalog.per_page_option", { size })}
               </option>
             ))}
           </select>

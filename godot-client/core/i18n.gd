@@ -211,6 +211,18 @@ const UI_STRINGS: Dictionary = {
 	"theme.sleeve.imperial_gold": {"en": "Imperial Gold", "ja": "インペリアル・ゴールド", "zh": "帝国鎏金"},
 	"theme.sleeve.crimson_crest": {"en": "Crimson Crest", "ja": "クリムゾン・クレスト", "zh": "绯红纹章"},
 	"theme.sleeve.emerald_rune": {"en": "Emerald Rune", "ja": "エメラルド・ルーン", "zh": "翡翠符文"},
+	"lobby.preset_localhost": {"en": "Preset: Localhost (127.0.0.1)", "ja": "接続先: ローカル (127.0.0.1)", "zh": "预设：本地 (127.0.0.1)"},
+	"lobby.preset_remote": {"en": "Preset: Saved Remote", "ja": "接続先: 保存済みリモート", "zh": "预设：已保存远程"},
+	"lobby.preset_custom": {"en": "Preset: Custom URL", "ja": "接続先: カスタム URL", "zh": "预设：自定义地址"},
+	"lobby.show_key": {"en": "Show", "ja": "表示", "zh": "显示"},
+	"lobby.hide_key": {"en": "Hide", "ja": "隠す", "zh": "隐藏"},
+	"lobby.err_invalid_url": {"en": "Invalid URL (use http:// or https://)", "ja": "無効な URL です (http:// または https://)", "zh": "无效的 URL（请以 http:// 或 https:// 开头）"},
+	"lobby.no_packs": {"en": "No packs mounted on server", "ja": "サーバーにパックがありません", "zh": "服务器未挂载扩展包"},
+	"deck.saving": {"en": "Saving deck...", "ja": "デッキを保存中…", "zh": "正在保存卡组…"},
+	"deck.loading_pack": {"en": "Loading pack catalog...", "ja": "パックカタログを読込中…", "zh": "正在加载扩展包目录…"},
+	"deck.retry_decks": {"en": "Failed to load saved decks (%s)", "ja": "保存デッキ読込失敗 (%s)", "zh": "加载已保存卡组失败 (%s)"},
+	"replay.loading_list": {"en": "Loading replay list...", "ja": "リプレイ一覧を読込中…", "zh": "正在加载回放列表…"},
+	"replay.retry_chunks": {"en": "Retry Missing Frames", "ja": "未読込フレームを再試行", "zh": "重试加载剩余帧"},
 }
 
 func set_locale(locale: String) -> void:

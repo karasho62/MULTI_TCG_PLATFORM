@@ -277,27 +277,64 @@ func show_prompt(
 		_sync_checkboxes()
 		_update_submit_state()
 	_scroll.custom_minimum_size.y = minf(220, 44 * _options_box.get_child_count())
+	_sync_focus_trap()
 	if not same and is_inside_tree():
 		call_deferred("_focus_default_control", pid)
+
+func _collect_focusables() -> Array[Control]:
+	var out: Array[Control] = []
+	for child in _options_box.get_children():
+		var ctrl := child as Control
+		if ctrl != null and ctrl.visible and ctrl.focus_mode != Control.FOCUS_NONE:
+			if not (ctrl is BaseButton and (ctrl as BaseButton).disabled):
+				out.append(ctrl)
+	for btn in [_submit_btn, _cancel_btn]:
+		if btn != null and btn.visible and btn.focus_mode != Control.FOCUS_NONE and not btn.disabled:
+			out.append(btn)
+	return out
+
+func _sync_focus_trap() -> void:
+	var focusables := _collect_focusables()
+	var n := focusables.size()
+	if n == 0:
+		return
+	for i in n:
+		var cur := focusables[i]
+		var prev_ctrl := focusables[(i - 1 + n) % n]
+		var next_ctrl := focusables[(i + 1) % n]
+		var np_prev := cur.get_path_to(prev_ctrl)
+		var np_next := cur.get_path_to(next_ctrl)
+		cur.focus_previous = np_prev
+		cur.focus_next = np_next
+		cur.focus_neighbor_top = np_prev
+		cur.focus_neighbor_bottom = np_next
+		cur.focus_neighbor_left = cur.get_path_to(_submit_btn) if cur == _cancel_btn and focusables.has(_submit_btn) else NodePath("")
+		cur.focus_neighbor_right = cur.get_path_to(_cancel_btn) if cur == _submit_btn and focusables.has(_cancel_btn) else NodePath("")
 
 func _focus_default_control(expected_pid: String) -> void:
 	if not visible or not is_inside_tree() or not is_visible_in_tree():
 		return
 	if TcgUtils.as_nonempty_string(_prompt.get("promptId")) != expected_pid:
 		return
-	for child in _options_box.get_children():
-		var ctrl := child as Control
-		if ctrl != null and ctrl.visible and ctrl.focus_mode != Control.FOCUS_NONE:
-			if not (ctrl is BaseButton and (ctrl as BaseButton).disabled):
-				ctrl.grab_focus()
-				return
-	if _submit_btn.visible and not _submit_btn.disabled:
-		_submit_btn.grab_focus()
-	elif _cancel_btn.visible:
-		_cancel_btn.grab_focus()
+	var focusables := _collect_focusables()
+	if not focusables.is_empty():
+		focusables[0].grab_focus()
 
 func _input(event: InputEvent) -> void:
-	if not visible or not is_visible_in_tree() or not _cancel_btn.visible:
+	if not visible or not is_visible_in_tree():
+		return
+	var vp := get_viewport()
+	if event.is_action_pressed("ui_focus_next") or event.is_action_pressed("ui_focus_prev"):
+		var owner := vp.gui_get_focus_owner() if vp != null else null
+		if owner == null or not is_ancestor_of(owner):
+			var focusables := _collect_focusables()
+			if not focusables.is_empty():
+				var idx := focusables.size() - 1 if event.is_action_pressed("ui_focus_prev") else 0
+				focusables[idx].grab_focus()
+				if vp != null:
+					vp.set_input_as_handled()
+		return
+	if not _cancel_btn.visible:
 		return
 	var is_cancel := event.is_action_pressed("ui_cancel") and not event.is_echo()
 	if not is_cancel and event is InputEventKey:
@@ -305,7 +342,6 @@ func _input(event: InputEvent) -> void:
 		is_cancel = key.pressed and not key.echo and key.keycode == KEY_ESCAPE
 	if is_cancel:
 		prompt_cancelled.emit(TcgUtils.as_nonempty_string(_prompt.get("promptId")))
-		var vp := get_viewport()
 		if vp != null:
 			vp.set_input_as_handled()
 
@@ -369,3 +405,4 @@ func _update_submit_state() -> void:
 		_submit_btn.text = _tr("prompt.confirm_skip", "Confirm (0 — Skip)")
 	else:
 		_submit_btn.text = _tr("prompt.confirm_count", "Confirm (%d / %d..%d)") % [n, _min_n, _max_n]
+	_sync_focus_trap()

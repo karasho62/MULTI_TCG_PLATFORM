@@ -110,6 +110,15 @@ JSON
   assert.equal(nonStrict.ok, true);
   assert.equal(nonStrict.suites[0].status, "warn");
   assert.equal(nonStrict.suites[0].cases[0].id, "B3b-upsert-draft");
+  assert.equal(nonStrict.suites[0].cases[0].medianMs, 35);
+  assert.equal(nonStrict.suites[0].cases[0].peakHeapDeltaKB, 1536);
+
+  const preStatusRes = runBenchRunner({
+    root: tmp,
+    suites: ["admin-portal"],
+    strict: false,
+  });
+  assert.equal(preStatusRes.suites[0].cases[0].medianMs, 35);
 
   const strict = runBenchRunner({
     root: tmp,
@@ -118,4 +127,33 @@ JSON
   });
   assert.equal(strict.ok, false);
   assert.equal(strict.suites[0].status, "warn");
+});
+
+test("runBenchRunner preserves medianMs and peakHeapDeltaKB when suite emits explicit status + p50Ms", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bench-wave9-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(tmp, "node_modules", ".bin"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "tools", "admin-portal", "test"), {
+    recursive: true,
+  });
+  fs.writeFileSync(
+    path.join(tmp, "tools", "admin-portal", "test", "perf.bench.ts"),
+    "// stub entry\n",
+  );
+  fs.writeFileSync(
+    path.join(tmp, "node_modules", ".bin", "tsx"),
+    `#!/bin/sh
+cat <<'JSON'
+{"results":[{"id":"B3b-upsert-draft","p50Ms":12,"softWarnMs":20,"hardBudgetMs":50,"rssDeltaMb":2,"status":"pass"}]}
+JSON
+`,
+    { mode: 0o755 },
+  );
+
+  const report = runBenchRunner({ root: tmp, suites: ["admin-portal"] });
+  assert.equal(report.ok, true);
+  assert.equal(report.suites[0].cases[0].medianMs, 12);
+  assert.equal(report.suites[0].cases[0].peakHeapDeltaKB, 2048);
+  assert.equal(report.suites[0].cases[0].status, "pass");
 });

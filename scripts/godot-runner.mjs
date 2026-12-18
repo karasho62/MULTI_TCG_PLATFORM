@@ -112,7 +112,17 @@ export function resolveNakamaHttpUrl(env = process.env) {
         `Invalid NAKAMA_HTTP_URL protocol "${parsed.protocol}": expected http: or https:`,
       );
     }
-    return rawUrl;
+    if (parsed.username || parsed.password) {
+      throw new Error(
+        "Invalid NAKAMA_HTTP_URL: embedded credentials are not allowed",
+      );
+    }
+    if (parsed.search || parsed.hash) {
+      throw new Error(
+        `Invalid NAKAMA_HTTP_URL "${rawUrl}": query strings and hash fragments are not supported`,
+      );
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
   }
   if (
     env.NAKAMA_HTTP_PORT !== undefined &&

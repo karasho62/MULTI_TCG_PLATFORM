@@ -782,7 +782,11 @@ describe("room and series safeguards", () => {
     const create = nk.matchCreate;
     nk.matchCreate = (name, params) => {
       if (h.createdMatches.length) throw new Error("board launch failed");
-      return create(name, params);
+      const id = create(name, params);
+      h.setMatchSignal(id, () =>
+        JSON.stringify({ revision: 0, gameOver: null }),
+      );
+      return id;
     };
     const join = () =>
       joinTeamSeries(nk, "d", { seriesCode, team: "B", boardIndex: 1 });
@@ -891,7 +895,11 @@ describe("room and series safeguards", () => {
     let createCalls = 0;
     nk.matchCreate = (name, params) => {
       if (++createCalls === 2) throw new Error("board-1-down");
-      return origCreate(name, params);
+      const id = origCreate(name, params);
+      h.setMatchSignal(id, () =>
+        JSON.stringify({ revision: 0, gameOver: null }),
+      );
+      return id;
     };
     assert.throws(
       () =>
@@ -1133,7 +1141,11 @@ describe("room and series safeguards", () => {
     let calls = 0;
     nk.matchCreate = (name, params) => {
       if (++calls === 2) throw new Error("board1-down");
-      return origCreate(name, params);
+      const id = origCreate(name, params);
+      h.setMatchSignal(id, () =>
+        JSON.stringify({ revision: 0, gameOver: null }),
+      );
+      return id;
     };
     assert.throws(
       () =>
@@ -1270,5 +1282,155 @@ describe("room and series safeguards", () => {
       "real-match-0",
     );
     assert.equal(getTeamSeries(nk, series.seriesCode).scoreA, 1);
+  });
+
+  it("recovers expired series board matches, aborts orphan launches on CAS failure, and bounds SERIES_CAS_RETRIES to 8", () => {
+    const h = createMockNakama();
+    const nk = h.nk;
+
+    // 1. Expired/terminal board matchId is replaced on re-launch in joinTeamSeries
+    const s1 = createTeamSeries(nk, "a0", {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      boardCount: 2,
+    });
+    joinTeamSeries(nk, "b0", {
+      seriesCode: s1.seriesCode,
+      team: "B",
+      boardIndex: 0,
+    });
+    joinTeamSeries(nk, "a1", {
+      seriesCode: s1.seriesCode,
+      team: "A",
+      boardIndex: 1,
+    });
+    // Mark board 0 already pre-populated with a stale/terminal matchId before full launch
+    const s1Key = Array.from(h.storage.keys()).find((k) =>
+      k.endsWith(`::tcg_team_series::${s1.seriesCode}`),
+    )!;
+    const s1Obj = h.storage.get(s1Key)!;
+    const s1Val = s1Obj.value as {
+      boards: Array<{ matchId: string | null }>;
+    };
+    s1Val.boards[0]!.matchId = "dead-orphan-match";
+    const launched = joinTeamSeries(nk, "b1", {
+      seriesCode: s1.seriesCode,
+      team: "B",
+      boardIndex: 1,
+    });
+    assert.equal(launched.status, "running");
+    assert.notEqual(launched.boards[0]?.matchId, "dead-orphan-match");
+    assert.ok(launched.boards[0]?.matchId);
+    assert.ok(launched.boards[1]?.matchId);
+
+    // 2. Orphan abort when updateSeries storageWrite fails after matchCreate
+    const s2 = createTeamSeries(nk, "h0", {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      boardCount: 2,
+    });
+    joinTeamSeries(nk, "g0", {
+      seriesCode: s2.seriesCode,
+      team: "B",
+      boardIndex: 0,
+    });
+    joinTeamSeries(nk, "h1", {
+      seriesCode: s2.seriesCode,
+      team: "A",
+      boardIndex: 1,
+    });
+    const abortedSignals: string[] = [];
+    const origCreate = nk.matchCreate;
+    nk.matchCreate = (name, params) => {
+      const id = origCreate(name, params);
+      h.setMatchSignal(id, (payload) => {
+        abortedSignals.push(`${id}:${payload}`);
+        return JSON.stringify({ revision: 0, gameOver: null });
+      });
+      return id;
+    };
+    const origWrite = nk.storageWrite;
+    nk.storageWrite = (writes) => {
+      const val = writes[0]?.value as
+        | { status?: string; boards?: Array<{ matchId: string | null }> }
+        | undefined;
+      if (
+        val?.status === "launching" &&
+        Array.isArray(val.boards) &&
+        val.boards.some((b) => b.matchId !== null)
+      ) {
+        throw new Error("storage down on board persist");
+      }
+      return origWrite(writes);
+    };
+    assert.throws(
+      () =>
+        joinTeamSeries(nk, "g1", {
+          seriesCode: s2.seriesCode,
+          team: "B",
+          boardIndex: 1,
+        }),
+      /storage down on board persist/,
+    );
+    nk.storageWrite = origWrite;
+    nk.matchCreate = origCreate;
+    assert.ok(abortedSignals.length >= 1);
+    assert.equal(
+      abortedSignals.some((s) => s.includes("abort_unjoined")),
+      true,
+    );
+
+    // 3. reportTeamSeriesBoardResult CAS retry ceiling (8 attempts: 7 conflicts pass, 8 conflicts fail)
+    const s3 = createTeamSeries(nk, "r-a0", {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      boardCount: 2,
+    });
+    joinTeamSeries(nk, "r-b0", {
+      seriesCode: s3.seriesCode,
+      team: "B",
+      boardIndex: 0,
+    });
+    joinTeamSeries(nk, "r-a1", {
+      seriesCode: s3.seriesCode,
+      team: "A",
+      boardIndex: 1,
+    });
+    const s3Running = joinTeamSeries(nk, "r-b1", {
+      seriesCode: s3.seriesCode,
+      team: "B",
+      boardIndex: 1,
+    });
+
+    let conflictsLeft = 7;
+    nk.storageWrite = (writes) => {
+      if (conflictsLeft > 0) {
+        conflictsLeft--;
+        throw new Error("version check failed");
+      }
+      return origWrite(writes);
+    };
+    reportTeamSeriesBoardResult(
+      nk,
+      s3.seriesCode,
+      0,
+      { reason: "ko", winningSeats: [0], losingSeats: [1] },
+      s3Running.boards[0]!.matchId!,
+    );
+    assert.equal(getTeamSeries(nk, s3.seriesCode).scoreA, 1);
+
+    conflictsLeft = 8;
+    assert.throws(
+      () =>
+        reportTeamSeriesBoardResult(
+          nk,
+          s3.seriesCode,
+          1,
+          { reason: "ko", winningSeats: [0], losingSeats: [1] },
+          s3Running.boards[1]!.matchId!,
+        ),
+      /Concurrent update conflict|version check failed/,
+    );
+    nk.storageWrite = origWrite;
   });
 });

@@ -9,6 +9,7 @@ signal textures_cleared
 
 const MIN_IMAGE_DIM := 48
 const MAX_IMAGE_DIM := 2048
+const MAX_IMAGE_FILE_BYTES := 16777216
 const MAX_PACK_FILE_BYTES := 33554432
 const TEXT_RENDER_PREFIX := "MultiTCG.local-render"
 
@@ -106,6 +107,8 @@ func get_card_texture(pack_id: String, card_id: String, alt_art_override: String
 		root_clean = root_clean.trim_suffix("/")
 	if root_clean == "":
 		return null
+	if not root_clean.begins_with("user://") and not root_clean.begins_with("res://") and not root_clean.is_absolute_path():
+		root_clean = "user://" + root_clean
 	if root_clean.begins_with("user://") or root_clean.begins_with("res://"):
 		root_clean = ProjectSettings.globalize_path(root_clean)
 	var root_abs := root_clean.simplify_path().trim_suffix("/")
@@ -150,6 +153,13 @@ func _load_texture(root_abs: String, ns: String, art_key: String) -> Texture2D:
 		if not candidate_abs.begins_with(root_abs + "/") or dir.is_link(candidate_abs):
 			continue
 		if not FileAccess.file_exists(candidate_abs):
+			continue
+		var size_probe := FileAccess.open(candidate_abs, FileAccess.READ)
+		if size_probe == null:
+			continue
+		var file_len := size_probe.get_length()
+		size_probe.close()
+		if file_len <= 0 or file_len > MAX_IMAGE_FILE_BYTES:
 			continue
 		var header_dims := _peek_image_dimensions(candidate_abs, ext)
 		if header_dims != Vector2i.ZERO:
@@ -212,6 +222,34 @@ func _peek_image_dimensions(path: String, ext: String) -> Vector2i:
 				var w := int(file.get_16())
 				return Vector2i(w, h)
 			file.seek(next)
+	if ext == ".webp":
+		if length < 25:
+			return Vector2i.ZERO
+		file.big_endian = false
+		if file.get_buffer(4) != "RIFF".to_ascii_buffer():
+			return Vector2i.ZERO
+		file.get_32()
+		if file.get_buffer(4) != "WEBP".to_ascii_buffer():
+			return Vector2i.ZERO
+		var chunk_id := file.get_buffer(4).get_string_from_ascii()
+		var chunk_size := file.get_32()
+		if chunk_id == "VP8 " and length >= 30 and chunk_size >= 10:
+			file.get_buffer(3)
+			if file.get_buffer(3) == PackedByteArray([0x9d, 0x01, 0x2a]):
+				return Vector2i(int(file.get_16()) & 0x3fff, int(file.get_16()) & 0x3fff)
+		elif chunk_id == "VP8L" and length >= 25 and chunk_size >= 5:
+			if file.get_8() == 0x2f:
+				var bits := int(file.get_32())
+				return Vector2i((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
+		elif chunk_id == "VP8X" and length >= 30 and chunk_size >= 10:
+			file.get_32() # flags
+			var w0 := int(file.get_8())
+			var w1 := int(file.get_8())
+			var w2 := int(file.get_8())
+			var h0 := int(file.get_8())
+			var h1 := int(file.get_8())
+			var h2 := int(file.get_8())
+			return Vector2i(1 + w0 + (w1 << 8) + (w2 << 16), 1 + h0 + (h1 << 8) + (h2 << 16))
 	return Vector2i.ZERO
 
 static func is_text_render(texture: Texture2D) -> bool:

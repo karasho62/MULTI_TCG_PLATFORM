@@ -300,7 +300,7 @@ function encodeCanonicalValue(
   if (item === null) return "null";
   const t = typeof item;
   if (t === "string") return JSON.stringify(item);
-  if (t === "number") return Number.isFinite(item) ? String(item) : "null";
+  if (t === "number") return isFinite(item as number) ? String(item) : "null";
   if (t === "boolean") return item ? "true" : "false";
   if (t !== "object") return undefined;
 

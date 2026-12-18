@@ -48,6 +48,7 @@ var pending_hotseat_seat: int = -1
 var http_timeout_sec: float = 15.0
 var auto_reconnect: bool = true
 var max_reconnect_attempts: int = 5
+var ws_connect_timeout_sec: float = 12.0
 var auto_proactive_refresh: bool = true
 var proactive_refresh_skew_sec: int = 30
 var last_projection: Dictionary = {}
@@ -75,6 +76,7 @@ var _reconnect_countdown: float = 0.0
 var _reconnect_scheduled: bool = false
 var _intentional_close: bool = false
 var _ws_connecting := false
+var _ws_connect_elapsed: float = 0.0
 var _ws := WebSocketPeer.new()
 var _ws_connected := false
 var _cid_counter := 1
@@ -137,6 +139,42 @@ func is_token_expiring_soon(skew_sec: int = 15) -> bool:
 		return false
 	return int(Time.get_unix_time_from_system()) + maxi(0, skew_sec) >= auth_expires_at_unix
 
+static func _normalize_http_endpoint(raw: String) -> String:
+	var s := raw.strip_edges()
+	while s.length() > 1 and s.ends_with("/") and not s.ends_with("://"):
+		s = s.trim_suffix("/")
+	var lower := s.to_lower()
+	if lower.begins_with("https://"):
+		s = "https://" + s.substr(8)
+	elif lower.begins_with("http://"):
+		s = "http://" + s.substr(7)
+	else:
+		return ""
+	for ch in [" ", "\t", "\n", "\r", "?", "#"]:
+		if ch in s:
+			return ""
+	var authority := s.get_slice("://", 1).get_slice("/", 0)
+	if authority == "" or "@" in authority:
+		return ""
+	return s
+
+static func _format_http_error(res: int) -> String:
+	match res:
+		HTTPRequest.RESULT_CANT_CONNECT:
+			return "Connection refused or unreachable (error %d)" % res
+		HTTPRequest.RESULT_CANT_RESOLVE:
+			return "DNS resolution failed (error %d)" % res
+		HTTPRequest.RESULT_CONNECTION_ERROR:
+			return "Network connection error (error %d)" % res
+		HTTPRequest.RESULT_TLS_HANDSHAKE_ERROR:
+			return "TLS handshake failed (error %d)" % res
+		HTTPRequest.RESULT_TIMEOUT:
+			return "Request timed out (error %d)" % res
+		HTTPRequest.RESULT_NO_RESPONSE:
+			return "No response from server (error %d)" % res
+		_:
+			return "Network error %d" % res
+
 func authenticate_device(endpoint: String, key: String, custom_device: String = "") -> void:
 	_auth_attempt_id += 1
 	var attempt_id := _auth_attempt_id
@@ -148,7 +186,7 @@ func authenticate_device(endpoint: String, key: String, custom_device: String = 
 	_pending_rpcs.clear()
 	for req in stale_rpcs:
 		_emit_rpc_error(TcgUtils.as_string(req.get("rpc_id")), "Session replaced", TcgUtils.as_int(req.get("req_id")))
-	var target_url := endpoint.strip_edges().trim_suffix("/")
+	var target_url := _normalize_http_endpoint(endpoint)
 	var target_key := key.strip_edges()
 	var target_device := custom_device.strip_edges() if custom_device.strip_edges() != "" else device_id
 	auth_token = ""
@@ -159,6 +197,9 @@ func authenticate_device(endpoint: String, key: String, custom_device: String = 
 	_close_socket(true)
 	active_room_code = ""
 	_reset_match()
+	if target_url == "":
+		auth_failed.emit("Invalid server URL: must start with http:// or https://")
+		return
 	if target_url.to_lower().begins_with("http://") and not TcgUtils.is_loopback_url(target_url):
 		push_warning("Device authentication over non-loopback HTTP is unencrypted")
 	var url := "%s/v2/account/authenticate/device?create=true" % target_url
@@ -172,7 +213,7 @@ func authenticate_device(endpoint: String, key: String, custom_device: String = 
 		if attempt_id != _auth_attempt_id:
 			return
 		if res != HTTPRequest.RESULT_SUCCESS:
-			auth_failed.emit("Network error %d" % res)
+			auth_failed.emit(_format_http_error(res))
 			return
 		var text := raw.get_string_from_utf8()
 		if code != 200:
@@ -221,7 +262,7 @@ func _refresh_via_token(attempt_id: int) -> void:
 		var err_reason := ""
 		var transient := false
 		if res != HTTPRequest.RESULT_SUCCESS:
-			err_reason = "Network error %d" % res
+			err_reason = _format_http_error(res)
 			transient = true
 		elif code >= 500 or code == 429:
 			err_reason = "HTTP %d: %s" % [code, raw.get_string_from_utf8()]
@@ -259,7 +300,7 @@ func _refresh_via_device(attempt_id: int) -> void:
 		if attempt_id != _auth_attempt_id:
 			return
 		if res != HTTPRequest.RESULT_SUCCESS:
-			_fail_refresh("Network error %d" % res, true, attempt_id)
+			_fail_refresh(_format_http_error(res), true, attempt_id)
 			return
 		var text := raw.get_string_from_utf8()
 		if code != 200:
@@ -384,7 +425,7 @@ func _dispatch_rpc(rpc_id: String, payload: Dictionary, callback: Callable, retr
 		if attempt_id != _auth_attempt_id:
 			return
 		if res != HTTPRequest.RESULT_SUCCESS:
-			_emit_rpc_error(rpc_id, "Network/timeout error %d" % res, req_id)
+			_emit_rpc_error(rpc_id, _format_http_error(res), req_id)
 			return
 		if code == 401:
 			if not retried and _has_renewal_credentials():
@@ -466,6 +507,7 @@ func _close_socket(intentional: bool) -> void:
 	_intentional_close = intentional
 	_ws_connected = false
 	_ws_connecting = false
+	_ws_connect_elapsed = 0.0
 	if _ws.get_ready_state() != WebSocketPeer.STATE_CLOSED:
 		_ws.close()
 	_reconnect_scheduled = false
@@ -498,10 +540,11 @@ func connect_socket() -> void:
 	_pending_ws_connect = false
 	_close_socket(false)
 	var ws_base: String
-	if base_http_url.begins_with("https://"):
-		ws_base = "wss://" + base_http_url.trim_prefix("https://")
-	elif base_http_url.begins_with("http://"):
-		ws_base = "ws://" + base_http_url.trim_prefix("http://")
+	var lower_http := base_http_url.to_lower()
+	if lower_http.begins_with("https://"):
+		ws_base = "wss://" + base_http_url.substr(8)
+	elif lower_http.begins_with("http://"):
+		ws_base = "ws://" + base_http_url.substr(7)
 	else:
 		ws_error.emit(ERR_INVALID_PARAMETER, "Invalid WebSocket endpoint")
 		return
@@ -515,6 +558,7 @@ func connect_socket() -> void:
 		ws_error.emit(err, "WebSocket connect failed")
 		return
 	_ws_connecting = true
+	_ws_connect_elapsed = 0.0
 
 func join_match(match_id: String, spectate: bool = false, hotseat: bool = false) -> void:
 	if match_id.strip_edges() in ["", "<null>"]:
@@ -624,10 +668,17 @@ func _process(delta: float) -> void:
 				ws_error.emit(close_code, "WebSocket connect failed")
 		return
 	if state != WebSocketPeer.STATE_OPEN:
+		if _ws_connecting and not _ws_connected and state == WebSocketPeer.STATE_CONNECTING:
+			_ws_connect_elapsed += delta
+			if ws_connect_timeout_sec > 0.0 and _ws_connect_elapsed >= ws_connect_timeout_sec:
+				_close_socket(false)
+				_schedule_reconnect()
+				ws_error.emit(ERR_TIMEOUT, "WebSocket connect timed out")
 		return
 	if not _ws_connected:
 		_ws_connected = true
 		_ws_connecting = false
+		_ws_connect_elapsed = 0.0
 		_reconnect_attempts = 0
 		_reconnect_scheduled = false
 		var previous_cid := _cid_counter

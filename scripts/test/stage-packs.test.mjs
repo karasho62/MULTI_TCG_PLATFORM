@@ -309,3 +309,33 @@ test("stagePacks enforces maxSdkVersion bounds, schema, and unique cardZones", (
   });
   assert.equal(staged.packs.length, 1);
 });
+
+test("stagePacks copies only REQUIRED_FILES and normalizes directory/file modes to 0755/0644", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "stage-packs-perms-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const src = makeValidPack(path.join(tmp, "src-perms"), {
+    packId: "perm-pack",
+  });
+  fs.writeFileSync(path.join(src, "rules.es5.js.map"), "{}");
+  fs.mkdirSync(path.join(src, "debug"));
+  fs.writeFileSync(path.join(src, "debug", "notes.txt"), "extra");
+  fs.chmodSync(path.join(src, "rules.es5.js"), 0o600);
+
+  const outDir = path.join(tmp, "out");
+  stagePacks({ root: tmp, outDir, skipDemo: true, tcgPacks: src });
+
+  assert.equal(
+    fs.existsSync(path.join(outDir, "perm-pack", "rules.es5.js.map")),
+    false,
+  );
+  assert.equal(fs.existsSync(path.join(outDir, "perm-pack", "debug")), false);
+  assert.equal(
+    fs.statSync(path.join(outDir, "perm-pack", "rules.es5.js")).mode & 0o777,
+    0o644,
+  );
+  assert.equal(
+    fs.statSync(path.join(outDir, "index.json")).mode & 0o777,
+    0o644,
+  );
+  assert.equal(fs.statSync(path.join(outDir, "perm-pack")).mode & 0o777, 0o755);
+});

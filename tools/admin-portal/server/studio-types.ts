@@ -169,6 +169,7 @@ export type PackSummary = {
   compat: CompatCheckResult;
   distFreshness: DistFreshness;
   hasDist: boolean;
+  writable?: boolean;
   studioConfig: PackStudioPluginConfig | null;
 };
 
@@ -384,6 +385,21 @@ export type DoctorPackCheck = {
   stagingStatus: StagingFreshness;
   stagedVersion?: string;
   stagingDetails?: string;
+  writable?: boolean;
+};
+
+export type StudioRuntimeMode = "workspace" | "container";
+
+export type StudioRuntimeInfo = {
+  mode: StudioRuntimeMode;
+  hasNpm: boolean;
+  hasPackageJson: boolean;
+  nonLoopbackBind: boolean;
+  hasAllowedHosts: boolean;
+  hasAllowedOrigins: boolean;
+  writableSettings: boolean;
+  writablePacksCount: number;
+  readOnlyPacksCount: number;
 };
 
 export type DoctorReport = {
@@ -391,6 +407,7 @@ export type DoctorReport = {
   platformRoot: string;
   protocolVersion: string;
   sdkApiVersion: string;
+  runtime?: StudioRuntimeInfo;
   checks: DoctorCheckItem[];
   stagedPacks: Array<{
     packId: string;
@@ -519,6 +536,7 @@ export type StudioErrorCode =
   | "PATH_TRAVERSAL"
   | "PAYLOAD_TOO_LARGE"
   | "PROPOSAL_NOT_FOUND"
+  | "READ_ONLY_PACK"
   | "REQUEST_ABORTED"
   | "REVISION_CONFLICT"
   | "SHUTDOWN"

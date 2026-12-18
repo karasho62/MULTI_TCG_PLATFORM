@@ -145,4 +145,84 @@ describe("ErrorBanner", () => {
     expect(onOpenSettings).toHaveBeenCalledTimes(1);
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
+
+  it("narrows untrusted CTA away from READ_ONLY_PACK/CSRF and keeps Open Settings for service errors only", async () => {
+    const user = userEvent.setup();
+    const onTrustPack = vi.fn();
+    const onOpenSettings = vi.fn();
+    const onRetry = vi.fn();
+
+    const { rerender } = render(
+      <I18nProvider initialLocale="en">
+        <ErrorBanner
+          banner={{
+            kind: "error",
+            text: "read only",
+            error: new StudioApiError({
+              status: 403,
+              code: "READ_ONLY_PACK",
+              message: "read only",
+            }),
+          }}
+          onDismiss={vi.fn()}
+          onTrustPack={onTrustPack}
+          onOpenSettings={onOpenSettings}
+          onRetry={onRetry}
+        />
+      </I18nProvider>,
+    );
+
+    expect(
+      screen.queryByRole("button", { name: "Trust Pack Scripts" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Open Settings" }),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <I18nProvider initialLocale="en">
+        <ErrorBanner
+          banner={{
+            kind: "error",
+            text: "csrf rejected",
+            error: new StudioApiError({
+              status: 403,
+              code: "CSRF_ORIGIN_REJECTED",
+              message: "csrf rejected",
+            }),
+          }}
+          onDismiss={vi.fn()}
+          onTrustPack={onTrustPack}
+        />
+      </I18nProvider>,
+    );
+    expect(
+      screen.queryByRole("button", { name: "Trust Pack Scripts" }),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <I18nProvider initialLocale="en">
+        <ErrorBanner
+          banner={{
+            kind: "error",
+            text: "timeout",
+            error: new StudioApiError({
+              status: 408,
+              code: "REQUEST_TIMEOUT",
+              message: "timed out",
+            }),
+          }}
+          onDismiss={vi.fn()}
+          onOpenSettings={onOpenSettings}
+          onRetry={onRetry}
+        />
+      </I18nProvider>,
+    );
+
+    expect(
+      screen.queryByRole("button", { name: "Open Settings" }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
 });

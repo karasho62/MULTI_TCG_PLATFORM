@@ -85,6 +85,7 @@ const REQUIRED_STUDIO_ERROR_CODES: StudioErrorCode[] = [
   "PATH_TRAVERSAL",
   "PAYLOAD_TOO_LARGE",
   "PROPOSAL_NOT_FOUND",
+  "READ_ONLY_PACK",
   "REQUEST_ABORTED",
   "REVISION_CONFLICT",
   "SHUTDOWN",
@@ -106,6 +107,7 @@ const WEB_ONLY_ERROR_CODES: WebErrorCode[] = [
   "HTTP_ERROR",
   "INVALID_RESPONSE",
   "NETWORK_ERROR",
+  "REQUEST_TIMEOUT",
   "SSE_DISCONNECTED",
 ];
 
@@ -121,7 +123,7 @@ describe("i18n", () => {
     }
   });
 
-  it("covers all 79 StudioErrorCode and 5 web error codes across en/ja/zh", () => {
+  it("covers all 80 StudioErrorCode and 6 web error codes across en/ja/zh", () => {
     const expectedCodes = new Set<string>([
       ...REQUIRED_STUDIO_ERROR_CODES,
       ...WEB_ONLY_ERROR_CODES,

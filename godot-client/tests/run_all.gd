@@ -82,6 +82,7 @@ func _test_presentations(assets: PackAssetLoader) -> void:
 	await _test_wave6_i18n_and_session(assets)
 	await _test_wave7_ux_focus_and_lifecycle(assets)
 	await _test_wave8_a11y_topology_and_motion(assets)
+	await _test_wave9_remote_ux_and_a11y(assets)
 	var art_root := "user://art-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	await _test_local_art(art_root)
 
@@ -3736,3 +3737,357 @@ func _test_wave8_a11y_topology_and_motion(assets: PackAssetLoader) -> void:
 	shell.queue_free()
 	vp.queue_free()
 	await process_frame
+
+func _make_vp8l_webp_bytes(w: int, h: int) -> PackedByteArray:
+	var b := PackedByteArray()
+	b.resize(25)
+	b[0] = 0x52; b[1] = 0x49; b[2] = 0x46; b[3] = 0x46 # "RIFF"
+	b[4] = 17; b[5] = 0; b[6] = 0; b[7] = 0
+	b[8] = 0x57; b[9] = 0x45; b[10] = 0x42; b[11] = 0x50 # "WEBP"
+	b[12] = 0x56; b[13] = 0x50; b[14] = 0x38; b[15] = 0x4c # "VP8L"
+	b[16] = 5; b[17] = 0; b[18] = 0; b[19] = 0
+	b[20] = 0x2f
+	var packed: int = ((w - 1) & 0x3fff) | (((h - 1) & 0x3fff) << 14)
+	b[21] = packed & 0xff
+	b[22] = (packed >> 8) & 0xff
+	b[23] = (packed >> 16) & 0xff
+	b[24] = (packed >> 24) & 0xff
+	return b
+
+func _test_wave9_remote_ux_and_a11y(assets: PackAssetLoader) -> void:
+	var cid: String = assets.list_cards("demo-elements")[0].cardId
+	var i18n := TcgI18n.new()
+	var nonce := "%d_%d" % [OS.get_process_id(), Time.get_ticks_usec()]
+	var w9_settings := "user://w9_settings_%s.cfg" % nonce
+	var w9_profile := "user://w9_profile_%s.cfg" % nonce
+
+	# 1. TcgSession endpoint normalization, invalid scheme pre-flight rejection, HTTP error text, WS connect timeout
+	_assert(TcgSession._normalize_http_endpoint("  HTTPS://example.com:7350/// ") == "https://example.com:7350",
+		"TcgSession._normalize_http_endpoint trims whitespace and trailing slashes")
+	_assert(TcgSession._format_http_error(HTTPRequest.RESULT_TLS_HANDSHAKE_ERROR).find("TLS") != -1,
+		"TcgSession._format_http_error describes TLS handshake errors")
+	_assert(TcgSession._format_http_error(HTTPRequest.RESULT_TIMEOUT).find("timed out") != -1,
+		"TcgSession._format_http_error describes timeouts")
+	var bad_sess := _session()
+	bad_sess.profile_path = w9_profile
+	var bad_errs: Array[String] = []
+	bad_sess.auth_failed.connect(func(msg: String) -> void: bad_errs.append(msg))
+	bad_sess.authenticate_device("ftp://example.com:7350", "defaultkey", "w9-dev")
+	_assert(bad_errs.size() == 1 and bad_errs[0].find("http://") != -1,
+		"TcgSession.authenticate_device rejects non-HTTP schemes before dispatch")
+	var ws_errs: Array[String] = []
+	bad_sess.ws_error.connect(func(c: int, m: String) -> void: ws_errs.append("%d:%s" % [c, m]))
+	bad_sess._ws_connecting = true
+	bad_sess._ws_connect_elapsed = bad_sess.ws_connect_timeout_sec + 0.5
+	bad_sess._process(0.016)
+	# Default _ws is STATE_CLOSED, so STATE_CONNECTING timeout check must only fire on real CONNECTING peer (or we verify threshold field).
+	_assert(bad_sess.ws_connect_timeout_sec == 12.0 and not bad_sess._ws_connecting and ws_errs.size() == 1,
+		"TcgSession exposes ws_connect_timeout_sec = 12.0 without regressing STATE_CLOSED test handling")
+	bad_sess.queue_free()
+
+	# 2. PackAssetLoader relative asset_root, WebP VP8L dimension peek, MAX_IMAGE_FILE_BYTES
+	var rel_name := "w9_art_%s" % nonce
+	var loader := PackAssetLoader.new()
+	loader.register_client_pack(assets.get_pack("demo-elements"))
+	loader.asset_root = rel_name
+	var w9_art_dir := "user://%s" % rel_name
+	var w9_pack_dir := w9_art_dir.path_join("demo-elements")
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(w9_pack_dir))
+	var img_rel := Image.create(64, 64, false, Image.FORMAT_RGBA8)
+	img_rel.save_png(ProjectSettings.globalize_path(w9_pack_dir.path_join(cid + ".png")))
+	var rel_tex := loader.get_card_texture("demo-elements", cid)
+	_assert(rel_tex != null and rel_tex.get_width() == 64,
+		"PackAssetLoader resolves relative asset_root under user://")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(w9_pack_dir.path_join(cid + ".png")))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(w9_pack_dir))
+	var webp_path := w9_art_dir.path_join("sample.webp")
+	var wf := FileAccess.open(webp_path, FileAccess.WRITE)
+	wf.store_buffer(_make_vp8l_webp_bytes(320, 448))
+	wf.close()
+	var dims := loader._peek_image_dimensions(webp_path, ".webp")
+	_assert(dims.x == 320 and dims.y == 448,
+		"PackAssetLoader._peek_image_dimensions parses WebP VP8L header dimensions")
+	_assert(PackAssetLoader.MAX_IMAGE_FILE_BYTES == 16777216,
+		"PackAssetLoader defines MAX_IMAGE_FILE_BYTES = 16 MiB cap")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(webp_path))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(w9_art_dir))
+
+	# 3. CosmeticsManager connection preset persistence & scheme sanitization
+	var cos := CosmeticsManager.new()
+	cos.settings_path = w9_settings
+	cos.set_connection("remote", "  https://example.com:7350/ ")
+	var cos2 := CosmeticsManager.new()
+	cos2.settings_path = w9_settings
+	cos2.load_settings()
+	_assert(cos2.connection_preset == "remote" and cos2.remote_url == "https://example.com:7350",
+		"CosmeticsManager persists [connection] preset and sanitized remote_url")
+	cos2.set_connection("localhost", "javascript:alert(1)")
+	_assert(cos2.connection_preset == "localhost" and cos2.remote_url == "https://example.com:7350",
+		"CosmeticsManager preserves valid remote_url and rejects non-HTTP schemes")
+
+	# 4. TcgThemeFactory Wave 9 helpers (style_option popup, style_dialog, style_text_edit, style_slider)
+	var opt9 := OptionButton.new()
+	opt9.add_item("Alpha")
+	TcgThemeFactory.style_option(opt9)
+	_assert(opt9.get_popup().has_theme_stylebox_override("panel") and opt9.get_popup().has_theme_stylebox_override("hover"),
+		"TcgThemeFactory.style_option themes OptionButton popup menu")
+	var dlg9 := AcceptDialog.new()
+	TcgThemeFactory.style_dialog(dlg9)
+	_assert(dlg9.has_theme_stylebox_override("panel"), "TcgThemeFactory.style_dialog themes dialog panel")
+	var te9 := TextEdit.new()
+	TcgThemeFactory.style_text_edit(te9)
+	var sl9 := HSlider.new()
+	TcgThemeFactory.style_slider(sl9)
+	var vp := _make_vp(1280, 800)
+	vp.add_child(te9)
+	vp.add_child(sl9)
+	await process_frame
+	te9.grab_focus()
+	await process_frame
+	var sl_focus_sb := sl9.get_theme_stylebox("slider") as StyleBoxFlat
+	_assert(te9.has_theme_stylebox_override("focus") and sl9.has_theme_stylebox_override("slider") and sl9.has_theme_color_override("font_color") == false,
+		"TcgThemeFactory style_text_edit and style_slider apply styles cleanly")
+	sl9.grab_focus()
+	await process_frame
+	sl_focus_sb = sl9.get_theme_stylebox("slider") as StyleBoxFlat
+	_assert(sl_focus_sb != null and sl_focus_sb.border_color == Color("#f8fafc"),
+		"HSlider gains accent border when focused via style_slider")
+	opt9.queue_free(); dlg9.queue_free(); te9.queue_free(); sl9.queue_free()
+
+	# 5. LobbyScene endpoint presets, key masking, invalid URL guard, error truncation, empty packs state
+	var lob := LobbyScene.new()
+	vp.add_child(lob)
+	var lob_s := _session()
+	lob_s.profile_path = w9_profile
+	lob.bind_services(lob_s, i18n, assets, cos2)
+	await process_frame
+	_assert(lob._key_edit.secret and lob._endpoint_preset_opt.item_count == 3,
+		"LobbyScene defaults server key masked and renders 3 endpoint presets")
+	lob._toggle_key_btn.button_pressed = true
+	_assert(not lob._key_edit.secret and lob._toggle_key_btn.text == i18n.tr_key("lobby.hide_key"),
+		"LobbyScene key toggle reveals/masks server key with localized label")
+	lob._endpoint_edit.text = "ftp://example.com:7350"
+	lob._connect_btn.pressed.emit()
+	_assert(lob._status_label.text.find(i18n.tr_key("lobby.err_invalid_url")) != -1 and not lob._connect_btn.disabled,
+		"LobbyScene validates endpoint scheme and does not lock connect button on invalid URL")
+	lob._on_auth_failed("<html><body><h1>502 Bad Gateway</h1><p>" + "x".repeat(220) + "</p></body></html>")
+	_assert(lob._status_label.text.length() <= 165 and lob._status_label.text.find("<html>") == -1 and lob._status_label.tooltip_text.find("Bad Gateway") != -1,
+		"LobbyScene strips HTML and clamps long proxy auth errors with full tooltip")
+	lob.refresh_packs()
+	lob_s.reply(-1, {"packs": []})
+	_assert(lob._pack_opt.disabled and lob._pack_opt.get_item_text(0) == i18n.tr_key("lobby.no_packs"),
+		"LobbyScene clears stale dropdown state and shows localized empty-packs hint when server returns []")
+	vp.remove_child(lob); lob.queue_free(); lob_s.queue_free()
+
+	# 6. CosmeticsScene bottom-loop focus neighbors
+	var cos_sc := CosmeticsScene.new()
+	vp.add_child(cos_sc)
+	cos_sc.bind_services(cos2, assets, i18n)
+	await process_frame
+	_assert(cos_sc._asset_root_edit.focus_neighbor_top != NodePath("") and cos_sc._asset_root_edit.focus_neighbor_bottom != NodePath("") and cos_sc._reload_btn.focus_neighbor_bottom != NodePath(""),
+		"CosmeticsScene wires bottom-loop gamepad focus neighbors cleanly")
+	vp.remove_child(cos_sc); cos_sc.queue_free()
+
+	# 7. AppShell launch single-flight guard, global ui_cancel for error banner, prompt tab block
+	var shell := AppShell.new()
+	shell.settings_path_override = w9_settings
+	shell.profile_path_override = w9_profile
+	vp.add_child(shell)
+	await process_frame
+	var s9 := _session()
+	s9.auth_token = "t9"
+	s9.user_id = "u9"
+	var orig_session := shell.session
+	shell.session = s9
+	shell.deck_lab_scene.bind_services(s9, i18n, assets, cos2)
+	var btn_focus := Button.new()
+	vp.add_child(btn_focus)
+	await process_frame
+	btn_focus.grab_focus()
+	await process_frame
+	shell._show_error("Sample error")
+	await process_frame
+	_assert(shell._error_bar.visible and shell._pre_error_focus == btn_focus,
+		"AppShell error banner records pre-error focus without stealing focus")
+	_push_action(vp, "ui_cancel")
+	await process_frame
+	_assert(not shell._error_bar.visible and vp.gui_get_focus_owner() == btn_focus,
+		"AppShell dismisses error banner with ui_cancel globally and preserves focus")
+	shell._show_error("Sample error 2")
+	await process_frame
+	shell._dismiss_error_btn.grab_focus()
+	await process_frame
+	_push_action(vp, "ui_cancel")
+	await process_frame
+	_assert(not shell._error_bar.visible and vp.gui_get_focus_owner() == btn_focus,
+		"AppShell dismisses error banner from dismiss button and restores focus")
+	vp.remove_child(btn_focus); btn_focus.queue_free()
+
+	shell._switch_page("deck_lab")
+	var req_before := s9.requests.size()
+	shell.deck_lab_scene.launch_deck_match.emit("demo-elements", "constructed", "", "bot", {"sections": {}})
+	shell.deck_lab_scene.launch_deck_match.emit("demo-elements", "constructed", "", "bot", {"sections": {}})
+	_assert(s9.requests.size() == req_before + 1 and shell._launch_in_flight,
+		"AppShell deduplicates rapid deck match launch requests")
+	orig_session.rpc_error.emit("tcg_room_create", "room limit")
+	_assert(not shell._launch_in_flight, "AppShell resets _launch_in_flight on tcg_room_create rpc_error")
+
+	shell._switch_page("tabletop")
+	shell.tabletop_scene._prompt_overlay.show_prompt({"promptId": "p9", "kind": "choose_option", "label": "Pick", "options": [{"id": "o1", "label": "One"}]}, i18n)
+	await process_frame
+	_push_action(vp, "tab_next")
+	await process_frame
+	_assert(shell._active_page_id == "tabletop", "AppShell blocks tab_next while Tabletop PromptOverlay modal is active")
+	shell.tabletop_scene._prompt_overlay.show_prompt({}, i18n)
+	shell.session = orig_session
+	s9.queue_free()
+
+	# 8. DeckLabScene & ReplayPlayerScene Wave 9 guards & retry
+	var dl := DeckLabScene.new()
+	vp.add_child(dl)
+	var dls := _session()
+	dls.auth_token = "t"
+	dl.bind_services(dls, i18n, assets, cos2)
+	await process_frame
+	dl.load_pack("demo-elements")
+	dl._deck_name_edit.text = "W9 Test"
+	var sv_req := dls.requests.size()
+	dl._save_btn.pressed.emit()
+	dl._save_btn.pressed.emit()
+	_assert(dls.requests.size() == sv_req + 1 and dl._save_in_flight,
+		"DeckLabScene deduplicates rapid deck save presses")
+	dls.rpc_error.emit("tcg_deck_save", "net")
+	_assert(not dl._save_in_flight, "DeckLabScene resets _save_in_flight on tcg_deck_save rpc_error")
+	dls.rpc_error.emit("tcg_deck_list", "timeout")
+	_assert(dl._status_label.text.find("timeout") != -1 and dl._status_state == "retry_decks",
+		"DeckLabScene surfaces retry banner when tcg_deck_list fails")
+	_assert(dl._json_dialog.has_theme_stylebox_override("panel") and dl._json_edit.has_theme_stylebox_override("focus"),
+		"DeckLabScene styles JSON modal dialog and editor")
+	vp.remove_child(dl); dl.queue_free(); dls.queue_free()
+
+	var rp := ReplayPlayerScene.new()
+	vp.add_child(rp)
+	var rps := _session()
+	rps.auth_token = "t"
+	rp.bind_services(rps, i18n, assets, cos2)
+	await process_frame
+	var proj := _make_sample_projection("1v1", "demo-elements", cid)
+	rp.refresh_replays()
+	rps.reply(-1, {"replays": [{"replayId": "r9", "seatCount": 2}]})
+	rp._on_replay_selected(0)
+	rps.reply(-1, {"frames": [{"projection": proj.duplicate(true)}, {"projection": proj.duplicate(true)}], "nextStartStep": 2, "truncated": true, "totalFrames": 4, "seatCount": 2})
+	rps.rpc_error.emit("tcg_replay_frames", "partial timeout")
+	_assert(rp._retry_chunk_btn.visible and rp._next_chunk_start == 2,
+		"ReplayPlayerScene surfaces Retry Missing Frames button after chunk N>0 error")
+	var req_before_retry := rps.requests.size()
+	rp._retry_chunk_btn.pressed.emit()
+	_assert(rps.requests.size() == req_before_retry + 1 and rps.requests.back().payload.get("startStep") == 2,
+		"ReplayPlayerScene retries chunk fetch from _next_chunk_start")
+	rp.seek_step(0)
+	_push_joy_button(vp, JOY_BUTTON_B)
+	_assert(rp._current_index == 1, "ReplayPlayerScene steps forward on JOY_BUTTON_B without conflicting with AppShell RB tab")
+	_push_joy_button(vp, JOY_BUTTON_X)
+	_assert(rp._current_index == 0, "ReplayPlayerScene steps back on JOY_BUTTON_X without conflicting with AppShell LB tab")
+	vp.remove_child(rp); rp.queue_free(); rps.queue_free()
+
+	# 9. TabletopScene rematch guard, intent debounce, ws_error hotseat unlock & cross-panel focus
+	var tbl := TabletopScene.new()
+	vp.add_child(tbl)
+	var ts := _session()
+	ts.active_room_code = "RM99"
+	ts.active_match_id = "m9"
+	tbl.bind_services(ts, i18n, assets, cos2)
+	await process_frame
+	var rm_before := ts.requests.size()
+	tbl._on_rematch()
+	tbl._on_rematch()
+	_assert(ts.requests.size() == rm_before + 1 and tbl._rematch_in_flight,
+		"TabletopScene._on_rematch enforces single-flight RPC guard")
+	ts.rpc_error.emit("tcg_room_rematch", "busy")
+	_assert(not tbl._rematch_in_flight, "TabletopScene clears _rematch_in_flight on rpc_error")
+	var act_proj := proj.duplicate(true)
+	act_proj["revision"] = 4
+	act_proj["legalActions"] = {"actions": [{"intentKind": "end_turn"}]}
+	tbl.apply_projection(act_proj)
+	await process_frame
+	ts.sent.clear()
+	tbl._on_end_phase()
+	tbl._on_end_phase()
+	_assert(ts.sent.size() == 1, "TabletopScene._submit_intent debounces duplicate (revision, intent) bursts")
+	tbl._on_receipt({"result": "rejected", "code": "WAIT", "message": "retry"})
+	tbl._on_end_phase()
+	_assert(ts.sent.size() == 2, "TabletopScene clears duplicate debounce after rejected receipt")
+
+	# 10. CardView exit-tree cosmetics disconnect, hidden tooltip, drag defer, InspectorPanel 200-line cap, PromptOverlay trap, AnimationAudioBus FIFO queue
+	var stray_cv := CardView.new()
+	stray_cv.setup("demo-elements", {"ref": {"entityId": "hid-1", "seatIndex": 0}, "hidden": true}, i18n, assets, cos2)
+	_assert(stray_cv.tooltip_text == i18n.tr_key("common.face_down_card"),
+		"CardView sets localized face-down tooltip text when entity is hidden")
+	vp.add_child(stray_cv)
+	_assert(cos2.cosmetics_changed.is_connected(stray_cv._on_cosmetics_changed),
+		"CardView connected to CosmeticsManager.cosmetics_changed while in tree")
+	vp.remove_child(stray_cv)
+	_assert(not cos2.cosmetics_changed.is_connected(stray_cv._on_cosmetics_changed),
+		"CardView disconnects CosmeticsManager.cosmetics_changed on NOTIFICATION_EXIT_TREE")
+	stray_cv.queue_free()
+
+	var surf := tbl._surface
+	var first_cv := surf.get_primary_focus_control() as CardView
+	var rc_before := surf.render_count
+	if first_cv != null:
+		first_cv._drag_started = true
+		surf.render_projection(act_proj, i18n, assets, cos2, [], {}, false)
+		_assert(surf.render_count == rc_before and surf._rebuild_deferred_during_drag,
+			"CardTableSurface defers same-revision rebuild while CardView drag is active")
+		first_cv._notification(Control.NOTIFICATION_DRAG_END)
+		_assert(not first_cv._drag_started and surf.render_count == rc_before + 1,
+			"CardTableSurface flushes deferred rebuild on CardView.drag_ended")
+	var insp_ctrl := tbl._inspector.get_primary_focus_control()
+	_assert(surf.get_primary_focus_control() != null and surf.get_primary_focus_control().focus_neighbor_right != NodePath("") and insp_ctrl != null and insp_ctrl.focus_neighbor_left != NodePath(""),
+		"TabletopScene wires bidirectional focus_neighbor between CardTableSurface and InspectorPanel")
+	tbl._on_hotseat_switch_pending(1)
+	_assert(tbl._pending_hotseat_seat == 1 and tbl._inspector._interaction_locked,
+		"Hotseat switch locks tabletop before ws_error test")
+	ts.ws_error.emit(4001, "sync failed")
+	_assert(tbl._pending_hotseat_seat == -1 and not tbl._inspector._interaction_locked,
+		"TabletopScene unlocks hotseat switch state on ws_error")
+	_assert(tbl._inspector._enlarge.has_theme_stylebox_override("focus") and tbl._inspector._card_text.has_theme_stylebox_override("focus") and tbl._inspector._log_box.has_theme_stylebox_override("focus"),
+		"InspectorPanel applies focus StyleBoxes to art enlarge trigger and text boxes")
+	tbl._inspector.reset_match()
+	for n in range(250):
+		tbl._inspector.append_log("Line %d" % n)
+	_assert(tbl._inspector._log_lines.size() == InspectorPanel.MAX_LOG_LINES and tbl._inspector._log_lines[0] == "Line 50",
+		"InspectorPanel caps match log buffer at MAX_LOG_LINES (200)")
+
+	tbl._prompt_overlay.show_prompt({
+		"promptId": "trap-p",
+		"kind": "select_entities",
+		"min": 0,
+		"max": 1,
+		"cancelable": false,
+		"candidateRefs": [{"entityId": "c1", "seatIndex": 0}],
+		"candidateMeta": {"c1": {"label": "Candidate 1"}},
+	}, i18n, [], act_proj, assets)
+	await process_frame
+	var trap_focusables := tbl._prompt_overlay._collect_focusables()
+	_assert(trap_focusables.size() >= 2 and trap_focusables[0].focus_previous == trap_focusables[0].get_path_to(trap_focusables.back()) and trap_focusables.back().focus_next == trap_focusables.back().get_path_to(trap_focusables[0]),
+		"PromptOverlay installs circular focus_next/focus_previous modal focus trap")
+	tbl._prompt_overlay.show_prompt({}, i18n)
+
+	tbl._fx_bus.hide()
+	tbl._fx_bus.show()
+	tbl._fx_bus.show_banner("Banner First")
+	tbl._fx_bus.show_banner("Banner Second")
+	_assert(tbl._fx_bus._banner.visible and tbl._fx_bus._banner_label.text == "Banner First" and tbl._fx_bus._banner_queue.size() == 1,
+		"AnimationAudioBus queues subsequent banners FIFO instead of overwriting active banner")
+	tbl._fx_bus._on_banner_finished()
+	_assert(tbl._fx_bus._banner.visible and tbl._fx_bus._banner_label.text == "Banner Second" and tbl._fx_bus._banner_queue.is_empty(),
+		"AnimationAudioBus drains queued banner after previous banner completes")
+
+	vp.remove_child(tbl); tbl.queue_free(); ts.queue_free()
+	vp.remove_child(shell); shell.queue_free()
+	vp.queue_free()
+	await process_frame
+	for path in [w9_settings, w9_profile]:
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))

@@ -296,15 +296,13 @@ function answerPrompt(prompt: PromptSpec, seed: string): BotDecision | null {
   if (
     !isSafeNonNegativeInt(prompt.min) ||
     typeof prompt.max !== "number" ||
-    (Number.isFinite(prompt.max) &&
-      prompt.max >= 0 &&
-      prompt.min > prompt.max) ||
+    (isFinite(prompt.max) && prompt.max >= 0 && prompt.min > prompt.max) ||
     candidates.length < prompt.min
   ) {
     return cancelPrompt(prompt, "select_entities");
   }
   // select_entities: pick min (or 1 if min=0 and max>0 and candidates exist)
-  const clampedMax = Number.isFinite(prompt.max)
+  const clampedMax = isFinite(prompt.max)
     ? Math.max(0, Math.floor(prompt.max))
     : candidates.length;
   const count = Math.min(

@@ -14,32 +14,30 @@ const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
 const DEFAULT_WS_TIMEOUT_MS = 10_000;
 const activeSockets = new Set();
 
-export function normalizeNakamaHttpUrl(rawUrl) {
+export function normalizeNakamaHttpUrl(rawUrl, envName = "NAKAMA_HTTP_URL") {
   const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
   if (!trimmed) {
-    throw new Error("Invalid NAKAMA_HTTP_URL: URL must not be empty");
+    throw new Error(`Invalid ${envName}: URL must not be empty`);
   }
   let parsed;
   try {
     parsed = new URL(trimmed);
   } catch (err) {
-    throw new Error(`Invalid NAKAMA_HTTP_URL "${trimmed}": ${err.message}`, {
+    throw new Error(`Invalid ${envName} "${trimmed}": ${err.message}`, {
       cause: err,
     });
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(
-      `Invalid NAKAMA_HTTP_URL protocol "${parsed.protocol}": expected http: or https:`,
+      `Invalid ${envName} protocol "${parsed.protocol}": expected http: or https:`,
     );
   }
   if (parsed.username || parsed.password) {
-    throw new Error(
-      "Invalid NAKAMA_HTTP_URL: embedded credentials are not allowed",
-    );
+    throw new Error(`Invalid ${envName}: embedded credentials are not allowed`);
   }
   if (parsed.search || parsed.hash) {
     throw new Error(
-      `Invalid NAKAMA_HTTP_URL "${trimmed}": query strings and hash fragments are not supported`,
+      `Invalid ${envName} "${trimmed}": query strings and hash fragments are not supported`,
     );
   }
   const cleanPath = parsed.pathname.replace(/\/+$/, "");

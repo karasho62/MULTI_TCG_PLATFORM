@@ -10,6 +10,7 @@ import {
   validateSeatRing,
   validateFormatSeatRing,
   disposeReplayCheckpoint,
+  redactReplayRecord,
   validateParsedJsonBounds,
   chooseDefaultBotAction,
   MAX_REJECTED_LEDGER_RECORDS,
@@ -46,6 +47,7 @@ import {
   type SeatStatus,
   type TeamConfig,
   type Outcome,
+  type RecipientProjection,
 } from "../src/index.js";
 
 test("pure-JS sha256 matches standard NIST test vector", () => {
@@ -3474,4 +3476,415 @@ test("Wave 8: KernelErrorCode typing, validateFormatSeatRing, areAllSeatsConnect
   });
   assert.equal(validateParsedJsonBounds({ x: [1, true, "ok"] }), null);
   assert.equal(validateParsedJsonBounds({ bad: Number.NaN }), "INVALID_JSON");
+});
+
+test("Wave 9: redactReplayRecord strips opponent decks, private events, seeds, and opponent intents while preserving teammate visibility", () => {
+  const deck0 = { sections: { main: ["C-1", "C-2"] } };
+  const deck1 = { sections: { main: ["C-3", "C-4"] } };
+  const deck2 = { sections: { main: ["C-5", "C-6"] } };
+  const deck3 = { sections: { main: ["C-7", "C-8"] } };
+  const replay: ReplayRecord = {
+    schema: "tcg-replay-1",
+    replayId: "rep-wave9-redact",
+    packId: "mini-pack",
+    packVersion: "1.0.0",
+    formatId: "2v2",
+    recordedAtMs: 123456,
+    seed: {
+      matchId: "m-2v2",
+      packId: "mini-pack",
+      packVersion: "1.0.0",
+      formatId: "2v2",
+      randomSeed: "top-secret-rng-seed",
+      seats: [
+        { seatIndex: 0, playerId: "p0", teamId: "team-a", deck: deck0 },
+        { seatIndex: 1, playerId: "p1", teamId: "team-b", deck: deck1 },
+        { seatIndex: 2, playerId: "p2", teamId: "team-a", deck: deck2 },
+        { seatIndex: 3, playerId: "p3", teamId: "team-b", deck: deck3 },
+      ],
+    },
+    actions: [
+      {
+        revision: 1,
+        seatIndex: 0,
+        intent: { kind: "play", cardId: "C-1", secretSlot: 2 },
+        events: [
+          {
+            seq: 1,
+            kind: "public_ev",
+            visibility: { kind: "public" },
+            payload: { ok: true },
+          },
+          {
+            seq: 2,
+            kind: "seat_ev",
+            visibility: { kind: "seat", seatIndex: 0 },
+            payload: { card: "C-1" },
+          },
+          {
+            seq: 3,
+            kind: "team_ev",
+            visibility: { kind: "team", teamId: "team-a" },
+            payload: { handCount: 4 },
+          },
+          {
+            seq: 4,
+            kind: "opp_team_ev",
+            visibility: { kind: "team", teamId: "team-b" },
+            payload: { secret: 9 },
+          },
+        ],
+        timestampMs: 100,
+      },
+      {
+        revision: 2,
+        seatIndex: 1,
+        intent: { kind: "draw", secretCard: "C-3" },
+        events: [
+          {
+            seq: 5,
+            kind: "public_draw",
+            visibility: { kind: "public" },
+            payload: {},
+          },
+          {
+            seq: 6,
+            kind: "seat_1_ev",
+            visibility: { kind: "seat", seatIndex: 1 },
+            payload: { card: "C-3" },
+          },
+        ],
+        timestampMs: 200,
+      },
+      {
+        revision: 3,
+        seatIndex: 2,
+        concede: true,
+        events: [
+          {
+            seq: 7,
+            kind: "concede_ev",
+            visibility: { kind: "public" },
+            payload: { seat: 2 },
+          },
+        ],
+        timestampMs: 300,
+      },
+      {
+        revision: 4,
+        seatIndex: -1,
+        terminate: {
+          reason: "timeout",
+          winningSeats: [1, 3],
+          losingSeats: [0, 2],
+        },
+        events: [
+          {
+            seq: 8,
+            kind: "term_ev",
+            visibility: { kind: "public" },
+            payload: {},
+          },
+        ],
+        timestampMs: 400,
+      },
+    ],
+    gameOver: { reason: "timeout", winningSeats: [1, 3], losingSeats: [0, 2] },
+  };
+
+  const specView = redactReplayRecord(replay);
+  assert.equal(specView.seed.randomSeed, "[REDACTED]");
+  assert.deepEqual(
+    specView.seed.seats.map((s) => s.deck),
+    [{ sections: {} }, { sections: {} }, { sections: {} }, { sections: {} }],
+  );
+  assert.deepEqual(specView.actions[0]!.intent, { kind: "play" });
+  assert.deepEqual(specView.actions[1]!.intent, { kind: "draw" });
+  assert.equal(specView.actions[2]!.concede, true);
+  assert.equal(specView.actions[2]!.intent, undefined);
+  assert.equal(specView.actions[3]!.terminate?.reason, "timeout");
+  assert.deepEqual(
+    specView.actions[0]!.events.map((e) => e.kind),
+    ["public_ev"],
+  );
+  assert.deepEqual(
+    specView.actions[1]!.events.map((e) => e.kind),
+    ["public_draw"],
+  );
+
+  // Teammate seat 2 sees team-a decks, seat 0 teammate intent, and team-a events, but NOT seat-0-private or team-b
+  const mateView = redactReplayRecord(replay, { kind: "seat", seatIndex: 2 });
+  assert.equal(mateView.seed.randomSeed, "[REDACTED]");
+  assert.deepEqual(mateView.seed.seats[0]!.deck, deck0);
+  assert.deepEqual(mateView.seed.seats[2]!.deck, deck2);
+  assert.deepEqual(mateView.seed.seats[1]!.deck, { sections: {} });
+  assert.deepEqual(mateView.seed.seats[3]!.deck, { sections: {} });
+  assert.deepEqual(mateView.actions[0]!.intent, {
+    kind: "play",
+    cardId: "C-1",
+    secretSlot: 2,
+  });
+  assert.deepEqual(mateView.actions[1]!.intent, { kind: "draw" });
+  assert.deepEqual(
+    mateView.actions[0]!.events.map((e) => e.kind),
+    ["public_ev", "team_ev"],
+  );
+
+  // Mutating redacted output does not mutate source replay
+  mateView.seed.seats[0]!.deck.sections.main!.push("MUTATED");
+  mateView.actions[0]!.intent!.cardId = "MUTATED";
+  assert.deepEqual(replay.seed.randomSeed, "top-secret-rng-seed");
+  assert.deepEqual(replay.seed.seats[0]!.deck.sections.main, ["C-1", "C-2"]);
+  assert.equal(replay.actions[0]!.intent!.cardId, "C-1");
+});
+
+test("Wave 9: sparse-seat FFA concession, clock tie-break edge cases, validateFormatSeatRing bounds, and ES5 Number globals disabled", () => {
+  const ffaSeats: SeatStatus[] = [
+    { seatIndex: 2, playerId: "p2", eliminated: false },
+    { seatIndex: 5, playerId: "p5", eliminated: true },
+    { seatIndex: 7, playerId: "p7", eliminated: false },
+    { seatIndex: 9, playerId: "p9", eliminated: true },
+  ];
+  assert.equal(nextActiveSeat(ffaSeats, 2, "clockwise"), 7);
+  assert.equal(nextActiveSeat(ffaSeats, 7, "counterclockwise"), 2);
+  assert.deepEqual(orderedPriorityRing(ffaSeats, 2, "clockwise", true), [2, 7]);
+  ffaSeats[0]!.eliminated = true;
+  assert.equal(nextActiveSeat(ffaSeats, 7, "clockwise"), 7);
+  ffaSeats[2]!.eliminated = true;
+  assert.equal(nextActiveSeat(ffaSeats, 7, "clockwise"), null);
+
+  // Clock tie-break across simultaneous turn & disconnect expiries + empty decisionSeats fallback
+  const mgr = new LifecycleClockManager([2, 5, 7, 9], 0, {
+    turnBudgetMs: 1000,
+    decisionBudgetMs: 1000,
+    reconnectBudgetMs: 1000,
+  });
+  for (const s of [2, 5, 7, 9]) mgr.markConnected(s, 0);
+  mgr.setPhase("playing", 0);
+  mgr.markDisconnected(7, 0);
+  assert.deepEqual(
+    mgr.tick(
+      {
+        terminal: false,
+        turnNumber: 1,
+        turnOwnerSeats: [2],
+        decisionSeats: [],
+        turnClockRunning: true,
+        decisionClockRunning: true,
+      },
+      500,
+    ),
+    [],
+  );
+  // Simultaneous expiration at 1000ms for turn (seat 2) and disconnect (seat 7)
+  const exp = mgr.tick(
+    {
+      terminal: false,
+      turnNumber: 1,
+      turnOwnerSeats: [2],
+      decisionSeats: [],
+      turnClockRunning: true,
+      decisionClockRunning: true,
+    },
+    1200,
+  );
+  assert.equal(exp.length, 2);
+  assert.deepEqual(
+    exp.map((e) => e.seatIndex).sort((a, b) => a - b),
+    [2, 7],
+  );
+
+  // validateFormatSeatRing bounds
+  const cfg = scenario();
+  const baseFmt = {
+    ...cfg.format,
+    formatId: "series",
+    roomKind: "team_series" as const,
+    seatCount: 4,
+    teams: [
+      { teamId: "a", seats: [0, 2], leaderSeat: 0 },
+      { teamId: "b", seats: [1, 3], leaderSeat: 1 },
+    ],
+  };
+  const fourSeats = [
+    { seatIndex: 0 },
+    { seatIndex: 1 },
+    { seatIndex: 2 },
+    { seatIndex: 3 },
+  ];
+  assert.equal(
+    validateFormatSeatRing({ ...baseFmt, parallelBoards: 0 }, fourSeats).ok,
+    false,
+  );
+  assert.equal(
+    validateFormatSeatRing(
+      {
+        roomKind: "team_series",
+        seatCount: 3,
+        parallelBoards: 2,
+        turnSchedule: cfg.format.turnSchedule,
+      },
+      [{ seatIndex: 0 }, { seatIndex: 1 }, { seatIndex: 2 }],
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validateFormatSeatRing({ ...baseFmt, parallelBoards: 2 }, fourSeats).ok,
+    true,
+  );
+
+  // ES5 Goja execution without Number.isInteger / Number.isFinite
+  const numObj = Number as { isInteger?: unknown; isFinite?: unknown };
+  const origIsInteger = numObj.isInteger;
+  const origIsFinite = numObj.isFinite;
+  try {
+    numObj.isInteger = undefined;
+    numObj.isFinite = undefined;
+    const authRes = AuthorityOwner.create({ ...cfg, replayMode: true });
+    assert.ok(authRes.ok);
+    const auth = authRes.value;
+    for (let i = 0; i < 4; i++) {
+      assert.equal(
+        auth.dispatch("u0", {
+          ...request(`es5-${i}`, i, i % 2),
+          intent: { kind: "end" },
+        }).receipt.result,
+        "accepted",
+      );
+    }
+    const omitProj = auth.project(spectator, {
+      omitTopology: true,
+      skipClone: true,
+    });
+    assert.equal("topology" in omitProj, false);
+
+    const authRec = start(cfg);
+    for (let i = 0; i < 4; i++) {
+      authRec.dispatch("u0", {
+        ...request(`rec-${i}`, i, i % 2),
+        intent: { kind: "end" },
+      });
+    }
+    const chunk = buildReplayTimelineChunk({
+      ...cfg,
+      replay: replayOf(authRec),
+      viewer: spectator,
+      startStep: 0,
+      maxFrames: 2,
+      maxBuildMs: 1000,
+      omitFrameTopology: true,
+    });
+    assert.ok(chunk.ok);
+    assert.equal("topology" in chunk.value.frames[0]!.projection, false);
+    assert.ok(chunk.value.topology !== undefined);
+  } finally {
+    numObj.isInteger = origIsInteger;
+    numObj.isFinite = origIsFinite;
+  }
+});
+
+test("Wave 9: seeded buildReplayTimelineChunk checkpoint/digest fuzz and nested intent mutation invalidation", () => {
+  const cfg = scenario();
+  const auth = start(cfg);
+  for (let i = 0; i < 25; i++) {
+    assert.equal(
+      auth.dispatch("u0", {
+        ...request(`fz-${i}`, i, i % 2),
+        intent: { kind: "end", nonce: i },
+      }).receipt.result,
+      "accepted",
+    );
+  }
+  const rep = replayOf(auth);
+  const full = buildReplayTimeline({ ...cfg, replay: rep, viewer: spectator });
+  assert.ok(full.ok);
+  if (!full.ok) return;
+
+  let prng = 0x51a7b3c9;
+  const nextRand = () => {
+    prng = (Math.imul(prng, 1664525) + 1013904223) >>> 0;
+    return prng;
+  };
+  const maxChoices = [1, 2, 7, 200];
+  for (let run = 0; run < 8; run++) {
+    const startStep = nextRand() % (rep.actions.length + 6);
+    const maxFrames = maxChoices[nextRand() % maxChoices.length]!;
+    const omitFrameTopology = (nextRand() & 1) === 1;
+    let cursor = startStep;
+    let cp: ReplayCheckpoint | undefined;
+    const collected: ReplayFrame[] = [];
+    let guard = 0;
+    while (guard++ < 40) {
+      const ch = buildReplayTimelineChunk({
+        ...cfg,
+        replay: rep,
+        viewer: spectator,
+        startStep: cursor,
+        maxFrames,
+        includeLegalActions: true,
+        omitFrameTopology,
+        ...(cp ? { checkpoint: cp } : {}),
+      });
+      assert.ok(ch.ok);
+      if (!ch.ok) return;
+      for (const f of ch.value.frames) {
+        if (omitFrameTopology) assert.equal("topology" in f.projection, false);
+        const restored: RecipientProjection =
+          omitFrameTopology && ch.value.topology !== undefined
+            ? { ...f.projection, topology: ch.value.topology }
+            : f.projection;
+        assert.deepEqual(restored, full.value[f.stepIndex]!.projection);
+        assert.deepEqual(f.action, full.value[f.stepIndex]!.action);
+        collected.push(f);
+      }
+      if (!ch.value.truncated) break;
+      cp = ch.value.checkpoint;
+      cursor = ch.value.nextStartStep;
+      if (run === 0 && cp && guard === 2) {
+        assert.equal(disposeReplayCheckpoint(cp), true);
+      }
+    }
+    const expectedLen = Math.max(0, full.value.length - startStep);
+    assert.equal(collected.length, expectedLen);
+  }
+
+  // Nested intent field mutation at equal actions.length invalidates actionsPrefixDigest
+  let creates = 0;
+  const mod = {
+    ...cfg.module,
+    createInitialState: (
+      ...args: Parameters<typeof cfg.module.createInitialState>
+    ) => {
+      creates++;
+      return cfg.module.createInitialState(...args);
+    },
+  };
+  const c0 = buildReplayTimelineChunk({
+    ...cfg,
+    module: mod,
+    replay: rep,
+    viewer: spectator,
+    startStep: 0,
+    maxFrames: 3,
+  });
+  assert.ok(c0.ok && c0.value.checkpoint);
+  const mutatedRep: ReplayRecord = {
+    ...rep,
+    actions: rep.actions.map((a, idx) =>
+      idx === 0
+        ? { ...a, intent: { ...a.intent, kind: "end", nested: { mut: true } } }
+        : a,
+    ),
+  };
+  const afterIntentMut = buildReplayTimelineChunk({
+    ...cfg,
+    module: mod,
+    replay: mutatedRep,
+    viewer: spectator,
+    startStep: 3,
+    maxFrames: 3,
+    checkpoint: c0.value.checkpoint,
+  });
+  assert.ok(afterIntentMut.ok);
+  assert.equal(creates, 2);
 });

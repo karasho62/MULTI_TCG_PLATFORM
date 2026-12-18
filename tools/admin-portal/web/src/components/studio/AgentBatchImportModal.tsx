@@ -1,4 +1,5 @@
 import { memo, useMemo, useRef, useState, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import type {
   AgentBatchSummary,
   DraftCardView,
@@ -6,6 +7,7 @@ import type {
 import { useI18n } from "../../i18n.js";
 import { useDebouncedValue } from "../../useDebouncedValue.js";
 import { useDialogFocus } from "../../useDialogFocus.js";
+import { ErrorBanner, type BannerState } from "../ErrorBanner.js";
 
 const LARGE_IMPORT_PREVIEW_BYTES = 50_000;
 
@@ -15,12 +17,13 @@ type Props = {
   batches: AgentBatchSummary[];
   importBatchId: string;
   importJsonText: string;
-  importError: string | null;
+  importError: BannerState | null;
   cardById: Map<string, DraftCardView>;
   allCardsLoaded: boolean;
   fallbackFocusRef: RefObject<HTMLButtonElement | null>;
   onBatchIdChange: (batchId: string) => void;
   onJsonTextChange: (jsonText: string) => void;
+  onClearImportError: () => void;
   onClose: () => void;
   onImport: () => void;
 };
@@ -41,6 +44,7 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
   fallbackFocusRef,
   onBatchIdChange,
   onJsonTextChange,
+  onClearImportError,
   onClose,
   onImport,
 }: Props) {
@@ -78,7 +82,7 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
       if (!items) {
         return {
           valid: false as const,
-          error: "Expected a JSON array or { items: [...] } object.",
+          error: t("studio.import_modal.err_expected_array"),
         };
       }
       let lockedOrVerified = 0;
@@ -113,11 +117,11 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
         error: err instanceof Error ? err.message : "Invalid JSON",
       };
     }
-  }, [debouncedText, isTooLargeForAutoPreview, cardById, allCardsLoaded]);
+  }, [debouncedText, isTooLargeForAutoPreview, cardById, allCardsLoaded, t]);
 
   if (!open) return null;
 
-  return (
+  const modalNode = (
     <div
       className="modal-backdrop"
       onClick={() => {
@@ -148,36 +152,42 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
             {t("common.close")}
           </button>
         </div>
-        <div className="muted">
-          Import an edited batch file from{" "}
-          <span className="mono">authoring/agent-batches/</span> or paste Agent
-          JSON directly. Locked fields remain protected and become{" "}
-          <span className="mono">pendingProposals</span>.
-        </div>
+        <div className="muted">{t("studio.import_modal.desc")}</div>
         {importError && (
-          <div className="banner error" role="alert">
-            {importError}
-          </div>
+          <ErrorBanner
+            banner={importError}
+            onDismiss={() => {
+              onClearImportError();
+              selectRef.current?.focus();
+            }}
+          />
         )}
         <div className="field">
-          <label htmlFor="import-batch-select">Existing Batch File</label>
+          <label htmlFor="import-batch-select">
+            {t("studio.import_modal.batch_label")}
+          </label>
           <select
             ref={selectRef}
             id="import-batch-select"
             value={importBatchId}
             onChange={(e) => onBatchIdChange(e.target.value)}
           >
-            <option value="">Select exported batch...</option>
+            <option value="">
+              {t("studio.import_modal.batch_placeholder")}
+            </option>
             {batches.map((b) => (
               <option key={b.batchId} value={b.batchId}>
-                {b.batchId} ({b.cardCount} cards)
+                {t("studio.import_modal.batch_option", {
+                  batchId: b.batchId,
+                  count: b.cardCount,
+                })}
               </option>
             ))}
           </select>
         </div>
         <div className="field">
           <label htmlFor="import-batch-json">
-            Or Paste Reviewed Agent JSON Payload
+            {t("studio.import_modal.json_label")}
           </label>
           <textarea
             id="import-batch-json"
@@ -198,15 +208,16 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
         {isTooLargeForAutoPreview && (
           <div className="banner info row-between" style={{ fontSize: 12 }}>
             <span>
-              Large JSON payload ({(debouncedText.length / 1024).toFixed(1)} KB)
-              — live preview paused for typing responsiveness.
+              {t("studio.import_modal.large_banner", {
+                kb: (debouncedText.length / 1024).toFixed(1),
+              })}
             </span>
             <button
               type="button"
               className="sm"
               onClick={() => setForceLargePreview(true)}
             >
-              Preview JSON
+              {t("studio.import_modal.preview_btn")}
             </button>
           </div>
         )}
@@ -218,8 +229,19 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
             style={{ fontSize: 12 }}
           >
             {importPreview.valid
-              ? `Preview: ${importPreview.total} item(s) — ${importPreview.lockedOrVerified} targeting loaded locked/verified cards (will queue pendingProposals)${importPreview.unknown > 0 ? `, ${importPreview.unknown} unknown cardId(s)` : ""}.`
-              : `JSON preview invalid: ${importPreview.error}`}
+              ? t("studio.import_modal.preview_valid", {
+                  total: importPreview.total,
+                  locked: importPreview.lockedOrVerified,
+                  unknownSuffix:
+                    importPreview.unknown > 0
+                      ? t("studio.import_modal.preview_unknown_suffix", {
+                          count: importPreview.unknown,
+                        })
+                      : "",
+                })
+              : t("studio.import_modal.preview_invalid", {
+                  error: importPreview.error,
+                })}
           </div>
         )}
         <div className="row-between">
@@ -253,10 +275,14 @@ export const AgentBatchImportModal = memo(function AgentBatchImportModal({
               onImport();
             }}
           >
-            Import into drafts.json
+            {t("studio.import_modal.submit_btn")}
           </button>
         </div>
       </div>
     </div>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(modalNode, document.body)
+    : modalNode;
 });

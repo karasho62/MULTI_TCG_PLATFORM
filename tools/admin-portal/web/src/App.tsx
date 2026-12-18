@@ -26,8 +26,14 @@ const defaults = {
 } as const;
 const TAB_ORDER: ActiveTab[] = ["doctor", "packs", "studio", "nakama"];
 
-class StudioErrorBoundary extends Component<
-  { children: ReactNode; resetKey: string },
+class StudioErrorBoundaryInner extends Component<
+  {
+    children: ReactNode;
+    resetKey: string;
+    title: string;
+    message: string;
+    resetLabel: string;
+  },
   { error: Error | null }
 > {
   override state: { error: Error | null } = { error: null };
@@ -46,15 +52,17 @@ class StudioErrorBoundary extends Component<
     if (this.state.error) {
       return (
         <div className="panel stack" role="alert">
+          <strong className="panel-title">{this.props.title}</strong>
           <div className="banner error">
-            View error: {this.state.error.message}
+            {this.props.message} ({this.state.error.message})
           </div>
           <div className="row">
             <button
+              type="button"
               className="sm primary"
               onClick={() => this.setState({ error: null })}
             >
-              Retry View
+              {this.props.resetLabel}
             </button>
           </div>
         </div>
@@ -62,6 +70,26 @@ class StudioErrorBoundary extends Component<
     }
     return this.props.children;
   }
+}
+
+export function StudioErrorBoundary({
+  children,
+  resetKey,
+}: {
+  children: ReactNode;
+  resetKey: string;
+}) {
+  const { t } = useI18n();
+  return (
+    <StudioErrorBoundaryInner
+      resetKey={resetKey}
+      title={t("app.boundary_title")}
+      message={t("app.boundary_message")}
+      resetLabel={t("app.boundary_reset")}
+    >
+      {children}
+    </StudioErrorBoundaryInner>
+  );
 }
 
 export function App() {
@@ -74,6 +102,7 @@ export function App() {
     null,
   );
   const [shellAnnouncement, setShellAnnouncement] = useState("");
+  const [studioModalOpen, setStudioModalOpen] = useState(false);
 
   // Mount External Pack Modal
   const [showMountModal, setShowMountModal] = useState(false);
@@ -306,7 +335,7 @@ export function App() {
     }
   };
 
-  const modalOpen = showMountModal || showSettingsModal;
+  const modalOpen = showMountModal || showSettingsModal || studioModalOpen;
 
   return (
     <div className="app-shell">
@@ -506,6 +535,8 @@ export function App() {
                 packId={activePackId}
                 settings={settings}
                 onOpenSettings={openSettings}
+                onModalOpenChange={setStudioModalOpen}
+                onAnnounce={setShellAnnouncement}
               />
             )}
             {tab === "nakama" && (

@@ -26,6 +26,10 @@ export function useJobStream(options: {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const isPinnedRef = useRef(true);
   const sessionKeyRef = useRef<string | null>(null);
+  const lastOffsetRef = useRef(0);
+  const activeJobIdRef = useRef(activeJobId);
+  activeJobIdRef.current = activeJobId;
+  const manualReconnectJobRef = useRef<string | null>(null);
   const hasStreamedRef = useRef(false);
   const doneFiredRef = useRef(false);
   const initialStatusRef = useRef(initialStatus);
@@ -54,6 +58,8 @@ export function useJobStream(options: {
     setStreamError(null);
     if (!activeJobId) {
       sessionKeyRef.current = null;
+      lastOffsetRef.current = 0;
+      manualReconnectJobRef.current = null;
       hasStreamedRef.current = false;
       doneFiredRef.current = false;
       ringRef.current.reset("");
@@ -65,14 +71,21 @@ export function useJobStream(options: {
 
     const sessionKey = `${activeJobId}:${reconnectToken}`;
     const isNewSession = sessionKeyRef.current !== sessionKey;
-    if (isNewSession) {
+    const isManualReconnect =
+      manualReconnectJobRef.current === activeJobId && reconnectToken > 0;
+    manualReconnectJobRef.current = null;
+    if (isNewSession && !isManualReconnect) {
       sessionKeyRef.current = sessionKey;
+      lastOffsetRef.current = 0;
       hasStreamedRef.current = false;
       doneFiredRef.current = !isRunning;
       ringRef.current.reset(initialOutputRef.current);
       setOutput(ringRef.current.render());
       isPinnedRef.current = true;
       setIsAtBottom(true);
+    } else if (isNewSession && isManualReconnect) {
+      sessionKeyRef.current = sessionKey;
+      doneFiredRef.current = !isRunning;
     } else if (!isRunning && !doneFiredRef.current) {
       // Transitioned running -> non-running (e.g. REST cancelJob) before SSE done arrived.
       doneFiredRef.current = true;
@@ -123,53 +136,68 @@ export function useJobStream(options: {
     const activeLabel = jobLabelRef.current;
     setAnnouncement(`${activeLabel} started.`);
 
-    const unsub = subscribeToJobStream(activeJobId, {
-      onReconnecting: (attempt) => {
-        setReconnectingAttempt(attempt);
-        setAnnouncement(
-          `${jobLabelRef.current} stream disconnected; reconnecting (attempt ${attempt}).`,
-        );
+    const resumeOffset = isManualReconnect ? lastOffsetRef.current : 0;
+    const unsub = subscribeToJobStream(
+      activeJobId,
+      {
+        onReconnecting: (attempt) => {
+          setReconnectingAttempt(attempt);
+          setAnnouncement(
+            `${jobLabelRef.current} stream disconnected; reconnecting (attempt ${attempt}).`,
+          );
+        },
+        onSnapshot: (snap) => {
+          hasStreamedRef.current = true;
+          setReconnectingAttempt(0);
+          setStreamError(null);
+          lastOffsetRef.current =
+            typeof snap.offset === "number"
+              ? Math.max(lastOffsetRef.current, snap.offset)
+              : Math.max(lastOffsetRef.current, snap.output.length);
+          if (snap.resumed) {
+            ringRef.current.push(snap.output);
+          } else {
+            ringRef.current.reset(snap.output);
+          }
+          setOutput(ringRef.current.render());
+          setStatus(snap.status);
+        },
+        onChunk: (chunk, offset) => {
+          hasStreamedRef.current = true;
+          setReconnectingAttempt(0);
+          lastOffsetRef.current =
+            typeof offset === "number"
+              ? Math.max(lastOffsetRef.current, offset)
+              : lastOffsetRef.current + chunk.length;
+          ringRef.current.push(chunk);
+          setOutput(ringRef.current.render());
+        },
+        onError: (err) => {
+          setReconnectingAttempt(0);
+          setStreamError(err.message);
+          setAnnouncement(
+            `${jobLabelRef.current} stream error: ${err.message}`,
+          );
+          onErrorRef.current?.(err);
+        },
+        onDone: (done) => {
+          if (doneFiredRef.current) return;
+          doneFiredRef.current = true;
+          setReconnectingAttempt(0);
+          setStreamError(null);
+          setStatus(done.status);
+          setAnnouncement(
+            `${jobLabelRef.current} ${done.status} (exit ${done.exitCode}).`,
+          );
+          onDoneRef.current?.({
+            jobId: activeJobId,
+            status: done.status,
+            exitCode: done.exitCode,
+          });
+        },
       },
-      onSnapshot: (snap) => {
-        hasStreamedRef.current = true;
-        setReconnectingAttempt(0);
-        setStreamError(null);
-        if (snap.resumed) {
-          ringRef.current.push(snap.output);
-        } else {
-          ringRef.current.reset(snap.output);
-        }
-        setOutput(ringRef.current.render());
-        setStatus(snap.status);
-      },
-      onChunk: (chunk) => {
-        hasStreamedRef.current = true;
-        setReconnectingAttempt(0);
-        ringRef.current.push(chunk);
-        setOutput(ringRef.current.render());
-      },
-      onError: (err) => {
-        setReconnectingAttempt(0);
-        setStreamError(err.message);
-        setAnnouncement(`${jobLabelRef.current} stream error: ${err.message}`);
-        onErrorRef.current?.(err);
-      },
-      onDone: (done) => {
-        if (doneFiredRef.current) return;
-        doneFiredRef.current = true;
-        setReconnectingAttempt(0);
-        setStreamError(null);
-        setStatus(done.status);
-        setAnnouncement(
-          `${jobLabelRef.current} ${done.status} (exit ${done.exitCode}).`,
-        );
-        onDoneRef.current?.({
-          jobId: activeJobId,
-          status: done.status,
-          exitCode: done.exitCode,
-        });
-      },
-    });
+      resumeOffset,
+    );
     return unsub;
   }, [activeJobId, isRunning, reconnectToken]);
 
@@ -196,6 +224,7 @@ export function useJobStream(options: {
   }, []);
 
   const reconnect = useCallback(() => {
+    manualReconnectJobRef.current = activeJobIdRef.current;
     setStreamError(null);
     setReconnectToken((n) => n + 1);
   }, []);

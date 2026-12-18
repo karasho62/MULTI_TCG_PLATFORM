@@ -109,7 +109,7 @@ const PackJobConsole = memo(function PackJobConsole({
                 scrollRef.current?.focus();
               }}
             >
-              {cancelingJob ? "Cancelling..." : "Cancel Job"}
+              {cancelingJob ? t("common.canceling") : t("common.cancel_job")}
             </button>
           )}
           {reconnectingAttempt > 0 && (
@@ -418,7 +418,7 @@ export function PacksTab({
   };
 
   const handleSaveFormat = async () => {
-    if (!detail || saving) return;
+    if (!detail || saving || detail.summary.writable === false) return;
     const targetPackId = detail.summary.packId;
     setSaving(true);
     setMessage(null);
@@ -481,7 +481,7 @@ export function PacksTab({
   };
 
   const handleSavePreset = async () => {
-    if (!detail || saving) return;
+    if (!detail || saving || detail.summary.writable === false) return;
     const targetPackId = detail.summary.packId;
     setSaving(true);
     setMessage(null);
@@ -579,7 +579,7 @@ export function PacksTab({
   };
 
   const handleSaveBoard = async () => {
-    if (!detail) return;
+    if (!detail || detail.summary.writable === false) return;
     const targetPackId = detail.summary.packId;
     setSaving(true);
     setMessage(null);
@@ -676,31 +676,30 @@ export function PacksTab({
             <h2 className="panel-title">
               {t("packs.mounted_title", { count: packs.length })}
             </h2>
-            <div className="muted">
-              Auto-discovered built-in packs, sibling external packs, and
-              user-mounted external repositories.
-            </div>
+            <div className="muted">{t("packs.subtitle")}</div>
           </div>
           <button
             type="button"
             className="ok"
-            disabled={jobBusy || packs.length === 0}
-            onClick={() => void runPackJob("stage:packs")}
+            aria-disabled={jobBusy || packs.length === 0}
+            onClick={() => {
+              if (!jobBusy && packs.length > 0) void runPackJob("stage:packs");
+            }}
           >
             {t("packs.stage_all")}
           </button>
         </div>
 
         <div className="table-wrap">
-          <table aria-label="Mounted Packs">
+          <table aria-label={t("packs.table_aria")}>
             <thead>
               <tr>
-                <th scope="col">Pack</th>
-                <th scope="col">Source</th>
-                <th scope="col">Cards / Formats / Presets</th>
-                <th scope="col">Compat</th>
-                <th scope="col">dist/</th>
-                <th scope="col">Actions</th>
+                <th scope="col">{t("packs.th.pack")}</th>
+                <th scope="col">{t("packs.th.source")}</th>
+                <th scope="col">{t("packs.th.counts")}</th>
+                <th scope="col">{t("packs.th.compat")}</th>
+                <th scope="col">{t("packs.th.dist")}</th>
+                <th scope="col">{t("packs.th.actions")}</th>
               </tr>
             </thead>
             <tbody>
@@ -752,15 +751,23 @@ export function PacksTab({
                       <span
                         className={p.trust.trusted ? "pill ok" : "pill warn"}
                       >
-                        {p.trust.trusted ? "Trusted" : "Untrusted"}
+                        {p.trust.trusted
+                          ? t("common.trusted")
+                          : t("common.untrusted")}
                       </span>
+                      {p.writable === false && (
+                        <span className="pill warn">
+                          {t("common.read_only")}
+                        </span>
+                      )}
                       <button
                         type="button"
                         className="sm"
-                        aria-label={`${p.trust.trusted ? "Revoke trust for" : "Trust scripts for"} ${p.packId}`}
-                        disabled={trustingPackId !== null}
+                        aria-label={`${p.trust.trusted ? t("common.revoke_trust") : t("common.trust_scripts")} ${p.packId}`}
+                        aria-disabled={trustingPackId !== null}
                         onClick={async (e) => {
                           e.stopPropagation();
+                          if (trustingPackId !== null) return;
                           setTrustingPackId(p.packId);
                           try {
                             await studioApi.setPackTrust(
@@ -776,6 +783,7 @@ export function PacksTab({
                                   err instanceof Error
                                     ? err.message
                                     : String(err),
+                                error: err,
                               });
                           } finally {
                             if (mountedRef.current) setTrustingPackId(null);
@@ -783,19 +791,27 @@ export function PacksTab({
                         }}
                       >
                         {trustingPackId === p.packId
-                          ? "Updating..."
+                          ? t("common.updating")
                           : p.trust.trusted
-                            ? "Revoke Trust"
-                            : "Trust Pack Scripts"}
+                            ? t("common.revoke_trust")
+                            : t("common.trust_scripts")}
                       </button>
                     </div>
                     {p.studioConfigError && (
-                      <div className="banner warn" style={{ marginTop: 6 }}>
+                      <div
+                        className="banner warn"
+                        role="status"
+                        style={{ marginTop: 6 }}
+                      >
                         {p.studioConfigError}
                       </div>
                     )}
                     {p.loadError && (
-                      <div className="banner error" style={{ marginTop: 6 }}>
+                      <div
+                        className="banner error"
+                        role="alert"
+                        style={{ marginTop: 6 }}
+                      >
                         {p.loadError}
                       </div>
                     )}
@@ -804,12 +820,17 @@ export function PacksTab({
                     <span className="pill">{p.source}</span>
                   </td>
                   <td>
-                    {p.cardCount} cards &middot; {p.formatCount} formats
-                    &middot; {p.presetCount} presets
+                    {t("packs.counts_summary", {
+                      cards: p.cardCount,
+                      formats: p.formatCount,
+                      presets: p.presetCount,
+                    })}
                   </td>
                   <td>
                     <span className={`pill ${p.compat.ok ? "ok" : "error"}`}>
-                      {p.compat.ok ? "OK" : "MISMATCH"}
+                      {p.compat.ok
+                        ? t("packs.compat.ok")
+                        : t("packs.compat.mismatch")}
                     </span>
                   </td>
                   <td>
@@ -831,23 +852,35 @@ export function PacksTab({
                         type="button"
                         className="sm primary"
                         aria-label={`Build ${p.packId}`}
-                        disabled={!p.trust.trusted || jobBusy}
-                        title={
-                          !p.trust.trusted
-                            ? "Trust pack scripts before running commands"
-                            : jobBusy
-                              ? "Wait for the active job to finish"
-                              : "Build pack"
+                        aria-disabled={
+                          !p.trust.trusted || jobBusy || p.writable === false
                         }
-                        onClick={() => void runPackJob("pack:build", p.packId)}
+                        title={
+                          p.writable === false
+                            ? t("packs.readonly_hint")
+                            : !p.trust.trusted
+                              ? "Trust pack scripts before running commands"
+                              : jobBusy
+                                ? "Wait for the active job to finish"
+                                : "Build pack"
+                        }
+                        onClick={() => {
+                          if (
+                            p.trust.trusted &&
+                            !jobBusy &&
+                            p.writable !== false
+                          ) {
+                            void runPackJob("pack:build", p.packId);
+                          }
+                        }}
                       >
-                        Build
+                        {t("packs.btn.build")}
                       </button>
                       <button
                         type="button"
                         className="sm"
                         aria-label={`Test ${p.packId}`}
-                        disabled={!p.trust.trusted || jobBusy}
+                        aria-disabled={!p.trust.trusted || jobBusy}
                         title={
                           !p.trust.trusted
                             ? "Trust pack scripts before running commands"
@@ -855,21 +888,28 @@ export function PacksTab({
                               ? "Wait for the active job to finish"
                               : "Run pack tests"
                         }
-                        onClick={() => void runPackJob("pack:test", p.packId)}
+                        onClick={() => {
+                          if (p.trust.trusted && !jobBusy) {
+                            void runPackJob("pack:test", p.packId);
+                          }
+                        }}
                       >
-                        Test
+                        {t("packs.btn.test")}
                       </button>
                       {p.source === "mounted" && (
                         <button
                           type="button"
                           className="sm danger"
                           aria-label={`Unmount ${p.packId}`}
-                          disabled={unmountingDir !== null}
-                          onClick={() => void handleUnmount(p.packDir)}
+                          aria-disabled={unmountingDir !== null}
+                          onClick={() => {
+                            if (unmountingDir === null)
+                              void handleUnmount(p.packDir);
+                          }}
                         >
                           {unmountingDir === p.packDir
-                            ? "Unmounting..."
-                            : "Unmount"}
+                            ? t("packs.btn.unmounting")
+                            : t("packs.btn.unmount")}
                         </button>
                       )}
                     </div>
@@ -879,8 +919,7 @@ export function PacksTab({
               {packs.length === 0 && (
                 <tr>
                   <td colSpan={6} className="muted">
-                    No packs discovered yet. Click &ldquo;+ Mount External
-                    Pack&rdquo; in the top bar to mount one.
+                    {t("packs.empty_packs")}
                   </td>
                 </tr>
               )}
@@ -901,501 +940,575 @@ export function PacksTab({
 
       {loadingDetail && !detail && activePackId && (
         <div className="panel muted" role="status" aria-live="polite">
-          Loading pack details for <span className="mono">{activePackId}</span>
-          ...
+          {t("packs.loading_detail", { packId: activePackId })}
         </div>
       )}
 
-      {detail && (
-        <fieldset
-          aria-busy={saving}
-          className="panel"
-          style={{ minWidth: 0, margin: 0 }}
-        >
-          <div className="panel-header">
-            <div>
-              <h3 className="panel-title">
-                {detail.manifest.name.en} &mdash;{" "}
-                <span className="mono">{detail.summary.packId}</span>
-              </h3>
-              <div className="muted mono">{detail.summary.packDir}</div>
-            </div>
-            <div className="row">
-              <span className="pill info">
-                Asset Namespace: {detail.summary.assetNamespace}
-              </span>
-              <span className="pill">
-                Locales: {detail.manifest.locales.join(", ")}
-              </span>
-            </div>
-          </div>
-
-          <div
-            className="subtabs"
-            role="tablist"
-            aria-label="Pack Sections"
-            onKeyDown={(e) => {
-              const idx = SUBVIEW_ORDER.indexOf(subView);
-              let nextIdx = -1;
-              if (e.key === "ArrowRight")
-                nextIdx = (idx + 1) % SUBVIEW_ORDER.length;
-              else if (e.key === "ArrowLeft")
-                nextIdx =
-                  (idx - 1 + SUBVIEW_ORDER.length) % SUBVIEW_ORDER.length;
-              else if (e.key === "Home") nextIdx = 0;
-              else if (e.key === "End") nextIdx = SUBVIEW_ORDER.length - 1;
-              if (nextIdx >= 0) {
-                e.preventDefault();
-                const nextView = SUBVIEW_ORDER[nextIdx]!;
-                setSubView(nextView);
-                document.getElementById(`pack-subtab-${nextView}`)?.focus();
-              }
-            }}
-          >
-            <button
-              type="button"
-              id="pack-subtab-formats"
-              role="tab"
-              aria-selected={subView === "formats"}
-              aria-controls="pack-subpanel-formats"
-              tabIndex={subView === "formats" ? 0 : -1}
-              className={`subtab ${subView === "formats" ? "active" : ""}`}
-              onClick={() => setSubView("formats")}
+      {detail &&
+        (() => {
+          const readOnly = detail.summary.writable === false;
+          return (
+            <fieldset
+              aria-busy={saving}
+              className="panel"
+              style={{ minWidth: 0, margin: 0 }}
             >
-              Formats, Banlists &amp; Overrides (
-              {detail.manifest.formats.length})
-            </button>
-            <button
-              type="button"
-              id="pack-subtab-presets"
-              role="tab"
-              aria-selected={subView === "presets"}
-              aria-controls="pack-subpanel-presets"
-              tabIndex={subView === "presets" ? 0 : -1}
-              className={`subtab ${subView === "presets" ? "active" : ""}`}
-              onClick={() => setSubView("presets")}
-            >
-              Presets &amp; Deck Validator ({detail.manifest.presets.length})
-            </button>
-            <button
-              type="button"
-              id="pack-subtab-board"
-              role="tab"
-              aria-selected={subView === "board"}
-              aria-controls="pack-subpanel-board"
-              tabIndex={subView === "board" ? 0 : -1}
-              className={`subtab ${subView === "board" ? "active" : ""}`}
-              onClick={() => setSubView("board")}
-            >
-              Board Topology ({detail.board.cardZones.length} zones)
-            </button>
-          </div>
-
-          {subView === "formats" && (
-            <div
-              className="stack"
-              role="tabpanel"
-              id="pack-subpanel-formats"
-              aria-labelledby="pack-subtab-formats"
-              tabIndex={-1}
-            >
-              <h4 style={{ margin: 0, fontSize: 13 }}>
-                {t("packs.subtab.formats")}
-              </h4>
-              <div className="row-between">
+              <div className="panel-header">
+                <div>
+                  <h3 className="panel-title">
+                    {detail.manifest.name.en} &mdash;{" "}
+                    <span className="mono">{detail.summary.packId}</span>
+                  </h3>
+                  <div className="muted mono">{detail.summary.packDir}</div>
+                </div>
                 <div className="row">
-                  <select
-                    aria-label="Select Format"
-                    style={{ width: "min(260px, 100%)" }}
-                    disabled={detail.manifest.formats.length === 0}
-                    value={selectedFormatId}
-                    onChange={(e) => handleSelectFormat(e.target.value)}
-                  >
-                    {detail.manifest.formats.length === 0 && (
-                      <option value="">{t("packs.empty_formats")}</option>
-                    )}
-                    {detail.manifest.formats.map((f) => (
-                      <option key={f.formatId} value={f.formatId}>
-                        {f.formatId} &mdash; {f.name.en}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    aria-label="Ban or Limit Card ID"
-                    style={{ width: "min(180px, 100%)" }}
-                    placeholder="Ban/Limit Card ID"
-                    value={banCardId}
-                    onChange={(e) => setBanCardId(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && banCardId.trim()) {
-                        e.preventDefault();
-                        handleApplyBanEntry();
-                      }
-                    }}
-                  />
-                  <input
-                    type="number"
-                    aria-label="Copy Limit"
-                    style={{ width: 85 }}
-                    title="0 = banned, 1..4 = limit, -1 = remove"
-                    value={banLimit}
-                    onChange={(e) => setBanLimit(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="sm"
-                    aria-disabled={saving || !banCardId.trim()}
-                    onClick={() => {
-                      if (!saving && banCardId.trim()) handleApplyBanEntry();
-                    }}
-                  >
-                    Apply Banlist Entry
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  className="primary"
-                  aria-disabled={saving}
-                  onClick={() => void handleSaveFormat()}
-                >
-                  {saving ? "Saving..." : "Save Format to manifest.json"}
-                </button>
-              </div>
-              <textarea
-                id="pack-format-json"
-                aria-label="Edit Format JSON"
-                aria-invalid={Boolean(fieldErrors.formatJson) || undefined}
-                aria-describedby={
-                  fieldErrors.formatJson ? "pack-format-json-error" : undefined
-                }
-                className="code"
-                rows={18}
-                value={formatJson}
-                onChange={(e) => {
-                  formatDirty.current = true;
-                  setFormatJson(e.target.value);
-                  setFieldErrors((prev) => {
-                    if (!prev.formatJson) return prev;
-                    const { formatJson: _, ...rest } = prev;
-                    return rest;
-                  });
-                }}
-              />
-              {fieldErrors.formatJson && (
-                <div id="pack-format-json-error" className="field-error">
-                  {fieldErrors.formatJson}
-                </div>
-              )}
-            </div>
-          )}
-
-          {subView === "presets" && (
-            <div
-              className="stack"
-              role="tabpanel"
-              id="pack-subpanel-presets"
-              aria-labelledby="pack-subtab-presets"
-              tabIndex={-1}
-            >
-              <h4 style={{ margin: 0, fontSize: 13 }}>
-                {t("packs.subtab.presets")}
-              </h4>
-              <div className="table-wrap">
-                <table aria-label="Preset Deck Validations">
-                  <thead>
-                    <tr>
-                      <th scope="col">Preset ID</th>
-                      <th scope="col">Format</th>
-                      <th scope="col">Legality</th>
-                      <th scope="col">Diagnostics</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {detail.presetValidations.length === 0 ? (
-                      <tr>
-                        <td colSpan={4} className="muted">
-                          {t("packs.empty_presets")}
-                        </td>
-                      </tr>
-                    ) : (
-                      detail.presetValidations.map((pv, idx) => {
-                        const rowKey = `${pv.presetId}:${pv.formatId}`;
-                        return (
-                          <tr
-                            key={rowKey}
-                            ref={(el) => {
-                              presetRowRefs.current[idx] = el;
-                            }}
-                            tabIndex={
-                              rowKey === effectiveFocusedPresetKey ? 0 : -1
-                            }
-                            aria-selected={pv.presetId === selectedPresetId}
-                            className={`selectable ${pv.presetId === selectedPresetId ? "selected" : ""}`}
-                            onFocus={() => setFocusedPresetKey(rowKey)}
-                            onClick={() => {
-                              setFocusedPresetKey(rowKey);
-                              handleSelectPreset(pv.presetId);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.target !== e.currentTarget) return;
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                handleSelectPreset(pv.presetId);
-                                return;
-                              }
-                              const rows = detail.presetValidations;
-                              let nextIdx = -1;
-                              if (e.key === "ArrowDown") {
-                                nextIdx = Math.min(rows.length - 1, idx + 1);
-                              } else if (e.key === "ArrowUp") {
-                                nextIdx = Math.max(0, idx - 1);
-                              } else if (e.key === "Home") {
-                                nextIdx = 0;
-                              } else if (e.key === "End") {
-                                nextIdx = rows.length - 1;
-                              }
-                              if (nextIdx >= 0 && rows[nextIdx]) {
-                                e.preventDefault();
-                                const nextItem = rows[nextIdx]!;
-                                setFocusedPresetKey(
-                                  `${nextItem.presetId}:${nextItem.formatId}`,
-                                );
-                                presetRowRefs.current[nextIdx]?.focus();
-                              }
-                            }}
-                          >
-                            <td className="mono">{pv.presetId}</td>
-                            <td className="mono">{pv.formatId}</td>
-                            <td>
-                              <span
-                                className={`pill ${pv.legal ? "ok" : "error"}`}
-                              >
-                                {pv.legal ? "LEGAL" : "ILLEGAL"}
-                              </span>
-                            </td>
-                            <td>
-                              {pv.errors.length === 0 ? (
-                                <span className="muted">
-                                  Deck meets all format rules
-                                </span>
-                              ) : (
-                                pv.errors.map((e, errIdx) => (
-                                  <div
-                                    key={errIdx}
-                                    style={{
-                                      color: "var(--err)",
-                                      fontSize: 12,
-                                    }}
-                                  >
-                                    [{e.code}] {e.message}
-                                  </div>
-                                ))
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="row-between">
-                <select
-                  aria-label="Select Preset"
-                  style={{ width: "min(280px, 100%)" }}
-                  disabled={detail.manifest.presets.length === 0}
-                  value={selectedPresetId}
-                  onChange={(e) => handleSelectPreset(e.target.value)}
-                >
-                  {detail.manifest.presets.length === 0 && (
-                    <option value="">{t("packs.empty_presets")}</option>
+                  {readOnly && (
+                    <span className="pill warn">{t("common.read_only")}</span>
                   )}
-                  {detail.manifest.presets.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.id} &mdash; {p.name.en}
-                    </option>
-                  ))}
-                </select>
-                <div className="row">
-                  <button
-                    type="button"
-                    disabled={saving || validating}
-                    onClick={() => void handleValidateEditedPreset()}
-                  >
-                    {validating
-                      ? "Validating..."
-                      : "Validate JSON Against Format"}
-                  </button>
-                  <button
-                    type="button"
-                    className="primary"
-                    disabled={saving}
-                    onClick={() => void handleSavePreset()}
-                  >
-                    {saving ? "Saving..." : "Save Preset to manifest.json"}
-                  </button>
+                  <span className="pill info">
+                    {t("packs.asset_ns", { ns: detail.summary.assetNamespace })}
+                  </span>
+                  <span className="pill">
+                    {t("packs.locales", {
+                      locales: detail.manifest.locales.join(", "),
+                    })}
+                  </span>
                 </div>
               </div>
 
-              {validateResult && (
+              {readOnly && (
                 <div
+                  className="banner warn"
                   role="status"
                   aria-live="polite"
-                  className={`banner ${validateResult.legal ? "ok" : "error"}`}
+                  style={{ marginBottom: 12 }}
                 >
-                  {validateResult.legal
-                    ? "Deck is LEGAL for the selected format."
-                    : validateResult.errors
-                        .map((e) => `[${e.code}] ${e.message}`)
-                        .join(" | ")}
+                  {t("packs.readonly_banner")}
                 </div>
               )}
 
-              <textarea
-                id="pack-preset-json"
-                aria-label="Edit Preset JSON"
-                aria-invalid={Boolean(fieldErrors.presetJson) || undefined}
-                aria-describedby={
-                  fieldErrors.presetJson ? "pack-preset-json-error" : undefined
-                }
-                className="code"
-                rows={14}
-                value={presetJson}
-                onChange={(e) => {
-                  presetDirty.current = true;
-                  setPresetJson(e.target.value);
-                  setFieldErrors((prev) => {
-                    if (!prev.presetJson) return prev;
-                    const { presetJson: _, ...rest } = prev;
-                    return rest;
-                  });
+              <div
+                className="subtabs"
+                role="tablist"
+                aria-label={t("packs.subtab_list_aria")}
+                onKeyDown={(e) => {
+                  const idx = SUBVIEW_ORDER.indexOf(subView);
+                  let nextIdx = -1;
+                  if (e.key === "ArrowRight")
+                    nextIdx = (idx + 1) % SUBVIEW_ORDER.length;
+                  else if (e.key === "ArrowLeft")
+                    nextIdx =
+                      (idx - 1 + SUBVIEW_ORDER.length) % SUBVIEW_ORDER.length;
+                  else if (e.key === "Home") nextIdx = 0;
+                  else if (e.key === "End") nextIdx = SUBVIEW_ORDER.length - 1;
+                  if (nextIdx >= 0) {
+                    e.preventDefault();
+                    const nextView = SUBVIEW_ORDER[nextIdx]!;
+                    setSubView(nextView);
+                    document.getElementById(`pack-subtab-${nextView}`)?.focus();
+                  }
                 }}
-              />
-              {fieldErrors.presetJson && (
-                <div id="pack-preset-json-error" className="field-error">
-                  {fieldErrors.presetJson}
-                </div>
-              )}
-            </div>
-          )}
-
-          {subView === "board" && (
-            <div
-              className="stack"
-              role="tabpanel"
-              id="pack-subpanel-board"
-              aria-labelledby="pack-subtab-board"
-              tabIndex={-1}
-            >
-              <h4 style={{ margin: 0, fontSize: 13 }}>
-                {t("packs.subtab.board")}
-              </h4>
-              <div className="row-between">
-                <div className="row">
-                  <span className="pill info">
-                    Layout Mode: {detail.board.layoutMode}
-                  </span>
-                  {detail.board.tracks && (
-                    <span className="pill">
-                      Tracks: {detail.board.tracks.length}
-                    </span>
-                  )}
-                  {detail.board.hexMap && (
-                    <span className="pill">
-                      Hex Map: {detail.board.hexMap.mapId}
-                    </span>
-                  )}
-                </div>
+              >
                 <button
                   type="button"
-                  className="primary"
-                  disabled={saving}
-                  onClick={() => void handleSaveBoard()}
+                  id="pack-subtab-formats"
+                  role="tab"
+                  aria-selected={subView === "formats"}
+                  aria-controls="pack-subpanel-formats"
+                  tabIndex={subView === "formats" ? 0 : -1}
+                  className={`subtab ${subView === "formats" ? "active" : ""}`}
+                  onClick={() => setSubView("formats")}
                 >
-                  {saving
-                    ? "Saving..."
-                    : `Save Board to ${detail.manifest.boardFile}`}
+                  {t("packs.subtab_label.formats", {
+                    count: detail.manifest.formats.length,
+                  })}
+                </button>
+                <button
+                  type="button"
+                  id="pack-subtab-presets"
+                  role="tab"
+                  aria-selected={subView === "presets"}
+                  aria-controls="pack-subpanel-presets"
+                  tabIndex={subView === "presets" ? 0 : -1}
+                  className={`subtab ${subView === "presets" ? "active" : ""}`}
+                  onClick={() => setSubView("presets")}
+                >
+                  {t("packs.subtab_label.presets", {
+                    count: detail.manifest.presets.length,
+                  })}
+                </button>
+                <button
+                  type="button"
+                  id="pack-subtab-board"
+                  role="tab"
+                  aria-selected={subView === "board"}
+                  aria-controls="pack-subpanel-board"
+                  tabIndex={subView === "board" ? 0 : -1}
+                  className={`subtab ${subView === "board" ? "active" : ""}`}
+                  onClick={() => setSubView("board")}
+                >
+                  {t("packs.subtab_label.board", {
+                    count: detail.board.cardZones.length,
+                  })}
                 </button>
               </div>
-              <div className="table-wrap">
-                <table aria-label="Board Zones">
-                  <thead>
-                    <tr>
-                      <th scope="col">Zone ID</th>
-                      <th scope="col">Label (EN / JA / ZH)</th>
-                      <th scope="col">Owner</th>
-                      <th scope="col">Visibility</th>
-                      <th scope="col">Kind</th>
-                      <th scope="col">Anchor</th>
-                      <th scope="col">Slots / Ordered</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {detail.board.cardZones.map((z) => (
-                      <tr key={z.zoneId}>
-                        <td className="mono">{z.zoneId}</td>
-                        <td>
-                          <div>{z.label.en}</div>
-                          <div className="muted" style={{ fontSize: 11.5 }}>
-                            {[z.label.ja, z.label.zh]
-                              .filter(Boolean)
-                              .join(" / ")}
-                          </div>
-                        </td>
-                        <td>
-                          <span className="pill">{z.owner}</span>
-                        </td>
-                        <td>
-                          <span className="pill">{z.visibility}</span>
-                        </td>
-                        <td className="mono">{z.kind}</td>
-                        <td className="mono">{z.anchor}</td>
-                        <td>
-                          {z.maxSlots !== undefined
-                            ? `max ${z.maxSlots}`
-                            : "unbounded"}
-                          {z.ordered ? " · ordered" : ""}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <div className="field">
-                <label htmlFor="pack-board-json">
-                  Edit Board Topology JSON ({detail.manifest.boardFile})
-                </label>
-                <textarea
-                  id="pack-board-json"
-                  aria-invalid={Boolean(fieldErrors.boardJson) || undefined}
-                  aria-describedby={
-                    fieldErrors.boardJson ? "pack-board-json-error" : undefined
-                  }
-                  className="code"
-                  rows={16}
-                  value={boardJson}
-                  onChange={(e) => {
-                    boardDirty.current = true;
-                    setBoardJson(e.target.value);
-                    setFieldErrors((prev) => {
-                      if (!prev.boardJson) return prev;
-                      const { boardJson: _, ...rest } = prev;
-                      return rest;
-                    });
-                  }}
-                />
-                {fieldErrors.boardJson && (
-                  <div id="pack-board-json-error" className="field-error">
-                    {fieldErrors.boardJson}
+
+              {subView === "formats" && (
+                <div
+                  className="stack"
+                  role="tabpanel"
+                  id="pack-subpanel-formats"
+                  aria-labelledby="pack-subtab-formats"
+                  tabIndex={-1}
+                >
+                  <h4 style={{ margin: 0, fontSize: 13 }}>
+                    {t("packs.subtab.formats")}
+                  </h4>
+                  <div className="row-between">
+                    <div className="row">
+                      <select
+                        aria-label={t("packs.formats.select_aria")}
+                        style={{ width: "min(260px, 100%)" }}
+                        disabled={detail.manifest.formats.length === 0}
+                        value={selectedFormatId}
+                        onChange={(e) => handleSelectFormat(e.target.value)}
+                      >
+                        {detail.manifest.formats.length === 0 && (
+                          <option value="">{t("packs.empty_formats")}</option>
+                        )}
+                        {detail.manifest.formats.map((f) => (
+                          <option key={f.formatId} value={f.formatId}>
+                            {f.formatId} &mdash; {f.name.en}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        aria-label={t("packs.formats.ban_id_aria")}
+                        style={{ width: "min(180px, 100%)" }}
+                        placeholder={t("packs.formats.ban_placeholder")}
+                        readOnly={readOnly || saving}
+                        value={banCardId}
+                        onChange={(e) => setBanCardId(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (
+                            e.key === "Enter" &&
+                            banCardId.trim() &&
+                            !readOnly
+                          ) {
+                            e.preventDefault();
+                            handleApplyBanEntry();
+                          }
+                        }}
+                      />
+                      <input
+                        type="number"
+                        aria-label={t("packs.formats.copy_limit_aria")}
+                        style={{ width: 85 }}
+                        title="0 = banned, 1..4 = limit, -1 = remove"
+                        readOnly={readOnly || saving}
+                        value={banLimit}
+                        onChange={(e) => setBanLimit(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="sm"
+                        aria-disabled={saving || readOnly || !banCardId.trim()}
+                        title={readOnly ? t("packs.readonly_hint") : undefined}
+                        onClick={() => {
+                          if (!saving && !readOnly && banCardId.trim())
+                            handleApplyBanEntry();
+                        }}
+                      >
+                        {t("packs.formats.apply_ban")}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className="primary"
+                      aria-disabled={saving || readOnly}
+                      title={readOnly ? t("packs.readonly_hint") : undefined}
+                      onClick={() => {
+                        if (!saving && !readOnly) void handleSaveFormat();
+                      }}
+                    >
+                      {saving
+                        ? t("common.saving")
+                        : t("packs.formats.save_btn")}
+                    </button>
                   </div>
-                )}
-              </div>
-            </div>
-          )}
-        </fieldset>
-      )}
+                  <textarea
+                    id="pack-format-json"
+                    aria-label={t("packs.formats.json_aria")}
+                    readOnly={readOnly || saving}
+                    aria-invalid={Boolean(fieldErrors.formatJson) || undefined}
+                    aria-describedby={
+                      fieldErrors.formatJson
+                        ? "pack-format-json-error"
+                        : undefined
+                    }
+                    className="code"
+                    rows={18}
+                    value={formatJson}
+                    onChange={(e) => {
+                      formatDirty.current = true;
+                      setFormatJson(e.target.value);
+                      setFieldErrors((prev) => {
+                        if (!prev.formatJson) return prev;
+                        const { formatJson: _, ...rest } = prev;
+                        return rest;
+                      });
+                    }}
+                  />
+                  {fieldErrors.formatJson && (
+                    <div id="pack-format-json-error" className="field-error">
+                      {fieldErrors.formatJson}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {subView === "presets" && (
+                <div
+                  className="stack"
+                  role="tabpanel"
+                  id="pack-subpanel-presets"
+                  aria-labelledby="pack-subtab-presets"
+                  tabIndex={-1}
+                >
+                  <h4 style={{ margin: 0, fontSize: 13 }}>
+                    {t("packs.subtab.presets")}
+                  </h4>
+                  <div className="table-wrap">
+                    <table aria-label={t("packs.subtab.presets")}>
+                      <thead>
+                        <tr>
+                          <th scope="col">{t("packs.presets.th_id")}</th>
+                          <th scope="col">{t("packs.presets.th_format")}</th>
+                          <th scope="col">{t("packs.presets.th_legality")}</th>
+                          <th scope="col">{t("packs.presets.th_diag")}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {detail.presetValidations.length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="muted">
+                              {t("packs.empty_presets")}
+                            </td>
+                          </tr>
+                        ) : (
+                          detail.presetValidations.map((pv, idx) => {
+                            const rowKey = `${pv.presetId}:${pv.formatId}`;
+                            return (
+                              <tr
+                                key={rowKey}
+                                ref={(el) => {
+                                  presetRowRefs.current[idx] = el;
+                                }}
+                                tabIndex={
+                                  rowKey === effectiveFocusedPresetKey ? 0 : -1
+                                }
+                                aria-selected={pv.presetId === selectedPresetId}
+                                className={`selectable ${pv.presetId === selectedPresetId ? "selected" : ""}`}
+                                onFocus={() => setFocusedPresetKey(rowKey)}
+                                onClick={() => {
+                                  setFocusedPresetKey(rowKey);
+                                  handleSelectPreset(pv.presetId);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.target !== e.currentTarget) return;
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    handleSelectPreset(pv.presetId);
+                                    return;
+                                  }
+                                  const rows = detail.presetValidations;
+                                  let nextIdx = -1;
+                                  if (e.key === "ArrowDown") {
+                                    nextIdx = Math.min(
+                                      rows.length - 1,
+                                      idx + 1,
+                                    );
+                                  } else if (e.key === "ArrowUp") {
+                                    nextIdx = Math.max(0, idx - 1);
+                                  } else if (e.key === "Home") {
+                                    nextIdx = 0;
+                                  } else if (e.key === "End") {
+                                    nextIdx = rows.length - 1;
+                                  }
+                                  if (nextIdx >= 0 && rows[nextIdx]) {
+                                    e.preventDefault();
+                                    const nextItem = rows[nextIdx]!;
+                                    setFocusedPresetKey(
+                                      `${nextItem.presetId}:${nextItem.formatId}`,
+                                    );
+                                    presetRowRefs.current[nextIdx]?.focus();
+                                  }
+                                }}
+                              >
+                                <td className="mono">{pv.presetId}</td>
+                                <td className="mono">{pv.formatId}</td>
+                                <td>
+                                  <span
+                                    className={`pill ${pv.legal ? "ok" : "error"}`}
+                                  >
+                                    {pv.legal
+                                      ? t("packs.presets.legal")
+                                      : t("packs.presets.illegal")}
+                                  </span>
+                                </td>
+                                <td>
+                                  {pv.errors.length === 0 ? (
+                                    <span className="muted">
+                                      {t("packs.presets.all_rules_ok")}
+                                    </span>
+                                  ) : (
+                                    pv.errors.map((e, errIdx) => (
+                                      <div
+                                        key={errIdx}
+                                        style={{
+                                          color: "var(--err)",
+                                          fontSize: 12,
+                                        }}
+                                      >
+                                        [{e.code}] {e.message}
+                                      </div>
+                                    ))
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="row-between">
+                    <select
+                      aria-label={t("packs.presets.select_aria")}
+                      style={{ width: "min(280px, 100%)" }}
+                      disabled={detail.manifest.presets.length === 0}
+                      value={selectedPresetId}
+                      onChange={(e) => handleSelectPreset(e.target.value)}
+                    >
+                      {detail.manifest.presets.length === 0 && (
+                        <option value="">{t("packs.empty_presets")}</option>
+                      )}
+                      {detail.manifest.presets.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.id} &mdash; {p.name.en}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="row">
+                      <button
+                        type="button"
+                        aria-disabled={saving || validating}
+                        onClick={() => {
+                          if (!saving && !validating)
+                            void handleValidateEditedPreset();
+                        }}
+                      >
+                        {validating
+                          ? t("packs.presets.validating")
+                          : t("packs.presets.validate_btn")}
+                      </button>
+                      <button
+                        type="button"
+                        className="primary"
+                        aria-disabled={saving || readOnly}
+                        title={readOnly ? t("packs.readonly_hint") : undefined}
+                        onClick={() => {
+                          if (!saving && !readOnly) void handleSavePreset();
+                        }}
+                      >
+                        {saving
+                          ? t("common.saving")
+                          : t("packs.presets.save_btn")}
+                      </button>
+                    </div>
+                  </div>
+
+                  {validateResult && (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className={`banner ${validateResult.legal ? "ok" : "error"}`}
+                    >
+                      {validateResult.legal
+                        ? t("packs.presets.legal_banner")
+                        : validateResult.errors
+                            .map((e) => `[${e.code}] ${e.message}`)
+                            .join(" | ")}
+                    </div>
+                  )}
+
+                  <textarea
+                    id="pack-preset-json"
+                    aria-label={t("packs.presets.json_aria")}
+                    readOnly={readOnly || saving}
+                    aria-invalid={Boolean(fieldErrors.presetJson) || undefined}
+                    aria-describedby={
+                      fieldErrors.presetJson
+                        ? "pack-preset-json-error"
+                        : undefined
+                    }
+                    className="code"
+                    rows={14}
+                    value={presetJson}
+                    onChange={(e) => {
+                      presetDirty.current = true;
+                      setPresetJson(e.target.value);
+                      setFieldErrors((prev) => {
+                        if (!prev.presetJson) return prev;
+                        const { presetJson: _, ...rest } = prev;
+                        return rest;
+                      });
+                    }}
+                  />
+                  {fieldErrors.presetJson && (
+                    <div id="pack-preset-json-error" className="field-error">
+                      {fieldErrors.presetJson}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {subView === "board" && (
+                <div
+                  className="stack"
+                  role="tabpanel"
+                  id="pack-subpanel-board"
+                  aria-labelledby="pack-subtab-board"
+                  tabIndex={-1}
+                >
+                  <h4 style={{ margin: 0, fontSize: 13 }}>
+                    {t("packs.subtab.board")}
+                  </h4>
+                  <div className="row-between">
+                    <div className="row">
+                      <span className="pill info">
+                        {t("packs.board.layout_mode", {
+                          mode: detail.board.layoutMode,
+                        })}
+                      </span>
+                      {detail.board.tracks && (
+                        <span className="pill">
+                          {t("packs.board.tracks", {
+                            count: detail.board.tracks.length,
+                          })}
+                        </span>
+                      )}
+                      {detail.board.hexMap && (
+                        <span className="pill">
+                          {t("packs.board.hex_map", {
+                            mapId: detail.board.hexMap.mapId,
+                          })}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="primary"
+                      aria-disabled={saving || readOnly}
+                      title={readOnly ? t("packs.readonly_hint") : undefined}
+                      onClick={() => {
+                        if (!saving && !readOnly) void handleSaveBoard();
+                      }}
+                    >
+                      {saving
+                        ? t("common.saving")
+                        : t("packs.board.save_btn", {
+                            file: detail.manifest.boardFile,
+                          })}
+                    </button>
+                  </div>
+                  <div className="table-wrap">
+                    <table aria-label={t("packs.board.table_aria")}>
+                      <thead>
+                        <tr>
+                          <th scope="col">{t("packs.board.th_zone")}</th>
+                          <th scope="col">{t("packs.board.th_label")}</th>
+                          <th scope="col">{t("packs.board.th_owner")}</th>
+                          <th scope="col">{t("packs.board.th_vis")}</th>
+                          <th scope="col">{t("packs.board.th_kind")}</th>
+                          <th scope="col">{t("packs.board.th_anchor")}</th>
+                          <th scope="col">{t("packs.board.th_slots")}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {detail.board.cardZones.map((z) => (
+                          <tr key={z.zoneId}>
+                            <td className="mono">{z.zoneId}</td>
+                            <td>
+                              <div>{z.label.en}</div>
+                              <div className="muted" style={{ fontSize: 11.5 }}>
+                                {[z.label.ja, z.label.zh]
+                                  .filter(Boolean)
+                                  .join(" / ")}
+                              </div>
+                            </td>
+                            <td>
+                              <span className="pill">{z.owner}</span>
+                            </td>
+                            <td>
+                              <span className="pill">{z.visibility}</span>
+                            </td>
+                            <td className="mono">{z.kind}</td>
+                            <td className="mono">{z.anchor}</td>
+                            <td>
+                              {z.maxSlots !== undefined
+                                ? t("packs.board.max_slots", {
+                                    count: z.maxSlots,
+                                  })
+                                : t("packs.board.unbounded")}
+                              {z.ordered ? t("packs.board.ordered") : ""}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="pack-board-json">
+                      {t("packs.board.json_label", {
+                        file: detail.manifest.boardFile,
+                      })}
+                    </label>
+                    <textarea
+                      id="pack-board-json"
+                      readOnly={readOnly || saving}
+                      aria-invalid={Boolean(fieldErrors.boardJson) || undefined}
+                      aria-describedby={
+                        fieldErrors.boardJson
+                          ? "pack-board-json-error"
+                          : undefined
+                      }
+                      className="code"
+                      rows={16}
+                      value={boardJson}
+                      onChange={(e) => {
+                        boardDirty.current = true;
+                        setBoardJson(e.target.value);
+                        setFieldErrors((prev) => {
+                          if (!prev.boardJson) return prev;
+                          const { boardJson: _, ...rest } = prev;
+                          return rest;
+                        });
+                      }}
+                    />
+                    {fieldErrors.boardJson && (
+                      <div id="pack-board-json-error" className="field-error">
+                        {fieldErrors.boardJson}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </fieldset>
+          );
+        })()}
     </div>
   );
 }

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LogRingBuffer,
   StudioApiError,
+  apiUrl,
   appendBoundedLog,
   getApiErrorInfo,
   isAbortError,
@@ -90,6 +91,13 @@ describe("API helpers & StudioApiError", () => {
     });
     expect(e400.retryable).toBe(false);
 
+    const e408 = new StudioApiError({
+      status: 408,
+      code: "REQUEST_TIMEOUT",
+      message: "timed out",
+    });
+    expect(e408.retryable).toBe(true);
+
     expect(getApiErrorInfo(new Error("boom"))).toEqual({
       status: 0,
       code: "CLIENT_ERROR",
@@ -110,6 +118,52 @@ describe("API helpers & StudioApiError", () => {
     err.name = "AbortError";
     expect(isAbortError(err)).toBe(true);
     expect(isAbortError(new Error("other"))).toBe(false);
+  });
+
+  it("resolves API paths relative to baseUrl cleanly", () => {
+    expect(apiUrl("/api/packs", "/")).toBe("/api/packs");
+    expect(apiUrl("/api/packs", "./")).toBe("./api/packs");
+    expect(apiUrl("/api/packs", "/studio/")).toBe("/studio/api/packs");
+    expect(apiUrl("https://example.com/api/health", "/studio/")).toBe(
+      "https://example.com/api/health",
+    );
+  });
+
+  it("maps internal request timeouts to retryable REQUEST_TIMEOUT while preserving caller abort", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi.fn<typeof fetch>((_input, init) => {
+        return new Promise((_resolve, reject) => {
+          const sig = init?.signal;
+          if (sig) {
+            sig.addEventListener("abort", () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            });
+          }
+        });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const timeoutPromise = studioApi.getSettings();
+      const captured = timeoutPromise.catch((err) => err);
+      await vi.advanceTimersByTimeAsync(15_000);
+      await expect(captured).resolves.toMatchObject({
+        name: "StudioApiError",
+        status: 408,
+        code: "REQUEST_TIMEOUT",
+        retryable: true,
+      });
+
+      const callerAbort = new AbortController();
+      const callerPromise = studioApi.getSettings(callerAbort.signal);
+      const callerCaptured = callerPromise.catch((err) => err);
+      callerAbort.abort();
+      const callerErr = await callerCaptured;
+      expect(isAbortError(callerErr)).toBe(true);
+      expect(callerErr).not.toBeInstanceOf(StudioApiError);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("handles JSON success, error envelopes, invalid JSON, and network failures", async () => {
@@ -226,7 +280,7 @@ describe("subscribeToJobStream", () => {
     // Chunk reports monotonic offset 1040
     es1.emit("chunk", { chunk: "step-1\n", offset: 1040 });
     vi.advanceTimersByTime(60);
-    expect(onChunk).toHaveBeenCalledWith("step-1\n");
+    expect(onChunk).toHaveBeenCalledWith("step-1\n", 1040);
 
     // Simulate stream drop while job is still running
     es1.triggerError();
@@ -260,7 +314,7 @@ describe("subscribeToJobStream", () => {
     es2.emit("chunk", { chunk: "done-line\n" });
     es2.emit("done", { status: "succeeded", exitCode: 0 });
 
-    expect(onChunk).toHaveBeenLastCalledWith("done-line\n");
+    expect(onChunk).toHaveBeenLastCalledWith("done-line\n", 1062);
     expect(onDone).toHaveBeenCalledWith({ status: "succeeded", exitCode: 0 });
     expect(es2.closed).toBe(true);
     unsub();
@@ -334,7 +388,7 @@ describe("subscribeToJobStream", () => {
       onError,
     });
 
-    for (const delay of [500, 1500, 3000]) {
+    for (const delay of [500, 1500, 3000, 5000]) {
       MockEventSource.instances.at(-1)!.triggerError();
       await vi.advanceTimersByTimeAsync(0);
       await vi.advanceTimersByTimeAsync(delay);
@@ -342,11 +396,48 @@ describe("subscribeToJobStream", () => {
     MockEventSource.instances.at(-1)!.triggerError();
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(onReconnecting).toHaveBeenCalledTimes(3);
+    expect(onReconnecting).toHaveBeenCalledTimes(4);
     expect(onError).toHaveBeenCalledTimes(1);
     expect(onError.mock.calls[0]![0]).toMatchObject({
       code: "SSE_DISCONNECTED",
     });
+    unsub();
+  });
+
+  it("supports initialOffset and keeps reconnecting when getJob rejects transiently", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(new TypeError("Network glitch"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const onReconnecting = vi.fn();
+    const onError = vi.fn();
+
+    const unsub = subscribeToJobStream(
+      "job-4",
+      {
+        onSnapshot: vi.fn(),
+        onChunk: vi.fn(),
+        onReconnecting,
+        onDone: vi.fn(),
+        onError,
+      },
+      256,
+    );
+
+    const es1 = MockEventSource.instances[0]!;
+    expect(es1.url).toBe("/api/jobs/job-4/stream?offset=256");
+
+    es1.triggerError();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onReconnecting).toHaveBeenCalledWith(1);
+    expect(onError).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(MockEventSource.instances).toHaveLength(2);
+    expect(MockEventSource.instances[1]!.url).toBe(
+      "/api/jobs/job-4/stream?offset=256",
+    );
     unsub();
   });
 });

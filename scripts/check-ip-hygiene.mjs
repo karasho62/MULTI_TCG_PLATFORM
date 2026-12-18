@@ -246,6 +246,22 @@ function extractUrls(text) {
   return urls;
 }
 
+function isAllowedInternalComposeUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  return (
+    parsed.protocol === "http:" &&
+    parsed.hostname.toLowerCase() === "nakama" &&
+    !parsed.username &&
+    !parsed.password &&
+    (parsed.port === "7349" || parsed.port === "7350" || parsed.port === "7351")
+  );
+}
+
 function isAllowedUrl(rawUrl) {
   if (ALLOWED_URL_PREFIXES.some((prefix) => rawUrl.startsWith(prefix))) {
     return true;
@@ -255,6 +271,9 @@ function isAllowedUrl(rawUrl) {
       rawUrl,
     )
   ) {
+    return true;
+  }
+  if (isAllowedInternalComposeUrl(rawUrl)) {
     return true;
   }
   let parsed;

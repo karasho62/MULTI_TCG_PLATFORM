@@ -33,6 +33,10 @@ var _conn_user: String = ""
 var _pages: Dictionary = {}
 var _active_page_id: String = "lobby"
 var _pre_error_focus: Control = null
+var _launch_in_flight: bool = false
+var _launch_token: int = 0
+var _launch_epoch: int = 0
+var _launch_session: TcgSession = null
 
 func _ensure_input_actions() -> void:
 	if not InputMap.has_action("tab_prev"):
@@ -193,7 +197,7 @@ func _build_shell() -> void:
 		node.visible = false
 		stack.add_child(node)
 
-	lobby_scene.bind_services(session, i18n, assets)
+	lobby_scene.bind_services(session, i18n, assets, cosmetics)
 	tabletop_scene.bind_services(session, i18n, assets, cosmetics)
 	deck_lab_scene.bind_services(session, i18n, assets, cosmetics)
 	replay_scene.bind_services(session, i18n, assets, cosmetics)
@@ -244,7 +248,11 @@ func _update_conn_badge() -> void:
 			_badge(i18n.tr_key("status.offline"), TcgThemeFactory.TEXT_MUTED, "○")
 
 func _wire_signals() -> void:
-	session.rpc_error.connect(func(id: String, msg: String): _show_error("[%s] %s" % [id, msg]))
+	session.rpc_error.connect(func(id: String, msg: String):
+		if id == "tcg_room_create":
+			_launch_in_flight = false
+		_show_error("[%s] %s" % [id, msg])
+	)
 	session.ws_error.connect(func(code: int, msg: String): _show_error("[%d] %s" % [code, msg]))
 	session.authenticated.connect(func(_uid: String, uname: String):
 		_conn_state = "authenticated"
@@ -281,16 +289,29 @@ func _wire_signals() -> void:
 		_switch_page("tabletop")
 	)
 	deck_lab_scene.launch_deck_match.connect(func(pack_id: String, format_id: String, deck_id: String, mode: String, deck_data: Dictionary) -> void:
+		if session == null or (_launch_in_flight and _launch_session == session):
+			return
+		_launch_in_flight = true
+		_launch_token += 1
+		var token := _launch_token
+		var epoch := _launch_epoch
+		var captured_session := session
+		_launch_session = captured_session
 		var req := {"packId": pack_id, "formatId": format_id, "roomMode": mode}
 		if not deck_data.is_empty():
 			req["deck"] = deck_data
 		elif deck_id != "":
 			req["deckId"] = deck_id
-		session.call_rpc("tcg_room_create", req, func(val: Variant) -> void:
+		captured_session.call_rpc("tcg_room_create", req, func(val: Variant) -> void:
+			if token != _launch_token:
+				return
+			_launch_in_flight = false
+			if epoch != _launch_epoch or session != captured_session:
+				return
 			var mid := TcgUtils.as_nonempty_string(TcgUtils.as_dict(val).get("matchId"))
 			if mid != "":
-				session.active_room_code = TcgUtils.as_nonempty_string(val.get("roomCode"))
-				session.join_match(mid, false, mode == "hotseat")
+				captured_session.active_room_code = TcgUtils.as_nonempty_string(val.get("roomCode"))
+				captured_session.join_match(mid, false, mode == "hotseat")
 				_switch_page("tabletop")
 		)
 	)
@@ -304,12 +325,13 @@ func _wire_signals() -> void:
 func _input(event: InputEvent) -> void:
 	if not is_visible_in_tree():
 		return
-	if _error_bar.visible and _dismiss_error_btn != null and _dismiss_error_btn.has_focus():
-		if event.is_action_pressed("ui_cancel") and not event.is_echo():
-			_dismiss_error_bar()
-			if get_viewport() != null:
-				get_viewport().set_input_as_handled()
-			return
+	if _error_bar.visible and event.is_action_pressed("ui_cancel") and not event.is_echo():
+		_dismiss_error_bar()
+		if get_viewport() != null:
+			get_viewport().set_input_as_handled()
+		return
+	if tabletop_scene != null and tabletop_scene._prompt_overlay != null and tabletop_scene._prompt_overlay.visible:
+		return
 	if event.is_action_pressed("tab_prev") and not event.is_echo():
 		_cycle_page(-1)
 		if get_viewport() != null:
@@ -351,6 +373,8 @@ func _sync_mute_button() -> void:
 
 func _switch_page(page_id: String, force_focus: bool = false) -> void:
 	_active_page_id = page_id
+	_launch_epoch += 1
+	_launch_in_flight = false
 	_pre_error_focus = null
 	_error_bar.hide()
 	var vp := get_viewport()

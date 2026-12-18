@@ -29,7 +29,11 @@ import {
   type NakamaErrorCode,
 } from "../src/index.js";
 import {
+  DEFAULT_MAX_SPECTATORS,
   MAX_MATCH_MESSAGE_BYTES,
+  MAX_PENDING_JOIN_ROLES,
+  MAX_SERIES_REPORT_RETRIES,
+  MAX_SYNC_PER_SEC,
   OP_CLOCKS,
   OP_INTENT,
   OP_PROJECTION,
@@ -55,6 +59,8 @@ import {
   buildMatchReplayFrames,
   clearReplayCheckpointCacheForTests,
   getMatchReplay,
+  getRedactedMatchReplay,
+  getReplayCheckpointCacheStats,
   listUserReplays,
   listUserReplaysPage,
   saveMatchReplay,
@@ -4980,5 +4986,647 @@ describe("bot-first cooldown, reject backoff, and human disconnect pause", () =>
     } finally {
       matchTerminate(...ffaArgs, 0);
     }
+  });
+
+  it("memoizes shared spectator projections, enforces DEFAULT_MAX_SPECTATORS & MAX_PENDING_JOIN_ROLES, and damps duplicate-session churn", () => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const d = createMockDispatcher();
+    const pack = loadPack(h.nk, "demo-elements");
+    const ember = pack.manifest.presets[0]!.deck;
+    const tide = pack.manifest.presets[1]!.deck;
+
+    // Spy on module.projectForSeat to verify 5 spectators share 1 spectator projection per broadcast
+    let spectatorProjectCalls = 0;
+    const origProject = pack.module.projectForSeat.bind(pack.module);
+    pack.module.projectForSeat = (state, viewer, catalog) => {
+      if (viewer.kind === "spectator") {
+        spectatorProjectCalls++;
+      }
+      return origProject(state, viewer, catalog);
+    };
+
+    const matchId = "spec-memo-cap.test";
+    const ctx = createMockContext({ matchId });
+    const init = matchInit(ctx, logger, h.nk, {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      roomCode: "MEMO01",
+      roomMode: "multiplayer",
+      allowSpectators: true,
+      hostUserId: "p0",
+      randomSeed: "memo-seed",
+      seats: [
+        {
+          seatIndex: 0,
+          userId: "p0",
+          displayName: "P0",
+          isBot: false,
+          deck: ember,
+        },
+        {
+          seatIndex: 1,
+          userId: "p1",
+          displayName: "P1",
+          isBot: false,
+          deck: tide,
+        },
+      ],
+    });
+    const args = [ctx, logger, h.nk, d] as const;
+
+    try {
+      const p0a = createMockPresence("p0", { sessionId: "s-p0a" });
+      const p1 = createMockPresence("p1", { sessionId: "s-p1" });
+      const specs = Array.from({ length: 5 }, (_, i) =>
+        createMockPresence(`spec-${i}`, { sessionId: `s-spec-${i}` }),
+      );
+      for (const s of specs) {
+        const att = matchJoinAttempt(...args, 1, init.state, s, {
+          spectator: "true",
+        });
+        assert.ok(att);
+        assert.equal(att.accept, true);
+      }
+
+      spectatorProjectCalls = 0;
+      d.clear();
+      matchJoin(...args, 1, init.state, [p0a, p1, ...specs]);
+
+      const projMsgs = d
+        .byOpCode(OP_PROJECTION)
+        .map((m) => d.parseJson<RecipientProjection>(m));
+      const specProjs = projMsgs.filter((p) => p.viewer.kind === "spectator");
+      assert.equal(specProjs.length, 5);
+      // 1 shared spectator projection computed (not 5)
+      assert.equal(spectatorProjectCalls, 1);
+
+      // Fill remaining spectator slots up to DEFAULT_MAX_SPECTATORS, then reject #33
+      const extraSpecs: ReturnType<typeof createMockPresence>[] = [];
+      for (let i = 5; i < DEFAULT_MAX_SPECTATORS; i++) {
+        const sp = createMockPresence(`spec-${i}`, {
+          sessionId: `s-spec-${i}`,
+        });
+        const att = matchJoinAttempt(...args, 2, init.state, sp, {
+          spectator: "true",
+        });
+        assert.ok(att);
+        assert.equal(att.accept, true);
+        extraSpecs.push(sp);
+      }
+      matchJoin(...args, 2, init.state, extraSpecs);
+
+      const overSpec = createMockPresence("spec-over", {
+        sessionId: "s-spec-over",
+      });
+      const rejectedOver = matchJoinAttempt(...args, 2, init.state, overSpec, {
+        spectator: "true",
+      });
+      assert.ok(rejectedOver);
+      assert.equal(rejectedOver.accept, false);
+      assert.match(
+        rejectedOver.rejectMessage ?? "",
+        /SPECTATOR_CAPACITY_REACHED/,
+      );
+
+      // Duplicate-session matchJoin & matchLeave damping:
+      // Seat 0 reconnects with s-p0b while s-p0a is still connected
+      d.clear();
+      const p0b = createMockPresence("p0", { sessionId: "s-p0b" });
+      matchJoin(...args, 3, init.state, [p0b]);
+      const reconnectProjs = d.byOpCode(OP_PROJECTION);
+      assert.equal(reconnectProjs.length, 1);
+      assert.deepEqual(reconnectProjs[0]?.targetSessionIds, ["s-p0b"]);
+
+      // Old duplicate session p0a leaves while p0b remains -> OP_CLOCKS only, zero OP_PROJECTION
+      d.clear();
+      matchLeave(...args, 3, init.state, [p0a]);
+      assert.equal(d.byOpCode(OP_PROJECTION).length, 0);
+      assert.ok(d.byOpCode(OP_CLOCKS).length >= 1);
+
+      // PendingJoinRoles capacity guard (MAX_PENDING_JOIN_ROLES = 64)
+      const capArgs = [
+        createMockContext({ matchId: "pending-cap.test" }),
+        logger,
+        h.nk,
+        d,
+      ] as const;
+      const capInit = matchInit(capArgs[0], logger, h.nk, {
+        packId: "demo-elements",
+        formatId: "demo-1v1",
+        roomCode: "PEND64",
+        roomMode: "multiplayer",
+        allowSpectators: true,
+        hostUserId: "p0",
+        randomSeed: "pend-seed",
+        maxSpectators: 128,
+        seats: [
+          {
+            seatIndex: 0,
+            userId: "p0",
+            displayName: "P0",
+            isBot: false,
+            deck: ember,
+          },
+          {
+            seatIndex: 1,
+            userId: "p1",
+            displayName: "P1",
+            isBot: false,
+            deck: tide,
+          },
+        ],
+      });
+      const pendFirst = createMockPresence("p0", { sessionId: "sp-0" });
+      for (let i = 0; i < MAX_PENDING_JOIN_ROLES; i++) {
+        const pr =
+          i === 0
+            ? pendFirst
+            : createMockPresence(`u-pend-${i}`, { sessionId: `sp-${i}` });
+        const res = matchJoinAttempt(...capArgs, 1, capInit.state, pr, {
+          spectator: "true",
+        });
+        assert.ok(res);
+        assert.equal(res.accept, true);
+      }
+      const pendOverflow = createMockPresence("u-pend-over", {
+        sessionId: "sp-over",
+      });
+      const overflowRes = matchJoinAttempt(
+        ...capArgs,
+        1,
+        capInit.state,
+        pendOverflow,
+        { spectator: "true" },
+      );
+      assert.ok(overflowRes);
+      assert.equal(overflowRes.accept, true);
+      // Oldest pending spectator token sp-0 was evicted when pendOverflow entered -> p0 falls back to seat 0, sp-over joins as spectator
+      d.clear();
+      matchJoin(...capArgs, 1, capInit.state, [pendFirst, pendOverflow]);
+      const capProjs = d.byOpCode(OP_PROJECTION);
+      const sp0Proj = capProjs.find((m) =>
+        m.targetSessionIds?.includes("sp-0"),
+      );
+      const spOverProj = capProjs.find((m) =>
+        m.targetSessionIds?.includes("sp-over"),
+      );
+      assert.ok(sp0Proj);
+      assert.equal(
+        d.parseJson<RecipientProjection>(sp0Proj).viewer.kind,
+        "seat",
+      );
+      assert.ok(spOverProj);
+      assert.equal(
+        d.parseJson<RecipientProjection>(spOverProj).viewer.kind,
+        "spectator",
+      );
+      matchTerminate(...capArgs, 1, capInit.state, 0);
+    } finally {
+      pack.module.projectForSeat = origProject;
+      matchTerminate(...args, 10, init.state, 0);
+    }
+  });
+
+  it("rate-limits OP_SYNC per session, bounds series report retries with cooldown, flushes on terminate, and enforces requireTerminal", () => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const d = createMockDispatcher();
+    const pack = loadPack(h.nk, "demo-elements");
+    const ember = pack.manifest.presets[0]!.deck;
+    const tide = pack.manifest.presets[1]!.deck;
+
+    // 1. OP_SYNC rate limiting (MAX_SYNC_PER_SEC = 5)
+    let fakeNow = 2_000_000;
+    const origNow = Date.now;
+    Date.now = () => fakeNow;
+
+    const matchId = "sync-rate-limit.test";
+    const ctx = createMockContext({ matchId });
+    const init = matchInit(ctx, logger, h.nk, {
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      roomCode: "SYNC01",
+      roomMode: "multiplayer",
+      hostUserId: "p0",
+      randomSeed: "sync-seed",
+      seats: [
+        {
+          seatIndex: 0,
+          userId: "p0",
+          displayName: "P0",
+          isBot: false,
+          deck: ember,
+        },
+        {
+          seatIndex: 1,
+          userId: "p1",
+          displayName: "P1",
+          isBot: false,
+          deck: tide,
+        },
+      ],
+    });
+    const args = [ctx, logger, h.nk, d] as const;
+    try {
+      const p0 = createMockPresence("p0", { sessionId: "s-sync-0" });
+      const p1 = createMockPresence("p1", { sessionId: "s-sync-1" });
+      matchJoin(...args, 1, init.state, [p0, p1]);
+
+      d.clear();
+      const syncBurst = Array.from({ length: MAX_SYNC_PER_SEC + 3 }, () =>
+        createMatchMessage(p0, OP_SYNC, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId,
+        }),
+      );
+      matchLoop(...args, 2, init.state, syncBurst);
+      assert.equal(d.byOpCode(OP_PROJECTION).length, MAX_SYNC_PER_SEC);
+
+      // Advance clock > 1000ms resets the session's OP_SYNC bucket
+      fakeNow += 1_100;
+      d.clear();
+      matchLoop(...args, 3, init.state, [
+        createMatchMessage(p0, OP_SYNC, {
+          protocolVersion: PLATFORM_PROTOCOL_VERSION,
+          matchId,
+        }),
+      ]);
+      assert.equal(d.byOpCode(OP_PROJECTION).length, 1);
+    } finally {
+      Date.now = origNow;
+      matchTerminate(...args, 4, init.state, 0);
+    }
+
+    // 2. Series report retry cap (MAX_SERIES_REPORT_RETRIES = 10) + flushPendingSeriesReport in matchTerminate
+    const s = createTeamSeries(h.nk, "a0", {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      boardCount: 2,
+    });
+    joinTeamSeries(h.nk, "b0", {
+      seriesCode: s.seriesCode,
+      team: "B",
+      boardIndex: 0,
+    });
+    joinTeamSeries(h.nk, "a1", {
+      seriesCode: s.seriesCode,
+      team: "A",
+      boardIndex: 1,
+    });
+    const running = joinTeamSeries(h.nk, "b1", {
+      seriesCode: s.seriesCode,
+      team: "B",
+      boardIndex: 1,
+    });
+    const b0MatchId = running.boards[0]!.matchId!;
+    const sCtx = createMockContext({ matchId: b0MatchId });
+    const sInit = matchInit(sCtx, logger, h.nk, {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      roomCode: "SERCAP",
+      roomMode: "multiplayer",
+      hostUserId: "a0",
+      randomSeed: "ser-cap-seed",
+      seriesCode: s.seriesCode,
+      boardIndex: 0,
+      seats: [
+        {
+          seatIndex: 0,
+          userId: "a0",
+          displayName: "A0",
+          isBot: false,
+          deck: ember,
+        },
+        {
+          seatIndex: 1,
+          userId: "b0",
+          displayName: "B0",
+          isBot: false,
+          deck: tide,
+        },
+      ],
+    });
+    const sa0 = createMockPresence("a0", { sessionId: "sa0" });
+    const sb0 = createMockPresence("b0", { sessionId: "sb0" });
+    matchJoin(sCtx, logger, h.nk, d, 1, sInit.state, [sa0, sb0]);
+
+    const origRead = h.nk.storageRead;
+    let seriesReads = 0;
+    let failSeries = true;
+    h.nk.storageRead = (keys) => {
+      if (keys.some((k) => k.collection === "tcg_team_series")) {
+        seriesReads++;
+        if (failSeries) throw new Error("transient series outage");
+      }
+      return origRead(keys);
+    };
+
+    // Concede on seat 1 to trigger terminal + 1st series report attempt (fails, cooldown=0)
+    matchLoop(sCtx, logger, h.nk, d, 2, sInit.state, [
+      createMatchMessage(sb0, OP_INTENT, {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: b0MatchId,
+        requestId: "ser-concede",
+        expectedRevision: 0,
+        concede: true,
+      }),
+    ]);
+    assert.equal(seriesReads, 1);
+
+    // Run 120 ticks while failing -> capped at MAX_SERIES_REPORT_RETRIES (10)
+    for (let t = 3; t < 123; t++) {
+      matchLoop(sCtx, logger, h.nk, d, t, sInit.state, []);
+    }
+    assert.equal(seriesReads, MAX_SERIES_REPORT_RETRIES);
+
+    // Now test flushPendingSeriesReport in matchTerminate on another board (board 1)
+    const b1MatchId = running.boards[1]!.matchId!;
+    const sCtx1 = createMockContext({ matchId: b1MatchId });
+    const sInit1 = matchInit(sCtx1, logger, h.nk, {
+      packId: "demo-elements",
+      formatId: "demo-3on3",
+      roomCode: "SERFLS",
+      roomMode: "multiplayer",
+      hostUserId: "a1",
+      randomSeed: "ser-fls-seed",
+      seriesCode: s.seriesCode,
+      boardIndex: 1,
+      seats: [
+        {
+          seatIndex: 0,
+          userId: "a1",
+          displayName: "A1",
+          isBot: false,
+          deck: ember,
+        },
+        {
+          seatIndex: 1,
+          userId: "b1",
+          displayName: "B1",
+          isBot: false,
+          deck: tide,
+        },
+      ],
+    });
+    const sa1 = createMockPresence("a1", { sessionId: "sa1" });
+    const sb1 = createMockPresence("b1", { sessionId: "sb1" });
+    matchJoin(sCtx1, logger, h.nk, d, 1, sInit1.state, [sa1, sb1]);
+    failSeries = true;
+    matchLoop(sCtx1, logger, h.nk, d, 2, sInit1.state, [
+      createMatchMessage(sb1, OP_INTENT, {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: b1MatchId,
+        requestId: "ser-concede-1",
+        expectedRevision: 0,
+        concede: true,
+      }),
+    ]);
+    // Recover storage before matchTerminate -> flushPendingSeriesReport records scoreA
+    failSeries = false;
+    matchTerminate(sCtx1, logger, h.nk, d, 3, sInit1.state, 0);
+    h.nk.storageRead = origRead;
+    const afterSeries = getTeamSeries(h.nk, s.seriesCode);
+    assert.equal(afterSeries.scoreA, 1);
+
+    // 3. saveMatchReplay requireTerminal: true throws REPLAY_INCOMPLETE on non-terminal replay
+    const fmt = getFormatOrThrow(pack, "demo-1v1");
+    const nonTermReplay: ReplayRecord = {
+      schema: "tcg-replay-1",
+      replayId: "non-term-rep",
+      packId: pack.manifest.packId,
+      packVersion: pack.manifest.packVersion,
+      formatId: fmt.format.formatId,
+      recordedAtMs: 1000,
+      seed: {
+        matchId: "non-term-m",
+        packId: pack.manifest.packId,
+        packVersion: pack.manifest.packVersion,
+        formatId: fmt.format.formatId,
+        randomSeed: "non-term",
+        seats: [
+          { seatIndex: 0, playerId: "p0", displayName: "P0", deck: ember },
+          { seatIndex: 1, playerId: "p1", displayName: "P1", deck: tide },
+        ],
+      },
+      actions: [],
+      gameOver: null,
+    };
+    assert.throws(
+      () =>
+        saveMatchReplay(h.nk, nonTermReplay, ["p0", "p1"], {
+          requireTerminal: true,
+        }),
+      /REPLAY_INCOMPLETE/,
+    );
+  });
+
+  it("redacts replay secrets across 2v2/1v1 viewers, bounds checkpointCache LRU, guards deck payload size, and exposes Wave 9 rpcHealth & matchmakerMatched logs", () => {
+    const h = createMockNakama();
+    const logger = createMockLogger();
+    const pack = loadPack(h.nk, "demo-elements");
+    const ember = pack.manifest.presets[0]!.deck;
+    const tide = pack.manifest.presets[1]!.deck;
+
+    // 1. Replay redaction via getRedactedMatchReplay & rpcReplayGet
+    const fmt = getFormatOrThrow(pack, "demo-1v1");
+    const replayId = "redacted-rep-1";
+    const seed = {
+      matchId: "redacted-m-1",
+      packId: pack.manifest.packId,
+      packVersion: pack.manifest.packVersion,
+      formatId: fmt.format.formatId,
+      randomSeed: "redact-seed",
+      seats: [
+        { seatIndex: 0, playerId: "p0", displayName: "P0", deck: ember },
+        { seatIndex: 1, playerId: "p1", displayName: "P1", deck: tide },
+      ],
+    };
+    const replayRecord: ReplayRecord = {
+      schema: "tcg-replay-1",
+      replayId,
+      packId: pack.manifest.packId,
+      packVersion: pack.manifest.packVersion,
+      formatId: fmt.format.formatId,
+      recordedAtMs: 5000,
+      seed,
+      actions: [
+        {
+          revision: 1,
+          seatIndex: 1,
+          timestampMs: 5100,
+          concede: true,
+          events: [
+            {
+              seq: 1,
+              kind: "secret_draw",
+              visibility: { kind: "seat", seatIndex: 0 },
+              payload: { cardId: "p0-secret" },
+            },
+            {
+              seq: 2,
+              kind: "opponent_secret",
+              visibility: { kind: "seat", seatIndex: 1 },
+              payload: { cardId: "p1-secret" },
+            },
+            {
+              seq: 3,
+              kind: "public_ev",
+              visibility: { kind: "public" },
+              payload: { ok: true },
+            },
+          ],
+        },
+      ],
+      gameOver: {
+        reason: "concede",
+        winningSeats: [0],
+        losingSeats: [1],
+      },
+    };
+    saveMatchReplay(h.nk, replayRecord, ["p0", "p1"], {
+      requireTerminal: true,
+    });
+
+    // Caller p0 sees own seat deck + seat 0 event, NOT p1's deck or seat 1 secret event
+    const p0View = getRedactedMatchReplay(h.nk, "p0", replayId);
+    assert.ok(p0View);
+    assert.deepEqual(p0View.seed.seats[0]?.deck, ember);
+    assert.deepEqual(p0View.seed.seats[1]?.deck, { sections: {} });
+    const p0EvKinds = p0View.actions[0]?.events.map((e) => e.kind);
+    assert.deepEqual(p0EvKinds, ["secret_draw", "public_ev"]);
+
+    // Spectator viewer sees neither deck nor either seat-private event
+    const specEnv = JSON.parse(
+      rpcReplayGet(
+        createMockContext({ userId: "p0" }),
+        logger,
+        h.nk,
+        JSON.stringify({ replayId, viewerKind: "spectator" }),
+      ) as string,
+    ) as { ok: boolean; value?: ReplayRecord };
+    assert.equal(specEnv.ok, true);
+    assert.deepEqual(specEnv.value?.seed.seats[0]?.deck, { sections: {} });
+    assert.deepEqual(specEnv.value?.seed.seats[1]?.deck, { sections: {} });
+    assert.deepEqual(
+      specEnv.value?.actions[0]?.events.map((e) => e.kind),
+      ["public_ev"],
+    );
+
+    // 2. Checkpoint cache LRU bound
+    clearReplayCheckpointCacheForTests();
+    const { max: maxCp } = getReplayCheckpointCacheStats();
+    const cpAuth = AuthorityOwner.create({
+      module: pack.module,
+      seed,
+      format: fmt.format,
+      catalog: fmt.effectiveCatalog,
+      catalogAlreadyOverridden: true,
+      membership: [
+        { userId: "p0", seatIndex: 0 },
+        { userId: "p1", seatIndex: 1 },
+      ],
+    });
+    assert.equal(cpAuth.ok, true);
+    if (!cpAuth.ok) return;
+    // Dispatch 12 actions so checkpointInterval=5 creates 2 checkpoints per replay
+    for (let i = 0; i < 6; i++) {
+      cpAuth.value.dispatch("p0", {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: "redacted-m-1",
+        requestId: `cp-${i}`,
+        expectedRevision: i * 2,
+        intent: { kind: "end_turn" },
+      });
+      cpAuth.value.dispatch("p1", {
+        protocolVersion: PLATFORM_PROTOCOL_VERSION,
+        matchId: "redacted-m-1",
+        requestId: `cp-b-${i}`,
+        expectedRevision: i * 2 + 1,
+        intent: { kind: "end_turn" },
+      });
+    }
+    const actions12 = cpAuth.value.getActionLog();
+    for (let r = 0; r < maxCp + 10; r++) {
+      const rid = `cp-lru-${r}`;
+      saveMatchReplay(
+        h.nk,
+        {
+          ...replayRecord,
+          replayId: rid,
+          actions: actions12,
+        },
+        ["p0", "p1"],
+      );
+      buildMatchReplayFrames(
+        h.nk,
+        "p0",
+        rid,
+        { kind: "seat", seatIndex: 0 },
+        { startStep: 0, maxFrames: 12 },
+      );
+    }
+    const cpStats = getReplayCheckpointCacheStats();
+    assert.ok(cpStats.count <= cpStats.max);
+
+    // 3. optionalDeck payload caps in rpcDeckSave
+    const hugeDeckEnv = JSON.parse(
+      rpcDeckSave(
+        createMockContext({ userId: "p0" }),
+        logger,
+        h.nk,
+        JSON.stringify({
+          packId: "demo-elements",
+          formatId: "demo-1v1",
+          deck: {
+            sections: {
+              main: Array.from({ length: 600 }, () => "E-001"),
+            },
+          },
+        }),
+      ) as string,
+    ) as { ok: boolean; error?: string };
+    assert.equal(hugeDeckEnv.ok, false);
+    assert.equal(hugeDeckEnv.error, "INVALID_DECK");
+
+    // 4. rpcHealth additive Wave 9 diagnostics
+    const healthEnv = JSON.parse(
+      rpcHealth(createMockContext(), logger, h.nk, "") as string,
+    ) as {
+      ok: boolean;
+      value?: {
+        sdkApiVersion?: string;
+        skippedPackCount?: number;
+        caches?: {
+          packCacheCount?: number;
+          packCacheMax?: number;
+          checkpointCacheCount?: number;
+          checkpointCacheMax?: number;
+        };
+      };
+    };
+    assert.equal(healthEnv.ok, true);
+    assert.ok(typeof healthEnv.value?.sdkApiVersion === "string");
+    assert.equal(healthEnv.value?.skippedPackCount, 0);
+    assert.ok(typeof healthEnv.value?.caches?.packCacheCount === "number");
+    assert.ok(typeof healthEnv.value?.caches?.packCacheMax === "number");
+    assert.ok(
+      typeof healthEnv.value?.caches?.checkpointCacheCount === "number",
+    );
+    assert.ok(typeof healthEnv.value?.caches?.checkpointCacheMax === "number");
+
+    // 5. matchmakerMatched catches errors and writes structured error log
+    const mmLogger = createMockLogger();
+    assert.throws(() =>
+      matchmakerMatched(createMockContext(), mmLogger, h.nk, [
+        { presence: createMockPresence("only-1"), properties: {} },
+      ]),
+    );
+    assert.equal(
+      mmLogger.entries.some(
+        (e) => e.level === "error" && e.args[0] === "matchmaker_matched_failed",
+      ),
+      true,
+    );
   });
 });

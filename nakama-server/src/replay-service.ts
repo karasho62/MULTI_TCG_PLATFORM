@@ -1,6 +1,9 @@
 import {
   buildReplayTimelineChunk,
+  disposeReplayCheckpoint,
   isPlainObject,
+  isSafeNonNegativeInt,
+  redactReplayRecord,
   utf8ByteLength,
   type BoardTopologySpec,
   type ReplayCheckpoint,
@@ -8,6 +11,7 @@ import {
   type ReplayRecord,
   type SeatViewer,
 } from "@tcg/platform-kernel";
+import { isFiniteNumber } from "./log-utils.js";
 import { getFormatOrThrow, loadPack } from "./pack-registry.js";
 
 export const MAX_REPLAY_BYTES = 1024 * 1024;
@@ -29,9 +33,25 @@ const checkpointOrder: string[] = [];
 
 export function clearReplayCheckpointCacheForTests(): void {
   for (const k of Object.keys(checkpointCache)) {
+    disposeReplayCheckpoint(checkpointCache[k]?.checkpoint);
     delete checkpointCache[k];
   }
   checkpointOrder.length = 0;
+}
+
+export function getReplayCheckpointCacheStats(): {
+  count: number;
+  max: number;
+} {
+  return { count: checkpointOrder.length, max: MAX_CHECKPOINT_CACHE };
+}
+
+function touchCheckpointOrder(cacheKey: string): void {
+  const idx = checkpointOrder.indexOf(cacheKey);
+  if (idx >= 0 && idx < checkpointOrder.length - 1) {
+    checkpointOrder.splice(idx, 1);
+    checkpointOrder.push(cacheKey);
+  }
 }
 
 function replayCacheKey(replay: ReplayRecord): string {
@@ -43,10 +63,12 @@ function getCachedCheckpoint(
   startStep: number,
 ): ReplayCheckpoint | undefined {
   if (startStep <= 0) return undefined;
-  const entry = checkpointCache[replayCacheKey(replay)];
+  const cacheKey = replayCacheKey(replay);
+  const entry = checkpointCache[cacheKey];
   if (!entry || entry.checkpoint.completedActions > startStep) {
     return undefined;
   }
+  touchCheckpointOrder(cacheKey);
   return entry.checkpoint;
 }
 
@@ -56,12 +78,19 @@ function storeCachedCheckpoint(
 ): void {
   if (!checkpoint) return;
   const cacheKey = replayCacheKey(replay);
-  if (!checkpointCache[cacheKey]) {
+  const prev = checkpointCache[cacheKey];
+  if (!prev) {
     checkpointOrder.push(cacheKey);
     if (checkpointOrder.length > MAX_CHECKPOINT_CACHE) {
       const oldest = checkpointOrder.shift()!;
+      disposeReplayCheckpoint(checkpointCache[oldest]?.checkpoint);
       delete checkpointCache[oldest];
     }
+  } else {
+    if (prev.checkpoint !== checkpoint) {
+      disposeReplayCheckpoint(prev.checkpoint);
+    }
+    touchCheckpointOrder(cacheKey);
   }
   checkpointCache[cacheKey] = { cacheKey, checkpoint };
 }
@@ -82,6 +111,7 @@ export function saveMatchReplay(
   nk: nkruntime.Nakama,
   replay: ReplayRecord,
   participantUserIds: string[],
+  options: { requireTerminal?: boolean } = {},
 ): ReplaySummary {
   if (
     !isPlainObject(replay) ||
@@ -90,10 +120,12 @@ export function saveMatchReplay(
     !Array.isArray(replay.actions)
   )
     throw new Error("INVALID_REPLAY");
+  if (options.requireTerminal && !isPlainObject(replay.gameOver))
+    throw new Error("REPLAY_INCOMPLETE");
   if (typeof replay.replayId !== "string" || !replay.replayId.trim())
     throw new Error("INVALID_REPLAY_ID");
   const max = 9999999999999;
-  const safeRecordedAtMs = Number.isFinite(replay.recordedAtMs)
+  const safeRecordedAtMs = isFiniteNumber(replay.recordedAtMs)
     ? Math.min(max, Math.max(0, Math.floor(replay.recordedAtMs)))
     : 0;
   const summary: ReplaySummary = {
@@ -124,10 +156,17 @@ export function saveMatchReplay(
       permissionWrite: 0,
     },
   ];
-  const uniqueUsers = Array.from(new Set(participantUserIds));
-  for (const uid of uniqueUsers) {
-    if (!uid || uid.indexOf("hotseat-seat-") === 0 || uid.indexOf("bot-") === 0)
+  const seenUsers: Record<string, boolean> = Object.create(null);
+  for (let i = 0; i < participantUserIds.length; i++) {
+    const uid = participantUserIds[i];
+    if (
+      !uid ||
+      seenUsers[uid] ||
+      uid.indexOf("hotseat-seat-") === 0 ||
+      uid.indexOf("bot-") === 0
+    )
       continue;
+    seenUsers[uid] = true;
     writes.push({
       collection: "tcg_user_replays",
       key: `${revTs}__${replay.replayId}`,
@@ -208,23 +247,45 @@ export function getMatchReplay(
   return replay;
 }
 
-export function redactReplayForClient(replay: ReplayRecord): ReplayRecord {
-  return {
-    ...replay,
-    seed: {
-      ...replay.seed,
-      randomSeed: "[REDACTED]",
-    },
-  };
+export function redactReplayForClient(
+  replay: ReplayRecord,
+  viewer: SeatViewer = { kind: "spectator" },
+): ReplayRecord {
+  return redactReplayRecord(replay, viewer);
 }
 
 export function getRedactedMatchReplay(
   nk: nkruntime.Nakama,
   userId: string,
   replayId: string,
+  requestedViewer?: SeatViewer,
 ) {
   const replay = getMatchReplay(nk, userId, replayId);
-  return replay ? redactReplayForClient(replay) : null;
+  if (!replay) return null;
+  let viewer: SeatViewer;
+  if (requestedViewer !== undefined) {
+    if (requestedViewer.kind === "spectator") {
+      viewer = { kind: "spectator" };
+    } else if (
+      requestedViewer.kind === "seat" &&
+      isSafeNonNegativeInt(requestedViewer.seatIndex) &&
+      replay.seed.seats.some(
+        (s) =>
+          s.seatIndex === requestedViewer.seatIndex && s.playerId === userId,
+      )
+    ) {
+      viewer = { kind: "seat", seatIndex: requestedViewer.seatIndex };
+    } else {
+      throw new Error("INVALID_VIEWER_SEAT");
+    }
+  } else {
+    const ownedSeats = replay.seed.seats.filter((s) => s.playerId === userId);
+    viewer =
+      ownedSeats.length === 1
+        ? { kind: "seat", seatIndex: ownedSeats[0]!.seatIndex }
+        : { kind: "spectator" };
+  }
+  return redactReplayForClient(replay, viewer);
 }
 
 export type BuildMatchReplayFramesOptions = {
@@ -255,13 +316,13 @@ export function buildMatchReplayFrames(
 } {
   if (
     options.startStep !== undefined &&
-    (!Number.isInteger(options.startStep) || options.startStep < 0)
+    !isSafeNonNegativeInt(options.startStep)
   ) {
     throw new Error("INVALID_START_STEP");
   }
   if (
     options.maxFrames !== undefined &&
-    (!Number.isInteger(options.maxFrames) ||
+    (!isSafeNonNegativeInt(options.maxFrames) ||
       options.maxFrames < 1 ||
       options.maxFrames > MAX_REPLAY_FRAMES_PER_CHUNK)
   ) {
@@ -269,9 +330,7 @@ export function buildMatchReplayFrames(
   }
   if (
     options.maxBuildMs !== undefined &&
-    (typeof options.maxBuildMs !== "number" ||
-      !Number.isFinite(options.maxBuildMs) ||
-      options.maxBuildMs < 0)
+    (!isFiniteNumber(options.maxBuildMs) || options.maxBuildMs < 0)
   ) {
     throw new Error("INVALID_MAX_BUILD_MS");
   }
@@ -281,7 +340,7 @@ export function buildMatchReplayFrames(
     !viewer ||
     (viewer.kind !== "spectator" &&
       (viewer.kind !== "seat" ||
-        !Number.isInteger(viewer.seatIndex) ||
+        !isSafeNonNegativeInt(viewer.seatIndex) ||
         !replay.seed.seats.some((s) => s.seatIndex === viewer.seatIndex)))
   )
     throw new Error("INVALID_VIEWER_SEAT");

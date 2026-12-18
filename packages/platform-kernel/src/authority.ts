@@ -148,7 +148,7 @@ function copyProjectionOmitTopology(
   raw: RecipientProjection,
   skipClone: boolean,
 ): RecipientProjection {
-  const out = {
+  const out: Record<string, unknown> = {
     protocolVersion: raw.protocolVersion,
     matchId: raw.matchId,
     packId: raw.packId,
@@ -159,23 +159,21 @@ function copyProjectionOmitTopology(
     phase: raw.phase,
     viewer: skipClone ? raw.viewer : clone(raw.viewer),
     seats: skipClone ? raw.seats : clone(raw.seats),
-    ...(raw.teams !== undefined
-      ? { teams: skipClone ? raw.teams : clone(raw.teams) }
-      : {}),
     turn: skipClone ? raw.turn : clone(raw.turn),
     zones: skipClone ? raw.zones : clone(raw.zones),
     combat: skipClone ? raw.combat : clone(raw.combat),
-    ...(raw.trackPositions !== undefined
-      ? {
-          trackPositions: skipClone
-            ? raw.trackPositions
-            : clone(raw.trackPositions),
-        }
-      : {}),
     recentEvents: skipClone ? raw.recentEvents : clone(raw.recentEvents),
     legalActions: skipClone ? raw.legalActions : clone(raw.legalActions),
     gameOver: skipClone ? raw.gameOver : clone(raw.gameOver),
-  } as Record<string, unknown>;
+  };
+  if (raw.teams !== undefined) {
+    out.teams = skipClone ? raw.teams : clone(raw.teams);
+  }
+  if (raw.trackPositions !== undefined) {
+    out.trackPositions = skipClone
+      ? raw.trackPositions
+      : clone(raw.trackPositions);
+  }
   const rawRec = raw as unknown as Record<string, unknown>;
   for (const k in rawRec) {
     if (!hasOwn(rawRec, k) || hasOwn(STANDARD_PROJECTION_KEYS, k)) continue;
@@ -236,6 +234,8 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
   readonly seed: MatchSeed;
   private readonly module: GameModule<TState, TIntent>;
   private readonly membership: SeatMembership[];
+  private readonly seatSet: Record<number, true> = Object.create(null);
+  private readonly seatByUserId: Record<string, number> = Object.create(null);
   private readonly hotseatOwnerUserId: string | undefined;
   private readonly replayMode: boolean;
   private readonly trustedPureModule: boolean;
@@ -266,8 +266,15 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     this.format = clone(config.format);
     this.effectiveCatalog = effectiveCatalog;
     this.seed = clone(config.seed);
+    for (let i = 0; i < this.seed.seats.length; i++) {
+      this.seatSet[this.seed.seats[i]!.seatIndex] = true;
+    }
     this.module = config.module;
     this.membership = clone(config.membership);
+    for (let i = 0; i < this.membership.length; i++) {
+      const m = this.membership[i]!;
+      this.seatByUserId[m.userId] = m.seatIndex;
+    }
     this.hotseatOwnerUserId = config.hotseatOwnerUserId;
     this.replayMode = config.replayMode === true;
     this.trustedPureModule = config.trustedPureModule === true;
@@ -422,10 +429,13 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       : facts;
   }
 
+  private hasSeat(seatIndex: unknown): seatIndex is number {
+    return isSafeNonNegativeInt(seatIndex) && this.seatSet[seatIndex] === true;
+  }
+
   getSeatForUser(userId: string): number | null {
-    for (const m of this.membership)
-      if (m.userId === userId) return m.seatIndex;
-    return null;
+    const seatIndex = this.seatByUserId[userId];
+    return seatIndex !== undefined ? seatIndex : null;
   }
 
   getAllMembers(): SeatMembership[] {
@@ -496,7 +506,7 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       this.hotseatOwnerUserId &&
       userId === this.hotseatOwnerUserId &&
       hotseatViewSeat !== undefined &&
-      this.seed.seats.some((s) => s.seatIndex === hotseatViewSeat)
+      this.hasSeat(hotseatViewSeat)
     ) {
       return this.project({ kind: "seat", seatIndex: hotseatViewSeat }, opts);
     }
@@ -619,8 +629,7 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     let seatIndex = this.getSeatForUser(userId);
     if (this.hotseatOwnerUserId && userId === this.hotseatOwnerUserId) {
       seatIndex = env.actingSeat ?? this.seed.seats[0]?.seatIndex ?? 0;
-      if (!this.seed.seats.some((s) => s.seatIndex === seatIndex))
-        return unchanged(reject("INVALID_REQUEST"));
+      if (!this.hasSeat(seatIndex)) return unchanged(reject("INVALID_REQUEST"));
     } else if (
       seatIndex !== null &&
       env.actingSeat !== undefined &&
@@ -715,15 +724,23 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
         };
         if (env.concede) action.concede = true;
         if (env.intent && !useModuleConcede) action.intent = clone(env.intent);
-        for (const ev of events) this.allEvents.push(ev);
+        for (let i = 0; i < events.length; i++) this.allEvents.push(events[i]!);
         this.actionLog.push(action);
       }
       return {
         receipt,
         replayed: false,
         changed: true,
-        events: clone(events),
-        gameOver: gameOver ? clone(gameOver) : null,
+        events: this.replayMode
+          ? events
+          : events.length === 0
+            ? []
+            : clone(events),
+        gameOver: this.replayMode
+          ? gameOver
+          : gameOver
+            ? clone(gameOver)
+            : null,
       };
     } catch {
       return cacheRejection(
@@ -751,7 +768,7 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
     gameOver: GameOverSummary | null;
   }> {
     if (this.busy) return fail("BUSY", "Authority is busy");
-    if (!this.seed.seats.some((s) => s.seatIndex === step.seatIndex)) {
+    if (!this.hasSeat(step.seatIndex)) {
       return fail("INVALID_REQUEST", `Invalid seat ${step.seatIndex}`);
     }
     if (step.intent !== undefined && !isPlainObject(step.intent)) {
@@ -806,7 +823,7 @@ export class AuthorityOwner<TState = unknown, TIntent = unknown> {
       this.eventSeq = baseSeq + events.length;
       this.gameOver = gameOver;
       if (!this.replayMode) {
-        for (const ev of events) this.allEvents.push(ev);
+        for (let i = 0; i < events.length; i++) this.allEvents.push(events[i]!);
         const action: ReplayActionRecord = {
           revision,
           seatIndex: step.seatIndex,

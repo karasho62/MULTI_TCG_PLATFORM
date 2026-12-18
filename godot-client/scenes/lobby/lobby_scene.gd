@@ -13,6 +13,7 @@ signal pack_selected(pack_id: String)
 var session: TcgSession
 var i18n: TcgI18n
 var assets: PackAssetLoader
+var cosmetics: CosmeticsManager
 
 var _room_poll_timer := Timer.new()
 var _room_poll_token := 0
@@ -40,9 +41,12 @@ var _room_info_args: Array = []
 var _last_series_val: Dictionary = {}
 var _series_error_args: Array = []
 
+var _endpoint_preset_opt: OptionButton
 var _endpoint_edit: LineEdit
 var _key_edit: LineEdit
+var _toggle_key_btn: Button
 var _connect_btn: Button
+var _syncing_preset: bool = false
 var _status_label: Label
 var _pack_opt: OptionButton
 var _format_opt: OptionButton
@@ -86,19 +90,45 @@ func _build_ui() -> void:
 	cols.add_child(col1)
 	var v1 := col1.get_meta("body") as VBoxContainer
 
+	_endpoint_preset_opt = _make_dropdown()
+	for preset_id in ["localhost", "remote", "custom"]:
+		_endpoint_preset_opt.add_item("Preset: " + preset_id.capitalize())
+		_endpoint_preset_opt.set_item_metadata(_endpoint_preset_opt.item_count - 1, preset_id)
+	_endpoint_preset_opt.item_selected.connect(_on_preset_selected)
+	v1.add_child(_endpoint_preset_opt)
+
 	_endpoint_edit = LineEdit.new()
-	_endpoint_edit.text = "http://127.0.0.1:7350"
+	var env_url := TcgSession._normalize_http_endpoint(OS.get_environment("NAKAMA_HTTP_URL"))
+	_endpoint_edit.text = env_url if env_url != "" else "http://127.0.0.1:7350"
 	_endpoint_edit.placeholder_text = "Nakama Endpoint URL"
 	TcgThemeFactory.style_input(_endpoint_edit)
 	_endpoint_edit.text_submitted.connect(func(_t: String) -> void: _on_connect())
 	v1.add_child(_endpoint_edit)
 
+	var key_row := HBoxContainer.new()
+	key_row.add_theme_constant_override("separation", 4)
 	_key_edit = LineEdit.new()
-	_key_edit.text = "defaultkey"
+	_key_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var env_key := OS.get_environment("NAKAMA_SERVER_KEY").strip_edges()
+	_key_edit.text = env_key if env_key != "" else "defaultkey"
 	_key_edit.placeholder_text = "Server Key"
+	_key_edit.secret = true
 	TcgThemeFactory.style_input(_key_edit)
 	_key_edit.text_submitted.connect(func(_t: String) -> void: _on_connect())
-	v1.add_child(_key_edit)
+	key_row.add_child(_key_edit)
+	_toggle_key_btn = Button.new()
+	_toggle_key_btn.text = "Show"
+	_toggle_key_btn.toggle_mode = true
+	_toggle_key_btn.custom_minimum_size = Vector2(64, 0)
+	_toggle_key_btn.clip_text = true
+	_toggle_key_btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	TcgThemeFactory.style_button(_toggle_key_btn, false)
+	_toggle_key_btn.toggled.connect(func(on: bool) -> void:
+		_key_edit.secret = not on
+		_refresh_toggle_key_label()
+	)
+	key_row.add_child(_toggle_key_btn)
+	v1.add_child(key_row)
 
 	_connect_btn = Button.new()
 	_connect_btn.text = "Connect Server"
@@ -304,7 +334,9 @@ func _build_ui() -> void:
 		"team_series": create_s_btn, "leave_room": _leave_room_btn, "join_series": _join_series_btn,
 		"inspect_series": _inspect_series_btn,
 	}
+	_endpoint_preset_opt.focus_neighbor_right = _endpoint_preset_opt.get_path_to(_hotseat_btn)
 	_endpoint_edit.focus_neighbor_right = _endpoint_edit.get_path_to(_hotseat_btn)
+	_toggle_key_btn.focus_neighbor_right = _toggle_key_btn.get_path_to(_hotseat_btn)
 	_connect_btn.focus_neighbor_right = _connect_btn.get_path_to(_hotseat_btn)
 	_hotseat_btn.focus_neighbor_left = _hotseat_btn.get_path_to(_connect_btn)
 	_hotseat_btn.focus_neighbor_right = _hotseat_btn.get_path_to(_series_board_count_opt)
@@ -331,10 +363,16 @@ func _update_status_label() -> void:
 			_status_label.text = _tr("lobby.connecting", "Connecting...")
 			_status_label.add_theme_color_override("font_color", TcgThemeFactory.TEXT_MUTED)
 		"auth_error":
-			_status_label.text = _tr("lobby.auth_error", "Auth error: %s") % _status_arg
+			_status_label.text = _tr("lobby.auth_error", "Auth error: %s") % _summarize_auth_error(_status_arg)
+			_status_label.tooltip_text = _status_arg
 			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK)
+		"no_packs":
+			_status_label.text = _tr("lobby.no_packs", "No packs mounted on server")
+			_status_label.tooltip_text = ""
+			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_LINK)
 		_:
 			_status_label.text = _tr("status.disconnected", "Disconnected")
+			_status_label.tooltip_text = ""
 			_status_label.add_theme_color_override("font_color", TcgThemeFactory.GLOW_ATTACK if _status_arg == "dropped" else TcgThemeFactory.TEXT_MUTED)
 
 func _update_room_info_label() -> void:
@@ -433,6 +471,8 @@ func refresh_locale() -> void:
 		_room_code_edit.placeholder_text = i18n.tr_key("lobby.room_code_placeholder")
 		_spectate_match_edit.placeholder_text = i18n.tr_key("lobby.spectate_placeholder")
 		_series_code_edit.placeholder_text = i18n.tr_key("lobby.series_code_placeholder")
+		_refresh_preset_locales()
+		_refresh_toggle_key_label()
 		_refresh_series_selectors()
 		_update_status_label()
 		_update_room_info_label()
@@ -442,6 +482,8 @@ func refresh_locale() -> void:
 			_series_info_label.text = i18n.tr_key("lobby.series_not_member") % _series_error_args
 		else:
 			_series_info_label.text = i18n.tr_key("lobby.series_hint")
+		if _packs_summary.is_empty() and _pack_opt.disabled and _pack_opt.item_count == 1:
+			_pack_opt.set_item_text(0, i18n.tr_key("lobby.no_packs"))
 		_refresh_dropdown_locales()
 
 func _make_card_panel(title: String) -> PanelContainer:
@@ -472,7 +514,7 @@ func _make_card_panel(title: String) -> PanelContainer:
 	p.add_child(scroll)
 	return p
 
-func bind_services(p_session: TcgSession, p_i18n: TcgI18n, p_assets: PackAssetLoader) -> void:
+func bind_services(p_session: TcgSession, p_i18n: TcgI18n, p_assets: PackAssetLoader, p_cosmetics: CosmeticsManager = null) -> void:
 	if session != null:
 		if session.authenticated.is_connected(_on_session_authenticated):
 			session.authenticated.disconnect(_on_session_authenticated)
@@ -489,6 +531,8 @@ func bind_services(p_session: TcgSession, p_i18n: TcgI18n, p_assets: PackAssetLo
 	session = p_session
 	i18n = p_i18n
 	assets = p_assets
+	if p_cosmetics != null:
+		set_cosmetics(p_cosmetics)
 	refresh_locale()
 	if session != null:
 		session.authenticated.connect(_on_session_authenticated)
@@ -498,7 +542,79 @@ func bind_services(p_session: TcgSession, p_i18n: TcgI18n, p_assets: PackAssetLo
 		session.auth_failed.connect(_on_auth_failed)
 		session.rpc_error.connect(_on_session_rpc_error)
 
+func set_cosmetics(p_cosmetics: CosmeticsManager) -> void:
+	cosmetics = p_cosmetics
+	_sync_connection_from_cosmetics()
+
+func _sync_connection_from_cosmetics() -> void:
+	if cosmetics == null or _endpoint_preset_opt == null:
+		return
+	var env_url := TcgSession._normalize_http_endpoint(OS.get_environment("NAKAMA_HTTP_URL"))
+	if env_url != "":
+		_endpoint_edit.text = env_url
+		_select_preset_id("custom")
+		return
+	_select_preset_id(cosmetics.connection_preset)
+	if cosmetics.connection_preset == "localhost":
+		_endpoint_edit.text = "http://127.0.0.1:7350"
+	elif cosmetics.remote_url != "":
+		_endpoint_edit.text = cosmetics.remote_url
+
+func _select_preset_id(preset_id: String) -> void:
+	_syncing_preset = true
+	for i in range(_endpoint_preset_opt.item_count):
+		if str(_endpoint_preset_opt.get_item_metadata(i)) == preset_id:
+			_endpoint_preset_opt.select(i)
+			break
+	_syncing_preset = false
+
+func _on_preset_selected(idx: int) -> void:
+	if _syncing_preset or idx < 0 or idx >= _endpoint_preset_opt.item_count:
+		return
+	var pid := str(_endpoint_preset_opt.get_item_metadata(idx))
+	if pid == "localhost":
+		_endpoint_edit.text = "http://127.0.0.1:7350"
+	elif pid == "remote" and cosmetics != null and cosmetics.remote_url != "":
+		_endpoint_edit.text = cosmetics.remote_url
+	elif pid == "custom" and _endpoint_edit.text.strip_edges() == "http://127.0.0.1:7350" and cosmetics != null and cosmetics.remote_url != "":
+		_endpoint_edit.text = cosmetics.remote_url
+
+func _refresh_preset_locales() -> void:
+	if _endpoint_preset_opt == null:
+		return
+	for i in range(_endpoint_preset_opt.item_count):
+		var pid := str(_endpoint_preset_opt.get_item_metadata(i))
+		_endpoint_preset_opt.set_item_text(i, _tr("lobby.preset_" + pid, "Preset: " + pid.capitalize()))
+
+func _refresh_toggle_key_label() -> void:
+	if _toggle_key_btn == null:
+		return
+	_toggle_key_btn.text = _tr("lobby.hide_key", "Hide") if _toggle_key_btn.button_pressed else _tr("lobby.show_key", "Show")
+
+static func _summarize_auth_error(reason: String) -> String:
+	var out := ""
+	var in_tag := false
+	for i in reason.length():
+		var ch := reason[i]
+		if ch == "<":
+			in_tag = true
+			continue
+		if ch == ">":
+			in_tag = false
+			out += " "
+			continue
+		if not in_tag:
+			out += " " if ch in ["\r", "\n", "\t"] else ch
+	var parts := out.split(" ", false)
+	var clean := " ".join(parts).strip_edges()
+	if clean == "":
+		clean = reason.strip_edges()
+	if clean.length() > 140:
+		clean = clean.substr(0, 137) + "..."
+	return clean
+
 func _on_session_authenticated(_uid: String, uname: String) -> void:
+	_connect_btn.disabled = false
 	_status_state = "authenticated"
 	_status_arg = uname
 	_update_status_label()
@@ -521,6 +637,7 @@ func _on_socket_disconnected() -> void:
 	_update_status_label()
 
 func _on_auth_failed(reason: String) -> void:
+	_connect_btn.disabled = false
 	_status_state = "auth_error"
 	_status_arg = reason
 	_update_status_label()
@@ -536,21 +653,58 @@ func _on_session_rpc_error(rpc_id: String, msg: String) -> void:
 		_series_info_label.text = _tr("lobby.series_not_member", "[%s] %s — Join Team Series first if you are not yet a member.") % _series_error_args
 
 func _on_connect() -> void:
+	var norm_url := TcgSession._normalize_http_endpoint(_endpoint_edit.text)
+	if norm_url == "":
+		_connect_btn.disabled = false
+		_status_state = "auth_error"
+		_status_arg = _tr("lobby.err_invalid_url", "Invalid URL (use http:// or https://)")
+		_update_status_label()
+		return
+	_endpoint_edit.text = norm_url
+	if cosmetics != null:
+		var sel_idx := _endpoint_preset_opt.selected
+		var preset := str(_endpoint_preset_opt.get_item_metadata(sel_idx)) if sel_idx >= 0 else "custom"
+		if preset == "localhost" and norm_url != "http://127.0.0.1:7350":
+			preset = "custom"
+			_select_preset_id(preset)
+		cosmetics.set_connection(preset, "" if preset == "localhost" else norm_url)
 	_status_state = "connecting"
 	_status_arg = ""
 	_update_status_label()
-	session.authenticate_device(_endpoint_edit.text, _key_edit.text)
+	if session != null:
+		_connect_btn.disabled = true
+		session.authenticate_device(norm_url, _key_edit.text)
 
 func refresh_packs() -> void:
+	if session == null:
+		return
+	_pack_req_token += 1
+	_deck_req_token += 1
+	var token := _pack_req_token
 	session.call_rpc("tcg_list_packs", {}, func(val: Variant) -> void:
-		if not (val is Dictionary):
+		if token != _pack_req_token or not (val is Dictionary):
 			return
 		_packs_summary = TcgUtils.as_array(val.get("packs")).filter(func(p): return p is Dictionary)
 		_pack_opt.clear()
+		_format_opt.clear()
+		_deck_opt.clear()
+		_selected_pack_id = ""
+		_selected_format_id = ""
+		_saved_decks = []
+		if _packs_summary.is_empty():
+			_pack_opt.add_item(_tr("lobby.no_packs", "No packs mounted on server"))
+			_pack_opt.disabled = true
+			_format_opt.disabled = true
+			_deck_opt.disabled = true
+			_status_state = "no_packs"
+			_status_arg = ""
+			_update_status_label()
+			return
+		_pack_opt.disabled = false
+		_format_opt.disabled = false
 		for p in _packs_summary:
 			_pack_opt.add_item(i18n.resolve_text(p.get("name", p.get("packId", ""))))
-		if _packs_summary.size() > 0:
-			_on_pack_changed(0)
+		_on_pack_changed(0)
 	)
 
 func _on_pack_changed(idx: int) -> void:

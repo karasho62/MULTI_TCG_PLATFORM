@@ -44,7 +44,41 @@ type PersistedStudioSettings = {
   llm?: Partial<LlmProviderConfig>;
 };
 
+function readEnvPath(name: string): string | undefined {
+  const raw = process.env[name];
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes("\0")) {
+    throw new StudioError(
+      500,
+      "INVALID_STUDIO_CONFIG",
+      `${name} contains invalid NUL byte`,
+    );
+  }
+  return path.resolve(trimmed);
+}
+
+function resolveExternalPacksRootFromEnv(): string | null {
+  const raw = process.env.STUDIO_EXTERNAL_PACKS_ROOT;
+  if (raw === undefined) return DEFAULT_EXTERNAL_PACKS_ROOT;
+  const trimmed = raw.trim();
+  if (!trimmed) return DEFAULT_EXTERNAL_PACKS_ROOT;
+  if (trimmed.includes("\0")) {
+    throw new StudioError(
+      500,
+      "INVALID_STUDIO_CONFIG",
+      "STUDIO_EXTERNAL_PACKS_ROOT contains invalid NUL byte",
+    );
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "none" || lower === "null") return null;
+  return path.resolve(trimmed);
+}
+
 export function getDefaultGodotAssetDir(): string {
+  const envDir = readEnvPath("STUDIO_GODOT_ASSET_DIR");
+  if (envDir) return envDir;
   const home = os.homedir();
   if (process.platform === "darwin") {
     return path.join(
@@ -335,16 +369,20 @@ export class WorkspaceRegistry {
   constructor(options?: WorkspaceRegistryOptions) {
     this.portalRoot = PORTAL_ROOT;
     this.platformRoot = path.resolve(
-      options?.platformRoot ?? DEFAULT_PLATFORM_ROOT,
+      options?.platformRoot ??
+        readEnvPath("STUDIO_PLATFORM_ROOT") ??
+        DEFAULT_PLATFORM_ROOT,
     );
     this.externalPacksRoot =
       options?.externalPacksRoot === null
         ? null
-        : path.resolve(
-            options?.externalPacksRoot ?? DEFAULT_EXTERNAL_PACKS_ROOT,
-          );
+        : options?.externalPacksRoot !== undefined
+          ? path.resolve(options.externalPacksRoot)
+          : resolveExternalPacksRootFromEnv();
     this.settingsFile = path.resolve(
-      options?.settingsFile ?? DEFAULT_SETTINGS_FILE,
+      options?.settingsFile ??
+        readEnvPath("STUDIO_SETTINGS_FILE") ??
+        DEFAULT_SETTINGS_FILE,
     );
   }
 
@@ -477,6 +515,13 @@ export class WorkspaceRegistry {
       llm.apiKey = raw.llm.apiKey.trim();
     }
 
+    const nakamaFromEnv =
+      process.env.STUDIO_NAKAMA_FROM_ENV === "1" ||
+      process.env.STUDIO_NAKAMA_FROM_ENV === "true";
+    const hasEnvHttp = Boolean(process.env.NAKAMA_HTTP_URL?.trim());
+    const hasEnvConsole = Boolean(process.env.NAKAMA_CONSOLE_URL?.trim());
+    const hasEnvKey = Boolean(process.env.NAKAMA_SERVER_KEY?.trim());
+
     return {
       mountedPackPaths,
       godotAssetDir:
@@ -485,19 +530,25 @@ export class WorkspaceRegistry {
           : defaults.godotAssetDir,
       nakama: {
         httpUrl:
-          typeof raw.nakama?.httpUrl === "string" &&
-          raw.nakama.httpUrl.trim() !== ""
-            ? safeUrl(raw.nakama.httpUrl, defaults.nakama.httpUrl)
-            : defaults.nakama.httpUrl,
+          nakamaFromEnv && hasEnvHttp
+            ? defaults.nakama.httpUrl
+            : typeof raw.nakama?.httpUrl === "string" &&
+                raw.nakama.httpUrl.trim() !== ""
+              ? safeUrl(raw.nakama.httpUrl, defaults.nakama.httpUrl)
+              : defaults.nakama.httpUrl,
         consoleUrl:
-          typeof raw.nakama?.consoleUrl === "string" &&
-          raw.nakama.consoleUrl.trim() !== ""
-            ? safeUrl(raw.nakama.consoleUrl, defaults.nakama.consoleUrl)
-            : defaults.nakama.consoleUrl,
+          nakamaFromEnv && hasEnvConsole
+            ? defaults.nakama.consoleUrl
+            : typeof raw.nakama?.consoleUrl === "string" &&
+                raw.nakama.consoleUrl.trim() !== ""
+              ? safeUrl(raw.nakama.consoleUrl, defaults.nakama.consoleUrl)
+              : defaults.nakama.consoleUrl,
         serverKey:
-          typeof raw.nakama?.serverKey === "string"
-            ? raw.nakama.serverKey.trim()
-            : defaults.nakama.serverKey,
+          nakamaFromEnv && hasEnvKey
+            ? defaults.nakama.serverKey
+            : typeof raw.nakama?.serverKey === "string"
+              ? raw.nakama.serverKey.trim()
+              : defaults.nakama.serverKey,
       },
       llm,
     };

@@ -27,8 +27,10 @@
     "test:web": "vitest run --config vitest.config.ts",
     "test": "npm run test:server && npm run test:web",
     "build": "vite build",
+    "build:server": "esbuild server/index.ts --bundle --platform=node --target=node22 --format=esm --outfile=dist/index.mjs",
     "dev:server": "tsx server/index.ts",
     "dev:web": "vite",
-    "start": "npm run build && tsx server/index.ts"
+    "start": "npm run build && tsx server/index.ts",
+    "start:prod": "node dist/index.mjs"
   }
 }

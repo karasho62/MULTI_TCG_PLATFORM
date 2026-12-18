@@ -15,6 +15,12 @@ extends SceneTree
 var _failures: PackedStringArray = []
 var _passed: int = 0
 var _started: bool = false
+var _timeout_scale: float = 1.0
+var _tmp_settings_path: String = ""
+var _tmp_profile_path: String = ""
+
+func _scaled_timeout(base_sec: float) -> float:
+	return base_sec * _timeout_scale
 
 func _assert(cond: bool, msg: String) -> void:
 	if cond:
@@ -32,7 +38,7 @@ func _process(_delta: float) -> bool:
 	return false
 
 func _wait_until(pred: Callable, timeout_sec: float = 10.0) -> bool:
-	var deadline := Time.get_ticks_msec() + int(timeout_sec * 1000.0)
+	var deadline := Time.get_ticks_msec() + int(_scaled_timeout(timeout_sec) * 1000.0)
 	while not pred.call():
 		if Time.get_ticks_msec() >= deadline:
 			return false
@@ -99,6 +105,9 @@ func _resolve_active_prompts(shell: AppShell, max_steps: int = 6) -> void:
 
 func _run_suite() -> void:
 	print("=== Multi-TCG Godot 4.3 Live Full-Chain E2E Suite ===")
+	var raw_scale := OS.get_environment("E2E_TIMEOUT_SCALE")
+	if raw_scale != "" and raw_scale.is_valid_float():
+		_timeout_scale = clampf(raw_scale.to_float(), 0.25, 10.0)
 	var http_url := OS.get_environment("NAKAMA_HTTP_URL")
 	if http_url == "":
 		http_url = "http://127.0.0.1:7350"
@@ -106,9 +115,15 @@ func _run_suite() -> void:
 	if server_key == "":
 		server_key = "defaultkey"
 
+	var nonce := "%d_%d" % [OS.get_process_id(), Time.get_ticks_usec()]
+	_tmp_settings_path = "user://e2e_settings_%s.cfg" % nonce
+	_tmp_profile_path = "user://e2e_profile_%s.cfg" % nonce
+
 	var packed: PackedScene = load("res://scenes/app_shell.tscn")
 	_assert(packed != null, "Load res://scenes/app_shell.tscn")
 	var shell := packed.instantiate() as AppShell
+	shell.settings_path_override = _tmp_settings_path
+	shell.profile_path_override = _tmp_profile_path
 	root.add_child(shell)
 	await process_frame
 
@@ -119,6 +134,10 @@ func _run_suite() -> void:
 	# 1. Authenticate & connect WebSocket
 	var auth_err := {"msg": ""}
 	session.auth_failed.connect(func(reason: String) -> void: auth_err["msg"] = reason)
+	session.ws_error.connect(func(code: int, message: String) -> void:
+		if auth_err["msg"] == "":
+			auth_err["msg"] = "WS %d: %s" % [code, message]
+	)
 	var dev_id := "godot-live-e2e-%d" % Time.get_unix_time_from_system()
 	session.authenticate_device(http_url, server_key, dev_id)
 	var authed := await _wait_until(func() -> bool:
@@ -515,6 +534,9 @@ func _run_suite() -> void:
 func _finish(shell: AppShell) -> void:
 	if shell != null:
 		shell.queue_free()
+	for tmp_path in [_tmp_settings_path, _tmp_profile_path]:
+		if tmp_path != "" and FileAccess.file_exists(tmp_path):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp_path))
 	print("Live E2E Passed assertions: %d, Failed: %d" % [_passed, _failures.size()])
 	if _failures.size() > 0:
 		for f in _failures:

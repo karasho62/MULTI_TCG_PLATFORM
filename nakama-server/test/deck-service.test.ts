@@ -7,6 +7,7 @@ import type {
   PackManifest,
 } from "@tcg/platform-kernel";
 import {
+  MAX_USER_DECKS_PER_PACK,
   deleteUserDeck,
   listUserDecks,
   listUserDecksPage,
@@ -856,5 +857,67 @@ describe("deck versions and paging", () => {
       ).deleted,
       true,
     );
+  });
+
+  it("enforces MAX_USER_DECKS_PER_PACK on new inserts and rejects invalid deckIds in resolveDeckSelection", () => {
+    const h = createMockNakama();
+    const { ember } = getPresetDecks(h);
+
+    for (const badId of ["", "a".repeat(81), 123 as unknown as string]) {
+      assert.throws(
+        () =>
+          resolveDeckSelection(h.nk, "u-cap", "demo-elements", "demo-1v1", {
+            deckId: badId,
+          }),
+        /INVALID_DECK_ID/,
+      );
+    }
+
+    // Seed MAX_USER_DECKS_PER_PACK stored decks for u-cap/demo-elements
+    for (let i = 0; i < MAX_USER_DECKS_PER_PACK; i++) {
+      const deckId = `d-${String(i).padStart(4, "0")}`;
+      h.storage.set(`u-cap::tcg_decks__demo-elements::${deckId}`, {
+        collection: "tcg_decks__demo-elements",
+        key: deckId,
+        userId: "u-cap",
+        value: {
+          deckId,
+          packId: "demo-elements",
+          formatId: "demo-1v1",
+          name: deckId,
+          deck: ember,
+          legal: true,
+          validationErrors: [],
+          updatedAtMs: 1000 + i,
+        },
+        version: `v-${i}`,
+        permissionRead: 1,
+        permissionWrite: 0,
+        createTime: 0,
+        updateTime: 0,
+      });
+    }
+
+    // Inserting a 501st deck fails with DECK_LIMIT_REACHED
+    assert.throws(
+      () =>
+        saveUserDeck(h.nk, "u-cap", {
+          deckId: "overflow-deck",
+          packId: "demo-elements",
+          formatId: "demo-1v1",
+          deck: ember,
+        }),
+      /DECK_LIMIT_REACHED/,
+    );
+
+    // Updating an existing deck at the cap succeeds
+    const updated = saveUserDeck(h.nk, "u-cap", {
+      deckId: "d-0000",
+      packId: "demo-elements",
+      formatId: "demo-1v1",
+      name: "Updated At Cap",
+      deck: ember,
+    });
+    assert.equal(updated.name, "Updated At Cap");
   });
 });
