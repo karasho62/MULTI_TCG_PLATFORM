@@ -2891,4 +2891,92 @@ describe("Multi-TCG Pack Studio API Integration Suite", () => {
     assert.equal(badImportItems.status, 422);
     assert.equal(badImportItems.data.error.code, "VALIDATION_ERROR");
   });
+
+  test("Wave 5 error recovery: job cancel 404/idempotency and Nakama offline degradation", async () => {
+    const missingCancel = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/jobs/no-such-job-id/cancel",
+      { method: "POST" },
+    );
+    assert.equal(missingCancel.status, 404);
+    assert.equal(missingCancel.data.error.code, "JOB_NOT_FOUND");
+
+    // Start a cancelable pack job via studio.config.json and confirm idempotent cancellation recovery
+    const slowPackDir = path.join(platformRoot, "packs", "fixture-slow-job");
+    createFixturePack(slowPackDir, { packId: "fixture-slow-job" });
+    fs.writeFileSync(
+      path.join(slowPackDir, "studio.config.json"),
+      JSON.stringify({
+        schema: "tcg-pack-studio-1",
+        packId: "fixture-slow-job",
+        commands: {
+          test: "node -e setTimeout(Date,5000)",
+        },
+      }),
+    );
+    const trustRes = await fetchJson(
+      baseUrl,
+      "/api/packs/fixture-slow-job/trust",
+      { method: "POST", body: JSON.stringify({ trusted: true }) },
+    );
+    assert.equal(trustRes.status, 200);
+
+    const startJob = await fetchJson<{ jobId: string; status: string }>(
+      baseUrl,
+      "/api/doctor/run",
+      {
+        method: "POST",
+        body: JSON.stringify({ task: "pack:test", packId: "fixture-slow-job" }),
+      },
+    );
+    assert.equal(startJob.status, 202);
+
+    const cancel1 = await fetchJson<{ jobId: string; status: string }>(
+      baseUrl,
+      `/api/jobs/${encodeURIComponent(startJob.data.jobId)}/cancel`,
+      { method: "POST" },
+    );
+    assert.equal(cancel1.status, 200);
+    assert.equal(cancel1.data.jobId, startJob.data.jobId);
+
+    const cancel2 = await fetchJson<{ jobId: string; status: string }>(
+      baseUrl,
+      `/api/jobs/${encodeURIComponent(startJob.data.jobId)}/cancel`,
+      { method: "POST" },
+    );
+    assert.equal(cancel2.status, 200);
+
+    // Offline Nakama endpoint degrades cleanly to 200 { online: false } and 502 NAKAMA_UNREACHABLE
+    const unreachableUrl = "http://127.0.0.1:1";
+    const settingsRes = await fetchJson(baseUrl, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        nakama: { httpUrl: unreachableUrl },
+      }),
+    });
+    assert.equal(settingsRes.status, 200);
+
+    const offlineStatus = await fetchJson<{
+      online: boolean;
+      error?: string;
+    }>(baseUrl, "/api/nakama/status");
+    assert.equal(offlineStatus.status, 200);
+    assert.equal(offlineStatus.data.online, false);
+    assert.ok(offlineStatus.data.error);
+
+    const offlineCreate = await fetchJson<{ error: { code: string } }>(
+      baseUrl,
+      "/api/nakama/rooms/create",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          packId: "fixture-core",
+          formatId: "fixture-1v1",
+          roomMode: "hotseat",
+        }),
+      },
+    );
+    assert.equal(offlineCreate.status, 502);
+    assert.equal(offlineCreate.data.error.code, "NAKAMA_UNREACHABLE");
+  });
 });
