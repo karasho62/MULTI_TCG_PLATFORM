@@ -94,7 +94,7 @@ export function resolveInsideDirForWrite(base: string, ...segments: string[]) {
 export function atomicWriteFileSync(
   target: string,
   content: string | Buffer,
-  options?: { mode?: number },
+  options?: { mode?: number; fsync?: boolean },
 ) {
   fs.mkdirSync(path.dirname(target), { recursive: true });
   if (fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink())
@@ -110,7 +110,9 @@ export function atomicWriteFileSync(
   try {
     try {
       fs.writeFileSync(fd, content);
-      fs.fsyncSync(fd);
+      if (options?.fsync !== false) {
+        fs.fsyncSync(fd);
+      }
     } finally {
       fs.closeSync(fd);
     }
@@ -504,7 +506,7 @@ export function runSubprocess(
 }
 
 export type JobEvent =
-  | { type: "chunk"; chunk: string }
+  | { type: "chunk"; chunk: string; offset: number }
   | { type: "done"; status: JobRecord["status"]; exitCode: number };
 
 type JobListener = (event: JobEvent) => void;
@@ -609,12 +611,13 @@ export class JobManager {
         Math.max(0, MAX_OUTPUT_CHARS - record.output.length),
       );
       record.output += allowed;
-      if (allowed) emit({ type: "chunk", chunk: allowed });
+      if (allowed)
+        emit({ type: "chunk", chunk: allowed, offset: record.output.length });
       if (allowed.length < chunk.length) {
         truncated = true;
         const marker = "\n[output truncated]\n";
         record.output += marker;
-        emit({ type: "chunk", chunk: marker });
+        emit({ type: "chunk", chunk: marker, offset: record.output.length });
       }
     };
     let timer: NodeJS.Timeout | undefined;
@@ -626,7 +629,7 @@ export class JobManager {
       if (settled) return;
       if (tail) {
         record.output += tail;
-        emit({ type: "chunk", chunk: tail });
+        emit({ type: "chunk", chunk: tail, offset: record.output.length });
       }
       settled = true;
       clearTimeout(timer);

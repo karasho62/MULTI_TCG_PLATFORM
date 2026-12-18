@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { CardMetadata, PackManifest } from "@tcg/platform-kernel";
 import {
   JobManager,
@@ -22,7 +23,9 @@ import { generateCardRulesWithLlm } from "./llm-client.js";
 import {
   buildCardCatalog,
   computeCardSourceDigest,
+  filterPackCardLazyEntries,
   findPackCardMetadata,
+  loadPackCardLazyEntries,
   loadPackCardMetadataEntries,
   loadPackCardRecords,
   readPackBoard,
@@ -240,9 +243,56 @@ function revisionOf(value: unknown) {
     : 0;
 }
 
+type CachedAuthoringStore = {
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  store: AuthoringStore;
+  draftJsonById?: Map<string, { draft: AuthoringCardDraft; json: string }>;
+};
+
+const MAX_AUTHORING_STORE_CACHE = 32;
+const authoringStoreCache = new Map<string, CachedAuthoringStore>();
+
+function cloneAuthoringDraft(draft: AuthoringCardDraft): AuthoringCardDraft {
+  return {
+    ...draft,
+    ...(draft.declarativeSpec !== undefined
+      ? {
+          declarativeSpec:
+            draft.declarativeSpec === null
+              ? null
+              : ({ ...draft.declarativeSpec } as Record<string, unknown>),
+        }
+      : {}),
+    ...(draft.unparsedClauses
+      ? { unparsedClauses: draft.unparsedClauses.slice() }
+      : {}),
+    manualOverrides: {
+      ...(draft.manualOverrides ?? {}),
+      lockedFields: Array.isArray(draft.manualOverrides?.lockedFields)
+        ? draft.manualOverrides.lockedFields.slice()
+        : [],
+    },
+    ...(draft.pendingProposals
+      ? { pendingProposals: draft.pendingProposals.map((p) => ({ ...p })) }
+      : {}),
+  };
+}
+
 export function loadAuthoringStore(pack: DiscoveredPack): AuthoringStore {
   const filePath = getDraftsFilePath(pack);
-  if (!fs.existsSync(filePath)) {
+  let stat: fs.Stats | undefined;
+  try {
+    stat = fs.statSync(filePath, { throwIfNoEntry: false });
+  } catch (err) {
+    authoringStoreCache.delete(filePath);
+    throw err;
+  }
+  if (!stat) {
+    authoringStoreCache.delete(filePath);
     return {
       schema: AUTHORING_STORE_SCHEMA,
       packId: pack.packId,
@@ -251,34 +301,56 @@ export function loadAuthoringStore(pack: DiscoveredPack): AuthoringStore {
       revision: 0,
     };
   }
+  const cached = authoringStoreCache.get(filePath);
+  if (
+    cached &&
+    cached.dev === stat.dev &&
+    cached.ino === stat.ino &&
+    cached.mtimeMs === stat.mtimeMs &&
+    cached.ctimeMs === stat.ctimeMs &&
+    cached.size === stat.size
+  ) {
+    authoringStoreCache.delete(filePath);
+    authoringStoreCache.set(filePath, cached);
+    return {
+      ...cached.store,
+      drafts: { ...cached.store.drafts },
+    };
+  }
+
   let raw: Partial<AuthoringStore>;
   try {
     raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw))
       throw new Error();
   } catch {
+    authoringStoreCache.delete(filePath);
     throw new StudioError(
       422,
       "INVALID_AUTHORING_STORE",
       "Expected a JSON object in drafts.json",
     );
   }
-  if (raw.schema !== AUTHORING_STORE_SCHEMA)
+  if (raw.schema !== AUTHORING_STORE_SCHEMA) {
+    authoringStoreCache.delete(filePath);
     throw new StudioError(
       422,
       "UNSUPPORTED_AUTHORING_SCHEMA",
       `Unsupported authoring store schema '${String(raw.schema)}'`,
     );
+  }
   if (
     raw.drafts !== undefined &&
     (!raw.drafts || typeof raw.drafts !== "object" || Array.isArray(raw.drafts))
-  )
+  ) {
+    authoringStoreCache.delete(filePath);
     throw new StudioError(
       422,
       "INVALID_AUTHORING_STORE",
       "drafts must be a plain object",
     );
-  return {
+  }
+  const loaded: AuthoringStore = {
     schema: AUTHORING_STORE_SCHEMA,
     revision: revisionOf(raw.revision),
     packId: typeof raw.packId === "string" ? raw.packId : pack.packId,
@@ -288,6 +360,23 @@ export function loadAuthoringStore(pack: DiscoveredPack): AuthoringStore {
         : new Date().toISOString(),
     drafts: raw.drafts ?? {},
   };
+  authoringStoreCache.delete(filePath);
+  authoringStoreCache.set(filePath, {
+    dev: stat.dev,
+    ino: stat.ino,
+    mtimeMs: stat.mtimeMs,
+    ctimeMs: stat.ctimeMs,
+    size: stat.size,
+    store: {
+      ...loaded,
+      drafts: { ...loaded.drafts },
+    },
+  });
+  if (authoringStoreCache.size > MAX_AUTHORING_STORE_CACHE) {
+    const oldestKey = authoringStoreCache.keys().next().value;
+    if (oldestKey !== undefined) authoringStoreCache.delete(oldestKey);
+  }
+  return loaded;
 }
 
 export function saveAuthoringStore(
@@ -305,8 +394,170 @@ export function saveAuthoringStore(
     packId: pack.packId,
     updatedAt: new Date().toISOString(),
   };
-  atomicWriteFileSync(filePath, JSON.stringify(next, null, 2) + "\n");
+  const draftCount = Object.keys(next.drafts).length;
+  let serialized: string;
+  let nextJsonById:
+    Map<string, { draft: AuthoringCardDraft; json: string }> | undefined;
+  if (draftCount > 500) {
+    const prevCache = authoringStoreCache.get(filePath)?.draftJsonById;
+    const nextMap = new Map<
+      string,
+      { draft: AuthoringCardDraft; json: string }
+    >();
+    const draftParts: string[] = [];
+    for (const id in next.drafts) {
+      if (!Object.prototype.hasOwnProperty.call(next.drafts, id)) continue;
+      const draft = next.drafts[id]!;
+      const prev = prevCache?.get(id);
+      if (prev && prev.draft === draft) {
+        nextMap.set(id, prev);
+        draftParts.push(prev.json);
+      } else {
+        const pairJson = `${JSON.stringify(id)}:${JSON.stringify(draft)}`;
+        nextMap.set(id, { draft, json: pairJson });
+        draftParts.push(pairJson);
+      }
+    }
+    nextJsonById = nextMap;
+    serialized = `{"schema":${JSON.stringify(next.schema)},"revision":${next.revision},"packId":${JSON.stringify(next.packId)},"updatedAt":${JSON.stringify(next.updatedAt)},"drafts":{${draftParts.join(",")}}}\n`;
+  } else {
+    serialized = JSON.stringify(next, null, 2) + "\n";
+  }
+  atomicWriteFileSync(filePath, serialized, {
+    fsync: draftCount <= 500,
+  });
+  try {
+    const st = fs.statSync(filePath);
+    authoringStoreCache.delete(filePath);
+    authoringStoreCache.set(filePath, {
+      dev: st.dev,
+      ino: st.ino,
+      mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs,
+      size: st.size,
+      store: {
+        ...next,
+        drafts: { ...next.drafts },
+      },
+      ...(nextJsonById ? { draftJsonById: nextJsonById } : {}),
+    });
+    if (authoringStoreCache.size > MAX_AUTHORING_STORE_CACHE) {
+      const oldestKey = authoringStoreCache.keys().next().value;
+      if (oldestKey !== undefined) authoringStoreCache.delete(oldestKey);
+    }
+  } catch {
+    authoringStoreCache.delete(filePath);
+  }
   return next;
+}
+
+export type DraftCardFlagFilter =
+  | "stale"
+  | "staleDigest"
+  | "pending"
+  | "pendingProposals"
+  | "unparsed"
+  | "unparsedClauses"
+  | "locked";
+
+export function getDraftCardViewsPaged(
+  pack: DiscoveredPack,
+  options?: {
+    preloadedManifest?: PackManifest;
+    q?: string;
+    setId?: string;
+    cardType?: string;
+    color?: string;
+    status?: ReviewStatus;
+    flag?: DraftCardFlagFilter;
+    offset?: number;
+    limit?: number;
+  },
+): {
+  store: AuthoringStore;
+  cards: DraftCardView[];
+  total: number;
+  filteredTotal: number;
+  offset?: number;
+  limit?: number;
+} {
+  const manifest = options?.preloadedManifest ?? readPackManifest(pack);
+  const store = loadAuthoringStore(pack);
+
+  const q = (options?.q ?? "").trim().toLowerCase();
+  const setId = (options?.setId ?? "").trim();
+  const cardType = (options?.cardType ?? "").trim();
+  const color = (options?.color ?? "").trim();
+  const statusFilter = options?.status;
+  const flag = options?.flag;
+
+  const hasCardFilters =
+    q !== "" || setId !== "" || cardType !== "" || color !== "";
+  const lazyEntries = hasCardFilters
+    ? filterPackCardLazyEntries(pack, {
+        preloadedManifest: manifest,
+        ...(q ? { q } : {}),
+        ...(setId ? { setId } : {}),
+        ...(cardType ? { cardType } : {}),
+        ...(color ? { color } : {}),
+      })
+    : loadPackCardLazyEntries(pack, manifest);
+
+  const totalCards = hasCardFilters
+    ? loadPackCardLazyEntries(pack, manifest).length
+    : lazyEntries.length;
+
+  const hasDraftFilters = statusFilter !== undefined || flag !== undefined;
+  const matched = hasDraftFilters
+    ? lazyEntries.filter((entry) => {
+        const draft = store.drafts[entry.card.cardId] ?? null;
+        if (statusFilter !== undefined) {
+          const effStatus: ReviewStatus = draft?.status ?? "unparsed";
+          if (effStatus !== statusFilter) return false;
+        }
+        if (flag === "stale" || flag === "staleDigest") {
+          if (!draft || draft.sourceDigest === entry.getSourceDigest()) {
+            return false;
+          }
+        } else if (flag === "pending" || flag === "pendingProposals") {
+          if (!draft?.pendingProposals?.length) return false;
+        } else if (flag === "unparsed" || flag === "unparsedClauses") {
+          if (!draft?.unparsedClauses?.length) return false;
+        } else if (flag === "locked") {
+          if (!draft?.manualOverrides?.lockedFields?.length) return false;
+        }
+        return true;
+      })
+    : lazyEntries;
+
+  const isPaged = options?.offset !== undefined || options?.limit !== undefined;
+  const offset = options?.offset ?? 0;
+  const limit =
+    options?.limit !== undefined
+      ? Math.min(500, Math.max(0, options.limit))
+      : matched.length;
+  const slice = isPaged ? matched.slice(offset, offset + limit) : matched;
+
+  const cards: DraftCardView[] = slice.map((rec) => {
+    const draft = store.drafts[rec.card.cardId] ?? null;
+    const currentDigest = rec.getSourceDigest();
+    const staleDigest = draft !== null && draft.sourceDigest !== currentDigest;
+    return {
+      card: rec.card,
+      cardFile: rec.cardFile,
+      currentDigest,
+      staleDigest,
+      draft,
+    };
+  });
+
+  return {
+    store,
+    cards,
+    total: totalCards,
+    filteredTotal: matched.length,
+    ...(isPaged ? { offset, limit: cards.length } : {}),
+  };
 }
 
 export function getDraftCardViews(
@@ -316,21 +567,10 @@ export function getDraftCardViews(
   store: AuthoringStore;
   cards: DraftCardView[];
 } {
-  const manifest = preloadedManifest ?? readPackManifest(pack);
-  const records = loadPackCardRecords(pack, manifest);
-  const store = loadAuthoringStore(pack);
-  const cards: DraftCardView[] = records.map((rec) => {
-    const draft = store.drafts[rec.card.cardId] ?? null;
-    const staleDigest =
-      draft !== null && draft.sourceDigest !== rec.sourceDigest;
-    return {
-      card: rec.card,
-      cardFile: rec.cardFile,
-      currentDigest: rec.sourceDigest,
-      staleDigest,
-      draft,
-    };
-  });
+  const { store, cards } = getDraftCardViewsPaged(
+    pack,
+    preloadedManifest ? { preloadedManifest } : undefined,
+  );
   return { store, cards };
 }
 
@@ -507,8 +747,13 @@ export async function upsertCardDraft(
     }
 
     store.drafts[cardId] = draft;
-    saveAuthoringStore(pack, store);
-    return draft;
+    const saved = saveAuthoringStore(pack, store);
+    return {
+      ...draft,
+      revision: saved.revision ?? 0,
+      currentDigest: cardDigest,
+      staleDigest: draft.sourceDigest !== cardDigest,
+    } as AuthoringCardDraft;
   });
 }
 
@@ -523,13 +768,14 @@ export function applyGeneratedProposalToStore(
   card: CardMetadata,
   incoming: Omit<AuthoringProposal, "createdAt">,
   precomputedCardDigest?: string,
+  sharedNow?: string,
 ): {
   action: "updated" | "proposed";
   draft: AuthoringCardDraft;
   reason?: string;
 } {
   const digest = precomputedCardDigest ?? computeCardSourceDigest(card);
-  const now = new Date().toISOString();
+  const now = sharedNow ?? new Date().toISOString();
   const digestMismatch =
     incoming.sourceDigest !== undefined && incoming.sourceDigest !== digest;
   const proposal: AuthoringProposal = {
@@ -543,21 +789,28 @@ export function applyGeneratedProposalToStore(
     (existing &&
       existing.sourceDigest !== digest &&
       incoming.sourceDigest === undefined);
-  const lockedSet = new Set<string>(
-    existing?.manualOverrides?.lockedFields ?? [],
-  );
+  const rawLocked = existing?.manualOverrides?.lockedFields;
+  const lockedSet =
+    Array.isArray(rawLocked) && rawLocked.length > 0
+      ? new Set<string>(rawLocked)
+      : null;
 
-  if (existing) {
+  if (existing && (lockedSet || stale)) {
     const touchesLockedSpec =
+      lockedSet !== null &&
       incoming.declarativeSpec !== undefined &&
       lockedSet.has("declarativeSpec");
     const touchesLockedScript =
-      incoming.scriptSnippet !== undefined && lockedSet.has("scriptSnippet");
+      lockedSet !== null &&
+      incoming.scriptSnippet !== undefined &&
+      lockedSet.has("scriptSnippet");
     const touchesLockedEngineMode =
+      lockedSet !== null &&
       incoming.engineMode !== undefined &&
       lockedSet.has("engineMode") &&
       incoming.engineMode !== existing.engineMode;
     const touchesLockedStatus =
+      lockedSet !== null &&
       lockedSet.has("status") &&
       (existing.status === "verified" ||
         (incoming.status !== undefined && incoming.status !== existing.status));
@@ -580,7 +833,7 @@ export function applyGeneratedProposalToStore(
         draft: updated,
         reason: stale
           ? "Source digest mismatch"
-          : `Locked fields preserved (${Array.from(lockedSet).join(", ")})`,
+          : `Locked fields preserved (${lockedSet ? Array.from(lockedSet).join(", ") : ""})`,
       };
     }
   }
@@ -593,12 +846,12 @@ export function applyGeneratedProposalToStore(
   // Strictly preserve locked status (of ANY value: blocked/needs_review/draft/verified)
   // and locked engineMode even when unlocked fields are updated.
   const nextStatus: ReviewStatus =
-    existing && lockedSet.has("status")
+    existing && lockedSet?.has("status")
       ? existing.status
       : (incoming.status ?? defaultStatus);
 
   const nextEngineMode: "declarative" | "script" | "hybrid" =
-    existing && lockedSet.has("engineMode")
+    existing && lockedSet?.has("engineMode")
       ? existing.engineMode
       : (incoming.engineMode ??
         existing?.engineMode ??
@@ -911,7 +1164,7 @@ export async function compilePackCards(
   if (compileHook?.command) registry.assertPackTrusted(pack, "compile");
   return packMutex.withLock(packLockKey(pack.packDir), async () => {
     const manifest = readPackManifest(pack);
-    const records = loadPackCardMetadataEntries(pack, manifest);
+    const records = loadPackCardLazyEntries(pack, manifest);
     const requestedSet =
       input.cardIds && input.cardIds.length > 0 ? new Set(input.cardIds) : null;
     const filterSetId = input.setId?.trim() || "";
@@ -932,7 +1185,7 @@ export async function compilePackCards(
       const lockedSnapshots = new Map<string, AuthoringCardDraft>();
       for (const [id, draft] of Object.entries(beforeStore.drafts)) {
         if ((draft.manualOverrides?.lockedFields?.length ?? 0) > 0) {
-          lockedSnapshots.set(id, structuredClone(draft));
+          lockedSnapshots.set(id, cloneAuthoringDraft(draft));
         }
       }
 
@@ -955,6 +1208,7 @@ export async function compilePackCards(
         ? fs.readFileSync(draftsPath)
         : null;
       function restoreBefore() {
+        authoringStoreCache.delete(draftsPath);
         if (beforeRaw === null) fs.rmSync(draftsPath, { force: true });
         else atomicWriteFileSync(draftsPath, beforeRaw);
       }
@@ -983,6 +1237,26 @@ export async function compilePackCards(
         // strip manualOverrides.lockedFields, or overwrite locked spec/script/status/engineMode.
         const afterFileExists = fs.existsSync(draftsPath);
         const afterRaw = afterFileExists ? fs.readFileSync(draftsPath) : null;
+        if (beforeRaw !== null && !afterFileExists) {
+          // A compiler hook must never delete an existing drafts.json store.
+          restoreBefore();
+          return {
+            packId: pack.packId,
+            mode: "hook" as const,
+            command,
+            exitCode: proc.exitCode,
+            stdout: proc.stdout,
+            stderr: proc.stderr,
+            results: selected.map((r) => ({
+              cardId: r.card.cardId,
+              action: "unchanged" as const,
+              reason: "Restored drafts.json removed by compiler hook",
+            })),
+            updatedCount: 0,
+            proposedCount: 0,
+          };
+        }
+        authoringStoreCache.delete(draftsPath);
         const afterStore = loadAuthoringStore(pack);
         afterStore.revision = beforeStore.revision ?? 0;
         const selectedIds = new Set(selected.map((r) => r.card.cardId));
@@ -997,7 +1271,7 @@ export async function compilePackCards(
 
           // 1. Hook deleted a locked draft -> restore it completely
           if (!afterDraft) {
-            afterStore.drafts[id] = structuredClone(lockedPrev);
+            afterStore.drafts[id] = cloneAuthoringDraft(lockedPrev);
             lockReconciled = true;
 
             if (selectedIds.has(id)) {
@@ -1013,8 +1287,10 @@ export async function compilePackCards(
           // 2. Check every locked field for unauthorized hook modification
           const specChanged =
             lockedFields.includes("declarativeSpec") &&
-            JSON.stringify(afterDraft.declarativeSpec ?? null) !==
-              JSON.stringify(lockedPrev.declarativeSpec ?? null);
+            !isDeepStrictEqual(
+              afterDraft.declarativeSpec ?? null,
+              lockedPrev.declarativeSpec ?? null,
+            );
           const scriptChanged =
             lockedFields.includes("scriptSnippet") &&
             (afterDraft.scriptSnippet ?? "") !==
@@ -1100,8 +1376,7 @@ export async function compilePackCards(
           const afterDraft = afterStore.drafts[id];
           if (
             afterDraft &&
-            JSON.stringify(afterDraft) !==
-              JSON.stringify(beforeStore.drafts[id] ?? null)
+            !isDeepStrictEqual(afterDraft, beforeStore.drafts[id] ?? null)
           ) {
             updatedCount++;
             resultsMap.set(id, { cardId: id, action: "updated" });
@@ -1149,17 +1424,24 @@ export async function compilePackCards(
     let updatedCount = 0;
     let proposedCount = 0;
 
+    const batchNow = new Date().toISOString();
     for (const rec of selected) {
       const { declarativeSpec, unparsedClauses } = buildFallbackDeclarativeSpec(
         rec.card,
       );
-      const applied = applyGeneratedProposalToStore(beforeStore, rec.card, {
-        source: "compiler",
-        engineMode: "declarative",
-        declarativeSpec,
-        unparsedClauses,
-        notes: "Generated by built-in deterministic studio scaffold",
-      });
+      const applied = applyGeneratedProposalToStore(
+        beforeStore,
+        rec.card,
+        {
+          source: "compiler",
+          engineMode: "declarative",
+          declarativeSpec,
+          unparsedClauses,
+          notes: "Generated by built-in deterministic studio scaffold",
+        },
+        rec.getSourceDigest(),
+        batchNow,
+      );
       if (applied.action === "proposed") {
         proposedCount++;
         results.push({
@@ -1512,8 +1794,13 @@ export async function importAgentBatch(
       let raw: { items?: AgentBatchImportEntry[] };
       try {
         const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-        if (!isPlainObject(parsed)) {
-          throw new Error("Expected a JSON object");
+        if (
+          !isPlainObject(parsed) ||
+          (parsed.items !== undefined && !Array.isArray(parsed.items))
+        ) {
+          throw new Error(
+            "Expected a JSON object with an optional items array",
+          );
         }
         raw = parsed as { items?: AgentBatchImportEntry[] };
       } catch {
@@ -1523,8 +1810,15 @@ export async function importAgentBatch(
           `Stored agent batch '${safeId}' is unreadable or malformed`,
         );
       }
-      for (const item of raw.items ?? [])
-        if (item?.sourceDigest) digests.set(item.cardId, item.sourceDigest);
+      for (const item of raw.items ?? []) {
+        if (
+          isPlainObject(item) &&
+          typeof item.cardId === "string" &&
+          typeof item.sourceDigest === "string"
+        ) {
+          digests.set(item.cardId, item.sourceDigest);
+        }
+      }
       entries ??= raw.items;
     }
 
@@ -1739,11 +2033,23 @@ export async function batchVerifyDrafts(
       else if (view.staleDigest && input.acknowledgeSourceChange !== true)
         rejected.push({ cardId, reason: "Stale source digest" });
       else {
-        draft.status = "verified";
-        if (input.acknowledgeSourceChange === true)
-          draft.sourceDigest = view.currentDigest;
-        const locks = draft.manualOverrides.lockedFields;
+        const locks = Array.isArray(draft.manualOverrides?.lockedFields)
+          ? draft.manualOverrides.lockedFields.slice()
+          : [];
         if (!locks.includes("status")) locks.push("status");
+        store.drafts[cardId] = {
+          ...draft,
+          status: "verified",
+          ...(input.acknowledgeSourceChange === true
+            ? { sourceDigest: view.currentDigest }
+            : {}),
+          manualOverrides: {
+            ...(draft.manualOverrides ?? {}),
+            lockedFields: locks,
+            updatedAt: new Date().toISOString(),
+            updatedBy: "human",
+          },
+        };
         verified.push(cardId);
       }
     }
@@ -1963,12 +2269,19 @@ export async function runTargetedCardTest(
   let executable: string;
   let args: string[];
 
-  if (testFiles.length > 0) {
+  const configuredTestCmd = pack.studioConfig?.commands?.test?.trim();
+  if (configuredTestCmd) {
+    const parsed = appendCommandArgs(parseCommandString(configuredTestCmd), [
+      "--test-name-pattern",
+      pattern,
+    ]);
+    executable = parsed.executable;
+    args = parsed.args;
+  } else if (testFiles.length > 0) {
     executable = "npx";
     args = ["tsx", "--test", "--test-name-pattern", pattern, ...testFiles];
   } else {
-    const testCmd = pack.studioConfig?.commands?.test ?? "npm test";
-    const parsed = appendCommandArgs(parseCommandString(testCmd), [
+    const parsed = appendCommandArgs(parseCommandString("npm test"), [
       "--test-name-pattern",
       pattern,
     ]);
